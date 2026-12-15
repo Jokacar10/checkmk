@@ -6,7 +6,6 @@ exports_files([
 ])
 
 debian_files = [
-    "links",
     "postinst",
     "postrm",
     "preinst",
@@ -19,8 +18,20 @@ debian_files = [
     src = file + ".in",
     out = file,
     replace_labels = {
-        "CMK_VERSION": "@cmk//version",
         "CMK_EDITION": "@cmk//edition",
+        "CMK_VERSION": "@cmk//version",
     },
     visibility = ["//omd:__pkg__"],
 ) for file in debian_files]
+
+# Lets shellcheck see these scripts. Nothing depends on this target.
+sh_library(
+    name = "shell_scripts",
+    srcs = [
+        "config",
+        "postinst.in",
+        "postrm.in",
+        "preinst.in",
+        "prerm.in",
+    ],
+)

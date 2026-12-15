@@ -3,16 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
+import contextlib
 import gettext as gettext_module
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import cmk.utils.paths
 from cmk.gui.ctx_stack import global_var, request_local_attr, set_global_var
 from cmk.gui.hooks import request_memoize
-from cmk.gui.utils.speaklater import LazyString
+from cmk.web.utils.speaklater import LazyString
 
 # .
 #   .--Gettext i18n--------------------------------------------------------.
@@ -31,9 +32,11 @@ from cmk.gui.utils.speaklater import LazyString
 class Translation(NamedTuple):
     translation: gettext_module.NullTranslations
     name: str
+    # Localizations of user supplied texts, see _u()
+    user_localizations: Mapping[str, Mapping[str, str]]
 
 
-translation = request_local_attr("translation", Translation)
+translation: Translation | None = request_local_attr("translation", Translation)
 
 
 @request_memoize()
@@ -57,7 +60,7 @@ def _(message: str, /) -> str:
     return translate_to_current_language(message)
 
 
-def _l(string: str, /) -> LazyString:
+def _l(string: str, /) -> LazyString:  # astrein: disable=unused-private-name
     """Like _() but the string returned is lazy which means it will be translated when it is used as
     an actual string. Positional-only arguments to simplify additional linting of localized
     strings."""
@@ -123,39 +126,44 @@ def get_languages() -> list[tuple[str, str]]:
     languages = {("en", _("English"))}
 
     for lang_dir in _get_language_dirs():
-        try:
+        # Catch "OSError: [Errno 2] No such file or
+        # directory:" when directory not exists
+        with contextlib.suppress(OSError):
             languages.update(
                 [
-                    (val.name, _("%s") % get_language_alias(val.name))
+                    (val.name, _("%(alias)s") % {"alias": get_language_alias(val.name)})
                     for val in lang_dir.iterdir()
                     if val.name != "packages" and val.is_dir()
                 ]
             )
-        except OSError:
-            # Catch "OSError: [Errno 2] No such file or
-            # directory:" when directory not exists
-            pass
 
-    return sorted(list(languages), key=lambda x: (x[0] not in ["en", "de"], x[1]))
+    return sorted(languages, key=lambda x: (x[0] not in ["en", "de"], x[1]))
 
 
 def _unlocalize() -> None:
     set_global_var("translation", None)
 
 
-def localize(lang: str) -> None:
+def localize(lang: str, user_localizations: Mapping[str, Mapping[str, str]]) -> None:
     translate_to_current_language.cache_clear()  # type: ignore[attr-defined]
     if lang == "en":
         _unlocalize()
-        return None
+        return
 
     gettext_translation = _init_language(lang)
     if not gettext_translation:
         _unlocalize()
-        return None
+        return
 
-    set_global_var("translation", Translation(translation=gettext_translation, name=lang))
-    return None
+    set_global_var(
+        "translation",
+        Translation(
+            translation=gettext_translation,
+            name=lang,
+            user_localizations=user_localizations,
+        ),
+    )
+    return
 
 
 def _init_language(lang: str) -> gettext_module.NullTranslations | None:
@@ -197,21 +205,20 @@ def _init_language(lang: str) -> gettext_module.NullTranslations | None:
 #   | Users can localize custom strings using the global configuration     |
 #   '----------------------------------------------------------------------'
 
-_user_localizations: dict[str, dict[str, str]] = {}
-
 
 # Localization of user supplied texts
-def _u(text: str) -> str:
-    ldict = _user_localizations.get(text)
-    if ldict:
-        current_language = get_current_language()
-        if current_language == "en":
-            return text
-        return ldict.get(current_language, text)
-
+def _u(text: str) -> str:  # astrein: disable=unused-private-name
+    # Without a translation the language is english, which shows the texts as they are
+    if translation and (ldict := translation.user_localizations.get(text)):
+        return ldict.get(translation.name, text)
     return translate_to_current_language(text)
 
 
-def set_user_localizations(localizations: dict[str, dict[str, str]]) -> None:
-    _user_localizations.clear()
-    _user_localizations.update(localizations)
+class SupportsLocalize(Protocol):
+    def localize(self, localizer: Callable[[str], str]) -> str: ...
+
+
+def localize_or_none(
+    localizable: SupportsLocalize | None, localizer: Callable[[str], str]
+) -> str | None:
+    return None if localizable is None else localizable.localize(localizer)

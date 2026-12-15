@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
 from cmk.gui.valuespec import Dictionary, Integer
 
 
-def _parameter_valuespec_pf_used_states():
+def _parameter_valuespec_pf_used_states() -> Dictionary:
     return Dictionary(
         elements=[
             (

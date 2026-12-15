@@ -3,7 +3,7 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-@use "_mixins" as *;
+@use '_mixins' as *;
 
 #main_menu {
   display: flex;
@@ -11,17 +11,6 @@
   flex-grow: 1;
   padding: 0;
   margin: 0;
-
-  img {
-    &.icon {
-      width: 20px;
-      height: 20px;
-    }
-
-    &:hover {
-      opacity: 1;
-    }
-  }
 
   #mk_side_search_monitoring,
   #mk_side_search_setup {
@@ -32,7 +21,7 @@
     form {
       display: flex;
       background-color: $bg-color;
-      border-radius: 2px;
+      border-radius: $theme-border-radius;
     }
 
     form:focus-within {
@@ -43,18 +32,18 @@
       border: none;
     }
 
-    input[type="text"] {
+    input[type='text'] {
       flex-grow: 1;
       padding: 6px 0 6px $spacing;
       background: transparent;
       box-shadow: none;
     }
 
-    input[type="button"] {
+    input[type='button'] {
       flex-basis: 35px;
       padding: 2 * $spacing 25px 6px $spacing;
       background-color: transparent;
-      background-image: url("images/icon_quicksearch.png");
+      background-image: url('../facelift/images/icon_quicksearch.png');
       background-position: center;
       background-repeat: no-repeat;
       background-size: 16px;
@@ -63,7 +52,7 @@
 
       &.clearable {
         cursor: pointer;
-        background-image: url("images/icon_close.svg");
+        background-image: url('images/icon_close.svg');
         background-size: 12px;
       }
     }
@@ -90,7 +79,9 @@
       border-left-color: $success;
     }
 
-    &:not(.active) a.popup_trigger img.active {
+    &:not(.active) a.popup_trigger img.active,
+    &:not(.active) a.popup_trigger cmk-dynamic-icon.active,
+    &:not(.active) a.popup_trigger cmk-static-icon.active {
       display: none;
     }
 
@@ -176,11 +167,11 @@
       width: calc(100vw - 64px);
       height: 100vh;
       position: absolute;
-      z-index: 1000;
+      z-index: $z-index-navigation;
     }
 
     div.fullscreen-popup {
-      z-index: 1001;
+      z-index: $z-index-modal;
       width: auto;
       height: 100%;
     }
@@ -194,6 +185,7 @@
       padding-bottom: $mainmenu-spacing-bottom;
       background-color: $popup-trigger-active-bg-color;
       border-right: $popup-border;
+      z-index: $z-index-navigation + $z-index-popup-offset;
 
       &.min {
         left: 48px;
@@ -224,6 +216,7 @@
       div.navigation_bar {
         display: flex;
         height: $mainmenu-navbar-height;
+        border-top: 1px solid $headline-color;
         border-bottom: 1px solid $headline-color;
 
         div.search_bar {
@@ -287,7 +280,7 @@
             width: $single-column-main-menu-width;
           }
 
-          input[type="button"] {
+          input[type='button'] {
             cursor: pointer;
 
             &:hover {
@@ -308,26 +301,24 @@
             font-weight: $font-weight-bold;
             color: $font-color;
 
-            span.emblem {
-              margin: 0 4px 2px 0;
-            }
-
-            img + span,
-            span + span {
+            cmk-dynamic-icon + span,
+            cmk-static-icon + span {
               display: inline-block;
               margin: 3px 0 0; /* No spacing if icons per entry are used */
             }
 
             a.collapse_topic,
             div.spacer {
-              img {
+              cmk-dynamic-icon,
+              cmk-static-icon {
                 display: none;
                 float: left;
                 filter: grayscale(85%);
                 transform: rotate(270deg);
               }
 
-              + img {
+              + cmk-dynamic-icon,
+              + cmk-static-icon {
                 margin: 0 4px 2px 0;
               }
             }
@@ -349,8 +340,8 @@
             a {
               display: block;
 
-              & > img,
-              & > span.emblem {
+              & > cmk-dynamic-icon,
+              & > cmk-static-icon {
                 margin-left: -28px; /* No spacing if icons per entry are used */
               }
 
@@ -363,14 +354,8 @@
               display: none;
             }
 
-            img.icon {
-              width: 14px;
-              height: 14px;
+            img.cmk-icon {
               margin-right: 7px;
-            }
-
-            img.emblem {
-              margin-right: 2px;
             }
 
             input.button {
@@ -423,12 +408,6 @@
             padding-top: 0;
             overflow-x: hidden;
             overflow-y: scroll;
-            //TODO: Replace this with simplebar
-            scrollbar-width: none;
-            -ms-overflow-style: none;
-            &::-webkit-scrollbar {
-              display: none;
-            }
 
             h2 {
               z-index: 5;
@@ -438,7 +417,8 @@
                 margin-left: 0;
               }
 
-              a.collapse_topic img {
+              a.collapse_topic cmk-static-icon,
+              a.collapse_topic cmk-dynamic-icon {
                 display: block;
               }
             }
@@ -511,12 +491,13 @@
   }
 
   #popup_shadow {
+    backdrop-filter: blur(1.5px);
     position: absolute;
     top: 0;
     right: 0;
     bottom: 0;
     left: 65px;
-    z-index: 100;
+    z-index: $z-index-navigation + $z-index-popup-offset - 1;
     display: none;
     cursor: default;
     background-color: $popup-shadow-color;
@@ -557,7 +538,7 @@
         padding: 2px 5px 1px;
         color: $font-color-white;
         background-color: $color-state-2-background;
-        border-radius: 8px;
+        border-radius: $theme-border-radius;
       }
       span#changes_label {
         position: absolute;
@@ -566,7 +547,7 @@
         padding: 2px 5px 1px;
         color: $font-color-black;
         background-color: $color-state-1-background;
-        border-radius: 8px;
+        border-radius: $theme-border-radius;
       }
     }
   }

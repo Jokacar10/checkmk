@@ -3,31 +3,34 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import json
+from collections.abc import Mapping
 
 import pytest
 
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.utils.json import CustomObjectJSONEncoder
+from cmk.web.htmllib.builder import HtmlBuilder
+from cmk.web.utils.speaklater import LazyString
 
 
-def test_json_dumps_prevent_close_tag_attack_via_onclick_attribute() -> None:
+def test_json_dumps_prevent_close_tag_attack_via_attribute() -> None:
     assert str(
         HTMLWriter.render_a(
             "abc",
-            href="javascript:void(0);",
-            target="_self",
-            onclick=f"js_func({json.dumps({'1': '</a><script>alert(1)</script>'})})",
+            href="#",
+            data_cmk_on_click_arguments=json.dumps({"1": "</a><script>alert(1)</script>"}),
         )
     ) == (
-        '<a href="javascript:void(0);" target="_self" '
-        r'onclick="js_func({&quot;1&quot;: &quot;&lt;/a&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;})">abc</a>'
+        '<a href="#" '
+        r'data-cmk_on_click_arguments="{&quot;1&quot;: &quot;&lt;/a&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;}">abc</a>'
     )
 
 
 def test_json_dumps_prevent_close_tag_attack_via_script_tag() -> None:
     assert str(
-        HTMLWriter.render_javascript(
+        HtmlBuilder.render_javascript(
             f"js_func({json.dumps({'1': '</script><script>alert(1)</script>'})})",
         )
     ) == (
@@ -40,7 +43,7 @@ def test_custom_object_json_encoder() -> None:
         def __init__(self) -> None:
             self._a = 1
 
-        def to_json(self):
+        def to_json(self) -> Mapping[str, object]:
             return self.__dict__
 
     assert json.dumps(Ding(), cls=CustomObjectJSONEncoder) == '{"_a": 1}'
@@ -60,3 +63,9 @@ def test_custom_object_json_encoder_non_callable() -> None:
 
     with pytest.raises(TypeError, match="not JSON serializable"):
         assert json.dumps(Ding(), cls=CustomObjectJSONEncoder) == '{"_a": 1}'
+
+
+def test_custom_object_json_encoder_lazy_string() -> None:
+    assert json.dumps(LazyString(lambda a: "xxx" + a, "yyy"), cls=CustomObjectJSONEncoder) == (
+        '"xxxyyy"'
+    )

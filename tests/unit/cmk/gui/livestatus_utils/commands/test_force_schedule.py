@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import datetime as dt
 from zoneinfo import ZoneInfo
 
@@ -12,13 +13,13 @@ from cmk.ccc.hostaddress import HostName
 from cmk.gui import sites
 from cmk.gui.config import load_config
 from cmk.gui.livestatus_utils.commands import force_schedule
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils.script_helpers import application_and_request_context
-from cmk.utils.livestatus_helpers.testing import MockLiveStatusConnection
+from cmk.gui.session_context import SuperUserContext
+from cmk.gui.wsgi.app import application_and_request_context
+from cmk.livestatus_client.testing import MockLiveStatusConnection
 
 
 @pytest.fixture(name="check_time")
-def _check_time():
+def _check_time() -> dt.datetime:
     return dt.datetime(1970, 1, 1, tzinfo=ZoneInfo("UTC"))
 
 

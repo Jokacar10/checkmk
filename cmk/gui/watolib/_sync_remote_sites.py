@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import json
 import time
 from collections import Counter
@@ -10,24 +13,36 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import override
 
-from cmk.ccc import store
+import requests
+
+from cmk.ccc import fileio, store
 from cmk.ccc.site import omd_site, SiteId
 from cmk.gui.config import Config
 from cmk.gui.cron import CronJob, CronJobRegistry
+from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import Request
 from cmk.gui.log import logger
-from cmk.gui.site_config import distributed_setup_remote_sites, is_distributed_setup_remote_site
+from cmk.gui.site_config import is_distributed_setup_remote_site, sites_ready_for_remote_automation
 from cmk.gui.watolib.audit_log import AuditLogStore
 from cmk.gui.watolib.automation_commands import AutomationCommand, AutomationCommandRegistry
-from cmk.gui.watolib.automations import do_remote_automation, RemoteAutomationConfig
+from cmk.gui.watolib.automations import (
+    do_remote_automation,
+    MKAutomationException,
+    remote_automation_config_from_site_config,
+)
 from cmk.gui.watolib.paths import wato_var_dir
 from cmk.gui.watolib.site_changes import ChangeSpec, SiteChanges
+from cmk.utils.automation_config import RemoteAutomationConfig
 
 AuditLogs = Sequence[AuditLogStore.Entry]
 SiteChangeSequence = Sequence[ChangeSpec]
 LastAuditLogs = Mapping[SiteId, AuditLogs]
 LastSiteChanges = Mapping[SiteId, SiteChangeSequence]
+
+# Smaller than the default apache request timeout
+_REMOTE_AUTOMATION_TIMEOUT = 100
 
 
 def register(
@@ -35,7 +50,7 @@ def register(
     cron_job_registry: CronJobRegistry,
 ) -> None:
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_sync_remote_sites",
             callable=_execute_sync_remote_sites,
             interval=timedelta(minutes=1),
@@ -59,7 +74,7 @@ class SyncRemoteSitesResult:
         return json.dumps((audit_logs, site_changes))
 
     @classmethod
-    def from_json(cls, serialized_result: str) -> "SyncRemoteSitesResult":
+    def from_json(cls, serialized_result: str) -> SyncRemoteSitesResult:
         audit_logs_raw, site_changes_raw = json.loads(serialized_result)
 
         audit_logs = AuditLogStore.from_json(audit_logs_raw)
@@ -69,9 +84,11 @@ class SyncRemoteSitesResult:
 
 
 class AutomationSyncRemoteSites(AutomationCommand[int]):
+    @override
     def command_name(self) -> str:
         return "sync-remote-site"
 
+    @override
     def execute(self, api_request: int) -> str:
         site_id = omd_site()
 
@@ -81,14 +98,17 @@ class AutomationSyncRemoteSites(AutomationCommand[int]):
 
         return SyncRemoteSitesResult(audit_logs, site_changes).to_json()
 
+    @override
     def get_request(self, config: Config, request: Request) -> int:
         return int(request.get_str_input_mandatory("last_audit_log_timestamp"))
 
 
 class AutomationClearSiteChanges(AutomationCommand[str]):
+    @override
     def command_name(self) -> str:
         return "clear-site-changes"
 
+    @override
     def execute(self, api_request: str) -> None:
         site_id = omd_site()
         with SiteChanges(site_id).mutable_view() as site_entries:
@@ -99,6 +119,7 @@ class AutomationClearSiteChanges(AutomationCommand[str]):
                     break
             site_entries[:] = site_entries[keep_idx:]
 
+    @override
     def get_request(self, config: Config, request: Request) -> str:
         return request.get_str_input_mandatory("last_change_id")
 
@@ -137,7 +158,7 @@ class SyncRemoteSitesJob:
     def do_execute(
         self, *, sites: Sequence[tuple[SiteId, RemoteAutomationConfig]], debug: bool
     ) -> None:
-        with store.locked(self._last_audit_log_timestamps_path):
+        with fileio.locked(self._last_audit_log_timestamps_path):
             prev_last_timestamps = self._last_audit_log_timestamps_store.load()
 
         (
@@ -148,7 +169,10 @@ class SyncRemoteSitesJob:
         ) = self._get_remote_changes(sites, prev_last_timestamps, debug=debug)
 
         if failed_sites:
-            logger.error("Failed to get changes from sites: %s.", ", ".join(sorted(failed_sites)))
+            logger.error(
+                "Failed to get changes from sites: %(sites)s.",
+                {"sites": ", ".join(sorted(failed_sites))},
+            )
 
         audit_logs_synced_sites = (
             self._store_audit_logs(last_audit_logs) if last_audit_logs else None
@@ -159,11 +183,12 @@ class SyncRemoteSitesJob:
 
         if site_changes_synced_sites:
             logger.debug(
-                "Removing site changes from sites: %s.", ", ".join(site_changes_synced_sites)
+                "Removing site changes from sites: %(sites)s.",
+                {"sites": ", ".join(site_changes_synced_sites)},
             )
             self._clear_site_changes_from_remote_sites(sites, last_site_changes, debug=debug)
 
-        with store.locked(self._last_audit_log_timestamps_path):
+        with fileio.locked(self._last_audit_log_timestamps_path):
             self._last_audit_log_timestamps_store.write(last_timestamps)
 
         logger.info(
@@ -194,15 +219,19 @@ class SyncRemoteSitesJob:
 
         for site_id, automation_config in sites:
             since = prev_last_timestamps.get(site_id, now)
-            logger.debug("Getting audit logs from site %s since %s", site_id, since)
-            logger.debug("Getting site changes from site %s", site_id)
+            logger.debug(
+                "Getting audit logs from site %(site_id)s since %(since)s",
+                {"site_id": site_id, "since": since},
+            )
+            logger.debug("Getting site changes from site %(site_id)s", {"site_id": site_id})
 
             try:
                 sync_result = self._sync_remote_site(automation_config, since, debug=debug)
             except Exception as e:
                 failed_sites.add(site_id)
                 logger.error(
-                    "Failed to get audit logs and site changes from site %s: %s", site_id, e
+                    "Failed to get audit logs and site changes from site %(site_id)s: %(error)s",
+                    {"site_id": site_id, "error": e},
                 )
                 continue
 
@@ -244,6 +273,7 @@ class SyncRemoteSitesJob:
                     "sync-remote-site",
                     [("last_audit_log_timestamp", str(last_audit_log_timestamp))],
                     debug=debug,
+                    timeout=_REMOTE_AUTOMATION_TIMEOUT,
                 )
             )
         )
@@ -271,7 +301,10 @@ class SyncRemoteSitesJob:
 
     def _write_log(self, counter: Counter, change_name: str) -> None:
         for site_id, num_entries in counter.items():
-            logger.debug("Wrote %s %s entries from site %s", num_entries, change_name, site_id)
+            logger.debug(
+                "Wrote %(num_entries)s %(change_name)s entries from site %(site_id)s",
+                {"num_entries": num_entries, "change_name": change_name, "site_id": site_id},
+            )
 
     def _clear_site_changes_from_remote_sites(
         self,
@@ -282,12 +315,20 @@ class SyncRemoteSitesJob:
     ) -> None:
         automation_configs = dict(sites)
         for site_id, site_changes in last_site_changes.items():
-            if site_changes:
+            if not site_changes:
+                continue
+            try:
                 do_remote_automation(
                     automation_configs[site_id],
                     "clear-site-changes",
                     [("last_change_id", str(site_changes[-1]["id"]))],
                     debug=debug,
+                    timeout=_REMOTE_AUTOMATION_TIMEOUT,
+                )
+            except (MKUserError, MKAutomationException, requests.RequestException) as e:
+                logger.error(
+                    "Failed to clear site changes on site %(site_id)s: %(error)s",
+                    {"site_id": site_id, "error": e},
                 )
 
     def _get_result_message(
@@ -318,20 +359,14 @@ def _execute_sync_remote_sites(config: Config) -> None:
     if is_distributed_setup_remote_site(config.sites):
         return
 
-    if not (
-        remote_site_configs := [
-            (site_id, site_config)
-            for site_id, site_config in distributed_setup_remote_sites(config.sites).items()
-            if "secret" in site_config
-        ]
-    ):
+    if not (remote_site_configs := sites_ready_for_remote_automation(config.sites)):
         logger.debug("Job shall not start")
         return
 
     SyncRemoteSitesJob().do_execute(
         sites=[
-            (site_id, RemoteAutomationConfig.from_site_config(site_config))
-            for site_id, site_config in remote_site_configs
+            (site_id, remote_automation_config_from_site_config(site_config))
+            for site_id, site_config in remote_site_configs.items()
         ],
         debug=config.debug,
     )

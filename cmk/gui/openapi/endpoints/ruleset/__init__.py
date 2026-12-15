@@ -2,11 +2,17 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Rulesets"""
 
-from __future__ import annotations
+from collections.abc import Mapping
+from http import HTTPStatus
+from typing import Any
 
 from cmk.gui.config import active_config
+from cmk.gui.http import Response
 from cmk.gui.logged_in import user
 from cmk.gui.openapi.endpoints.ruleset.fields import (
     RULESET_NAME,
@@ -18,8 +24,7 @@ from cmk.gui.openapi.restful_objects import constructors, Endpoint
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.restful_objects.type_defs import DomainObject
 from cmk.gui.openapi.utils import problem, serve_json
-from cmk.gui.utils import permission_verification as permissions
-from cmk.gui.utils.escaping import strip_tags
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
 from cmk.gui.watolib.rulesets import (
     AllRulesets,
     FolderRulesets,
@@ -29,6 +34,8 @@ from cmk.gui.watolib.rulesets import (
     visible_rulesets,
 )
 from cmk.gui.watolib.rulesets import RulesetCollection as RulesetCollection_
+from cmk.web.utils import permission_verification as permissions
+from cmk.web.utils.escaping import strip_tags
 
 LIST_PERMISSIONS = permissions.AllPerm(
     [
@@ -47,16 +54,16 @@ PERMISSIONS = permissions.Perm("wato.rulesets")
     response_schema=RulesetCollection,
     permissions_required=LIST_PERMISSIONS,
 )
-def list_rulesets(param):
+def list_rulesets(param: Mapping[str, Any]) -> Response:
     """Search rule sets"""
     user.need_permission("wato.rulesets")
     all_sets = (
         FolderRulesets.load_folder_rulesets(param["folder"])
         if param.get("folder")
-        else AllRulesets.load_all_rulesets()
+        else AllRulesets.load_all_rulesets(make_folder_tree(active_config))
     )
 
-    def _get_search_options(params):
+    def _get_search_options(params: Mapping[str, Any]) -> dict[str, Any]:
         # We remove 'folder' because that has already been handled at the start of the endpoint.
         options = dict(params)
         if "folder" in options:
@@ -65,11 +72,7 @@ def list_rulesets(param):
 
     if search_options := _get_search_options(param):
         rulesets = RulesetCollection_(
-            {
-                name: ruleset
-                for name, ruleset in all_sets.get_rulesets().items()
-                if ruleset.matches_search_with_rules(search_options, debug=active_config.debug)
-            }
+            all_sets.rulesets_matching_search(search_options, debug=active_config.debug)
         )
     else:
         rulesets = all_sets
@@ -95,7 +98,7 @@ def list_rulesets(param):
     response_schema=RulesetObject,
     permissions_required=PERMISSIONS,
 )
-def show_ruleset(param):
+def show_ruleset(param: Mapping[str, Any]) -> Response:
     """Show a ruleset"""
     ruleset_name = param["ruleset_name"]
     user.need_permission("wato.rulesets")
@@ -103,12 +106,12 @@ def show_ruleset(param):
     ruleset_problem = problem(
         title="Unknown ruleset.",
         detail=f"The ruleset of name {ruleset_name!r} is not known.",
-        status=404,
+        status=HTTPStatus.NOT_FOUND,
     )
     try:
-        ruleset = SingleRulesetRecursively.load_single_ruleset_recursively(ruleset_name).get(
-            ruleset_name
-        )
+        ruleset = SingleRulesetRecursively.load_single_ruleset_recursively(
+            make_folder_tree(active_config), ruleset_name
+        ).get(ruleset_name)
     except KeyError:
         return ruleset_problem
 
@@ -147,6 +150,6 @@ def _serialize_ruleset(ruleset: Ruleset) -> DomainObject:
     )
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(list_rulesets, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show_ruleset, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(list_rulesets)
+    endpoint_registry.register(show_ruleset)

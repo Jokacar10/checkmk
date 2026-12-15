@@ -10,10 +10,10 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersStorage,
 )
-from cmk.gui.valuespec import Checkbox, FixedValue, TextInput
+from cmk.gui.valuespec import Checkbox, Dictionary, FixedValue, TextInput
 
 
-def _parameter_valuespec_netapp_luns():
+def _parameter_valuespec_netapp_luns() -> Dictionary:
     return vs_filesystem(
         elements=[
             FilesystemElements.levels,
@@ -26,7 +26,7 @@ def _parameter_valuespec_netapp_luns():
                 FixedValue(
                     title=_("Ignore used space (this option disables any other options)"),
                     help=_(
-                        "Some luns, e.g. jfs formatted, tend to report incorrect used space values"
+                        "Some LUNs, e.g. JFS formatted, tend to report incorrectly used space values"
                     ),
                     totext=_("Ignore used space"),
                     value=True,

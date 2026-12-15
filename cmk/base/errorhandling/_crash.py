@@ -2,29 +2,45 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 """Check_MK base specific code of the crash reporting"""
 
+import json
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Literal, override, TypedDict
 
-import cmk.ccc.debug
-import cmk.ccc.version as cmk_version
-import cmk.utils.encoding
+import cmk.ccc.version_info as cmk_version_info
 import cmk.utils.paths
-from cmk.ccc.crash_reporting import (
+from cmk.ccc.exceptions import MKTimeout
+from cmk.ccc.hostaddress import Cluster, HostName, MonitoredHost
+from cmk.checkengine.helper_interface import AgentRawData
+from cmk.checkengine.plugins import CheckPluginName, SectionName
+from cmk.checkengine.snmplib import SNMPBackendEnum
+from cmk.crash import (
     ABCCrashReport,
     CrashInfo,
     CrashReportStore,
     make_crash_report_base_path,
 )
-from cmk.ccc.hostaddress import HostName
-from cmk.checkengine.plugins import CheckPluginName, SectionName
-from cmk.helper_interface import AgentRawData
-from cmk.piggyback.backend import get_messages_for
-from cmk.snmplib import SNMPBackendEnum
 from cmk.utils.servicename import ServiceName
+
+_MAX_SECTION_CONTENT_BYTES = 1024 * 1024  # 1 MB
+
+
+def _truncate_section_content(section_content: Sequence[object]) -> Sequence[object]:
+    """Drop section_content if its JSON size exceeds the limit to prevent oversized crash reports."""
+    try:
+        if len(json.dumps(section_content).encode()) > _MAX_SECTION_CONTENT_BYTES:
+            return [f"[dropped: section content exceeded {_MAX_SECTION_CONTENT_BYTES} bytes]"]
+    except MKTimeout:
+        raise  # The job ran out of time, the content is not broken.
+    except Exception:
+        pass
+    return section_content
 
 
 def create_section_crash_dump(
@@ -33,7 +49,7 @@ def create_section_crash_dump(
     section_name: SectionName,
     section_content: Sequence[object],
     host_name: HostName,
-    rtc_package: AgentRawData | None,
+    get_agent_output: Callable[[], AgentRawData | None],
 ) -> str:
     """Create a crash dump from an exception raised in a parse or host label function"""
 
@@ -42,34 +58,33 @@ def create_section_crash_dump(
         crash = SectionCrashReport(
             crash_report_base_path=make_crash_report_base_path(cmk.utils.paths.omd_root),
             crash_info=SectionCrashReport.make_crash_info(
-                cmk_version.get_general_version_infos(cmk.utils.paths.omd_root),
+                cmk_version_info.get_general_version_infos(cmk.utils.paths.omd_root),
                 details={
                     "section_name": str(section_name),
-                    "section_content": section_content,
+                    "section_content": _truncate_section_content(section_content),
                     "host_name": host_name,
                 },
             ),
-            snmp_info=_read_snmp_info(host_name),
-            agent_output=_read_agent_output(host_name) if rtc_package is None else rtc_package,
+            agent_output=get_agent_output(),
         )
         CrashReportStore().save(crash)
         return f"{text} - please submit a crash report! (Crash-ID: {crash.ident_to_text()})"
+    except MKTimeout:
+        raise  # The job ran out of time, the crash report did not fail.
     except Exception:
-        if cmk.ccc.debug.enabled():
-            raise
         return f"{text} - failed to create a crash report: {traceback.format_exc()}"
 
 
 def create_check_crash_dump(
-    host_name: HostName,
+    host: MonitoredHost,
     service_name: ServiceName,
     *,
     plugin_name: str | CheckPluginName,
-    plugin_kwargs: dict[str, Any],
-    is_cluster: bool,
+    plugin_kwargs: Mapping[str, object],
     is_enforced: bool,
     snmp_backend: SNMPBackendEnum,
-    rtc_package: AgentRawData | None,
+    get_agent_output: Callable[[], AgentRawData | None],
+    summary: str = "check failed",
 ) -> str:
     """Create a crash dump from an exception occurred during check execution
 
@@ -77,16 +92,16 @@ def create_check_crash_dump(
     of the check. The GUI (cmk.gui.crash_reporting) is able to parse it and send it to
     the Checkmk team.
     """
-    text = "check failed - please submit a crash report!"
+    text = f"{summary} - please submit a crash report!"
     try:
         crash = CheckCrashReport(
             crash_report_base_path=make_crash_report_base_path(cmk.utils.paths.omd_root),
             crash_info=CheckCrashReport.make_crash_info(
-                cmk_version.get_general_version_infos(cmk.utils.paths.omd_root),
+                cmk_version_info.get_general_version_infos(cmk.utils.paths.omd_root),
                 CheckDetails(
                     check_output=text,
-                    host=host_name,
-                    is_cluster=is_cluster,
+                    host=host.name,
+                    is_cluster=isinstance(host, Cluster),
                     description=service_name,
                     check_type=str(plugin_name),
                     inline_snmp=snmp_backend is SNMPBackendEnum.INLINE,
@@ -95,16 +110,15 @@ def create_check_crash_dump(
                     **plugin_kwargs,  # type: ignore[typeddict-item]
                 ),
             ),
-            snmp_info=_read_snmp_info(host_name),
-            agent_output=_read_agent_output(host_name) if rtc_package is None else rtc_package,
+            agent_output=get_agent_output(),
         )
         CrashReportStore().save(crash)
         text += " (Crash-ID: %s)" % crash.ident_to_text()
         return text
+    except MKTimeout:
+        raise  # The job ran out of time, the crash report did not fail.
     except Exception:
-        if cmk.ccc.debug.enabled():
-            raise
-        return "check failed - failed to create a crash report: %s" % traceback.format_exc()
+        return f"{summary} - failed to create a crash report: {traceback.format_exc()}"
 
 
 class CrashReportWithAgentOutput[T](ABCCrashReport[T]):
@@ -113,23 +127,18 @@ class CrashReportWithAgentOutput[T](ABCCrashReport[T]):
         *,
         crash_report_base_path: Path,
         crash_info: CrashInfo,
-        snmp_info: bytes | None = None,
         agent_output: bytes | None = None,
     ) -> None:
         super().__init__(crash_report_base_path=crash_report_base_path, crash_info=crash_info)
-        self.snmp_info = snmp_info
         self.agent_output = agent_output
 
+    @override
     def _serialize_attributes(self) -> dict:
         """Serialize object type specific attributes for transport"""
         attributes = super()._serialize_attributes()
 
-        for key, val in [
-            ("snmp_info", self.snmp_info),
-            ("agent_output", self.agent_output),
-        ]:
-            if val is not None:
-                attributes[key] = val
+        if self.agent_output is not None:
+            attributes["agent_output"] = self.agent_output
 
         return attributes
 
@@ -142,6 +151,7 @@ class SectionDetails(TypedDict):
 
 class SectionCrashReport(CrashReportWithAgentOutput[SectionDetails]):
     @staticmethod
+    @override
     def type() -> Literal["section"]:
         return "section"
 
@@ -151,7 +161,7 @@ class CheckDetails(TypedDict):
     item: str
     host: str
     check_type: str
-    params: dict[str, Any]
+    params: Mapping[str, object]
     is_cluster: bool
     manual_check: bool
     enforced_service: bool
@@ -162,30 +172,6 @@ class CheckDetails(TypedDict):
 
 class CheckCrashReport(CrashReportWithAgentOutput[CheckDetails]):
     @staticmethod
+    @override
     def type() -> Literal["check"]:
         return "check"
-
-
-def _read_snmp_info(hostname: str) -> bytes | None:
-    try:
-        with (cmk.utils.paths.snmpwalks_dir / hostname).open(mode="rb") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
-def _read_agent_output(hostname: HostName) -> AgentRawData | None:
-    agent_outputs = []
-
-    cache_path = cmk.utils.paths.tcp_cache_dir / hostname
-    try:
-        agent_outputs.append(cache_path.read_bytes())
-    except OSError:
-        pass
-
-    # Note: this is not quite what the fetcher does :(
-    agent_outputs.extend(r.raw_data for r in get_messages_for(hostname, cmk.utils.paths.omd_root))
-
-    if agent_outputs:
-        return AgentRawData(b"\n".join(agent_outputs))
-    return None

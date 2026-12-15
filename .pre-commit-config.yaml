@@ -11,6 +11,12 @@
 #
 # That's it. You're done.
 #
+# Stage overview:
+#   pre-commit  checks + format / lint / mypy / tests scoped to changed packages
+#   pre-push    (nothing — all checks run at pre-commit)
+#   manual      full CI-equivalent checks across all packages
+#               run via: pre-commit run --hook-stage manual
+#
 default_stages:
     - pre-commit
     - pre-push
@@ -20,6 +26,9 @@ repos:
       rev: v4.6.0
       hooks:
           - id: trailing-whitespace
+            # Test inputs for the Groovy formatter keep their whitespace, and so does
+            # upstream's documentation of the vendored rules_mypy
+            exclude: ^(.*\.patch|bazel/tools/format/tests/component/groovy/.*|bazel/tools/rules_mypy/readme\.md)$
           - id: check-merge-conflict
             types: [file]
           - id: check-yaml # pre-commit cannot parse utf-16 files
@@ -29,7 +38,7 @@ repos:
                     ^agents/wnx/test_files/config/check_mk_dev_utf16.yml
                 )
           - id: end-of-file-fixer
-            exclude: .werks/.*
+            exclude: '.werks/.*|.*\.patch$'
           - id: fix-encoding-pragma
             args: ["--remove"]
             exclude: |
@@ -44,95 +53,28 @@ repos:
           - id: gitleaks
     - repo: local
       hooks:
+          # ------------------------------------------------------------------ #
+          # pre-commit: fast per-file checks                                    #
+          # ------------------------------------------------------------------ #
           - id: check-cmk-namespace
             name: Check cmk namespace package
             language: script
-            entry: scripts/check-cmk-namespace
+            entry: .pre-commit-scripts/check-cmk-namespace
             types: [file, python]
             require_serial: true
-          - id: bandit
-            name: Run bandit
-            # -l level low -ll = level medium -lll level high
-            entry: scripts/run-uvenv bandit --config bandit.yaml -ll
-            language: script
-            types: [file, python]
-            require_serial: true
-          - id: omd-python-modules
-            name: Check Python modules in OMD
-            entry: scripts/check-omd-python-modules
-            language: script
-            files: omd/packages/python3?-modules
-            types: [file]
-            require_serial: true
-          - id: sphinx
-            name: Sphinx Documentation
-            entry: make -C doc/documentation html
-            files: ^doc/documentation/.*(rst|puml)$
-            pass_filenames: false
-            language: script
-            types: [file]
-            require_serial: true
-          - id: doctest
-            name: Doctests
-            entry: scripts/run-doctests
-            language: script
-            types: [file, python]
-            verbose: true
-            require_serial: true
-          - id: ruff-lint
-            name: Lint code with ruff
-            entry: scripts/run-uvenv ruff check --fix
-            language: script
-            types: [file, python]
-            require_serial: true
-          - id: ruff-format
-            name: Format code with ruff
-            entry: scripts/run-uvenv ruff format
-            language: script
-            types: [file, python]
-            require_serial: true
-          - id: mypy
-            name: Check types with mypy
-            entry: scripts/run-mypy
-            language: script
-            types: [file, python]
-            require_serial: true
+            stages: [pre-commit, manual]
           - id: licence
             name: Check licence headers
-            entry: scripts/check-licence
+            entry: .pre-commit-scripts/check-licence
             language: script
             types: [file, python]
             require_serial: true
-          - id: absolute-imports
-            name: Check absolute imports
-            entry: scripts/check-absolute-imports.py
+            stages: [pre-commit, manual]
+          - id: qa-test-data submodule
+            name: Check qa-test-data submodule commit-id is not updated
+            entry: .pre-commit-scripts/check-qa-test-data
             language: script
-            types: [file, python]
-            require_serial: true
-          - id: unittest
-            name: unittests
-            entry: scripts/run-unittests
-            language: script
-            types: [file, python]
-            require_serial: true
-            verbose: true
-          - id: buildifier_format
-            name: Format bazel files
-            entry: scripts/run-buildifier
-            language: script
-            types: ["bazel", "file", "non-executable", "text"]
-            verbose: true
-            require_serial: true
-            pass_filenames: false
-          - id: buildifier_lint
-            name: Lint bazel files
-            entry: scripts/run-buildifier
-            args: ["--lint=warn"]
-            language: script
-            types: ["bazel", "file", "non-executable", "text"]
-            verbose: true
-            require_serial: true
-            pass_filenames: false
+            stages: [pre-commit, manual]
           - id: requirements-locking
             name: requirements locking
             entry: bazel test //:requirements_test
@@ -141,10 +83,110 @@ repos:
             files: ^requirements.*\.txt$
             verbose: true
             require_serial: true
-          - id: taplo
-            name: format pyproject.toml
-            entry: bazel run //bazel/tools:taplo_bin -- format pyproject.toml
-            pass_filenames: false
+            stages: [pre-commit, manual]
+          # Formats all changed files in one pass (Python via ruff, TOML via taplo,
+          # Bazel files via buildifier, etc.).  Replaces ruff-format, taplo, and
+          # buildifier_format with a single Bazel-native invocation.
+          - id: format
+            name: Format changed files
+            entry: bazel run //:format --
             language: system
+            pass_filenames: true
+            require_serial: true
+            stages: [pre-commit]
+
+          # ------------------------------------------------------------------ #
+          # pre-commit: Bazel lint / mypy / tests scoped to changed packages  #
+          #                                                                     #
+          # Each script walks up the directory tree to find the owning Bazel   #
+          # package for every changed file, then runs the command on only      #
+          # those packages — avoiding full-graph analysis.                      #
+          # ------------------------------------------------------------------ #
+          - id: lint
+            name: Lint changed packages
+            entry: .pre-commit-scripts/run-lint-bazel
+            language: script
+            pass_filenames: true
+            require_serial: true
+            stages: [pre-commit]
+          - id: mypy
+            name: Check types in changed packages
+            entry: .pre-commit-scripts/run-mypy-bazel
+            language: script
+            types: [file, python]
+            pass_filenames: true
+            require_serial: true
+            stages: [pre-commit]
+          - id: unittest
+            name: Unit tests for changed packages
+            entry: .pre-commit-scripts/run-unittests-bazel
+            language: script
+            types: [file, python]
+            pass_filenames: true
+            require_serial: true
+            verbose: true
+            stages: [pre-commit]
+          # Bazel files only changed: fix lint issues (load ordering, unused loads, etc.)
+          # Uses //:buildifier which embeds --lint=fix, going beyond the formatting-only
+          # pass already done by the format hook above.
+          - id: buildifier_lint
+            name: Lint bazel files
+            entry: bazel run //:buildifier
+            language: system
+            types: ["bazel", "file", "non-executable", "text"]
             verbose: true
             require_serial: true
+            pass_filenames: false
+            stages: [pre-commit, manual]
+
+          # ------------------------------------------------------------------ #
+          # manual: full CI-equivalent checks across the entire repo            #
+          # These match .github/workflows/pr.yaml and stages.yml exactly.      #
+          # ------------------------------------------------------------------ #
+          - id: format-check
+            name: Run complete format check
+            entry: bazel run //:format.check
+            pass_filenames: false
+            verbose: true
+            language: system
+            require_serial: true
+            stages: [manual]
+          - id: lint-full
+            name: Lint full repository
+            entry: bazel lint --fixes=false --build_manual_tests ...
+            language: system
+            pass_filenames: false
+            require_serial: true
+            stages: [manual]
+          - id: mypy-full
+            name: Check types full repository
+            entry: bazel build --config=mypy --build_manual_tests ...
+            language: system
+            pass_filenames: false
+            require_serial: true
+            stages: [manual]
+          - id: unittest-full
+            name: Unit tests full repository
+            entry: bazel test ...
+            language: system
+            pass_filenames: false
+            require_serial: true
+            verbose: true
+            stages: [manual]
+          - id: sphinx
+            name: Sphinx Documentation
+            entry: make -C doc/documentation html
+            files: ^doc/documentation/.*(rst|puml)$
+            pass_filenames: false
+            language: script
+            types: [file]
+            require_serial: true
+            stages: [manual]
+          - id: doctest
+            name: Doctests
+            entry: .pre-commit-scripts/run-doctests
+            language: script
+            types: [file, python]
+            verbose: true
+            require_serial: true
+            stages: [manual]

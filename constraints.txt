@@ -1,6 +1,4 @@
-pydantic<2.11  # Newer versions lead to test failures CMK-23474
-pluggy<1.6.0  # test-unit target fails with some weird constraint error CMK-24026
-schemathesis<4 # breaking changes here that require updates to the code CMK-24390
-pytest<8.4 # breaking changes with pytest-playwright CMK-24472
-marshmallow<4 # breaking changes CMK-25251
-pytest-asyncio @ git+https://github.com/pytest-dev/pytest-asyncio@db36483bc47c804b74aa6e0baab5d701a9224776 # incompatible dependency names CMK-25423
+kubernetes<37.0.0 # CMK-37164, some unit tests below //packages/cmk-plugins/cmk_plugins_tests/cmk/plugins/kube fail
+marshmallow<4 # CMK-25251, breaking changes
+pymssql<2.4.3 # CMK-40592, pymssql>=2.4.3 needs FreeTDS>=1.5.19, we have 1.4.22
+watchdog<7.0.1 # CMK-41782, the automation helper and the devserver patch 7.0.0 only, see _patch_watchdog()

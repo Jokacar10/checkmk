@@ -2,24 +2,28 @@
 
 /// file: update-architecture-documentation.groovy
 
-def main() {
-    dir("${checkout_dir}") {
-        // Sphinx supports many different builders.
-        // We have to use the same for creating new documentation and for
-        // copying the documentation over.
-        def sphinx_builder = "html";
+void main() {
+    def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
+    def safe_branch_name = versioning.safe_branch_name();
 
-        stage("Update") {
-            inside_container() {
-                sh("make -C doc/documentation ${sphinx_builder}");
-            }
-        }
+    dir(checkout_dir) {
+        stage("Build & Deploy") {
+            def container_name = "testing-ubuntu-2404-checkmk-${safe_branch_name.replace('.', '-')}";
 
-        stage("Deploy") {
-            withCredentials([file(credentialsId: 'Release_Key', variable: 'RELEASE_KEY')]) {    // groovylint-disable DuplicateMapLiteral
-                sh("""
-                    scp -rs -o StrictHostKeyChecking=accept-new -i ${RELEASE_KEY} doc/documentation/_build/${sphinx_builder}/* ${DEV_DOCS_URL}/devdoc
-                """);
+            container(container_name) {
+                // Any non-community edition includes the pages of the non-free packages.
+                sh("bazel build --cmk_edition=ultimate //doc/documentation")
+
+                // groovylint-disable-next-line DuplicateMapLiteral
+                withCredentials([file(credentialsId: 'Release_Key', variable: 'RELEASE_KEY')]) {
+                    // The chmod u+w is required:  Bazel creates read-only files, so `scp`
+                    // uploads them as read-only.  The next run then fails to overwrite them.
+                    sh("""
+                        chmod -R u+w bazel-bin/doc/documentation/documentation_html/
+                        scp -rs -o StrictHostKeyChecking=accept-new -i ${RELEASE_KEY} \
+                        bazel-bin/doc/documentation/documentation_html/* ${DEV_DOCS_URL}/devdoc
+                    """);
+                }
             }
         }
     }

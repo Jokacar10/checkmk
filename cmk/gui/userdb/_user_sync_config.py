@@ -3,31 +3,43 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Literal
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
 
-from livestatus import SiteConfiguration
+from typing import Literal
 
 from cmk.ccc.site import omd_site, SiteId
 from cmk.gui.config import active_config
 from cmk.gui.site_config import is_distributed_setup_remote_site, site_is_local
+from cmk.livestatus_client import SiteConfiguration
 
-UserSyncConfig = Literal["all", "master"] | tuple[Literal["list"], list[str]] | None
+UserSyncConfig = Literal["all"] | tuple[Literal["list"], list[str]] | None
+
+
+def effective_user_attribute_sync_connections() -> Literal["all", "disabled"] | list[str]:
+    """The ``user_attribute_sync_connections`` value effective on this site."""
+    if is_distributed_setup_remote_site(active_config.sites):
+        return active_config.user_attribute_sync_connections
+    site_config = active_config.sites[omd_site()]
+    if "user_attribute_sync_connections" in site_config:
+        return site_config["user_attribute_sync_connections"]
+    return active_config.user_attribute_sync_connections
 
 
 def user_sync_config() -> UserSyncConfig:
-    # use global option as default for reading legacy options and on remote site
-    # for reading the value set by the Setup master site
-    default_cfg = user_sync_default_config(
-        site_config := active_config.sites[omd_site()], omd_site()
-    )
-    return site_config.get("user_sync", default_cfg)
+    value = effective_user_attribute_sync_connections()
+    if value == "disabled":
+        return None
+    if isinstance(value, list):
+        return "list", list(value)
+    return value
 
 
 # Legacy option config.userdb_automatic_sync defaulted to "master".
 # Can be: None: (no sync), "all": all sites sync, "master": only master site sync
 # Take that option into account for compatibility reasons.
 # For remote sites in distributed setups, the default is to do no sync.
-def user_sync_default_config(site_config: SiteConfiguration, site_id: SiteId) -> UserSyncConfig:
+def user_sync_default_config(site_config: SiteConfiguration, site_id: SiteId) -> UserSyncConfig:  # noqa: ARG001
     global_user_sync = _transform_userdb_automatic_sync(active_config.userdb_automatic_sync)
     if global_user_sync == "master":
         if site_is_local(site_config) and not is_distributed_setup_remote_site(active_config.sites):

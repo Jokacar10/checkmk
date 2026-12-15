@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Service groups
 
 Service groups are a way to organize services in Checkmk for monitoring.
@@ -19,9 +22,12 @@ A service group object can have the following relations present in `links`:
 """
 
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any
 
 from cmk.ccc import version
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
 from cmk.gui.config import active_config
 from cmk.gui.http import Response
 from cmk.gui.logged_in import user
@@ -52,11 +58,20 @@ from cmk.gui.openapi.restful_objects import constructors, Endpoint, response_sch
 from cmk.gui.openapi.restful_objects.parameters import GROUP_NAME_FIELD
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.utils import ProblemException, serve_json
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.user_sites import activation_sites
 from cmk.gui.watolib import groups
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.groups import GroupInUseException, UnknownGroupException
 from cmk.gui.watolib.groups_io import load_service_group_information
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.livestatus_client import SiteConfigurations
 from cmk.utils import paths
+from cmk.web.utils import permission_verification as permissions
 
 PERMISSIONS = permissions.Perm("wato.groups")
 
@@ -84,14 +99,19 @@ def create(params: Mapping[str, Any]) -> Response:
     body = params["body"]
     name = body["name"]
     group_details = {"alias": body["alias"]}
-    if version.edition(paths.omd_root) is version.Edition.CME:
+    if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT:
         group_details = update_customer_info(group_details, body["customer"])
     groups.add_group(
         name,
         "service",
         group_details,
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     group = fetch_group(name, "service")
     return serve_group(group, serialize_group("service_group_config"))
@@ -120,7 +140,12 @@ def bulk_create(params: Mapping[str, Any]) -> Response:
             "service",
             group_details,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
         service_group_names.append(group_name)
 
@@ -135,7 +160,7 @@ def bulk_create(params: Mapping[str, Any]) -> Response:
     response_schema=ServiceGroupCollection,
     permissions_required=PERMISSIONS,
 )
-def list_groups(params: Mapping[str, Any]) -> Response:
+def list_groups(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show all service groups"""
     user.need_permission("wato.groups")
     collection = build_group_list(load_service_group_information())
@@ -166,7 +191,7 @@ def show_group(params: Mapping[str, Any]) -> Response:
     path_params=[GROUP_NAME_FIELD],
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[409],
+    additional_status_codes=[HTTPStatus.CONFLICT],
 )
 def delete(params: Mapping[str, Any]) -> Response:
     """Delete a service group"""
@@ -177,23 +202,29 @@ def delete(params: Mapping[str, Any]) -> Response:
         groups.delete_group(
             name,
             group_type="service",
+            tree=make_folder_tree(active_config),
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
     except GroupInUseException as exc:
         raise ProblemException(
-            status=409,
+            status=HTTPStatus.CONFLICT,
             title="Group in use problem",
             detail=str(exc),
         )
     except UnknownGroupException as exc:
         raise ProblemException(
-            status=404,
+            status=HTTPStatus.NOT_FOUND,
             title="Unknown group problem",
             detail=str(exc),
         )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -203,35 +234,42 @@ def delete(params: Mapping[str, Any]) -> Response:
     request_schema=BulkDeleteServiceGroup,
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[404, 409],
+    additional_status_codes=[HTTPStatus.NOT_FOUND, HTTPStatus.CONFLICT],
 )
 def bulk_delete(params: Mapping[str, Any]) -> Response:
     """Bulk delete service groups"""
     user.need_permission("wato.edit")
     user.need_permission("wato.groups")
     body = params["body"]
+    tree = make_folder_tree(active_config)
     for group_name in body["entries"]:
         try:
             groups.delete_group(
                 group_name,
                 group_type="service",
+                tree=tree,
                 pprint_value=active_config.wato_pprint_config,
-                use_git=active_config.wato_use_git,
+                pending_changes=_pending_changes(
+                    active_config.sites,
+                    use_git=active_config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
         except GroupInUseException as exc:
             raise ProblemException(
-                status=409,
+                status=HTTPStatus.CONFLICT,
                 title="Group in use problem",
                 detail=str(exc),
             )
         except UnknownGroupException as exc:
             raise ProblemException(
-                status=404,
+                status=HTTPStatus.NOT_FOUND,
                 title="Unknown group problem",
                 detail=str(exc),
             )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -256,7 +294,12 @@ def update(params: Mapping[str, Any]) -> Response:
         "service",
         updated_group_details(name, "service", params["body"]),
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     group = fetch_group(name, "service")
     return serve_group(group, serialize_group("service_group_config"))
@@ -285,17 +328,41 @@ def bulk_update(params: Mapping[str, Any]) -> Response:
         "service",
         entries,
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     return serve_json(serialize_group_list("service_group_config", updated_service_groups))
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(create, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_create, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(list_groups, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show_group, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_delete, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(update, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_update, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(create)
+    endpoint_registry.register(bulk_create)
+    endpoint_registry.register(list_groups)
+    endpoint_registry.register(show_group)
+    endpoint_registry.register(delete)
+    endpoint_registry.register(bulk_delete)
+    endpoint_registry.register(update)
+    endpoint_registry.register(bulk_update)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            index_update_change_hook,
+        ),
+    )

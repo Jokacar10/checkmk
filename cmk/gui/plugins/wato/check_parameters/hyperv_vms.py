@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -13,7 +15,6 @@ from cmk.gui.valuespec import (
     CascadingDropdown,
     Dictionary,
     FixedValue,
-    Migrate,
     MonitoringState,
     TextInput,
 )
@@ -48,7 +49,7 @@ VM_STATES_DEFVALS = [
 ]
 
 
-def _item_spec_hyperv_vms():
+def _item_spec_hyperv_vms() -> TextInput:
     return TextInput(
         title=_("Name of the VM"),
         help=_("Specify the name of the VM, for example z4065012."),
@@ -67,7 +68,8 @@ def _expected_state_map() -> Dictionary:
             (
                 vm_state,
                 MonitoringState(
-                    title=_("Monitoring state if VM state is %s") % vm_state,
+                    title=_("Monitoring state if VM state is %(vm_state)s")
+                    % {"vm_state": vm_state},
                     default_value=default_value,
                 ),
             )
@@ -92,55 +94,35 @@ def _discovery_state() -> FixedValue:
     )
 
 
-def _parameter_valuespec_hyperv_vms() -> Migrate:
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "vm_target_state",
-                    CascadingDropdown(
-                        title=_("Translation of VM state to monitoring state"),
-                        choices=[
-                            (
-                                "map",
-                                _("Direct mapping of VM state to monitoring state"),
-                                _expected_state_map(),
-                            ),
-                            (
-                                "discovery",
-                                _("Compare against discovered state"),
-                                _discovery_state(),
-                            ),
-                        ],
-                    ),
+def _parameter_valuespec_hyperv_vms() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "vm_target_state",
+                CascadingDropdown(
+                    title=_("Translation of VM state to monitoring state"),
+                    choices=[
+                        (
+                            "map",
+                            _("Direct mapping of VM state to monitoring state"),
+                            _expected_state_map(),
+                        ),
+                        (
+                            "discovery",
+                            _("Compare against discovered state"),
+                            _discovery_state(),
+                        ),
+                    ],
                 ),
-                (
-                    "discovered_state",
-                    TextInput(title=_("State during discovery of the service")),
-                ),
-            ],
-            optional_keys=["discovered_state"],
-            hidden_keys=["discovered_state"],  # not shown when editing the rule
-        ),
-        migrate=_migrate_hyperv_vmstate,
+            ),
+            (
+                "discovered_state",
+                TextInput(title=_("State during discovery of the service")),
+            ),
+        ],
+        optional_keys=["discovered_state"],
+        hidden_keys=["discovered_state"],  # not shown when editing the rule
     )
-
-
-def _migrate_hyperv_vmstate(p: dict) -> dict:
-    if "vm_target_state" in p or "discovered_state" in p:
-        return p
-    if set(p) == {"state"}:  # properly migrate autochecks:
-        return {"discovered_state": p["state"]}
-    new = {
-        "vm_target_state": (
-            ("discovery", True)
-            if "compare_discovery" in p
-            else ("map", {k: v for k, v in p.items() if k != "state"})
-        )
-    }
-    if "state" in p:
-        new["discovered_state"] = p["state"]
-    return new
 
 
 rulespec_registry.register(

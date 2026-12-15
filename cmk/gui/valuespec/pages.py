@@ -3,22 +3,24 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import abc
 import socket
 from collections.abc import Mapping
+from typing import override
 
 import cmk.utils.paths
 from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
 from cmk.gui.utils.output_funnel import output_funnel
+from cmk.gui.utils.session import session
 from cmk.utils.encryption import fetch_certificate_details
+from cmk.web.utils.csrf_token import check_csrf_token
 
 from .definitions import (
     GroupedListOfMultipleChoices,
@@ -31,11 +33,11 @@ from .definitions import (
 
 
 def register(page_registry: PageRegistry) -> None:
-    page_registry.register(PageEndpoint("ajax_fetch_ca", AjaxFetchCA))
+    page_registry.register(PageEndpoint("ajax_fetch_ca", AjaxFetchCA()))
     page_registry.register(PageEndpoint("ajax_popup_icon_selector", ajax_popup_icon_selector))
 
 
-def ajax_popup_icon_selector(config: Config) -> None:
+def ajax_popup_icon_selector(ctx: PageContext) -> None:  # noqa: ARG001
     """AJAX API call for rendering the icon selector"""
     varprefix = request.get_ascii_input_mandatory("varprefix")
     value = request.var("value")
@@ -51,12 +53,13 @@ class ABCPageListOfMultipleGetChoice(AjaxPage, abc.ABC):
     def _get_choices(
         self, config: Config, api_request: Mapping[str, str]
     ) -> GroupedListOfMultipleChoices | ListOfMultipleChoices:
-        raise NotImplementedError()
+        raise NotImplementedError
 
-    def page(self, config: Config) -> dict:
+    @override
+    def page(self, ctx: PageContext) -> dict:
         api_request = request.get_request()
         vs = ListOfMultiple(
-            choices=self._get_choices(config, api_request), choice_page_name="unused_dummy_page"
+            choices=self._get_choices(ctx.config, api_request), choice_page_name="unused_dummy_page"
         )
         with output_funnel.plugged():
             vs.show_choice_row(api_request["varprefix"], api_request["ident"], {})
@@ -64,8 +67,9 @@ class ABCPageListOfMultipleGetChoice(AjaxPage, abc.ABC):
 
 
 class AjaxFetchCA(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(session, request, i18n=_)
         user.need_permission("general.server_side_requests")
 
         try:
@@ -84,7 +88,7 @@ class AjaxFetchCA(AjaxPage):
                 cmk.utils.paths.trusted_ca_file, socket.AF_INET, (address, port)
             )
         except Exception as e:
-            raise MKUserError(None, _("Error fetching data: %s") % e)
+            raise MKUserError(None, _("Error fetching data: %(e)s") % {"e": e})
 
         for cert in certs:
             if not cert.is_ca:
@@ -95,20 +99,15 @@ class AjaxFetchCA(AjaxPage):
             except Exception:
                 raise MKUserError(None, _("Failed to decode certificate data"))
 
-            def row(key: str, value: str) -> HTML:
-                return HTMLWriter.render_tr(
-                    HTMLWriter.render_td(key) + HTMLWriter.render_td(value), class_="data"
-                )
-
-            summary = HTMLWriter.render_table(
-                row(_("Issued to"), cert.issued_to)
-                + row(_("Issued by"), cert.issued_by)
-                + row(_("Valid from"), cert.valid_from)
-                + row(_("Valid until"), cert.valid_till)
-                + row(_("Fingerprint"), cert.digest_sha256),
-                class_="data",
-            )
-
-            return {"summary": summary, "cert_pem": cert_pem}
+            return {
+                "details": {
+                    "issued_to": cert.issued_to,
+                    "issued_by": cert.issued_by,
+                    "valid_from": cert.valid_from,
+                    "valid_till": cert.valid_till,
+                    "digest_sha256": cert.digest_sha256,
+                },
+                "cert_pem": cert_pem,
+            }
 
         raise MKUserError(None, _("Found no CA"))

@@ -5,388 +5,140 @@
 
 
 import io
+import json
 import logging
 import os
 import tarfile
-from collections.abc import Mapping
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import override
 
 import pytest
 from werkzeug.test import create_environ
 
-from livestatus import SiteConfiguration, SiteConfigurations
-
-import cmk.ccc.version as cmk_version
-import cmk.gui.watolib.utils
+import cmk.gui.watolib.automations
 import cmk.utils.paths
+from cmk.ccc import store as ccc_store
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.site import SiteId
+from cmk.ccc.user import UserId
+from cmk.gui.background_job.job import JobStatusStates
 from cmk.gui.config import Config
+from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import Request
+from cmk.gui.sites import SiteStatus
+from cmk.gui.type_defs import GlobalSettings
 from cmk.gui.userdb import get_user_attributes
+from cmk.gui.utils.roles import UserPermissionSerializableConfig
 from cmk.gui.watolib import activate_changes
+from cmk.gui.watolib import activate_changes as activate_changes_module
 from cmk.gui.watolib.activate_changes import (
+    _confirm_activated_changes,
+    _distribute_piggyback_hub_configs,
+    activate_remote_site,
+    ActivateChanges,
+    ActivateChangesManager,
     ActivationCleanupJob,
     ConfigSyncFileInfo,
+    ConfigWarnings,
     default_rabbitmq_definitions,
+    RemoteActivationBackgroundJob,
+    RemoteActivationCrash,
+    RemoteActivationStatus,
+    sort_for_activation,
+    update_local_site_after_sync,
+)
+from cmk.gui.watolib.automations import MKRemoteSiteUnavailable
+from cmk.gui.watolib.config_domain_name import (
+    ABCConfigDomain,
+    ActivationContext,
+    config_domain_registry,
+    ConfigDomainName,
+    DomainRequest,
+    FEATURE_FLAGS,
+    OMD,
+    SerializedSettings,
+    SITE_CERTIFICATE,
 )
 from cmk.gui.watolib.config_sync import (
-    replication_path_registry,
     ReplicationPath,
     ReplicationPathType,
 )
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
+from cmk.gui.watolib.site_changes import ChangeSpec, SiteChanges
 from cmk.livestatus_client import (
+    AuthenticationConnectionEntry,
     BrokerConnection,
     BrokerConnections,
     BrokerSite,
     ConnectionId,
     NetworkSocketDetails,
+    SAMLAuthenticationEntry,
+    SiteConfiguration,
+    SiteConfigurations,
 )
-from cmk.messaging import rabbitmq
-from tests.testlib.common.repo import is_enterprise_repo, is_managed_repo
+from cmk.messaging import CMKConnectionError, rabbitmq
+from cmk.utils.automation_config import RemoteAutomationConfig
+from cmk.utils.config_warnings import ConfigurationWarnings
+from tests.testlib.unit.fake_site import pop_crash_report_file
 from tests.testlib.unit.rabbitmq import get_expected_definition
-from tests.testlib.unit.utils import reset_registries
 
 logger = logging.getLogger(__name__)
 
 
-@pytest.fixture(autouse=True)
-def restore_orig_replication_paths():
-    with reset_registries([replication_path_registry]):
-        yield
-
-
-def _expected_replication_paths(edition: cmk_version.Edition) -> list[ReplicationPath]:
-    expected = [
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="check_mk",
-            site_path="etc/check_mk/conf.d/wato",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="multisite",
-            site_path="etc/check_mk/multisite.d/wato",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="htpasswd",
-            site_path="etc/htpasswd",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="auth.secret",
-            site_path="etc/auth.secret",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="password_store.secret",
-            site_path="etc/password_store.secret",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="auth.serials",
-            site_path="etc/auth.serials",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="stored_passwords",
-            site_path="var/check_mk/stored_passwords",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="usersettings",
-            site_path="var/check_mk/web",
-            excludes_exact_match=["last_login.mk", "report-thumbnails", "session_info.mk"],
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="mkps",
-            site_path="var/check_mk/packages",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="mkps_avail",
-            site_path="var/check_mk/packages_local",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="mkps_disabled",
-            site_path="var/check_mk/disabled_packages",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="local",
-            site_path="local",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.FILE,
-            ident="distributed_wato",
-            site_path="etc/check_mk/conf.d/distributed_wato.mk",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="omd",
-            site_path="etc/omd",
-            excludes_exact_match=["site.conf", "instance_id"],
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="rabbitmq",
-            site_path="etc/rabbitmq/definitions.d",
-            excludes_exact_match=["00-default.json", "definitions.json"],
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="frozen_aggregations",
-            site_path="var/check_mk/frozen_aggregations",
-            excludes_exact_match=[],
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="topology",
-            site_path="var/check_mk/topology",
-            excludes_exact_match=[],
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="apache_proccess_tuning",
-            site_path="etc/check_mk/apache.d/wato",
-            excludes_exact_match=[],
-        ),
-    ]
-
-    if edition is not cmk_version.Edition.CRE:
-        expected += [
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="liveproxyd",
-                site_path="etc/check_mk/liveproxyd.d/wato",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="dcd",
-                site_path="etc/check_mk/dcd.d/wato",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="mknotify",
-                site_path="etc/check_mk/mknotifyd.d/wato",
-            ),
-            # CMK-20769
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="otel_collector",
-                site_path="etc/check_mk/otel_collector.d/wato",
-            ),
-        ]
-
-    expected += [
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="mkeventd",
-            site_path="etc/check_mk/mkeventd.d/wato",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="mkeventd_mkp",
-            site_path="etc/check_mk/mkeventd.d/mkp/rule_packs",
-        ),
-        ReplicationPath.make(
-            ty=ReplicationPathType.DIR,
-            ident="diskspace",
-            site_path="etc/check_mk/diskspace.d/wato",
-        ),
-    ]
-
-    if edition is cmk_version.Edition.CME:
-        expected += [
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_check_mk",
-                site_path="etc/check_mk/conf.d/customer.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_gui_design",
-                site_path="etc/check_mk/multisite.d/zzz_customer_gui_design.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_multisite",
-                site_path="etc/check_mk/multisite.d/customer.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="login_logo_dark",
-                site_path="local/share/check_mk/web/htdocs/themes/modern-dark/images/login_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="login_logo_facelift",
-                site_path="local/share/check_mk/web/htdocs/themes/facelift/images/login_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="navbar_logo_dark",
-                site_path="local/share/check_mk/web/htdocs/themes/modern-dark/images/navbar_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="navbar_logo_facelift",
-                site_path="local/share/check_mk/web/htdocs/themes/facelift/images/navbar_logo.png",
-            ),
-        ]
-
-    # The below lines are confusing and incorrect. The reason we need them is
-    # because our test environments do not reflect our Checkmk editions properly.
-    # We cannot fix that in the short (or even mid) term because the
-    # precondition is a more cleanly separated structure.
-
-    if is_enterprise_repo() and edition is cmk_version.Edition.CRE:
-        # CEE paths are added when the CEE plug-ins for WATO are available, i.e.
-        # when the "enterprise/" path is present.
-        expected += [
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="dcd",
-                site_path="etc/check_mk/dcd.d/wato",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="mknotify",
-                site_path="etc/check_mk/mknotifyd.d/wato",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="liveproxyd",
-                site_path="etc/check_mk/liveproxyd.d/wato",
-            ),
-            # CMK-20769
-            ReplicationPath.make(
-                ty=ReplicationPathType.DIR,
-                ident="otel_collector",
-                site_path="etc/check_mk/otel_collector.d/wato",
-            ),
-        ]
-
-    if is_managed_repo() and edition is not cmk_version.Edition.CME:
-        # CME paths are added when the CME plug-ins for WATO are available, i.e.
-        # when the "managed/" path is present.
-        expected += [
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_check_mk",
-                site_path="etc/check_mk/conf.d/customer.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_gui_design",
-                site_path="etc/check_mk/multisite.d/zzz_customer_gui_design.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="customer_multisite",
-                site_path="etc/check_mk/multisite.d/customer.mk",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="login_logo_dark",
-                site_path="local/share/check_mk/web/htdocs/themes/modern-dark/images/login_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="login_logo_facelift",
-                site_path="local/share/check_mk/web/htdocs/themes/facelift/images/login_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="navbar_logo_dark",
-                site_path="local/share/check_mk/web/htdocs/themes/modern-dark/images/navbar_logo.png",
-            ),
-            ReplicationPath.make(
-                ty=ReplicationPathType.FILE,
-                ident="navbar_logo_facelift",
-                site_path="local/share/check_mk/web/htdocs/themes/facelift/images/navbar_logo.png",
-            ),
-        ]
-
-    return expected
-
-
-def test_get_replication_paths_defaults(
-    edition: cmk_version.Edition, request_context: None
-) -> None:
-    expected = _expected_replication_paths(edition)
-    assert sorted(
-        replication_path_registry.values(),
-        key=lambda replication_path: replication_path.ident,
-    ) == sorted(
-        expected,
-        key=lambda replication_path: replication_path.ident,
-    )
-
-
 def default_site_config() -> SiteConfiguration:
     return SiteConfiguration(
-        {
-            "id": SiteId("mysite"),
-            "alias": "Site mysite",
-            "socket": ("local", None),
-            "disable_wato": True,
-            "disabled": False,
-            "insecure": False,
-            "url_prefix": "/mysite/",
-            "multisiteurl": "",
-            "persist": False,
-            "replicate_ec": False,
-            "replicate_mkps": False,
-            "replication": "slave",
-            "timeout": 5,
-            "user_login": True,
-            "proxy": None,
-            "user_sync": "all",
-            "status_host": None,
-            "message_broker_port": 5672,
-        }
+        id=SiteId("mysite"),
+        alias="Site mysite",
+        socket=("local", None),
+        disable_wato=True,
+        disabled=False,
+        insecure=False,
+        url_prefix="/mysite/",
+        multisiteurl="",
+        persist=False,
+        replicate_ec=False,
+        replicate_mkps=False,
+        replication="slave",
+        timeout=5,
+        user_login=True,
+        proxy=None,
+        user_attribute_sync_connections="all",
+        status_host=None,
+        message_broker_port=5672,
+        is_trusted=False,
     )
 
 
-@pytest.mark.parametrize("replicate_ec", [None, True, False])
-@pytest.mark.parametrize("replicate_mkps", [None, True, False])
-def test_get_replication_components(
-    edition: cmk_version.Edition,
-    monkeypatch: pytest.MonkeyPatch,
-    replicate_ec: bool | None,
-    replicate_mkps: bool | None,
-    request_context: None,
-) -> None:
+@pytest.mark.usefixtures("request_context")
+def test_active_connectors_for_user_preservation_includes_saml_connection_id() -> None:
+    """SAML auth entries contribute the inner ``connection_id``, not the
+    ``("saml", {...})`` tuple itself."""
     site_config = default_site_config()
-
-    if replicate_ec is not None:
-        site_config["replicate_ec"] = replicate_ec
-    if replicate_mkps is not None:
-        site_config["replicate_mkps"] = replicate_mkps
-
-    expected = _expected_replication_paths(edition)
-
-    if not replicate_ec:
-        expected = [e for e in expected if e.ident not in ["mkeventd", "mkeventd_mkp"]]
-
-    if not replicate_mkps:
-        expected = [
-            e for e in expected if e.ident not in ["local", "mkps", "mkps_avail", "mkps_disabled"]
-        ]
-
-    assert sorted(
-        activate_changes._get_replication_components(site_config),
-        key=lambda replication_path: replication_path.ident,
-    ) == sorted(
-        expected,
-        key=lambda replication_path: replication_path.ident,
-    )
+    saml_entry: SAMLAuthenticationEntry = {"connection_id": "my_saml"}
+    entries: list[AuthenticationConnectionEntry] = [("saml", saml_entry)]
+    site_config["authentication_connections"] = entries
+    assert activate_changes._active_connectors_for_user_preservation(site_config) == ["my_saml"]  # noqa: SLF001
 
 
-def test_automation_get_config_sync_state(request_context: None) -> None:
+@pytest.mark.usefixtures("remote_site")
+def test_active_connectors_for_user_preservation_uses_propagated_attr_sync(
+    load_config: Config,
+) -> None:
+    """On a remote site the attribute-sync connection list configured on the
+    central site arrives via the propagated global; the seeded ``"all"`` in
+    the remote's own ``sites.mk`` entry must not shadow it."""
+    site_config = default_site_config()
+    assert site_config["user_attribute_sync_connections"] == "all"  # the seeded self-default
+    load_config.user_attribute_sync_connections = ["ldap_x"]
+    load_config.authentication_connections = []
+    assert activate_changes._active_connectors_for_user_preservation(site_config) == ["ldap_x"]  # noqa: SLF001
+
+
+@pytest.mark.usefixtures("request_context")
+def test_automation_get_config_sync_state() -> None:
     get_state = activate_changes.AutomationGetConfigSyncState()
     response = get_state.execute(
         [
@@ -413,9 +165,15 @@ def test_automation_get_config_sync_state(request_context: None) -> None:
             ),
             "etc/check_mk/multisite.d/sites.mk": (
                 33200,
-                469,
+                511,
                 None,
-                "cd09dfad3023a964a239bfb1e938ccf13954eefff3a90db7db2c15b38601bf0d",
+                "718908c63cb855cdc56236425e995ff78b48d3d6024afa28af81dd609e07ba00",
+            ),
+            "etc/check_mk/multisite.d/mkeventd.mk": (
+                33200,
+                24,
+                None,
+                "e82e716b3d59a67f70b9deb58e9002edd35ab510ea9cef13031c6636fa48ab7e",
             ),
             "etc/check_mk/mkeventd.d/wato/rules.mk": (
                 33200,
@@ -429,11 +187,17 @@ def test_automation_get_config_sync_state(request_context: None) -> None:
                 None,
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             ),
+            "etc/passwordlist.txt": (
+                33200,
+                0,
+                None,
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
             "etc/omd/site.conf": (
                 33200,
-                1010,
+                1037,
                 None,
-                "4a1a223aa376f18e6e7775157d88f554c49eec3d968a02ecb781a2b31c7a375d",
+                "aa98b0e40b81e121cbed10c1e621cb7869b81f544e648f7208b2aaaa41563116",
             ),
         },
         0,
@@ -481,7 +245,7 @@ def test_get_config_sync_file_infos() -> None:
             site_path="links",
         ),
     ]
-    sync_infos = activate_changes._get_config_sync_file_infos(replication_paths, base_dir)
+    sync_infos = activate_changes._get_config_sync_file_infos(replication_paths, base_dir)  # noqa: SLF001
 
     assert sync_infos == {
         "bla/blub/f2": ConfigSyncFileInfo(
@@ -587,7 +351,8 @@ def _create_get_config_sync_file_infos_test_config(base_dir: Path) -> None:
     base_dir.joinpath("links/working-symlink-to-file").symlink_to("../etc/d3/xyz")
 
 
-def test_get_file_names_to_sync_without_file_sync(request_context: None) -> None:
+@pytest.mark.usefixtures("request_context")
+def test_get_file_names_to_sync_without_file_sync() -> None:
     remote, central = _get_test_file_infos()
     sync_delta = activate_changes.get_file_names_to_sync(
         site_logger=logger,
@@ -619,7 +384,8 @@ def test_get_file_names_to_sync_without_file_sync(request_context: None) -> None
     )
 
 
-def test_get_file_names_to_sync_with_file_sync(request_context: None) -> None:
+@pytest.mark.usefixtures("request_context")
+def test_get_file_names_to_sync_with_file_sync() -> None:
     remote, central = _get_test_file_infos()
     central["var/check_mk/web/orphaned/some_file"] = remote[
         "var/check_mk/web/orphaned/some_file"
@@ -827,7 +593,7 @@ def _get_test_sync_archive(tmp_path: Path) -> bytes:
     tmp_path.joinpath("broken-symlink").symlink_to("eeg")
     tmp_path.joinpath("working-symlink").symlink_to("ding")
 
-    return activate_changes._get_sync_archive(
+    return activate_changes._get_sync_archive(  # noqa: SLF001
         [
             "etc/abc",
             "file-to-dir/aaa",
@@ -841,11 +607,9 @@ def _get_test_sync_archive(tmp_path: Path) -> bytes:
 
 
 class TestAutomationReceiveConfigSync:
+    @pytest.mark.usefixtures("request_context")
     def test_automation_receive_config_sync(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-        request_context: None,
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         remote_path = tmp_path / "remote"
         monkeypatch.setattr(cmk.utils.paths, "omd_root", remote_path)
@@ -854,7 +618,7 @@ class TestAutomationReceiveConfigSync:
         monkeypatch.setattr(
             cmk.gui.watolib.activate_changes,
             "_execute_post_config_sync_actions",
-            lambda site_id, local_files_changed, use_git: None,
+            lambda site_id, local_files_changed, use_git: None,  # noqa: ARG005
         )
 
         remote_path.mkdir(parents=True, exist_ok=True)
@@ -918,7 +682,9 @@ class TestAutomationReceiveConfigSync:
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    authentication_connections=("all", ["ldap", "saml"]),
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
                 user_attributes=get_user_attributes([]),
             )
@@ -975,7 +741,8 @@ class TestAutomationReceiveConfigSync:
                     url_prefix="/NO_SITE/",
                     proxy=None,
                     socket=("local", None),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 )
             }
         )
@@ -992,12 +759,12 @@ class TestAutomationReceiveConfigSync:
 
 
 def test_get_current_config_generation() -> None:
-    assert activate_changes._get_current_config_generation() == 0
+    assert activate_changes._get_current_config_generation() == 0  # noqa: SLF001
     activate_changes.update_config_generation()
-    assert activate_changes._get_current_config_generation() == 1
+    assert activate_changes._get_current_config_generation() == 1  # noqa: SLF001
     activate_changes.update_config_generation()
     activate_changes.update_config_generation()
-    assert activate_changes._get_current_config_generation() == 3
+    assert activate_changes._get_current_config_generation() == 3  # noqa: SLF001
 
 
 def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> None:
@@ -1089,7 +856,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
             },
             {},
@@ -1123,7 +891,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
             },
             {},
@@ -1157,7 +926,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
                 "remote_2": SiteConfiguration(
                     id=SiteId("remote_2"),
@@ -1184,7 +954,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
             },
             BrokerConnections(
@@ -1227,7 +998,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
                 SiteId("remote_2"): SiteConfiguration(
                     id=SiteId("remote_2"),
@@ -1254,7 +1026,8 @@ def test_activation_cleanup_background_job(caplog: pytest.LogCaptureFixture) -> 
                             tls=("encrypted", {"verify": True}),
                         ),
                     ),
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
             },
             BrokerConnections(
@@ -1279,3 +1052,907 @@ def test_default_rabbitmq_definitions(
 ) -> None:
     actual_definitions = default_rabbitmq_definitions(site_configs, peer_to_peer_connections)
     assert dict(actual_definitions) == expected_definitions
+
+
+def _make_local_site_config(site_id: SiteId, disabled: bool = False) -> SiteConfiguration:
+    return SiteConfiguration(
+        id=site_id,
+        alias=f"Site {site_id}",
+        socket=("local", None),
+        disable_wato=True,
+        disabled=disabled,
+        insecure=False,
+        url_prefix=f"/{site_id}/",
+        multisiteurl="",
+        persist=False,
+        replicate_ec=False,
+        replicate_mkps=False,
+        replication=None,
+        timeout=5,
+        user_login=True,
+        proxy=None,
+        user_attribute_sync_connections="all",
+        status_host=None,
+        message_broker_port=5672,
+        is_trusted=False,
+    )
+
+
+def _make_change_spec(
+    change_id: str,
+    user_id: str = "cmkadmin",
+    has_been_activated: bool = False,
+    change_time: float = 1720800176.0,
+) -> ChangeSpec:
+    return ChangeSpec(
+        {
+            "id": change_id,
+            "action_name": "edit-host",
+            "text": f"Changed host {change_id}",
+            "object": None,
+            "user_id": UserId(user_id),
+            "domains": ["check_mk"],
+            "time": change_time,
+            "force_sync": True,
+            "force_restart": not has_been_activated,
+            "force_apache_reload": False,
+            "domain_settings": {},
+            "prevent_discard_changes": False,
+            "diff_text": None,
+        }
+    )
+
+
+class _ActivateUntil:
+    """Stands in for the activation whose id the changes are looked up by."""
+
+    def __init__(self, change_id: str) -> None:
+        self._change_id = change_id
+
+    def activate_until(self) -> str:
+        return self._change_id
+
+
+@pytest.mark.usefixtures("with_admin_login")
+def test_change_older_than_the_marker_is_removed_by_its_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A change stored behind a newer one is still activated, so it must be removed.
+
+    The remote-site sync appends a remote's changes to the central's log, and those were
+    recorded earlier than what is already queued for that site -- so the log is not in
+    time order. An activation runs up to the newest change by time and has to drop
+    everything it covered, wherever in the log those entries happen to sit.
+    """
+    site_id = SiteId("mysite")
+    site_changes = SiteChanges(site_id)
+    site_changes.append(_make_change_spec("newer", change_time=200.0))
+    site_changes.append(_make_change_spec("older", change_time=100.0))
+    try:
+        monkeypatch.setattr(
+            activate_changes_module,
+            "load_activate_change_manager_with_id",
+            lambda _activation_id: _ActivateUntil("newer"),
+        )
+        changes = ActivateChanges()
+        changes.load([site_id], SiteConfigurations({site_id: _make_local_site_config(site_id)}))
+        changes.load_changes_until("activation-id", [site_id])
+
+        _confirm_activated_changes(site_id, changes.get_changes_to_activate(site_id))
+
+        assert site_changes.read() == []
+    finally:
+        site_changes.clear()
+
+
+class _NoLicenseEffect:
+    header = None
+    block = None
+
+
+class TestGetAllDataRequiredForActivationPopout:
+    SITE_ID = SiteId("popout_test_site")
+
+    @pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
+    def _patch_externals(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Suppress license checks and livestatus calls by default.
+
+        Also re-patch the module-level path constants that were computed at import
+        time (before the conftest had a chance to redirect cmk.utils.paths), so
+        that state files land in the test-scoped temp directory even when running
+        with pytest directly.
+        """
+        monkeypatch.setattr(
+            activate_changes,
+            "ACTIVATION_PERISTED_DIR",
+            str(cmk.utils.paths.var_dir / "wato/activation"),
+        )
+        monkeypatch.setattr(
+            activate_changes,
+            "ACTIVATION_TMP_BASE_DIR",
+            str(cmk.utils.paths.tmp_dir / "wato/activation"),
+        )
+        monkeypatch.setattr(
+            activate_changes,
+            "get_licensing_user_effect",
+            lambda *args, **kwargs: _NoLicenseEffect(),  # noqa: ARG005
+        )
+        monkeypatch.setattr(activate_changes, "_get_license_block_effect", lambda: None)
+        monkeypatch.setattr(
+            activate_changes,
+            "get_status_for_site",
+            lambda site_id, site: (  # noqa: ARG005
+                SiteStatus({"state": "disabled"})
+                if site.get("disabled")
+                else SiteStatus({"state": "online"})
+            ),
+        )
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_no_pending_changes_returns_empty_summary(self) -> None:
+        sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.pendingChanges == []
+        assert len(result.sites) == 1
+        assert result.sites[0].siteId == self.SITE_ID
+        assert result.sites[0].changes == 0
+        assert result.sites[0].lastActivationStatus is None
+
+    def test_pending_change_appears_in_summary(self, with_admin_login: UserId) -> None:
+        change = _make_change_spec("change-001", user_id=str(with_admin_login))
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(change)
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            assert len(result.pendingChanges) == 1
+            pending = result.pendingChanges[0]
+            assert pending.changeId == "change-001"
+            assert pending.changeText == "Changed host change-001"
+            assert pending.user == str(with_admin_login)
+            assert pending.time == 1720800176.0
+            assert pending.foreignChange is False
+        finally:
+            site_changes.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_activated_change_excluded_from_pending(self) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(_make_change_spec("change-activated", has_been_activated=True))
+        site_changes.append(_make_change_spec("change-pending"))
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            assert len(result.pendingChanges) == 1
+            assert result.pendingChanges[0].changeId == "change-pending"
+        finally:
+            site_changes.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_site_change_counter_counts_only_pending(self) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(_make_change_spec("c-1"))
+        site_changes.append(_make_change_spec("c-2"))
+        site_changes.append(_make_change_spec("c-activated", has_been_activated=True))
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            assert result.sites[0].changes == 2
+        finally:
+            site_changes.clear()
+
+    def test_foreign_change_flag(self, with_admin_login: UserId) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(_make_change_spec("c-foreign", user_id="other_user"))
+        site_changes.append(_make_change_spec("c-own", user_id=str(with_admin_login)))
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            by_id = {c.changeId: c for c in result.pendingChanges}
+            assert by_id["c-foreign"].foreignChange is True
+            assert by_id["c-own"].foreignChange is False
+        finally:
+            site_changes.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_which_sites_all_sites_when_single_site(self) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(_make_change_spec("c-1"))
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            assert result.pendingChanges[0].whichSites == ["All sites"]
+        finally:
+            site_changes.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_which_sites_specific_when_only_one_of_two_sites_affected(self) -> None:
+        site_a = SiteId("popout_site_a")
+        site_b = SiteId("popout_site_b")
+        site_changes_a = SiteChanges(site_a)
+        site_changes_a.append(_make_change_spec("c-1"))
+        try:
+            sites = SiteConfigurations(
+                {
+                    site_a: _make_local_site_config(site_a),
+                    site_b: _make_local_site_config(site_b),
+                }
+            )
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            assert result.pendingChanges[0].whichSites == [site_a]
+        finally:
+            site_changes_a.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_last_activation_status_is_none_without_persisted_state(self) -> None:
+        sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.sites[0].lastActivationStatus is None
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_last_activation_status_from_persisted_state(self) -> None:
+        persisted_path = Path(ActivateChangesManager.persisted_site_state_path(self.SITE_ID))
+        persisted_path.parent.mkdir(parents=True, exist_ok=True)
+        ccc_store.save_object_to_file(
+            persisted_path,
+            {
+                "_phase": "done",
+                "_state": "success",
+                "_status_text": "Success",
+                "_status_details": "Finished at 12:00:00.",
+                "_time_started": 1720800192.0,
+                "_time_ended": 1720800197.0,
+            },
+        )
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            last = result.sites[0].lastActivationStatus
+            assert last is not None
+            assert last.phase == "done"
+            assert last.state == "success"
+            assert last.status_text == "Success"
+            assert last.status_details == "Finished at 12:00:00."
+            assert last.start_time == 1720800192.0
+            assert last.end_time == 1720800197.0
+        finally:
+            persisted_path.unlink(missing_ok=True)
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_last_activation_status_with_activation_id_reads_live_state(self) -> None:
+        activation_id = "abcdef12-1234-1234-1234-abcdef123456"
+        live_path = Path(ActivateChangesManager.site_state_path(activation_id, self.SITE_ID))
+        live_path.parent.mkdir(parents=True, exist_ok=True)
+        ccc_store.save_object_to_file(
+            live_path,
+            {
+                "_phase": "sync",
+                "_state": "success",
+                "_status_text": "Synchronizing",
+                "_status_details": None,
+                "_time_started": 1720800200.0,
+                "_time_ended": 0.0,
+            },
+        )
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(
+                sites, activation_id
+            )
+
+            last = result.sites[0].lastActivationStatus
+            assert last is not None
+            assert last.phase == "sync"
+            assert last.status_text == "Synchronizing"
+        finally:
+            live_path.unlink(missing_ok=True)
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_last_activation_status_falls_back_to_persisted_when_live_absent(self) -> None:
+        activation_id = "fallback12-1234-1234-1234-abcdef123456"
+        persisted_path = Path(ActivateChangesManager.persisted_site_state_path(self.SITE_ID))
+        persisted_path.parent.mkdir(parents=True, exist_ok=True)
+        ccc_store.save_object_to_file(
+            persisted_path,
+            {
+                "_phase": "done",
+                "_state": "success",
+                "_status_text": "Success",
+                "_status_details": "",
+                "_time_started": 1720800192.0,
+                "_time_ended": 1720800197.0,
+            },
+        )
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            # Live file does NOT exist for this activation_id; must fall back to persisted state.
+            result = ActivateChanges().get_all_data_required_for_activation_popout(
+                sites, activation_id
+            )
+
+            last = result.sites[0].lastActivationStatus
+            assert last is not None
+            assert last.phase == "done"
+            assert last.state == "success"
+        finally:
+            persisted_path.unlink(missing_ok=True)
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_html_stripped_from_status_details(self) -> None:
+        persisted_path = Path(ActivateChangesManager.persisted_site_state_path(self.SITE_ID))
+        persisted_path.parent.mkdir(parents=True, exist_ok=True)
+        ccc_store.save_object_to_file(
+            persisted_path,
+            {
+                "_phase": "done",
+                "_state": "error",
+                "_status_text": "Failed",
+                "_status_details": "Error: <b>host not found</b> &amp; more",
+                "_time_started": 1720800192.0,
+                "_time_ended": 1720800197.0,
+            },
+        )
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+            last = result.sites[0].lastActivationStatus
+            assert last is not None
+            assert "<b>" not in last.status_details
+            assert "host not found" in last.status_details
+            assert "& more" in last.status_details
+        finally:
+            persisted_path.unlink(missing_ok=True)
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_site_version_strips_build_suffix(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            activate_changes,
+            "get_status_for_site",
+            lambda site_id, site: SiteStatus({"livestatus_version": "2.4.0p1-20250101"}),  # noqa: ARG005
+        )
+        sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.sites[0].version == "2.4.0p1"
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_disabled_site_returns_empty_version(self) -> None:
+        sites = SiteConfigurations(
+            {self.SITE_ID: _make_local_site_config(self.SITE_ID, disabled=True)}
+        )
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.sites[0].version == ""
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_license_message_included_in_summary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class _FakeHeader:
+            message_html = "Your license is expiring soon."
+
+        class _FakeLicenseEffect:
+            header = _FakeHeader()
+
+        monkeypatch.setattr(
+            activate_changes,
+            "get_licensing_user_effect",
+            lambda *args, **kwargs: _FakeLicenseEffect(),  # noqa: ARG005
+        )
+        monkeypatch.setattr(activate_changes, "_get_license_block_effect", lambda: None)
+
+        sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.licenseMessage == "Your license is expiring soon."
+        assert result.licenseIsBlocking is False
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_license_is_blocking_when_block_effect_present(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeBlock:
+            pass
+
+        monkeypatch.setattr(activate_changes, "_get_license_block_effect", _FakeBlock)
+
+        sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+        result = ActivateChanges().get_all_data_required_for_activation_popout(sites, None)
+
+        assert result.licenseIsBlocking is True
+
+
+class TestSiteHasForeignChanges:
+    SITE_ID = SiteId("foreign_changes_test_site")
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_activated_foreign_change_does_not_count_as_foreign(self) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(
+            _make_change_spec(
+                "activated-by-other",
+                user_id="other_user",
+                has_been_activated=True,
+            )
+        )
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            changes = ActivateChanges()
+            changes.load([self.SITE_ID], sites)
+
+            assert changes.site_has_foreign_changes(self.SITE_ID) is False
+            by_id = {c["id"]: c for c in changes.changes_of_site(self.SITE_ID)}
+            assert by_id["activated-by-other"]["has_been_activated"] is True
+        finally:
+            site_changes.clear()
+
+    @pytest.mark.usefixtures("with_admin_login")
+    def test_pending_foreign_change_still_counts_as_foreign(self) -> None:
+        site_changes = SiteChanges(self.SITE_ID)
+        site_changes.append(_make_change_spec("pending-by-other", user_id="other_user"))
+        try:
+            sites = SiteConfigurations({self.SITE_ID: _make_local_site_config(self.SITE_ID)})
+            changes = ActivateChanges()
+            changes.load([self.SITE_ID], sites)
+
+            assert changes.site_has_foreign_changes(self.SITE_ID) is True
+        finally:
+            site_changes.clear()
+
+
+def test_domains_restarting_the_site_are_activated_last() -> None:
+    requests = [
+        DomainRequest(FEATURE_FLAGS),
+        DomainRequest(OMD),
+        DomainRequest(SITE_CERTIFICATE),
+    ]
+
+    assert [request.name for request in sort_for_activation(requests)] == [
+        SITE_CERTIFICATE,
+        OMD,
+        FEATURE_FLAGS,
+    ]
+
+
+_REMOTE_SITE_ID = SiteId("remote")
+_REMOTE_AUTOMATION_CONFIG = RemoteAutomationConfig(
+    site_id=_REMOTE_SITE_ID,
+    base_url="http://remote/remote/check_mk/",
+    secret="secret",
+    insecure=False,
+)
+
+
+def _activation_status(
+    state: str,
+    *,
+    is_active: bool,
+    exception: Sequence[str] = (),
+    traceback: str = "",
+    crash_id: str = "",
+    warnings: ConfigWarnings | None = None,
+) -> RemoteActivationStatus:
+    return RemoteActivationStatus(
+        state=state,
+        is_active=is_active,
+        exception=list(exception),
+        traceback=traceback,
+        crash_id=crash_id,
+        warnings=warnings or {},
+    )
+
+
+class _FakeRemoteSite:
+    """Answers the automation calls of the central site with the given status sequence
+
+    The last status is repeated once the sequence is exhausted. An exception in the sequence is
+    raised instead of being answered."""
+
+    def __init__(self, statuses: Sequence[RemoteActivationStatus | Exception]) -> None:
+        self._statuses = list(statuses)
+        self.started_domains: list[object] = []
+
+    def do_remote_automation(
+        self,
+        automation_config: RemoteAutomationConfig,  # noqa: ARG002
+        command: str,
+        vars_: Sequence[tuple[str, str]],
+        debug: bool = False,  # noqa: ARG002
+    ) -> object:
+        if command == "activate-changes-start":
+            self.started_domains.append(dict(vars_)["domains"])
+            return "activate-changes-remote-6ff3d0a9-4a9e-4f4b-a65d-2df7b3dbcc52"
+        assert command == "activate-changes-get-status"
+        status = self._statuses.pop(0) if len(self._statuses) > 1 else self._statuses[0]
+        if isinstance(status, Exception):
+            raise status
+        return status
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture(name="clock")
+def fixture_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    clock = _FakeClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    return clock
+
+
+def _install_remote_site(
+    monkeypatch: pytest.MonkeyPatch, statuses: Sequence[RemoteActivationStatus | Exception]
+) -> _FakeRemoteSite:
+    remote_site = _FakeRemoteSite(statuses)
+    # Legacy compromise: the HTTP transport to the remote site is not injectable.
+    monkeypatch.setattr(
+        cmk.gui.watolib.automations, "do_remote_automation", remote_site.do_remote_automation
+    )
+    return remote_site
+
+
+@pytest.mark.usefixtures("clock")
+def test_remote_activation_returns_warnings_once_the_job_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch,
+        [
+            _activation_status(JobStatusStates.RUNNING, is_active=True),
+            _activation_status(
+                JobStatusStates.FINISHED, is_active=False, warnings={"check_mk": ["warning"]}
+            ),
+        ],
+    )
+
+    warnings = activate_remote_site(
+        _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+    )
+
+    assert warnings == {"check_mk": ["warning"]}
+
+
+@pytest.mark.usefixtures("clock")
+def test_remote_activation_waits_while_the_remote_site_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch,
+        [
+            MKRemoteSiteUnavailable("HTTP Error - 502: Proxy Error"),
+            _activation_status(
+                JobStatusStates.FINISHED, is_active=False, warnings={"omd": ["restarted"]}
+            ),
+        ],
+    )
+
+    warnings = activate_remote_site(
+        _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+    )
+
+    assert warnings == {"omd": ["restarted"]}
+
+
+@pytest.mark.usefixtures("clock")
+def test_remote_activation_failure_reports_the_job_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch,
+        [
+            _activation_status(
+                JobStatusStates.EXCEPTION, is_active=False, exception=["core config broken"]
+            )
+        ],
+    )
+
+    with pytest.raises(MKGeneralException) as excinfo:
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert str(excinfo.value) == f"Activation on site {_REMOTE_SITE_ID} failed: core config broken"
+
+
+@pytest.mark.usefixtures("clock")
+def test_remote_activation_failure_reports_the_traceback_of_the_remote_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch,
+        [
+            _activation_status(
+                JobStatusStates.EXCEPTION,
+                is_active=False,
+                exception=["core config broken"],
+                traceback="Traceback (most recent call last):\n...",
+            )
+        ],
+    )
+
+    with pytest.raises(MKGeneralException) as excinfo:
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert (
+        str(excinfo.value) == f"Activation on site {_REMOTE_SITE_ID} failed: core config broken"
+        "<pre>Traceback (most recent call last):\n...</pre>"
+    )
+
+
+@pytest.mark.usefixtures("clock")
+def test_remote_activation_crash_refers_to_the_crash_report_of_the_remote_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch,
+        [
+            _activation_status(
+                JobStatusStates.EXCEPTION,
+                is_active=False,
+                exception=["Exception (crash ID: 894e40f4-c7dd-11f1-b42f-80e4baae41ab): bug"],
+                crash_id="894e40f4-c7dd-11f1-b42f-80e4baae41ab",
+            )
+        ],
+    )
+
+    with pytest.raises(RemoteActivationCrash) as excinfo:
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert (excinfo.value.site_id, excinfo.value.crash_id) == (
+        _REMOTE_SITE_ID,
+        "894e40f4-c7dd-11f1-b42f-80e4baae41ab",
+    )
+
+
+def test_remote_activation_fails_when_the_job_is_no_longer_running(
+    monkeypatch: pytest.MonkeyPatch, clock: _FakeClock
+) -> None:
+    _install_remote_site(
+        monkeypatch, [_activation_status(JobStatusStates.RUNNING, is_active=False)]
+    )
+
+    with pytest.raises(MKGeneralException, match="no longer running"):
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert 30 < clock.now < 32
+
+
+def test_remote_activation_fails_when_the_job_does_not_finish_in_time(
+    monkeypatch: pytest.MonkeyPatch, clock: _FakeClock
+) -> None:
+    _install_remote_site(monkeypatch, [_activation_status(JobStatusStates.RUNNING, is_active=True)])
+
+    with pytest.raises(MKGeneralException, match="did not finish within 30 minutes"):
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert 1800 < clock.now < 1802
+
+
+def test_remote_activation_fails_when_the_remote_site_stays_unreachable(
+    monkeypatch: pytest.MonkeyPatch, clock: _FakeClock
+) -> None:
+    _install_remote_site(monkeypatch, [MKRemoteSiteUnavailable("Site is not running")])
+
+    with pytest.raises(MKRemoteSiteUnavailable):
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+    assert 300 < clock.now < 302
+
+
+def test_remote_activation_fails_on_other_errors_of_the_remote_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_remote_site(
+        monkeypatch, [MKUserError("_passwd", "Authentication failed. Invalid login/password.")]
+    )
+
+    with pytest.raises(MKUserError, match="Authentication failed"):
+        activate_remote_site(
+            _REMOTE_AUTOMATION_CONFIG, _REMOTE_SITE_ID, [DomainRequest(OMD)], debug=False
+        )
+
+
+@pytest.mark.parametrize(
+    "job_id",
+    [
+        pytest.param("../../../etc/passwd", id="path traversal"),
+        pytest.param("activate-changes-remote-../../../etc", id="path traversal after prefix"),
+        pytest.param("automation-6ff3d0a9-4a9e-4f4b-a65d-2df7b3dbcc52", id="job of other type"),
+    ],
+)  # fmt: skip
+def test_remote_activation_job_rejects_foreign_job_ids(job_id: str) -> None:
+    with pytest.raises(MKUserError):
+        RemoteActivationBackgroundJob.from_job_id(job_id)
+
+
+class _FailingDomain(ABCConfigDomain):
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    @override
+    @classmethod
+    def ident(cls) -> ConfigDomainName:
+        return ConfigDomainName("failing")
+
+    @override
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+        raise self._error
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
+        return []
+
+    @override
+    def config_dir(self) -> Path:
+        return Path("/nonexistent")
+
+    @override
+    def default_globals(self) -> GlobalSettings:
+        return {}
+
+
+def _run_remote_activation_job_failing_with(error: Exception) -> RemoteActivationStatus:
+    config_domain_registry.register(_FailingDomain(error))
+    try:
+        job = RemoteActivationBackgroundJob.start_activation(
+            make_folder_tree(Config()),
+            [DomainRequest(_FailingDomain.ident())],
+            UserPermissionSerializableConfig(
+                roles={}, user_roles={}, default_user_profile_roles=[]
+            ),
+        )
+        job.wait_for_completion(30)
+    finally:
+        config_domain_registry.unregister(_FailingDomain.ident())
+    return job.activation_status()
+
+
+@pytest.mark.usefixtures("patch_omd_site", "allow_background_jobs")
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(MKGeneralException("core config broken"), id="MKGeneralException"),
+        pytest.param(MKUserError(None, "core config broken"), id="MKUserError"),
+    ],
+)
+def test_remote_activation_job_reports_user_errors_without_crash_report(error: Exception) -> None:
+    status = _run_remote_activation_job_failing_with(error)
+
+    assert status["state"] == JobStatusStates.EXCEPTION
+    assert status["exception"] == ["core config broken"]
+    assert status["crash_id"] == ""
+    assert status["traceback"].startswith("Traceback (most recent call last):")
+    assert "core config broken" in status["traceback"]
+
+
+@pytest.mark.usefixtures("patch_omd_site", "allow_background_jobs")
+def test_remote_activation_job_reports_other_errors_with_crash_report() -> None:
+    status = _run_remote_activation_job_failing_with(KeyError("bug"))
+
+    assert status["state"] == JobStatusStates.EXCEPTION
+    crash_info = pop_crash_report_file("gui", "crash.info")
+    assert crash_info is not None
+    assert status["crash_id"] == json.loads(crash_info)["id"]
+    assert status["crash_id"] in "\n".join(status["exception"])
+    assert status["traceback"] == ""
+
+
+def _fail_to_connect_to_broker(*_args: object) -> None:
+    raise CMKConnectionError("certificate verify failed: self-signed certificate")
+
+
+@pytest.mark.usefixtures("request_context")
+def test_failing_broker_connection_during_hub_config_distribution_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    features = replace(
+        next(iter(activate_changes.activation_features_registry.values())),
+        distribute_piggyback_hub_configs=_fail_to_connect_to_broker,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cmk.web"):
+        _distribute_piggyback_hub_configs(
+            features, SiteConfigurations({}), [], make_folder_tree(Config())
+        )
+
+    assert any("message broker" in m for m in caplog.messages)
+
+
+class _SyncSteps:
+    def __init__(self, *, installed_mkps: Sequence[str] = ()) -> None:
+        self._installed_mkps = installed_mkps
+        self.executed: list[str] = []
+
+    def update_mkps(self) -> tuple[Sequence[str], Sequence[str]]:
+        self.executed.append("update_mkps")
+        return (), self._installed_mkps
+
+    def execute_changed_local_files_actions(self) -> None:
+        self.executed.append("changed_local_files_actions")
+
+    def execute_cmk_update_config(self) -> None:
+        self.executed.append("cmk_update_config")
+
+
+def _update_local_site_after_sync(
+    steps: _SyncSteps, *, central_version: str, local_files_changed: bool = False
+) -> None:
+    update_local_site_after_sync(
+        local_version="2.6.0p2",
+        central_version=central_version,
+        local_files_changed=local_files_changed,
+        update_mkps=steps.update_mkps,
+        execute_changed_local_files_actions=steps.execute_changed_local_files_actions,
+        execute_cmk_update_config=steps.execute_cmk_update_config,
+    )
+
+
+def test_sync_from_central_site_of_same_version_does_not_update_the_local_site() -> None:
+    steps = _SyncSteps(installed_mkps=["cool_package"])
+
+    _update_local_site_after_sync(steps, central_version="2.6.0p2")
+
+    assert not steps.executed
+
+
+@pytest.mark.parametrize(
+    "central_version",
+    [
+        pytest.param("2.6.0p1", id="patch release"),
+        pytest.param("2.5.0p30", id="major release"),
+        pytest.param("2.6.0-2026.11.12", id="daily build"),
+    ],
+)
+def test_sync_from_central_site_of_other_version_runs_cmk_update_config_after_mkp_update(
+    central_version: str,
+) -> None:
+    steps = _SyncSteps(installed_mkps=["cool_package"])
+
+    _update_local_site_after_sync(steps, central_version=central_version)
+
+    assert steps.executed == ["update_mkps", "changed_local_files_actions", "cmk_update_config"]
+
+
+def test_changed_mkps_trigger_the_changed_local_files_actions() -> None:
+    steps = _SyncSteps(installed_mkps=["cool_package"])
+
+    _update_local_site_after_sync(steps, central_version="2.6.0p1")
+
+    assert "changed_local_files_actions" in steps.executed
+
+
+def test_synced_local_files_trigger_the_changed_local_files_actions() -> None:
+    steps = _SyncSteps()
+
+    _update_local_site_after_sync(steps, central_version="2.6.0p2", local_files_changed=True)
+
+    assert steps.executed == ["changed_local_files_actions"]

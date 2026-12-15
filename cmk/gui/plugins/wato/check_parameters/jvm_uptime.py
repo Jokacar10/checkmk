@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, TextInput, Tuple
 
 
-def _item_spec_jvm_uptime():
+def _item_spec_jvm_uptime() -> TextInput:
     return TextInput(
         title=_("Name of the virtual machine"),
         help=_("The name of the application server"),
@@ -20,7 +20,7 @@ def _item_spec_jvm_uptime():
     )
 
 
-def _parameter_valuespec_jvm_uptime():
+def _parameter_valuespec_jvm_uptime() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule sets the warn and crit levels for the uptime of a JVM. "

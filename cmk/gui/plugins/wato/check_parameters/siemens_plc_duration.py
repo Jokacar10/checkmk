@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -13,9 +12,9 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _item_spec_siemens_plc_duration():
+def _item_spec_siemens_plc_duration() -> TextInput:
     return TextInput(
-        title=_("Device Name and Value Ident"),
+        title=_("Device name and value ident"),
         help=_(
             "You need to concatenate the device name which is configured in the special agent "
             "for the PLC device separated by a space with the ident of the value which is also "
@@ -24,7 +23,7 @@ def _item_spec_siemens_plc_duration():
     )
 
 
-def _parameter_valuespec_siemens_plc_duration():
+def _parameter_valuespec_siemens_plc_duration() -> Dictionary:
     return Dictionary(
         elements=[
             (

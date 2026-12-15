@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Mapping
 
 from cmk.rulesets.v1 import Help, Title
@@ -24,7 +25,7 @@ def _migrate(value: object) -> Mapping[str, object]:
     if not isinstance(value, dict):
         raise TypeError(value)
 
-    def _kept_values():
+    def _kept_values() -> dict[str, object]:
         return {str(k): v for k, v in value.items() if k != "job"}
 
     match value.get("job"):
@@ -38,7 +39,7 @@ def _migrate(value: object) -> Mapping[str, object]:
             raise ValueError(other)
 
 
-def _valuespec_active_checks_uniserv():
+def _valuespec_active_checks_uniserv() -> Dictionary:
     return Dictionary(
         migrate=_migrate,
         title=Title("Check uniserv service"),
@@ -95,7 +96,7 @@ def _valuespec_active_checks_uniserv():
                                     "search_regex": DictElement(
                                         required=True,
                                         parameter_form=String(
-                                            title=Title("Check City against Regex"),
+                                            title=Title("Check city against regex"),
                                             help_text=Help(
                                                 "The city name from the response will be checked against "
                                                 "the regular expression specified here"

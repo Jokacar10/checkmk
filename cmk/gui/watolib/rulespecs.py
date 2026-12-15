@@ -3,35 +3,40 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 """The rulespecs are the ruleset specifications registered to Setup."""
 
 import abc
+import dataclasses
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast, Literal, NamedTuple
+from typing import Any, cast, Final, Literal, override
 
 import cmk.ccc.plugin_registry
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.ccc.version import Edition, edition, mark_edition_only
+from cmk.ccc.version import Edition, edition
 from cmk.gui.config import active_config
-from cmk.gui.form_specs.converter import Tuple as FSTuple
-from cmk.gui.form_specs.private import SingleChoiceElementExtended, SingleChoiceExtended
-from cmk.gui.form_specs.private.time_specific import TimeSpecific
+from cmk.gui.exceptions import MKUserError
+from cmk.gui.form_specs.unstable.legacy_converter import resolve_help_text, resolve_title
+from cmk.gui.form_specs.unstable.legacy_converter import Tuple as FSTuple
+from cmk.gui.form_specs.unstable.time_specific import TimeSpecific
 from cmk.gui.global_config import get_global_config
+from cmk.gui.hooks import request_memoize
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
-from cmk.gui.i18n import _, translate_to_current_language
-from cmk.gui.log import logger
-from cmk.gui.type_defs import HTTPVariables
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.urls import (
-    DocReference,
-    makeuri,
-    makeuri_contextless_rulespec_group,
+from cmk.gui.i18n import (
+    _,
+    get_current_language,
+    localize_or_none,
+    translate_to_current_language,
 )
+from cmk.gui.log import logger
 from cmk.gui.valuespec import (
     DEF_VALUE,
     Dictionary,
@@ -50,11 +55,17 @@ from cmk.gui.valuespec import (
     ValueSpecText,
     ValueSpecValidateFunc,
 )
-from cmk.rulesets.v1 import Help, Label, Title
+from cmk.ruleset_matcher.definition import RuleGroup
+from cmk.rulesets.internal.form_specs import SingleChoiceElementExtended, SingleChoiceExtended
+from cmk.rulesets.v1 import Help, Label, Message, Title
 from cmk.rulesets.v1.form_specs import DefaultValue, FormSpec
 from cmk.rulesets.v1.form_specs import FixedValue as FSFixedValue
+from cmk.rulesets.v1.form_specs.validators import ValidationError
 from cmk.utils import paths
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.utils.timeperiod import TIMESPECIFIC_DEFAULT_KEY, TIMESPECIFIC_VALUES_KEY
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.html import HTML
+from cmk.web.utils.urls import HTTPVariable, makeuri, makeuri_contextless_rulespec_group
 
 from .check_mk_automations import get_check_information_cached
 from .main_menu import ABCMainModule, MainModuleRegistry
@@ -76,7 +87,7 @@ class RulespecAllowList:
     visible_rulespecs: set[str] = field(default_factory=set)
 
     @classmethod
-    def from_config(cls) -> "RulespecAllowList":
+    def from_config(cls) -> RulespecAllowList:
         global_config = get_global_config()
         model = global_config.rulespec_allow_list
         visible_rulespecs = set()
@@ -91,7 +102,7 @@ class RulespecAllowList:
 
 
 def get_rulespec_allow_list() -> RulespecAllowList | AllowAll:
-    if edition(paths.omd_root) is not Edition.CSE:
+    if edition(paths.omd_root) is not Edition.CLOUD:
         return AllowAll()
     return RulespecAllowList.from_config()
 
@@ -103,44 +114,47 @@ class RulespecBaseGroup(abc.ABC):
     @abc.abstractmethod
     def name(self) -> str:
         """Unique internal key of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def title(self) -> str:
         """Human readable title of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def help(self) -> str | None:
         """Helpful description of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def choice_title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class RulespecGroup(RulespecBaseGroup):
     @property
     @abc.abstractmethod
+    @override
     def name(self) -> str:
         """Unique internal key of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
+    @override
     def title(self) -> str:
         """Human readable title of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
+    @override
     def help(self) -> str:
         """Helpful description of this group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     def doc_references(self) -> dict[DocReference, str]:
@@ -148,6 +162,7 @@ class RulespecGroup(RulespecBaseGroup):
         return {}
 
     @property
+    @override
     def choice_title(self) -> str:
         return self.title
 
@@ -157,23 +172,26 @@ class RulespecSubGroup(RulespecBaseGroup, abc.ABC):
     @abc.abstractmethod
     def main_group(self) -> type[RulespecGroup]:
         """A reference to the main group class"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def sub_group_name(self) -> str:
         """The internal name of the sub group"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
+    @override
     def name(self) -> str:
-        return "/".join([self.main_group().name, self.sub_group_name])
+        return f"{self.main_group().name}/{self.sub_group_name}"
 
     @property
+    @override
     def choice_title(self) -> str:
         return "&nbsp;&nbsp;⌙ %s" % self.title
 
     @property
+    @override
     def help(self) -> None:
         return None  # Sub groups currently have no help text
 
@@ -184,14 +202,21 @@ class RulespecGroupRegistry(cmk.ccc.plugin_registry.Registry[type[RulespecBaseGr
         self._main_groups: list[type[RulespecGroup]] = []
         self._sub_groups_by_main_group: dict[type[RulespecGroup], list[type[RulespecSubGroup]]] = {}
 
+    @override
     def plugin_name(self, instance: type[RulespecBaseGroup]) -> str:
         return instance().name
 
+    @override
     def registration_hook(self, instance: type[RulespecBaseGroup]) -> None:
         if issubclass(instance, RulespecSubGroup):
-            self._sub_groups_by_main_group.setdefault(instance().main_group, []).append(instance)
+            sub_inst = instance()
+            sub_groups = self._sub_groups_by_main_group.setdefault(sub_inst.main_group, [])
+            if not any(sg().name == sub_inst.name for sg in sub_groups):
+                sub_groups.append(instance)
         elif issubclass(instance, RulespecGroup):
-            self._main_groups.append(instance)
+            main_inst = instance()
+            if not any(mg().name == main_inst.name for mg in self._main_groups):
+                self._main_groups.append(instance)
         else:
             raise TypeError('Got invalid type "%s"' % instance.__name__)
 
@@ -259,7 +284,6 @@ def get_rulegroup(group_name: str) -> RulespecBaseGroup:
     except KeyError:
         group_class = _get_legacy_rulespec_group_class(group_name, group_title=None, help_text=None)
         rulespec_group_registry.register(group_class)
-    # Pylint does not detect the subclassing in LegacyRulespecSubGroup correctly. Disable the check here :(
     return group_class()
 
 
@@ -306,23 +330,50 @@ def _get_legacy_rulespec_group_class(
 def _validate_function_args(arg_infos: list[tuple[Any, bool, bool]], hint: str) -> None:
     for idx, (arg, is_callable, none_allowed) in enumerate(arg_infos):
         if not none_allowed and arg is None:
-            raise MKGeneralException(_("Invalid None argument at for %s idx %d") % (hint, idx))
+            raise MKGeneralException(
+                _("Invalid None argument at for %(hint)s idx %(idx)d") % {"hint": hint, "idx": idx}
+            )
         if arg is not None and callable(arg) != is_callable:
             raise MKGeneralException(
-                _("Invalid expected callable for %s at idx %d: %r") % (hint, idx, arg)
+                _("Invalid expected callable for %(hint)s at idx %(idx)d: %(arg)r")
+                % {"hint": hint, "idx": idx, "arg": arg}
             )
 
 
-class FormSpecDefinition(NamedTuple):
-    value: Callable[[], FormSpec]
-    item: Callable[[], FormSpec] | None
+class FormSpecDefinition[ModelT, ModelU]:
+    def __init__(
+        self,
+        value: Callable[[], FormSpec[ModelT]],
+        item: Callable[[], FormSpec[ModelU]] | None,
+    ) -> None:
+        self._value_factory: Final = value
+        self._item_factory: Final = item
+
+    @property
+    def value(self) -> Callable[[], FormSpec[ModelT]]:
+        return self._get_value
+
+    @property
+    def item(self) -> Callable[[], FormSpec[ModelU]] | None:
+        if self._item_factory is None:
+            return None
+        return self._get_item
+
+    @request_memoize(maxsize=None)
+    def _get_value(self) -> FormSpec[ModelT]:
+        return self._value_factory()
+
+    @request_memoize(maxsize=None)
+    def _get_item(self) -> FormSpec[ModelU]:
+        assert self._item_factory is not None
+        return self._item_factory()
 
 
 class FormSpecNotImplementedError(Exception):
     pass
 
 
-class Rulespec(abc.ABC):
+class Rulespec:
     NO_FACTORY_DEFAULT: list = []
     # This option has the same effect as `NO_FACTORY_DEFAULT`. It's often used in MKPs.
     FACTORY_DEFAULT_UNUSED: list = []
@@ -344,7 +395,6 @@ class Rulespec(abc.ABC):
         is_optional: bool,
         is_deprecated: bool,
         deprecation_planned: bool,
-        is_cloud_and_managed_edition_only: bool,
         is_for_services: bool,
         is_binary_ruleset: bool,  # unused
         factory_default: Any,
@@ -388,13 +438,13 @@ class Rulespec(abc.ABC):
         self._is_optional = is_optional
         self._is_deprecated = is_deprecated
         self._deprecation_planned = deprecation_planned
-        self._is_cloud_and_managed_edition_only = is_cloud_and_managed_edition_only
         self._is_binary_ruleset = is_binary_ruleset
         self._is_for_services = is_for_services
         self._factory_default = factory_default
         self._help = help_func
         self._doc_references = doc_references
         self._form_spec_definition = form_spec_definition
+        self._help_by_language: dict[str, None | str | HTML] = {}
 
     @property
     def name(self) -> str:
@@ -409,42 +459,83 @@ class Rulespec(abc.ABC):
         return self._valuespec()
 
     @property
+    def value_model(self) -> ValueSpec | FormSpec[Any]:
+        """Returns the ValueSpec or FormSpec representing the value model of this Rulespec.
+        The ValueSpec will be removed over time..
+        """
+
+        try:
+            return self.form_spec
+        except FormSpecNotImplementedError:
+            return self.valuespec
+
+    @property
+    def has_valuespec(self) -> bool:
+        # Some form specs cannot be converted to a valuespec
+        try:
+            self.valuespec
+        except NotImplementedError:
+            return False
+        return True
+
+    @property
+    def has_form_spec(self) -> bool:
+        return self._form_spec_definition is not None
+
+    @property
     def form_spec(self) -> FormSpec:
         if self._form_spec_definition is None:
-            raise FormSpecNotImplementedError()
+            raise FormSpecNotImplementedError
         return self._form_spec_definition.value()
 
     @property
     def item_form_spec(self) -> FormSpec | None:
         if self._form_spec_definition is None:
-            raise FormSpecNotImplementedError()
+            raise FormSpecNotImplementedError
         if self._form_spec_definition.item is None:
             return None
         return self._form_spec_definition.item()
 
     @property
     def title(self) -> str | None:
-        plain_title = self._title() if self._title else self.valuespec.title()
+        return self._localized_title(get_current_language())
+
+    @request_memoize(maxsize=None)
+    def _localized_title(self, _language: str) -> str | None:
+        if self._title:
+            plain_title: str | None = self._title()
+        else:
+            try:
+                # Instantiating the value model is expensive, only use as fallback
+                plain_title = localize_or_none(
+                    resolve_title(self.form_spec), translate_to_current_language
+                )
+            except FormSpecNotImplementedError:
+                plain_title = self.valuespec.title()
+
         if plain_title is None:
             return None
         if self._is_deprecated:
             return "{}: {}".format(_("Deprecated"), plain_title)
-        if self._is_cloud_and_managed_edition_only:
-            return mark_edition_only(plain_title, [Edition.CME, Edition.CCE])
         return plain_title
 
     @property
     def help(self) -> None | str | HTML:
+        language = get_current_language()
+        if language not in self._help_by_language:
+            self._help_by_language[language] = self._compute_help()
+        return self._help_by_language[language]
+
+    def _compute_help(self) -> None | str | HTML:
         if self._help:
             return self._help()
 
         try:
-            help = self.form_spec.help_text
-            return None if help is None else help.localize(translate_to_current_language)
+            return localize_or_none(
+                resolve_help_text(self.form_spec), translate_to_current_language
+            )
         except FormSpecNotImplementedError:
-            pass
-
-        return self.valuespec.help()
+            return self.valuespec.help()
 
     @property
     def is_for_services(self) -> bool:
@@ -532,10 +623,6 @@ class Rulespec(abc.ABC):
         return self._deprecation_planned
 
     @property
-    def is_cloud_and_managed_edition_only(self) -> bool:
-        return self._is_cloud_and_managed_edition_only
-
-    @property
     def doc_references(self) -> dict[DocReference, str]:
         """Doc references of this rulespec and their titles"""
         return self._doc_references or {}
@@ -556,7 +643,6 @@ class HostRulespec(Rulespec):
         is_deprecated: bool = False,
         deprecation_planned: bool = False,
         is_binary_ruleset: bool = False,
-        is_cloud_and_managed_edition_only: bool = False,
         factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,
         help_func: Callable[[], str] | None = None,
         doc_references: dict[DocReference, str] | None = None,
@@ -571,12 +657,11 @@ class HostRulespec(Rulespec):
             is_optional=is_optional,
             is_deprecated=is_deprecated,
             deprecation_planned=deprecation_planned,
-            is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
             is_binary_ruleset=is_binary_ruleset,
             factory_default=factory_default,
             help_func=help_func,
             doc_references=doc_references,
-            form_spec_definition=None if form_spec_definition is None else form_spec_definition,
+            form_spec_definition=form_spec_definition,
             # Excplicit set
             is_for_services=False,
             item_type=None,
@@ -605,7 +690,6 @@ class ServiceRulespec(Rulespec):
         is_optional: bool = False,
         is_deprecated: bool = False,
         deprecation_planned: bool = False,
-        is_cloud_and_managed_edition_only: bool = False,
         is_binary_ruleset: bool = False,
         factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,
         help_func: Callable[[], str] | None = None,
@@ -626,7 +710,6 @@ class ServiceRulespec(Rulespec):
             is_optional=is_optional,
             is_deprecated=is_deprecated,
             deprecation_planned=deprecation_planned,
-            is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
             factory_default=factory_default,
             help_func=help_func,
             doc_references=doc_references,
@@ -669,8 +752,8 @@ class BinaryHostRulespec(HostRulespec):
     def _binary_host_valuespec(self) -> ValueSpec:
         return DropdownChoice(
             choices=[
-                (True, _("Positive match (Add matching hosts to the set)")),
-                (False, _("Negative match (Exclude matching hosts from the set)")),
+                (True, _("Positive match (add matching hosts to the set)")),
+                (False, _("Negative match (exclude matching hosts from the set)")),
             ],
             default_value=True,
         )
@@ -679,10 +762,10 @@ class BinaryHostRulespec(HostRulespec):
         return SingleChoiceExtended[bool](
             elements=[
                 SingleChoiceElementExtended[bool](
-                    name=True, title=Title("Positive match (Add matching hosts to the set)")
+                    name=True, title=Title("Positive match (add matching hosts to the set)")
                 ),
                 SingleChoiceElementExtended[bool](
-                    name=False, title=Title("Negative match (Exclude matching hosts from the set)")
+                    name=False, title=Title("Negative match (exclude matching hosts from the set)")
                 ),
             ],
             prefill=DefaultValue(True),
@@ -730,8 +813,8 @@ class BinaryServiceRulespec(ServiceRulespec):
     def _binary_service_valuespec(self) -> ValueSpec:
         return DropdownChoice(
             choices=[
-                (True, _("Positive match (Add matching services to the set)")),
-                (False, _("Negative match (Exclude matching services from the set)")),
+                (True, _("Positive match (add matching services to the set)")),
+                (False, _("Negative match (exclude matching services from the set)")),
             ],
             default_value=True,
         )
@@ -740,15 +823,23 @@ class BinaryServiceRulespec(ServiceRulespec):
         return SingleChoiceExtended[bool](
             elements=[
                 SingleChoiceElementExtended[bool](
-                    name=True, title=Title("Positive match (Add services hosts to the set)")
+                    name=True, title=Title("Positive match (add services / hosts to the set)")
                 ),
                 SingleChoiceElementExtended[bool](
                     name=False,
-                    title=Title("Negative match (Exclude matching services from the set)"),
+                    title=Title("Negative match (exclude matching services from the set)"),
                 ),
             ],
             prefill=DefaultValue(True),
         )
+
+
+EMPTY_PARAMETER_FORM_SPEC = FSFixedValue(
+    title=Title("Parameters"),
+    value=None,
+    help_text=Help("This check has no parameters."),
+    label=Label(""),
+)
 
 
 def _get_manual_check_parameter_rulespec_instance(
@@ -759,9 +850,8 @@ def _get_manual_check_parameter_rulespec_instance(
     item_spec: Callable[[], ValueSpec] | None = None,
     is_optional: bool = False,
     is_deprecated: bool = False,
-    is_cloud_and_managed_edition_only: bool = False,
     form_spec_definition: FormSpecDefinition | None = None,
-) -> "ManualCheckParameterRulespec":
+) -> ManualCheckParameterRulespec:
     # There may be no RulespecGroup declaration for the static checks.
     # Create some based on the regular check groups (which should have a definition)
     try:
@@ -785,22 +875,24 @@ def _get_manual_check_parameter_rulespec_instance(
         item_spec=item_spec,
         is_optional=is_optional,
         is_deprecated=is_deprecated,
-        is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
         form_spec_definition=form_spec_definition,
     )
 
 
 class RulespecGroupEnforcedServices(RulespecGroup):
     @property
+    @override
     def name(self) -> str:
         return "static"
 
     @property
+    @override
     def title(self) -> str:
         return _("Enforced services")
 
     @property
-    def help(self):
+    @override
+    def help(self) -> str:
         return _(
             "Rules to set up [wato_services#enforced_services|enforced services]. Services set "
             "up in this way do not depend on the service discovery. This is useful if you want "
@@ -829,8 +921,7 @@ class CheckParameterRulespecWithItem(ServiceRulespec):
         item_type: Literal["item", "service"] = "item",
         is_optional: bool = False,
         is_deprecated: bool = False,
-        is_cloud_and_managed_edition_only: bool = False,
-        factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,
+        factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,  # noqa: ARG002
         create_manual_check: bool = True,
         form_spec_definition: FormSpecDefinition | None = None,
     ) -> None:
@@ -855,7 +946,6 @@ class CheckParameterRulespecWithItem(ServiceRulespec):
             item_spec=item_spec,
             is_optional=is_optional,
             is_deprecated=is_deprecated,
-            is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
             # Excplicit set
             is_binary_ruleset=False,
             match_type=match_type or "first",
@@ -863,7 +953,7 @@ class CheckParameterRulespecWithItem(ServiceRulespec):
             form_spec_definition=None
             if form_spec_definition is None
             else FormSpecDefinition(
-                lambda: _wrap_form_spec_in_timeperiod_form_spec(form_spec_definition.value()),
+                _wrap_form_spec_in_timespecific(form_spec_definition.value),
                 form_spec_definition.item,
             ),
         )
@@ -909,8 +999,7 @@ class CheckParameterRulespecWithoutItem(HostRulespec):
         match_type: MatchType | None = None,
         is_optional: bool = False,
         is_deprecated: bool = False,
-        is_cloud_and_managed_edition_only: bool = False,
-        factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,
+        factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,  # noqa: ARG002
         create_manual_check: bool = True,
         form_spec_definition: FormSpecDefinition | None = None,
     ):
@@ -930,7 +1019,6 @@ class CheckParameterRulespecWithoutItem(HostRulespec):
             title=title,
             is_optional=is_optional,
             is_deprecated=is_deprecated,
-            is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
             # Excplicit set
             name=name,
             is_binary_ruleset=False,
@@ -939,7 +1027,8 @@ class CheckParameterRulespecWithoutItem(HostRulespec):
             form_spec_definition=None
             if form_spec_definition is None
             else FormSpecDefinition(
-                lambda: _wrap_form_spec_in_timeperiod_form_spec(form_spec_definition.value()), None
+                _wrap_form_spec_in_timespecific(form_spec_definition.value),
+                None,
             ),
         )
 
@@ -977,16 +1066,50 @@ def _wrap_valuespec_in_timeperiod_valuespec(valuespec: ValueSpec) -> ValueSpec:
     return TimeperiodValuespec(valuespec)
 
 
-def _wrap_form_spec_in_timeperiod_form_spec(form_spec: FormSpec) -> TimeSpecific:
+def _wrap_form_spec_in_timespecific[ModelT](
+    form_spec_callable: Callable[[], FormSpec[ModelT]],
+) -> Callable[[], FormSpec]:
     """Enclose the parameter form_spec with a TimeSpecific form spec.
     The given form_spec will be transformed to a list of form specs,
     whereas each element can be set to a specific timeperiod.
     """
-    if isinstance(form_spec, TimeSpecific):
-        # Legacy check parameters registered through register_check_parameters() already
-        # have their form_spec wrapped in TimeSpecific.
-        return form_spec
-    return TimeSpecific(parameter_form=form_spec)
+
+    def wrapped() -> FormSpec:
+        form_spec = form_spec_callable()
+        if isinstance(form_spec, TimeSpecific):
+            # Legacy check parameters registered through register_check_parameters() already
+            # have their form_spec wrapped in TimeSpecific.
+            return form_spec
+        return TimeSpecific(parameter_form=form_spec)
+
+    return wrapped
+
+
+# An enforced service is configured as (check type, item, parameters).
+_ENFORCED_SERVICE_ITEM_INDEX: Final = 1
+
+
+def _validate_enforced_service_item(value: tuple[object, ...], varprefix: str) -> None:
+    """Validate the item of the enforced service the whole rule value configures"""
+    if value[_ENFORCED_SERVICE_ITEM_INDEX] == "":
+        raise MKUserError(
+            f"{varprefix}_{_ENFORCED_SERVICE_ITEM_INDEX}",
+            _(
+                "The item must not be empty. Only check plug-ins that have no item at "
+                "all can be enforced without one."
+            ),
+        )
+
+
+def _validate_item_is_not_empty(value: object) -> None:
+    """Validate the item of an enforced service on its own form spec"""
+    if value == "":
+        raise ValidationError(
+            Message(
+                "The item must not be empty. Only check plug-ins that have no item at "
+                "all can be enforced without one."
+            )
+        )
 
 
 class ManualCheckParameterRulespec(HostRulespec):
@@ -1004,12 +1127,20 @@ class ManualCheckParameterRulespec(HostRulespec):
         item_spec: Callable[[], ValueSpec] | None = None,
         is_optional: bool = False,
         is_deprecated: bool = False,
-        is_cloud_and_managed_edition_only: bool = False,
         name: str | None = None,
         match_type: MatchType = "all",
         factory_default: Any = Rulespec.NO_FACTORY_DEFAULT,
         form_spec_definition: FormSpecDefinition | None = None,
     ):
+        if form_spec_definition is not None:
+            form_spec_definition = FormSpecDefinition(
+                _wrap_form_spec_in_timespecific(form_spec_definition.value),
+                form_spec_definition.item,
+            )
+        # If no parameter_valuespec is given, we create an empty form spec definition
+        elif parameter_valuespec is None:
+            form_spec_definition = FormSpecDefinition(lambda: EMPTY_PARAMETER_FORM_SPEC, None)
+
         # Mandatory keys
         self._check_group_name = check_group_name
         if name is None:
@@ -1031,21 +1162,26 @@ class ManualCheckParameterRulespec(HostRulespec):
             is_optional=is_optional,
             is_deprecated=is_deprecated,
             factory_default=factory_default,
-            is_cloud_and_managed_edition_only=is_cloud_and_managed_edition_only,
             # Explicit set
             valuespec=self._rulespec_valuespec,
-            form_spec_definition=None
-            if form_spec_definition is None
-            else FormSpecDefinition(lambda: self._rulespec_form_spec(form_spec_definition), None),
+            form_spec_definition=self._rulespec_form_spec(form_spec_definition),
         )
 
         # Optional keys
         self._parameter_valuespec = parameter_valuespec
+        self._parameter_form_spec_definition = form_spec_definition
         self._rule_value_item_valuespec = item_spec
 
     @property
     def check_group_name(self) -> str:
         return self._check_group_name
+
+    @property
+    def parameter_value_model(self) -> ValueSpec | FormSpec[Any]:
+        if self._parameter_form_spec_definition is not None:
+            return self._parameter_form_spec_definition.value()
+        assert self._parameter_valuespec is not None
+        return _wrap_valuespec_in_timeperiod_valuespec(self._parameter_valuespec())
 
     def _rulespec_valuespec(self) -> ValueSpec:
         """Wraps the parameter together with the other needed valuespecs
@@ -1064,7 +1200,7 @@ class ManualCheckParameterRulespec(HostRulespec):
             )
 
         if parameter_vs.title() is None:
-            parameter_vs._title = _("Parameters")
+            parameter_vs._title = _("Parameters")  # noqa: SLF001
 
         return Tuple(
             title=parameter_vs.title(),
@@ -1077,6 +1213,7 @@ class ManualCheckParameterRulespec(HostRulespec):
                 self._get_item_valuespec(),
                 parameter_vs,
             ],
+            validate=_validate_enforced_service_item,
         )
 
     def _get_item_valuespec(self) -> ValueSpec:
@@ -1089,39 +1226,34 @@ class ManualCheckParameterRulespec(HostRulespec):
             totext="",
         )
 
-    def _rulespec_form_spec(self, form_spec_definition: FormSpecDefinition) -> FormSpec:
+    def _rulespec_form_spec(
+        self, form_spec_definition: FormSpecDefinition | None
+    ) -> FormSpecDefinition | None:
         """Wraps the parameter together with the other needed form specs
 
         This should not be overridden by specific manual checks. Normally the parameter_form_spec
         is the one that should be overridden.
         """
+        if form_spec_definition is None:
+            return None
 
-        value_form_spec, item_form_spec = form_spec_definition
-
-        parameter_fs: FormSpec[Any]
-        if value_form_spec is None:
-            parameter_fs = FSFixedValue(
-                title=Title("Parameters"),
-                value=None,
-                help_text=Help("This check has no parameters."),
-                label=Label(""),
+        def wrapped() -> FormSpec:
+            parameter_fs = form_spec_definition.value()
+            return FSTuple(
+                title=parameter_fs.title,
+                elements=[
+                    _get_check_type_group_choice(
+                        title=Title("Check type"),
+                        help_text=Help("Please choose the check plug-in"),
+                        check_group_name=self.check_group_name,
+                        debug=active_config.debug,
+                    ),
+                    self._compute_item_form_spec(form_spec_definition.item),
+                    parameter_fs,
+                ],
             )
-        else:
-            parameter_fs = _wrap_form_spec_in_timeperiod_form_spec(value_form_spec())
 
-        return FSTuple(
-            title=parameter_fs.title,
-            elements=[
-                _get_check_type_group_choice(
-                    title=Title("Check type"),
-                    help_text=Help("Please choose the check plug-in"),
-                    check_group_name=self.check_group_name,
-                    debug=active_config.debug,
-                ),
-                self._compute_item_form_spec(item_form_spec),
-                parameter_fs,
-            ],
-        )
+        return FormSpecDefinition(wrapped, form_spec_definition.item)
 
     def _compute_item_form_spec(self, form_spec: Callable[[], FormSpec] | None) -> FormSpec:
         """Not used as condition, only for the rule value valuespec"""
@@ -1130,7 +1262,14 @@ class ManualCheckParameterRulespec(HostRulespec):
                 value=None,
                 label=Label(""),
             )
-        return form_spec()
+        item_form_spec = form_spec()
+        return dataclasses.replace(
+            item_form_spec,
+            custom_validate=(
+                *(item_form_spec.custom_validate or ()),
+                _validate_item_is_not_empty,
+            ),
+        )
 
 
 def _get_check_type_group_choice(
@@ -1144,7 +1283,9 @@ def _get_check_type_group_choice(
                 elements.append(
                     SingleChoiceElementExtended[str](
                         name=str(checkname),
-                        title=Title(f"{checkname} - {check['title']}"),  # pylint: disable=localization-of-non-literal-string
+                        title=Title(  # astrein: disable=localization
+                            f"{checkname} - {check['title']}"
+                        ),
                     )
                 )
         return elements
@@ -1159,7 +1300,7 @@ def _get_check_type_group_choice(
 def _registration_should_be_skipped(instance: object) -> bool:
     # We used this before, but it was a performance killer. The method below is a lot faster.
     # calling_from = inspect.stack()[2].filename
-    caller_file = str(sys._getframe(2).f_globals["__file__"])
+    caller_file = str(sys._getframe(2).f_globals["__file__"])  # noqa: SLF001
     if not caller_file.startswith(_LOCAL_ROOT):
         return False
 
@@ -1184,6 +1325,7 @@ class RulespecRegistry(cmk.ccc.plugin_registry.Registry[Rulespec]):
         super().__init__()
         self._group_registry = group_registry
 
+    @override
     def plugin_name(self, instance: Rulespec) -> str:
         return instance.name
 
@@ -1191,20 +1333,21 @@ class RulespecRegistry(cmk.ccc.plugin_registry.Registry[Rulespec]):
         rulespecs = []
 
         if group_name not in self._group_registry:
-            raise KeyError()
+            raise KeyError
 
         for rulespec_instance in self.values():
             if rulespec_instance.group_name == group_name:
                 rulespecs.append(rulespec_instance)
         return rulespecs
 
-    def get_all_groups(self):
+    def get_all_groups(self) -> list[str]:
         """Returns a list of all rulespec groups that have rules registered for
 
         Can not use direct rulespec_group_registry access for this, because the
         group registry does not know whether a group is registered for it"""
         return list({gc.group_name for gc in self.values()})
 
+    @override
     def register(self, instance: Any) -> Any:
         if _registration_should_be_skipped(instance):
             _log_ignored_local_registration(instance.name)
@@ -1212,7 +1355,9 @@ class RulespecRegistry(cmk.ccc.plugin_registry.Registry[Rulespec]):
 
         # not-yet-a-type: (Rulespec) -> None
         if not isinstance(instance, Rulespec):
-            raise MKGeneralException(_("Tried to register incompatible rulespec: %r") % instance)
+            raise MKGeneralException(
+                _("Tried to register incompatible rulespec: %(instance)r") % {"instance": instance}
+            )
 
         if isinstance(instance, CheckParameterRulespecWithItem | CheckParameterRulespecWithoutItem):
             manual_instance: Any = instance.manual_check_parameter_rulespec_instance
@@ -1235,7 +1380,7 @@ class CheckTypeGroupSelection(ElementSelection):
         empty_text: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
@@ -1249,15 +1394,16 @@ class CheckTypeGroupSelection(ElementSelection):
         )
         self._checkgroup = checkgroup
 
-    def get_elements(self):
+    @override
+    def get_elements(self) -> Mapping[str, str]:
         checks = get_check_information_cached(debug=active_config.debug)
-        elements = {
+        return {
             str(cn): "{} - {}".format(cn, c["title"])
             for (cn, c) in checks.items()
             if c.get("group") == self._checkgroup
         }
-        return elements
 
+    @override
     def value_to_html(self, value: str | None) -> ValueSpecText:
         return HTMLWriter.render_tt(value)
 
@@ -1270,9 +1416,6 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
     tp_toggle_var = "tp_toggle"
     tp_current_mode = "tp_active"
 
-    tp_default_value_key = "tp_default_value"  # Used in valuespec
-    tp_values_key = "tp_values"  # Used in valuespec
-
     def __init__(self, valuespec: ValueSpec[dict[str, Any]]) -> None:
         super().__init__(
             title=valuespec.title(),
@@ -1280,10 +1423,12 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
         )
         self._enclosed_valuespec = valuespec
 
+    @override
     def default_value(self) -> dict[str, Any]:
         # If nothing is configured, simply return the default value of the enclosed valuespec
         return self._enclosed_valuespec.default_value()
 
+    @override
     def render_input(self, varprefix: str, value: dict[str, Any]) -> None:
         # The display mode differs when the valuespec is activated
         vars_copy = dict(request.itervars())
@@ -1300,50 +1445,55 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
 
         vars_copy[self.tp_toggle_var] = str(int(not is_active))
 
-        url_vars: HTTPVariables = []
+        url_vars: list[HTTPVariable] = []
         url_vars += vars_copy.items()
         toggle_url = makeuri(request, url_vars)
 
         if is_active:
             value = self._get_timeperiod_value(value)
-            self._get_timeperiod_valuespec().render_input(varprefix, value)
             html.buttonlink(
                 toggle_url,
-                _("Disable timespecific parameters"),
+                _("Disable time-specific parameters"),
                 class_=["toggle_timespecific_parameter"],
             )
+            self._get_timeperiod_valuespec().render_input(varprefix, value)
         else:
             value = self._get_timeless_value(value)
-            self._enclosed_valuespec.render_input(varprefix, value)
             html.buttonlink(
                 toggle_url,
-                _("Enable timespecific parameters"),
+                _("Enable time-specific parameters"),
                 class_=["toggle_timespecific_parameter"],
             )
+            self._enclosed_valuespec.render_input(varprefix, value)
 
+    @override
     def value_to_html(self, value: dict[str, Any]) -> ValueSpecText:
         return self._get_used_valuespec(value).value_to_html(value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> dict[str, Any]:
         if request.var(self.tp_current_mode) == "1":
             # Fetch the timespecific settings
             parameters = self._get_timeperiod_valuespec().from_html_vars(varprefix)
-            if parameters[self.tp_values_key]:
+            if parameters[TIMESPECIFIC_VALUES_KEY]:
                 return parameters
 
             # Fall back to enclosed valuespec data when no timeperiod is set
-            return parameters[self.tp_default_value_key]
+            return parameters[TIMESPECIFIC_DEFAULT_KEY]
 
         # Fetch the data from the enclosed valuespec
         return self._enclosed_valuespec.from_html_vars(varprefix)
 
+    @override
     def canonical_value(self) -> dict[str, Any]:
         return self._enclosed_valuespec.canonical_value()
 
+    @override
     def _validate_value(self, value: dict[str, Any], varprefix: str) -> None:
         super()._validate_value(value, varprefix)
         self._get_used_valuespec(value).validate_value(value, varprefix)
 
+    @override
     def validate_datatype(self, value: dict[str, Any], varprefix: str) -> None:
         super().validate_datatype(value, varprefix)
         self._get_used_valuespec(value).validate_datatype(value, varprefix)
@@ -1352,14 +1502,14 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
         return Dictionary(
             elements=[
                 (
-                    self.tp_default_value_key,
+                    TIMESPECIFIC_DEFAULT_KEY,
                     Transparent(
                         valuespec=self._enclosed_valuespec,
                         title=_("Default parameters when no time period matches"),
                     ),
                 ),
                 (
-                    self.tp_values_key,
+                    TIMESPECIFIC_VALUES_KEY,
                     ListOf(
                         valuespec=Tuple(
                             elements=[
@@ -1387,18 +1537,18 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
 
     # Checks whether the value itself already uses the tp-mode
     def is_active(self, value: dict[str, Any]) -> bool:
-        return isinstance(value, dict) and self.tp_default_value_key in value
+        return isinstance(value, dict) and TIMESPECIFIC_DEFAULT_KEY in value  # type: ignore[redundant-expr]
 
     # Returns simply the value or converts a plain value to a tp-value
     def _get_timeperiod_value(self, value: dict[str, Any]) -> dict[str, Any]:
-        if isinstance(value, dict) and self.tp_default_value_key in value:
+        if isinstance(value, dict) and TIMESPECIFIC_DEFAULT_KEY in value:  # type: ignore[redundant-expr]
             return value
-        return {self.tp_values_key: [], self.tp_default_value_key: value}
+        return {TIMESPECIFIC_VALUES_KEY: [], TIMESPECIFIC_DEFAULT_KEY: value}
 
     # Returns simply the value or converts tp-value back to a plain value
     def _get_timeless_value(self, value: dict[str, Any]) -> Any:
-        if isinstance(value, dict) and self.tp_default_value_key in value:
-            return value.get(self.tp_default_value_key)
+        if isinstance(value, dict) and TIMESPECIFIC_DEFAULT_KEY in value:  # type: ignore[redundant-expr]
+            return value.get(TIMESPECIFIC_DEFAULT_KEY)
         return value
 
     # Returns the currently used ValueSpec based on the current value
@@ -1407,15 +1557,19 @@ class TimeperiodValuespec(ValueSpec[dict[str, Any]]):
             self._get_timeperiod_valuespec() if self.is_active(value) else self._enclosed_valuespec
         )
 
+    @override
     def mask(self, value: dict[str, Any]) -> dict[str, Any]:
         return self._get_used_valuespec(value).mask(value)
 
+    @override
     def transform_value(self, value: dict[str, Any]) -> dict[str, Any]:
         return self._get_used_valuespec(value).transform_value(value)
 
+    @override
     def value_to_json(self, value: dict[str, Any]) -> JSONValue:
         return self._get_used_valuespec(value).value_to_json(value)
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> dict[str, Any]:
         return self._get_used_valuespec(json_value).value_from_json(json_value)
 
@@ -1430,6 +1584,13 @@ def main_module_from_rulespec_group_name(
             main_group_name,
         )
     ]()
+
+
+def is_rulespec_for_service(rulespec: Rulespec) -> bool:
+    return isinstance(
+        rulespec,
+        CheckParameterRulespecWithItem | CheckParameterRulespecWithoutItem | ServiceRulespec,
+    )
 
 
 rulespec_registry = RulespecRegistry(rulespec_group_registry)

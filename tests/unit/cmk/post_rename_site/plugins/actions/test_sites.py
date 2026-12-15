@@ -18,8 +18,8 @@ from livestatus import (
 
 from cmk.ccc.site import SiteId
 from cmk.gui.watolib.sites import site_management_registry
+from cmk.plugins.checkmk.post_rename_site.sites import update_site_config
 from cmk.post_rename_site.logger import logger
-from cmk.post_rename_site.plugins.actions.sites import update_site_config
 
 
 @pytest.fixture(name="site_config_file")
@@ -35,6 +35,7 @@ def _write_site_config(sites_mk: Path, config: SiteConfigurations) -> None:
         f.write(f"sites.update({config!r})")
 
 
+@pytest.mark.usefixtures("load_plugins")
 def test_update_basic_site_config(site_config_file: Path) -> None:
     _write_site_config(
         site_config_file,
@@ -58,13 +59,14 @@ def test_update_basic_site_config(site_config_file: Path) -> None:
                     proxy=None,
                     socket=("local", None),
                     status_host=None,
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
+                    is_trusted=False,
                 ),
             }
         ),
     )
 
-    update_site_config(SiteId("heute"), SiteId("haha"), logger)
+    update_site_config(SiteId("heute"), SiteId("haha"), logger, debug=True)
 
     all_sites = site_management_registry["site_management"].load_sites()
 
@@ -76,6 +78,7 @@ def test_update_basic_site_config(site_config_file: Path) -> None:
     assert all_sites[SiteId("haha")]["url_prefix"] == "/haha/"
 
 
+@pytest.mark.usefixtures("load_plugins")
 def test_update_remote_site_status_host_config(site_config_file: Path) -> None:
     _write_site_config(
         site_config_file,
@@ -97,9 +100,10 @@ def test_update_remote_site_status_host_config(site_config_file: Path) -> None:
                     disable_wato=True,
                     insecure=False,
                     user_login=True,
-                    user_sync="all",
+                    user_attribute_sync_connections="all",
                     replicate_ec=False,
                     replicate_mkps=False,
+                    is_trusted=False,
                 ),
                 SiteId("remote"): SiteConfiguration(
                     id=SiteId("remote"),
@@ -122,16 +126,16 @@ def test_update_remote_site_status_host_config(site_config_file: Path) -> None:
                     disable_wato=True,
                     insecure=False,
                     user_login=True,
-                    user_sync=None,
                     replicate_ec=True,
                     replicate_mkps=False,
                     secret="watosecret",
+                    is_trusted=False,
                 ),
             }
         ),
     )
 
-    update_site_config(SiteId("stable"), SiteId("dingdong"), logger)
+    update_site_config(SiteId("stable"), SiteId("dingdong"), logger, debug=True)
 
     all_sites = site_management_registry["site_management"].load_sites()
 

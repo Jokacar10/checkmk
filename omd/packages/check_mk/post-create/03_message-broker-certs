@@ -1,3 +1,0 @@
-#!/bin/bash
-cmk-cert "broker-ca" "--replace"
-cmk-cert "broker" "--replace"

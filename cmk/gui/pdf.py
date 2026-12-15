@@ -2,7 +2,8 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-# mypy: disable-error-code="no-untyped-def, no-untyped-call, no-any-return"
+
+# mypy: disable-error-code="type-arg"
 
 # Coords:
 # 0,0 is at the *bottom* left of the page. When you specify
@@ -15,7 +16,10 @@
 # internal-style. In a later version we could have the user himself decide
 # about the unit he wants to use.
 
-from __future__ import annotations
+# reportlab is deliberately imported at function level and not at module level: it adds several
+# MB to every process importing it, and every process loading the GUI imports this module. This
+# way reportlab is only loaded when a PDF is rendered.
+
 
 import io
 import os
@@ -27,18 +31,18 @@ from pathlib import Path
 from textwrap import wrap
 from typing import Literal, NewType, overload, override, Protocol, TypedDict
 
-from reportlab.lib.units import mm
-from reportlab.lib.utils import ImageReader
-
-# Import software from reportlab (thanks to them!)
-from reportlab.pdfgen import canvas
+# Only for the annotations, reportlab is restricted to this module, see Document.__init__()
+lazy from reportlab.lib.utils import ImageReader  # noqa: TID251, TID253
 
 import cmk.utils.paths
 from cmk.gui.exceptions import MKInternalError
 from cmk.gui.http import ContentDispositionType, response
 from cmk.gui.i18n import _
 from cmk.gui.type_defs import RGBColor, RowShading, SizeMM, SizePT
-from cmk.utils.images import CMKImage, ImageType
+from cmk.gui.utils.images import CMKImage, ImageType
+
+# Points per mm, the same value as reportlab.lib.units.mm
+mm = 72.0 / 2.54 * 0.1
 
 RawIconColumn = tuple[Literal["icon"], str]
 RawRendererColumn = tuple[Literal["object"], "CellRenderer"]
@@ -154,11 +158,11 @@ class Document:
         pagebreak_arguments: tuple | None = None,
     ) -> None:
         # Static paper settings for this document
-        self._pagesize = from_mm(pagesize)
+        self._pagesize = (from_mm(pagesize[0]), from_mm(pagesize[1]))
         self._margins = from_mm(margins)
         self._mirror_margins = mirror_margins
         self._pagebreak_function = pagebreak_function
-        self._pagebreak_arguments = pagebreak_arguments or tuple()
+        self._pagebreak_arguments = pagebreak_arguments or ()
 
         # set derived helper variables (all in pt)
         self._width, self._height = self._pagesize
@@ -174,6 +178,11 @@ class Document:
         self._bottom = self._margin_bottom
 
         # create PDF document
+        # cmk.gui.pdf is the only module allowed to import reportlab (TID251): reportlab adds
+        # several MB to every process importing it. It is imported inside the functions using it
+        # (TID253), so that only processes rendering a PDF load it.
+        from reportlab.pdfgen import canvas  # noqa: TID251
+
         self._output_buffer = io.BytesIO()
         self._canvas = canvas.Canvas(self._output_buffer, pagesize=self._pagesize)
         self._heading_entries: list[tuple[str, int]] = []
@@ -187,6 +196,8 @@ class Document:
         # Increase all future added headings by this level offset
         self._heading_level_offset = 0
         self._linepos = self._top  # current vertical cursor position
+
+        self._register_fonts()
 
         # Create initial graphics state, i.e. all style settings,
         # that can change while the document is being rendered. We keep a stack
@@ -205,6 +216,7 @@ class Document:
             "heading_offset": 0,
         }
         self._gfx_state_stack: list[GFXState] = []
+        self._heading_level_stack: list[int] = []
         self.set_gfx_state()
 
     def end(self, sendas: str | None = None, do_send: bool = True) -> bytes | None:
@@ -229,6 +241,7 @@ class Document:
 
     def save_state(self) -> None:
         self._gfx_state_stack.append(self._gfx_state.copy())
+        self._heading_level_stack.append(self._heading_level)
         self._canvas.saveState()  # needed for clip rect
 
     def restore_state(self) -> None:
@@ -241,6 +254,7 @@ class Document:
         if self._canvas.state_stack:
             self._canvas.restoreState()  # needed for clip rect
         self._gfx_state = self._gfx_state_stack.pop()
+        self._heading_level = self._heading_level_stack.pop()
         self.set_gfx_state()
 
     # Private function for making all graphics settings active. We could
@@ -255,10 +269,7 @@ class Document:
             self._canvas.setDash(*s["dashes"])
         else:
             self._canvas.setDash([])
-        if s["tt"]:
-            family = "Courier"
-        else:
-            family = s["font_family"]
+        family = "Courier" if s["tt"] else s["font_family"]
         if s["bold"]:
             family += "-Bold"
         if family == "Times":
@@ -316,6 +327,10 @@ class Document:
     def page_number(self) -> int:
         return self._page_number
 
+    def is_at_top_of_page(self) -> bool:
+        """Whether nothing has been rendered yet on the current page"""
+        return self._linepos == self._top
+
     def next_page(self) -> None:
         self._canvas.showPage()
         self._linepos = self._top
@@ -371,7 +386,8 @@ class Document:
 
         anchor = position[0]
         if anchor in ("s", "n", "w", "e"):
-            offset = position[1] * mm  # type: ignore[operator]
+            assert isinstance(position[1], float)
+            offset = position[1] * mm
             if anchor == "n":
                 return h_center, self._top - offset
             if anchor == "s":
@@ -385,14 +401,8 @@ class Document:
             assert isinstance(position[1], tuple)
             h_offset = position[1][0] * mm
             v_offset = position[1][1] * mm
-            if anchor[0] == "n":
-                y = self._top - v_offset - el_height
-            else:
-                y = self._bottom + v_offset
-            if anchor[1] == "w":
-                x = self._left + h_offset
-            else:
-                x = self._right - h_offset - el_width
+            y = self._top - v_offset - el_height if anchor[0] == "n" else self._bottom + v_offset
+            x = self._left + h_offset if anchor[1] == "w" else self._right - h_offset - el_width
             return x, y
 
         raise ValueError(f"Invalid position: {position}")
@@ -410,6 +420,7 @@ class Document:
         self.restore_state()
 
     def place_text(self, position: Position, text: str) -> None:
+        text = self._sanitize_text(text)
         el_height = self._gfx_state["font_size"] * self._gfx_state["font_zoom_factor"]
         el_width = self._canvas.stringWidth(text)
         l, t = self.convert_position(position, el_width, el_height)
@@ -418,12 +429,19 @@ class Document:
         # self._canvas.rect(l, t, el_width, el_height, fill=0)
 
     def place_text_lines(self, position: Position, lines: Sequence[str]) -> None:
-        el_height = self._gfx_state["font_size"] * self._gfx_state["font_zoom_factor"] * len(lines)
-        el_width = max(self._canvas.stringWidth(l) for l in lines) if lines else 0
+        sanitized_lines = [self._sanitize_text(line) for line in lines]
+        el_height = (
+            self._gfx_state["font_size"]
+            * self._gfx_state["font_zoom_factor"]
+            * len(sanitized_lines)
+        )
+        el_width = (
+            max(self._canvas.stringWidth(l) for l in sanitized_lines) if sanitized_lines else 0
+        )
 
         l, t = self.convert_position(position, el_width, el_height)
 
-        for num, line in enumerate(lines):
+        for num, line in enumerate(sanitized_lines):
             # Try to move to correct Y position
             self._canvas.drawString(l, (t + el_height * 0.66) - (el_height * 0.5 * num), line)
             # Debug the text bounding box
@@ -446,7 +464,7 @@ class Document:
     ) -> None:
         width, height = self.get_image_dimensions(image, width_mm, height_mm, resolution)
         x, y = self.convert_position(position, width, height)
-        ir = ImageReader(image.pil())
+        ir = _image_reader(image)
         self._canvas.drawImage(ir, x, y - height, width, height, mask="auto")
 
     # Functions for adding floating text
@@ -457,6 +475,7 @@ class Document:
         bold: bool = False,
         color: tuple[float, float, float] = black,
     ) -> None:
+        txt = self._sanitize_text(txt)
         lines = self.wrap_text(txt, width=self._right - self._left)
         for line in lines:
             self.add_text_line(l=line, bold=bold, color=color)
@@ -466,23 +485,25 @@ class Document:
             self.add_paragraph(repr(arg))
 
     def add_heading(self, level: int, text: str, numbers: bool) -> None:
+        text = self._sanitize_text(text)
         level = self._gfx_state["heading_offset"] + level
-
-        next_number = self._heading_numbers.get(level, 0) + 1
-        self._heading_numbers[level] = next_number
         self._heading_level = level
 
-        for lev in self._heading_numbers:
-            if lev > level:
-                self._heading_numbers[lev] = 0
-
         if numbers:
+            self._heading_numbers[level] = self._heading_numbers.get(level, 0) + 1
+            # Descending into a (sub-)section restarts the deeper levels' counters.
+            for lev in self._heading_numbers:
+                if lev > level:
+                    self._heading_numbers[lev] = 0
             numparts = [self._heading_numbers.get(l, 1) for l in range(1, level + 1)]
             heading = ".".join(map(str, numparts))
             if level == 1:
                 heading += "."
             heading += " " + text
         else:
+            # An un-numbered heading (e.g. a grouped view's group header or an
+            # availability timeline/annotations sub-heading) must not consume a number
+            # at its level; otherwise the next numbered heading there would skip one.
             heading = text
 
         self.add_margin(7)
@@ -504,16 +525,42 @@ class Document:
         self.advance(self.lineskip() / 2.0)
         self.restore_state()
 
+    def reserve_for_heading(self, level: int) -> SizeMM:
+        """Approximate vertical space (mm) a heading at this level will occupy.
+
+        Use together with check_pagebreak() before adding a heading that is immediately
+        followed by other content (e.g. a graph), so the heading isn't left stranded alone
+        at the bottom of a page while its content starts on the next one.
+        """
+        level = self._gfx_state["heading_offset"] + level
+        zoom = {1: 1.8, 2: 1.5, 3: 1.2}.get(level, 1.0)
+        margin_mm = 7 + (5 if level == 1 else 0)
+        # add_heading() itself advances by one zoomed lineskip before the heading text, one
+        # more for the (at least one line of) text itself, and half a lineskip after - 2.5x
+        # in total.
+        return margin_mm + (self.lineskip() * zoom * 2.5) / mm
+
+    def reserve_for_table_rows(self, rows: int = 2) -> SizeMM:
+        """Conservative estimate of the vertical space (mm) `rows` table rows will occupy at
+        the current font size.
+
+        A table's real row height depends on column-width layout computed deep inside
+        add_table() itself, so unlike reserve_for_heading() this can only ever be an
+        estimate - deliberately on the generous side, since overestimating only wastes a
+        little page space, while underestimating would defeat the point of reserving at
+        all. Use together with check_pagebreak() before adding a heading that is
+        immediately followed by a table, so at least its header row and one data row stay
+        with the heading instead of being pushed to the next page while it is left behind.
+        """
+        return rows * ((self.lineskip() / mm) + 2)
+
     def headings(self) -> Sequence[tuple[str, int]]:
         return self._heading_entries
 
     # Add vertical white space, skip. If that does not fit onto the current
     # page, then make a page break and *do not* skip!
     def add_margin(self, height: SizeMM | None = None, force: bool = False) -> None:
-        if height is not None:
-            marg = height * mm
-        else:
-            marg = self.lineskip()
+        marg = height * mm if height is not None else self.lineskip()
 
         if self.need_pagebreak(marg):
             self.do_pagebreak()
@@ -547,7 +594,7 @@ class Document:
         self.advance(height)
         x = self._left + (self._inner_width - width) / 2.0  # center
         y = self._linepos
-        self._canvas.drawImage(ImageReader(image.pil()), x, y, width, height, mask="auto")
+        self._canvas.drawImage(_image_reader(image), x, y, width, height, mask="auto")
         if border:
             self._canvas.rect(x, y, width, height, fill=0)
 
@@ -565,10 +612,7 @@ class Document:
     ) -> tuple[SizeMM, SizeMM, SizeMM, SizeMM]:
         self.advance(height_mm * mm)
 
-        if left_mm is None:
-            left = self._margin_left
-        else:
-            left = left_mm * mm
+        left = self._margin_left if left_mm is None else left_mm * mm
 
         right = left + width_mm * mm
         bottom = self._linepos
@@ -600,11 +644,11 @@ class Document:
             else:
                 self._canvas.drawCentredString(x, y, t)
 
+        l = self._sanitize_text(l)
+
         l = l.strip(" ")
         self._linepos -= self.lineskip()
-        tab = -1
-
-        for part in l.split("\t"):
+        for tab, part in enumerate(l.split("\t"), start=-1):
             self.save_state()
             self.set_font_color(color)
             self.set_font_bold(bold)
@@ -630,7 +674,6 @@ class Document:
             else:
                 x_position = 0
                 alignment = "l"
-            tab += 1
             abs_x = self._left + x_position
             abs_y = (
                 self._linepos
@@ -668,8 +711,22 @@ class Document:
         # character length average to normalize to font size
         if text.strip() == "":
             return [""]
-        char_avg = self._canvas.stringWidth(text) / len(text)
-        return wrap(text, max(1, int(width / char_avg)), break_long_words=wrap_long_words)
+
+        # Preserve line breaks by splitting on newlines first, then wrapping each line
+        lines = text.split("\n")
+        wrapped_lines: list[str] = []
+        for line in lines:
+            if line.strip() == "":
+                wrapped_lines.append("")
+            else:
+                char_avg_width = self._canvas.stringWidth(line) / len(line)
+                wrapped_lines.extend(
+                    wrap(
+                        line, max(1, int(width / char_avg_width)), break_long_words=wrap_long_words
+                    )
+                )
+
+        return wrapped_lines if wrapped_lines else [""]
 
     def add_table(
         self,
@@ -712,6 +769,7 @@ class Document:
         bold: bool = False,
         color: RGBColor = black,
     ) -> None:
+        text = self._sanitize_text(text)
         self.save_state()
         self.set_font_bold(bold)
         self.set_font_color(color)
@@ -735,13 +793,25 @@ class Document:
             path = str(png_path)
 
         image = CMKImage.from_path(Path(path), ImageType.PNG)
-        ir = ImageReader(image.pil())
         try:
-            self._canvas.drawImage(
-                ir, left_mm * mm, top_mm * mm, width_mm * mm, height_mm * mm, mask="auto"
-            )
+            self.render_image_bytes(left_mm, top_mm, width_mm, height_mm, image)
         except Exception as e:
             raise Exception(f"Cannot render image {path}: {e}")
+
+    def render_image_bytes(
+        self,
+        left_mm: SizeMM,
+        top_mm: SizeMM,
+        width_mm: SizeMM,
+        height_mm: SizeMM,
+        image: CMKImage,
+    ) -> None:
+        """Like render_image(), but for an already-loaded image (e.g. bytes rendered
+        in-memory) instead of one read from a filesystem path."""
+        ir = _image_reader(image)
+        self._canvas.drawImage(
+            ir, left_mm * mm, top_mm * mm, width_mm * mm, height_mm * mm, mask="auto"
+        )
 
     def get_line_skip(self) -> SizeMM:
         return self.lineskip() / mm  # fixed: true-division
@@ -762,6 +832,7 @@ class Document:
         bold: bool = False,
         color: RGBColor | None = None,
     ) -> None:
+        text = self._sanitize_text(text)
         if color or bold:
             self.save_state()
 
@@ -966,10 +1037,36 @@ class Document:
                 if height_mm is not None:
                     height = height_mm * mm
                 if width_mm is None:
-                    width = height * aspect
+                    width = height * aspect  # type: ignore[possibly-undefined]
                 elif height_mm is None:
-                    height = width / aspect  # fixed: true-division
-        return width, height
+                    height = width / aspect  # type: ignore[possibly-undefined]  # fixed: true-division
+        return width, height  # type: ignore[possibly-undefined]
+
+    @staticmethod
+    def _sanitize_text(text: str) -> str:
+        """
+        Replace problematic characters in text for PDF rendering.
+        """
+        return text.replace("\N{THIN SPACE}", " ")
+
+    @staticmethod
+    def _register_fonts() -> None:
+        # reportlab is restricted to this module and imported inside functions, see __init__()
+        from reportlab.pdfbase import pdfmetrics  # noqa: TID251
+        from reportlab.pdfbase.ttfonts import TTFont  # noqa: TID251
+
+        # Vera comes included in reportlab, so we can use it directly
+        pdfmetrics.registerFont(TTFont("Vera", "Vera.ttf"))
+        pdfmetrics.registerFont(TTFont("Vera-Bold", "VeraBd.ttf"))
+        pdfmetrics.registerFont(TTFont("Vera-Italic", "VeraIt.ttf"))
+        pdfmetrics.registerFont(TTFont("Vera-BoldItalic", "VeraBI.ttf"))
+
+
+def _image_reader(image: CMKImage) -> ImageReader:
+    # reportlab is restricted to this module and imported inside functions, see Document.__init__()
+    from reportlab.lib.utils import ImageReader  # noqa: TID251
+
+    return ImageReader(image.pil())
 
 
 class CellRenderer(Protocol):
@@ -1129,7 +1226,7 @@ class TableRenderer:
         # Now compute the available width, i.e. take the usable page width
         # and substract spacing and padding.
         available_width = (
-            self.pdf._inner_width - ((num_cols - 1) * x_spacing) - (num_cols * 2 * x_padding)
+            self.pdf._inner_width - ((num_cols - 1) * x_spacing) - (num_cols * 2 * x_padding)  # noqa: SLF001
         )
 
         # If there is space enough for not breaking single words, then
@@ -1166,10 +1263,7 @@ class TableRenderer:
         else:
             sum_weight = 0.0
             for s in stats:
-                if s.row_count:
-                    weight = s.total_width / s.row_count  # fixed: true-division
-                else:
-                    weight = 0.0
+                weight = s.total_width / s.row_count if s.row_count else 0.0  # fixed: true-division
                 sum_weight += weight
                 s.weight = weight
 
@@ -1305,21 +1399,21 @@ class TableRenderer:
         if row_shading["enabled"]:
             h = (row_height + 2 * y_padding) / mm  # fixed: true-division
             self.pdf.render_rect(
-                self.pdf._left / mm,  # fixed: true-division
-                self.pdf._linepos / mm - h,  # fixed: true-divisioin
-                self.pdf._inner_width / mm,  # fixed: true-division
+                self.pdf._left / mm,  # fixed: true-division  # noqa: SLF001
+                self.pdf._linepos / mm - h,  # fixed: true-divisioin  # noqa: SLF001
+                self.pdf._inner_width / mm,  # fixed: true-division  # noqa: SLF001
                 h,
                 fill_color=row_shading[row_oddeven],
             )
 
         # Finally paint
-        left = self.pdf._left
+        left = self.pdf._left  # noqa: SLF001
         for column_width, render_object in zip(column_widths, row):
-            old_linepos = self.pdf._linepos
+            old_linepos = self.pdf._linepos  # noqa: SLF001
             render_object.render(
                 self.pdf,
                 left / mm,
-                self.pdf._linepos / mm,  # fixed: true-division
+                self.pdf._linepos / mm,  # fixed: true-division  # noqa: SLF001
                 column_width / mm + 2 * x_padding / mm,  # fixed: true-division
                 (row_height + 2 * y_padding) / mm,
                 x_padding / mm,  # fixed: true-division
@@ -1327,7 +1421,7 @@ class TableRenderer:
                 row_oddeven if row_shading["enabled"] else None,
             )
 
-            self.pdf._linepos = old_linepos
+            self.pdf._linepos = old_linepos  # noqa: SLF001
 
             self._paint_vrule(rule_width, y_padding, row_height, vrules, left)
             left += column_width + 2 * x_padding + x_spacing
@@ -1349,10 +1443,13 @@ class TableRenderer:
         left: SizeInternal,
     ) -> None:
         if vrules:
-            self.pdf._canvas.setLineWidth(rule_width)
-            self.pdf._canvas.setStrokeColorRGB(*black)
-            self.pdf._canvas.line(
-                left, self.pdf._linepos, left, self.pdf._linepos - row_height - 2 * y_padding
+            self.pdf._canvas.setLineWidth(rule_width)  # noqa: SLF001
+            self.pdf._canvas.setStrokeColorRGB(*black)  # noqa: SLF001
+            self.pdf._canvas.line(  # noqa: SLF001
+                left,
+                self.pdf._linepos,  # noqa: SLF001
+                left,
+                self.pdf._linepos - row_height - 2 * y_padding,  # noqa: SLF001
             )
 
     def _paint_stepwise(
@@ -1434,11 +1531,7 @@ class TextCell(CellRenderer):
         self._alignment: Align = "left"
 
         state_in_css: bool = any(
-            css.startswith("hstate")
-            or css.startswith("state")
-            or css.startswith("svcstate")
-            or css.startswith("if_state")
-            for css in csses
+            css.startswith(("hstate", "state", "svcstate", "if_state")) for css in csses
         )
 
         # TODO: Sollte das nicht lieber raus aus dem allgemeinen pdf.py? Ist eigentlich
@@ -1484,7 +1577,7 @@ class TextCell(CellRenderer):
     def can_add_dynamic_width(self) -> bool:
         return not self._narrow
 
-    def width(self, pdfdoc: Document) -> SizeMM:
+    def width(self, pdfdoc: Document) -> SizeMM:  # noqa: ARG002
         return self._width
 
     # Do wrapping of text to actual width. width() and height()
@@ -1630,15 +1723,15 @@ def pdf2png(pdf_source: bytes) -> bytes:
     if completed_process.returncode:
         raise MKInternalError(
             _(
-                "Cannot create PNG from PDF: %s, Exit code is %d, "
-                'command was "%s", PDF source code was "%s..."'
+                "Cannot create PNG from PDF: %(error)s, exit code is %(exit_code)d, "
+                'command was "%(command)s", PDF source code was "%(pdf_source)s..."'
             )
-            % (
-                completed_process.stderr,
-                completed_process.returncode,
-                " ".join(completed_process.args),
-                pdf_source[:500],
-            )
+            % {
+                "error": completed_process.stderr,
+                "exit_code": completed_process.returncode,
+                "command": " ".join(completed_process.args),
+                "pdf_source": pdf_source[:500],
+            }
         )
 
     return completed_process.stdout

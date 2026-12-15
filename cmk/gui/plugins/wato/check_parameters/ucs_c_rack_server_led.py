@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -19,7 +20,7 @@ COLORS_DEF_STATES = [
 ]
 
 
-def _item_spec_ucs_c_rack_server_led():
+def _item_spec_ucs_c_rack_server_led() -> TextInput:
     return TextInput(
         title=_("LED"),
         help=_("Specify the LED, for example 'Rack Unit 1 0'."),
@@ -27,7 +28,7 @@ def _item_spec_ucs_c_rack_server_led():
     )
 
 
-def _parameter_valuespec_ucs_c_rack_server_led():
+def _parameter_valuespec_ucs_c_rack_server_led() -> Dictionary:
     return Dictionary(
         title=_("Mapping of LED color to monitoring state"),
         help=_(
@@ -38,7 +39,8 @@ def _parameter_valuespec_ucs_c_rack_server_led():
             (
                 color,
                 MonitoringState(
-                    title=_("Monitoring state if LED color is %s") % color, default_value=state
+                    title=_("Monitoring state if LED color is %(color)s") % {"color": color},
+                    default_value=state,
                 ),
             )
             for color, state in COLORS_DEF_STATES
@@ -53,6 +55,6 @@ rulespec_registry.register(
         item_spec=_item_spec_ucs_c_rack_server_led,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_ucs_c_rack_server_led,
-        title=lambda: _("Cisco UCS C-Series Rack Server LED state"),
+        title=lambda: _("Cisco UCS C-Series rack server LED state"),
     )
 )

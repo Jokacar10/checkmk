@@ -2,6 +2,9 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 import datetime
 from collections.abc import Callable, Sequence
 from enum import auto, Enum
@@ -9,8 +12,11 @@ from typing import Any, assert_never
 
 import dateutil.parser
 
-from cmk.gui.form_specs.converter import TransformDataForLegacyFormatOrRecomposeFunction, Tuple
-from cmk.gui.form_specs.private import DatePicker, TimePicker
+from cmk.gui.form_specs.unstable import DatePicker, TimePicker
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
+    Tuple,
+)
 from cmk.rulesets.v1 import Title
 from cmk.rulesets.v1.form_specs import FormSpec
 
@@ -41,13 +47,13 @@ def AbsoluteTimestamp(
             case DateTimeFormat.TIME:
                 if not isinstance(value, list):
                     raise TypeError("Expected list[int] for TIME format")
-                return [f"{value[0]}:{value[1]}"]
+                return [f"{value[0]:02}:{value[1]:02}"]
             case other:
                 assert_never(other)
 
     def to_disk(value: object) -> int | list[int]:
         if not isinstance(value, tuple):
-            raise TypeError("Unable to serialize invalid timestamp format: {type(value)}")
+            raise TypeError(f"Unable to serialize invalid timestamp format: {type(value)}")
         match use_format:
             case DateTimeFormat.TIME:
                 hour, minute = map(int, value[0].split(":"))

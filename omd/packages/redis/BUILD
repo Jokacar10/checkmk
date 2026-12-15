@@ -1,17 +1,29 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink", "strip_prefix")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:patchelf.bzl", "set_runpath")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
 exports_files(["skel.permissions"])
+
+set_runpath(
+    name = "bin_runpath",
+    srcs = [
+        "@redis//:redis-benchmark",
+        "@redis//:redis-cli",
+        "@redis//:redis-server",
+    ],
+    rpaths = ["$ORIGIN/../lib"],
+    tags = ["manual"],
+)
 
 pkg_files(
     name = "bin_pkg",
     srcs = [
-        "@redis//:build",
+        ":bin_runpath",
     ],
     attributes = pkg_attributes(
         mode = "0755",
     ),
-    strip_prefix = strip_prefix.from_pkg(""),
+    prefix = "bin",
     tags = ["manual"],
 )
 
@@ -85,6 +97,14 @@ pkg_tar(
         ":skel_755",
         ":skel_var",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//omd:__pkg__"],
+)
+
+sh_library(
+    name = "omd_packages_redis_sh",
+    srcs = [
+        "skel/etc/init.d/redis",
+    ],
 )

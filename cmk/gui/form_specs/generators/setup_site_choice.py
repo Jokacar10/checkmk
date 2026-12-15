@@ -8,9 +8,9 @@ from typing import TypeVar
 from cmk.ccc.site import omd_site
 from cmk.gui import site_config
 from cmk.gui.config import active_config
-from cmk.gui.form_specs.private import SingleChoiceElementExtended, SingleChoiceExtended
 from cmk.gui.logged_in import user as global_user
 from cmk.gui.user_sites import activation_sites, site_choices
+from cmk.rulesets.internal.form_specs import SingleChoiceElementExtended, SingleChoiceExtended
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import DefaultValue, InvalidElementValidator
 
@@ -40,7 +40,7 @@ def _compute_site_choices() -> Sequence[SingleChoiceElementExtended[str]]:
     return [
         SingleChoiceElementExtended(
             name=choice[0],
-            title=Title(choice[1]),  # pylint: disable=localization-of-non-literal-string
+            title=Title(choice[1]),  # astrein: disable=localization
         )
         for choice in site_choices(activation_sites(active_config.sites))
     ]

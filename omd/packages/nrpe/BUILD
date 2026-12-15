@@ -1,10 +1,17 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:patchelf.bzl", "set_runpath")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
+
+set_runpath(
+    name = "check_nrpe_runpath",
+    srcs = ["@nrpe//:check_nrpe"],
+    rpaths = ["${ORIGIN}/../../../lib"],
+)
 
 pkg_files(
     name = "check_nrpe",
     srcs = [
-        "@nrpe//:check_nrpe",
+        ":check_nrpe_runpath",
     ],
     attributes = pkg_attributes(
         mode = "0755",
@@ -18,6 +25,7 @@ pkg_tar(
     srcs = [
         ":check_nrpe",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//omd:__pkg__"],
 )

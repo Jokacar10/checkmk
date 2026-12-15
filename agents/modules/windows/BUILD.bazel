@@ -1,0 +1,284 @@
+load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@rules_python//python:packaging.bzl", "py_wheel")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_library.bzl", "sh_library")
+load("@rules_uv//uv:pip.bzl", "pip_compile")
+load("@windows_python_wheels//:requirements.bzl", "all_whl_requirements")
+load("@windows_test_python_wheels//:requirements.bzl", test_whl_requirements = "all_whl_requirements")
+load("//:bazel_variables.bzl", "UV_PIP_COMPILE_ARGS")
+load("//:package_versions.bzl", "PYTHON_VERSION_WINDOWS")
+load("//bazel/rules:py_cmk_test.bzl", "py_cmk_test")
+load("//bazel/rules:requirements.bzl", "compile_requirements_in")
+load("//omd/dependency_management:dependency_management.bzl", "bill_of_materials", "dependency_list")
+load(":python_cab.bzl", "python_cab", "python_test_cab", "python_version_major_minor")
+load(":python_cab_libraries.bzl", "PYTHON_CAB_LIBRARIES")
+
+exports_files([
+    "windows-constraints.txt",
+    "windows-requirements.in",
+    "windows-requirements.txt",
+    "windows-test-cab-requirements.in",
+    "windows-test-cab-requirements.txt",
+])
+
+_PY_WIN_MAJOR_MINOR = python_version_major_minor(PYTHON_VERSION_WINDOWS)
+
+# Linux runtime of the CAB's interpreter line (use_repo'd in
+# //bazel/module:py.MODULE.bazel); uv resolves the lock under it.
+_PY_WIN_RESOLVER_RUNTIME = "@python_{}_x86_64-unknown-linux-gnu//:py3_runtime".format(
+    _PY_WIN_MAJOR_MINOR.replace(".", "_"),
+)
+
+# Pure-Python CAB writer driver, vendored via @cabarchive (LGPL-2.1-or-later).
+# Replaces the historical gcab/makecab.exe dependency.
+py_binary(
+    name = "pack_cab",
+    srcs = ["pack_cab.py"],
+    data = ["//bazel/tools:python_stdlib_bytecode"],
+    imports = ["."],
+    main = "pack_cab.py",
+    pyc_collection = "include_pyc",
+    visibility = ["//visibility:public"],
+    deps = ["@cabarchive"],
+)
+
+# Offline pip driver — runs the sha256-pinned pip wheel from the closure.
+# python_cab.bzl runs it under the CAB's major.minor CPython, so pip-written
+# metadata (RECORD bytecode tags, versioned script names) matches the CAB's
+# Python.
+py_binary(
+    name = "pip_offline",
+    srcs = ["pip_offline.py"],
+    data = ["//bazel/tools:python_stdlib_bytecode"],
+    imports = ["."],
+    main = "pip_offline.py",
+    visibility = ["//visibility:public"],
+)
+
+# Rebuilds the Windows console-script .exe launchers (distlib stub + shebang
+# + zipped __main__.py) that a native Windows pip install would have put
+# into .venv/Scripts.
+py_binary(
+    name = "make_exe_wrappers",
+    srcs = ["make_exe_wrappers.py"],
+    data = ["//bazel/tools:python_stdlib_bytecode"],
+    imports = ["."],
+    main = "make_exe_wrappers.py",
+    visibility = ["//visibility:public"],
+)
+
+# virtualenv-style activation scripts shipped in .venv/Scripts, with the
+# production install path baked in (the historic Windows build baked the
+# build machine's path instead, breaking them on customer hosts).
+filegroup(
+    name = "venv_scripts",
+    srcs = glob(["venv_scripts/*"]),
+)
+
+# The actions of python_cab.bzl's rules.
+sh_binary(
+    name = "build_python_cab",
+    srcs = ["build_python_cab.sh"],
+)
+
+sh_binary(
+    name = "build_python_test_cab",
+    srcs = ["build_python_test_cab.sh"],
+)
+
+# Sourced by both; python_cab.bzl passes it to them.
+sh_library(
+    name = "cab_lib",
+    srcs = ["cab_lib.sh"],
+)
+
+compile_requirements_in(
+    name = "windows-requirements-in",
+    constraints = [":windows-constraints.txt"],
+    requirements = [":windows-requirements.in"],
+)
+
+pip_compile(
+    name = "windows_requirements",
+    args = UV_PIP_COMPILE_ARGS,
+    extra_args = [
+        # Fail loudly if any (transitive) dep lacks a win_amd64 wheel rather
+        # than silently resolving an sdist the hub cannot build.
+        "--only-binary=:all:",
+    ],
+    py3_runtime = _PY_WIN_RESOLVER_RUNTIME,
+    python_platform = "x86_64-pc-windows-msvc",
+    requirements_in = ":windows-requirements-in",
+    requirements_txt = ":windows-requirements.txt",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+# The test closure of :python_test_cab, resolved like windows_requirements but
+# constrained to the repo lock: shared packages stay at the repo's versions.
+compile_requirements_in(
+    name = "windows-test-cab-requirements-in",
+    constraints = ["//:requirements.txt"],
+    requirements = [":windows-test-cab-requirements.in"],
+)
+
+pip_compile(
+    name = "windows_test_cab_requirements",
+    args = UV_PIP_COMPILE_ARGS,
+    extra_args = ["--only-binary=:all:"],
+    py3_runtime = _PY_WIN_RESOLVER_RUNTIME,
+    python_platform = "x86_64-pc-windows-msvc",
+    requirements_in = ":windows-test-cab-requirements-in",
+    requirements_txt = ":windows-test-cab-requirements.txt",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+# PyPI has no cp315 win_amd64 wheel of PyYAML 6.0.3, so both cabs get a
+# pure-Python one, built from its sdist: yaml falls back to its Python loaders
+# and dumpers without the libyaml extension, only CLoader & co. are missing.
+# The version must match @pyyaml_sdist (//bazel/extensions:python_cab_repositories.bzl).
+# TODO: Back into windows-requirements.in and windows-test-cab-requirements.in
+# once PyYAML publishes win_amd64 wheels for PYTHON_VERSION_WINDOWS.
+py_wheel(
+    name = "pyyaml_wheel",
+    distribution = "PyYAML",
+    extra_distinfo_files = {"@pyyaml_sdist//:LICENSE": "LICENSE"},
+    license = "MIT",
+    python_requires = ">=3.8",
+    strip_path_prefixes = ["lib/"],
+    summary = "YAML parser and emitter for Python",
+    version = "6.0.3",
+    deps = ["@pyyaml_sdist//:pyyaml"],
+)
+
+python_cab(
+    name = "python_3_cab",
+    postinstall_cmd = "postinstall.cmd",
+    venv_scripts = [":venv_scripts"],
+    visibility = ["//visibility:public"],
+    wheels = all_whl_requirements + [":pyyaml_wheel"],
+)
+
+py_library(
+    name = "python_cab_embedded_lib",
+    srcs = ["python_cab_embedded.py"],
+    imports = ["."],
+)
+
+py_binary(
+    name = "list_python_cab_embedded",
+    srcs = ["list_python_cab_embedded.py"],
+    main = "list_python_cab_embedded.py",
+    deps = [
+        ":python_cab_embedded_lib",
+        "@cabarchive",
+    ],
+)
+
+# What the cab's packages bring along: the packages pip vendors and the
+# components of the wheels' PEP 770 SBOMs (cryptography's Rust crates and
+# statically linked OpenSSL). They change with every bump of pip or a wheel, so
+# they are read from the built cab instead of being declared.
+run_binary(
+    name = "python_cab_embedded",
+    srcs = [":python_3_cab"],
+    outs = ["python_cab_embedded.json"],
+    args = [
+        "--cab",
+        "$(location :python_3_cab)",
+        "--out",
+        "$(location python_cab_embedded.json)",
+    ],
+    tool = ":list_python_cab_embedded",
+    visibility = ["//omd/dependency_management:__pkg__"],
+)
+
+py_cmk_test(
+    name = "test_python_cab_embedded",
+    srcs = ["test_python_cab_embedded.py"],
+    deps = [":python_cab_embedded_lib"],
+)
+
+# The cab's components, from the package metadata above and the metadata the
+# wheel repositories carry: both the site's BOM (through //omd:deps_packages_base,
+# which contains the cab) and the cab's own BOM below are built from it.
+dependency_list(
+    name = "python_cab_dependencies",
+    manifest_srcs = [
+        ":python_cab_embedded",
+        # Only for the artifact hashes of the wheels: the aspect finds the
+        # wheels themselves in the build graph.
+        "windows-requirements.txt",
+    ],
+    sbom_target = ":python_3_cab",
+)
+
+# A BOM of the cab alone, published as
+# check-mk-windows-agent-python-<version>-bill-of-materials.json: the agents'
+# third-party code reaches monitored hosts, where scanners report it, and in
+# the site's BOM it is mixed with what only runs on the site.
+bill_of_materials(
+    name = "python_cab_bill_of_materials",
+    dependencies = ":python_cab_dependencies",
+    root_name = "Checkmk Windows agent Python",
+    vulnerability_info = "//omd/dependency_management:vulnerability_info.yml",
+)
+
+# What cab_contents_test checks the cab against.
+write_file(
+    name = "python_cab_libraries_json",
+    out = "python_cab_libraries.json",
+    content = [json.encode(PYTHON_CAB_LIBRARIES)],
+)
+
+# What the cab tests check both cabs for.
+py_library(
+    name = "cab_members",
+    testonly = True,
+    srcs = ["cab_members.py"],
+    imports = ["."],
+    deps = ["@cabarchive"],
+)
+
+py_cmk_test(
+    name = "cab_contents_test",
+    srcs = ["cab_contents_test.py"],
+    data = [
+        ":python_3_cab",
+        ":python_cab_libraries_json",
+        "@python_cab_pbs_downloads//file",
+    ],
+    env = {
+        "PBS_DOWNLOADS": "$(rootpath @python_cab_pbs_downloads//file)",
+        "PYTHON_CAB": "$(rootpath :python_3_cab)",
+        "PYTHON_CAB_LIBRARIES": "$(rootpath :python_cab_libraries_json)",
+        "PYTHON_VERSION_WINDOWS": PYTHON_VERSION_WINDOWS,
+    },
+    deps = [
+        ":cab_members",
+        ":python_cab_embedded_lib",
+        "@cabarchive",
+    ],
+)
+
+# The harness Python of the Windows agent's pytest suites in their QEMU tiers
+# (agents/wnx/tests/{regression,integration}): the interpreter of python-3.cab
+# with the whole stdlib and windows-test-cab-requirements.txt installed. Test-only,
+# never shipped.
+python_test_cab(
+    name = "python_test_cab",
+    testonly = True,
+    visibility = ["//agents/wnx/tests:__subpackages__"],
+    wheels = test_whl_requirements + [":pyyaml_wheel"],
+)
+
+py_cmk_test(
+    name = "test_cab_contents_test",
+    srcs = ["test_cab_contents_test.py"],
+    data = [":python_test_cab"],
+    env = {"PYTHON_TEST_CAB": "$(rootpath :python_test_cab)"},
+    deps = [":cab_members"],
+)

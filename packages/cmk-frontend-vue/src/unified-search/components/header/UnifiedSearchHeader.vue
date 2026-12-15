@@ -4,42 +4,39 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import { staticAssertNever } from 'cmk-ui-library/lib/typeUtils'
 import { computed, useTemplateRef } from 'vue'
 
-import usei18n from '@/lib/i18n'
-import { staticAssertNever } from '@/lib/typeUtils'
-import { HistoryEntry } from '@/lib/unified-search/searchHistory'
-
-import CmkIcon from '@/components/CmkIcon.vue'
-import CmkKeyboardKey from '@/components/CmkKeyboardKey.vue'
-
+import { HistoryEntry } from '@/unified-search/lib/searchHistory'
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
 import type { FilterOption } from '@/unified-search/providers/search-utils.types'
 
-import { getSearchUtils } from '../../providers/search-utils'
 import UnifiedSearchFilters from './UnifiedSearchFilters.vue'
 import UnifiedSearchOperatorSelect from './UnifiedSearchOperatorSelect.vue'
-import UnifiedSearchProviderSelect from './UnifiedSearchProviderSelect.vue'
-
-interface CmkWindow extends Window {
-  main: Window
-}
+import UnifiedSearchProviderSelect from './filter/SearchProvider.vue'
 
 const { _t } = usei18n()
 
 const searchUtils = getSearchUtils()
 const searchInput = useTemplateRef('unified-search-input')
 searchUtils.onResetSearch(() => {
-  searchUtils.query.filters.value = []
-  searchUtils.query.input.value = ''
-  setFocus()
+  setTimeout(() => {
+    searchUtils.query.filters.value = []
+    searchUtils.query.input.value = ''
+    setFocus()
+  })
 })
 
 searchUtils.input?.onSetFocus(setFocus)
 function setFocus() {
   if (searchInput.value) {
-    searchInput.value.focus()
-    searchInput.value.selectionStart = searchInput.value.selectionEnd =
-      searchUtils.query.input.value.length
+    if (document.activeElement !== searchInput.value) {
+      searchInput.value.focus()
+      searchInput.value.selectionStart = searchInput.value.selectionEnd =
+        searchUtils.query.input.value.length
+    }
   }
 }
 
@@ -77,28 +74,22 @@ function onInput(e: Event) {
   searchUtils.input.setInputValue((e.target as HTMLInputElement).value)
 }
 
-function checkEmptyBackspace(e: KeyboardEvent) {
-  if (e.key === 'Backspace') {
-    if (searchUtils.query.input.value === '') {
-      searchUtils.input.emptyBackspace()
-    }
-  }
-}
-
 function onInputEnter() {
   if (isMonitoringSearch()) {
-    if (searchUtils.query.input.value.length > 0) {
-      const url = 'search_open.py?q='.concat(searchUtils.query.input.value)
+    const query = searchUtils.query.input.value.replace(/^\//, '')
+    if (query.trim().length > 0) {
+      const url = 'monitor_search.py?q='.concat(encodeURIComponent(query))
       searchUtils.history?.add(
         new HistoryEntry(searchUtils.query.toQueryLike(), {
           title: searchUtils.query.input.value,
-          url,
+          target: { url },
           topic: 'Host/service search',
           provider: 'monitoring',
-          context: ''
+          context: '',
+          icon: { type: 'default_icon', id: 'main-search' }
         })
       )
-      ;(top!.frames as CmkWindow).main.location.href = url
+      window.location.href = url
 
       searchUtils.closeSearch()
       searchUtils.resetSearch()
@@ -129,21 +120,36 @@ const getSearchInputPlaceholder = computed(() => {
 
 <template>
   <div class="unified-search-header">
-    <div class="unified-search-input-panel">
-      <div class="unified-search-input-wrapper" @click="searchUtils.input.setFocus">
-        <div class="unified-search-input-tag-root">
-          <UnifiedSearchProviderSelect></UnifiedSearchProviderSelect>
-          <CmkIcon class="unified-search-icon" name="search" size="medium"></CmkIcon>
-          <input
-            id="unified-search-input"
-            ref="unified-search-input"
-            v-model="searchUtils.query.input.value"
-            class="unified-search-input"
-            :placeholder="getSearchInputPlaceholder"
-            @input="onInput"
-            @keydown.delete="checkEmptyBackspace"
-            @keydown.enter="onInputEnter"
-          />
+    <div class="unified-search-header__input-panel">
+      <div class="unified-search-header__input-wrapper" @click="searchUtils.input.setFocus">
+        <div class="unified-search-header__input-tag-root">
+          <form class="unified-search-header__form" @submit.prevent>
+            <input
+              id="search-username"
+              type="text"
+              name="username"
+              autocomplete="username"
+              class="unified-search-header__input-hide"
+            />
+            <input
+              id="search-password"
+              type="password"
+              autocomplete="current-password"
+              class="unified-search-header__input-hide"
+            />
+            <input
+              id="unified-search-input"
+              ref="unified-search-input"
+              v-model="searchUtils.query.input.value"
+              role="search"
+              class="unified-search-header__input"
+              :aria-label="getSearchInputPlaceholder"
+              :placeholder="getSearchInputPlaceholder"
+              autocomplete="off"
+              @input="onInput"
+              @keydown.enter="onInputEnter"
+            />
+          </form>
           <UnifiedSearchFilters v-if="isMonitoringSearch()"></UnifiedSearchFilters>
         </div>
 
@@ -151,65 +157,80 @@ const getSearchInputPlaceholder = computed(() => {
           v-if="
             searchUtils.query.input.value.length > 0 || searchUtils.query.filters.value.length > 0
           "
-          class="unified-search-reset"
+          class="unified-search-header__reset"
           name="close"
           size="small"
           @click.stop="searchUtils.resetSearch"
         ></CmkIcon>
-
-        <div v-if="isMonitoringSearch()" class="unified-search-info-item">
-          <span>{{ _t('Press') }}</span>
-          <CmkKeyboardKey keyboard-key="enter" size="small"></CmkKeyboardKey>
-          <span>{{ _t('to trigger host/service search') }}</span>
-        </div>
       </div>
-
-      <UnifiedSearchOperatorSelect :disabled="!isMonitoringSearch()"> </UnifiedSearchOperatorSelect>
+    </div>
+    <div class="unified-search-header__filter-panel">
+      <div class="unified-search-header__filter-panel--left">
+        <UnifiedSearchProviderSelect></UnifiedSearchProviderSelect>
+      </div>
+      <div class="unified-search-header__filter-panel--right">
+        <UnifiedSearchOperatorSelect :disabled="!isMonitoringSearch()" />
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
 .unified-search-header {
-  height: 75px;
-  min-height: 75px !important;
   z-index: +1;
   width: calc(100% - 2 * var(--spacing-double));
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
   padding: 0 var(--spacing-double);
-  border-bottom: 1px solid var(--ux-theme-3);
+  border-top: 1px solid var(--default-nav-border-color);
+  border-bottom: 1px solid var(--default-nav-border-color);
 }
 
-/* stylelint-disable checkmk/vue-bem-naming-convention */
+.unified-search-header__form {
+  width: 100%;
+}
 
-.unified-search-input-panel {
+.unified-search-header__input-hide {
+  display: none;
+}
+
+.unified-search-header__input-panel {
+  display: flex;
+  flex-direction: row;
+  align-items: end;
+  justify-content: space-between;
+  margin-top: var(--dimension-6);
+}
+
+.unified-search-header__filter-panel {
   display: flex;
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
-  height: 60px;
-}
-
-.unified-search-info-panel {
-  display: flex;
-  flex-direction: row;
   justify-content: start;
-  height: 30px;
+  height: 40px;
+
+  .unified-search-header__filter-panel--left {
+    justify-content: start;
+    flex-grow: 1;
+  }
+
+  .unified-search-header__filter-panel--right {
+    justify-content: end;
+    flex-grow: 0;
+  }
 }
 
-.unified-search-input-wrapper {
+.unified-search-header__input-wrapper {
   display: flex;
   flex-direction: row;
   align-items: center;
   width: 70%;
   position: relative;
   flex: 5;
-  margin-right: var(--dimension-4);
 }
 
-.unified-search-input-tag-root {
+.unified-search-header__input-tag-root {
   background-color: var(--default-form-element-bg-color);
   box-shadow: none;
   filter: none;
@@ -228,16 +249,16 @@ const getSearchInputPlaceholder = computed(() => {
   }
 }
 
-.unified-search-input-tag {
+.unified-search-header__input-tag {
   display: inline-flex;
   align-items: center;
-  background: var(--color-yellow-80);
+  background: var(--interactive-highlight);
   border-radius: var(--border-radius);
   height: 20px;
   padding: 0 var(--spacing-half);
   margin-right: var(--spacing-half);
 
-  .unified-search-input-tag-dismiss {
+  .unified-search-header__input-tag-dismiss {
     background: transparent;
     border: 0;
     margin: 0 0 0 var(--spacing-half);
@@ -250,19 +271,19 @@ const getSearchInputPlaceholder = computed(() => {
     font-size: var(--font-size-small);
 
     &:hover {
-      background: var(--color-yellow-60);
+      background: var(--interactive-highlight-hover);
     }
 
-    .unified-search-input-tag-dismiss-icon {
+    .unified-search-header__input-tag-dismiss-icon {
       margin-top: 2px;
     }
   }
 
-  &.provider {
+  &.unified-search-header__provider {
     color: inherit;
     background: var(--success-dimmed-2);
 
-    .unified-search-input-tag-dismiss {
+    .unified-search-header__input-tag-dismiss {
       &:hover {
         background: var(--success);
       }
@@ -270,10 +291,10 @@ const getSearchInputPlaceholder = computed(() => {
   }
 }
 
-.unified-search-input {
+.unified-search-header__input {
   background: transparent;
   border: 0;
-  width: auto;
+  width: 100%;
   line-height: 15px;
   height: 27px;
   padding: 0;
@@ -285,7 +306,7 @@ const getSearchInputPlaceholder = computed(() => {
   }
 }
 
-.unified-search-filter-suggestions {
+.unified-search-header__filter-suggestions {
   position: absolute;
   top: 30px;
   left: var(--spacing-half);
@@ -295,50 +316,21 @@ const getSearchInputPlaceholder = computed(() => {
   height: auto;
 }
 
-.unified-search-filter-suggestions-list {
+.unified-search-header__filter-suggestions-list {
   position: relative;
   padding: 0 8px 16px;
 }
 
-.unified-search-icon {
+.unified-search-header__icon {
   margin-left: var(--spacing);
   z-index: +1;
 }
 
-.unified-search-reset {
+.unified-search-header__reset {
   opacity: 0.6;
   margin-right: 3px;
   cursor: pointer;
   position: absolute;
   right: 8px;
-}
-
-.unified-search-info-item {
-  color: var(--help-text-font-color);
-  opacity: 0.5;
-  position: absolute;
-  right: 0;
-  top: 35px;
-
-  span {
-    font-size: var(--font-size-small);
-  }
-
-  .arrow-key {
-    width: 11px;
-    display: inline-flex;
-    height: 12px;
-    margin-bottom: -4px;
-
-    &::after {
-      font-size: 21px;
-      position: absolute;
-      margin: -8px 0 0 -1px;
-    }
-
-    &.enter::after {
-      content: '\21B5';
-    }
-  }
 }
 </style>

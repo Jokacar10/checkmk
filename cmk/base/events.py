@@ -3,9 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 # This file is being used by the rule based notifications and (CEE
 # only) by the alert handling
 
+import contextlib
 import logging
 import os
 import select
@@ -14,31 +18,39 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, cast, Literal
+from pathlib import Path
+from typing import cast, Literal, Protocol
 from urllib.parse import quote, urlencode
 
-import livestatus
-
 import cmk.ccc.daemon
-import cmk.ccc.debug
+import cmk.livestatus_client as livestatus
+from cmk.ccc.config_path import VersionedConfigPath
 from cmk.ccc.hostaddress import HostName
+from cmk.ccc.regex import regex
 from cmk.ccc.site import omd_site
+from cmk.config.paths import BaseConfigurationMKFiles
 from cmk.events.event_context import EnrichedEventContext, EventContext
-from cmk.utils.http_proxy_config import HTTPProxyConfig
-from cmk.utils.notify import read_notify_host_file
-from cmk.utils.notify_types import EventRule, NotifyPluginParamsDict
-from cmk.utils.regex import regex
-from cmk.utils.rulesets.ruleset_matcher import matches_host_tags
-from cmk.utils.rulesets.tuple_rulesets import in_extraconf_servicelist
+from cmk.events.notify import read_notify_host_file
+from cmk.events.notify_types import EventRule
+from cmk.ruleset_matcher.matcher import matches_host_tags
+from cmk.ruleset_matcher.tags import TagGroupID, TagID
+from cmk.ruleset_matcher.tuple_rulesets import in_extraconf_servicelist
+from cmk.utils.http_proxy_config import HTTPProxyConfig, RulesetProxySpec
 from cmk.utils.servicename import ServiceName
-from cmk.utils.tags import TagGroupID, TagID
-from cmk.utils.timeperiod import check_timeperiod, cleanup_timeperiod_caches, TimeperiodSpecs
+from cmk.utils.timeperiod import (
+    TimeperiodActiveCoreLookup,
+    TimeperiodSpecs,
+)
 
 ContactList = list  # TODO Improve this
 
 # We actually want to use Matcher for all our matchers, but mypy is too dumb to
 # use that for function types, see https://github.com/python/mypy/issues/1641.
 Matcher = Callable[[EventRule, EventContext, bool, TimeperiodSpecs], str | None]
+
+type ProxyGetter = Callable[[tuple[str, str | None] | RulesetProxySpec], HTTPProxyConfig]
+
+type CoreTimeperiodsActive = Mapping[str, bool]
 
 logger = logging.getLogger("cmk.base.events")
 
@@ -48,26 +60,40 @@ def _send_reply_ready() -> None:
     sys.stdout.flush()
 
 
+class _EventFunction(Protocol):
+    def __call__(
+        self, context: EventContext, timeperiods_active: CoreTimeperiodsActive
+    ) -> object: ...
+
+
+class _LoopIntervalFunction(Protocol):
+    def __call__(self, timeperiods_active: CoreTimeperiodsActive) -> object: ...
+
+
 def event_keepalive(
-    event_function: Callable[[EventContext], object],
-    call_every_loop: Callable[[], object] | None = None,
+    omd_root: Path,
+    event_function: _EventFunction,
+    call_every_loop: _LoopIntervalFunction | None = None,
     loop_interval: int | None = None,
     shutdown_function: Callable[[], object] | None = None,
+    *,
+    debug: bool,
 ) -> None:
-    last_config_timestamp = config_timestamp()
+    last_config_timestamp = config_timestamp(omd_root)
 
     # Send signal that we are ready to receive the next event, but
     # not after a config-reload-restart (see below)
     if os.getenv("CMK_EVENT_RESTART") != "1":
-        logger.info("Starting in keepalive mode with PID %d", os.getpid())
+        logger.info("Starting in keepalive mode with PID %(pid)d", {"pid": os.getpid()})
         _send_reply_ready()
     else:
         logger.info("We are back after a restart.")
 
     while True:
         try:
-            # Invalidate timeperiod caches
-            cleanup_timeperiod_caches()
+            timeperiods_active = TimeperiodActiveCoreLookup(
+                livestatus.get_optional_timeperiods_active_map, logger.warning
+            )
 
             # If the configuration has changed, we do a restart. But we do
             # this check just before the next event arrives. We must
@@ -78,7 +104,7 @@ def event_keepalive(
             # CMK_EVENT_RESTART=1
 
             if event_data_available(loop_interval):
-                if last_config_timestamp != config_timestamp():
+                if last_config_timestamp != config_timestamp(omd_root):
                     logger.info("Configuration has changed. Restarting myself.")
                     if shutdown_function:
                         shutdown_function()
@@ -102,11 +128,11 @@ def event_keepalive(
                     except OSError:
                         new_data = b""
                     except Exception as e:
-                        if cmk.ccc.debug.enabled():
+                        if debug:
                             raise
-                        logger.info("Cannot read data from CMC: %s", e)
+                        logger.info("Cannot read data from CMC: %(error)s", {"error": e})
 
-                    if not new_data:
+                    if not new_data:  # type: ignore[possibly-undefined]
                         logger.info("CMC has closed the connection. Shutting down.")
                         if shutdown_function:
                             shutdown_function()
@@ -114,48 +140,39 @@ def event_keepalive(
                     data += new_data
 
                 try:
-                    context = raw_context_from_string(data.rstrip(b"\n").decode("utf-8"))
-                    event_function(context)
+                    context = raw_context_from_string(
+                        data.rstrip(b"\n").decode("utf-8"), debug=debug
+                    )
+                    event_function(context, timeperiods_active)
                 except Exception:
-                    if cmk.ccc.debug.enabled():
+                    if debug:
                         raise
                     logger.exception("ERROR:")
 
                 # Signal that we are ready for the next event
                 _send_reply_ready()
 
-        # Fix vor Python 2.4:
-        except SystemExit as e:
-            sys.exit(e.code)
         except Exception:
-            if cmk.ccc.debug.enabled():
+            if debug:
                 raise
             logger.exception("ERROR:")
 
         if call_every_loop:
             try:
-                call_every_loop()
+                call_every_loop(timeperiods_active)  # type: ignore[possibly-undefined]
             except Exception:
-                if cmk.ccc.debug.enabled():
+                if debug:
                     raise
                 logger.exception("ERROR:")
 
 
-def config_timestamp() -> float:
+def config_timestamp(omd_root: Path) -> float:
     mtime = 0.0
-    for dirpath, _unused_dirnames, filenames in os.walk(str(cmk.utils.paths.check_mk_config_dir)):
-        for f in filenames:
-            mtime = max(mtime, os.stat(dirpath + "/" + f).st_mtime)
+    mkfiles = BaseConfigurationMKFiles.from_omd_root(omd_root)
+    for mk_file in mkfiles.iterate_for_loading():
+        with contextlib.suppress(FileNotFoundError):
+            mtime = max(mtime, mk_file.path.stat().st_mtime)
 
-    for path in [
-        cmk.utils.paths.main_config_file,
-        cmk.utils.paths.final_config_file,
-        cmk.utils.paths.local_config_file,
-    ]:
-        try:
-            mtime = max(mtime, os.stat(path).st_mtime)
-        except Exception:
-            pass
     return mtime
 
 
@@ -171,7 +188,7 @@ def pipe_decode_raw_context(raw_context: EventContext) -> None:
     gibberish output when deliered via a notification plug-in.
     """
 
-    def _remove_pipe_encoding(value):
+    def _remove_pipe_encoding(value: str) -> str:
         return value.replace("\u2758", "|")
 
     output = raw_context.get("SERVICEOUTPUT")
@@ -182,7 +199,7 @@ def pipe_decode_raw_context(raw_context: EventContext) -> None:
         raw_context["LONGSERVICEOUTPUT"] = _remove_pipe_encoding(long_output)
 
 
-def raw_context_from_string(data: str) -> EventContext:
+def raw_context_from_string(data: str, *, debug: bool) -> EventContext:
     # Context is line-by-line in g_notify_readahead_buffer
     context: EventContext = {}
     if not data:
@@ -193,7 +210,7 @@ def raw_context_from_string(data: str) -> EventContext:
             # Dynamically adding to TypedDict...
             context[varname] = expand_backslashes(value)  # type: ignore[literal-required]
     except Exception:  # line without '=' ignored or alerted
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
     pipe_decode_raw_context(context)
     return context
@@ -224,7 +241,9 @@ def find_host_service_in_context(context: EventContext) -> str:
 # Fetch information about an objects contacts via Livestatus. This is
 # necessary for notifications from Nagios, which does not send this
 # information in macros.
-def livestatus_fetch_contacts(host: HostName, service: ServiceName | None) -> ContactList | None:
+def livestatus_fetch_contacts(
+    host: HostName, service: ServiceName | None, *, debug: bool
+) -> ContactList | None:
     try:
         if service:
             query = f"GET services\nFilter: host_name = {host}\nFilter: service_description = {service}\nColumns: contacts"
@@ -243,10 +262,10 @@ def livestatus_fetch_contacts(host: HostName, service: ServiceName | None) -> Co
             return None
 
         # Service not found: try again with contacts of host!
-        return livestatus_fetch_contacts(host, None)
+        return livestatus_fetch_contacts(host, None, debug=debug)
 
     except Exception:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
         return None  # We must allow notifications without Livestatus access
 
@@ -255,6 +274,7 @@ def add_rulebased_macros(
     raw_context: EventContext,
     ensure_nagios: Callable[[str], object],
     contacts_needed: bool,
+    debug: bool,
 ) -> None:
     # For the rule based notifications we need the list of contacts
     # an object has. The CMC does send this in the macro "CONTACTS"
@@ -267,7 +287,7 @@ def add_rulebased_macros(
         )
 
         contact_list = livestatus_fetch_contacts(
-            HostName(raw_context["HOSTNAME"]), raw_context.get("SERVICEDESC")
+            HostName(raw_context["HOSTNAME"]), raw_context.get("SERVICEDESC"), debug=debug
         )
         if contact_list is not None:
             raw_context["CONTACTS"] = ",".join(contact_list)
@@ -288,6 +308,7 @@ def complete_raw_context(
     with_dump: bool,
     contacts_needed: bool,
     analyse: bool,
+    debug: bool,
 ) -> EnrichedEventContext:
     """Extend the raw notification context
 
@@ -306,7 +327,9 @@ def complete_raw_context(
 
     try:
         # "SITEOFHOST" is only set in case of test notifications
-        enriched_context["OMD_SITE"] = raw_context["SITEOFHOST"] if analyse else omd_site()  # type: ignore[typeddict-item]
+        enriched_context["OMD_SITE"] = (
+            raw_context["SITEOFHOST"] if analyse and "SITEOFHOST" in raw_context else omd_site()  # type: ignore[typeddict-item]
+        )
 
         enriched_context["WHAT"] = "SERVICE" if enriched_context.get("SERVICEDESC") else "HOST"
 
@@ -327,6 +350,19 @@ def complete_raw_context(
             # from the current time. We could look for "LONGDATETIME" and calculate the timestamp
             # from that one, but we try to keep this simple here.
             enriched_context["MICROTIME"] = "%d" % (time.time() * 1000000)
+
+        # Pre-render the state-change timestamps in the originating site's local
+        # timezone. In distributed setups the central site processes forwarded
+        # notifications in its own timezone, which would otherwise hide where
+        # and when the event actually happened.
+        if host_state_change := enriched_context.get("LASTHOSTSTATECHANGE"):
+            enriched_context["LASTHOSTSTATECHANGE_LOCAL"] = time.strftime(
+                "%Y-%m-%d %H:%M:%S %Z", time.localtime(int(host_state_change))
+            )
+        if service_state_change := enriched_context.get("LASTSERVICESTATECHANGE"):
+            enriched_context["LASTSERVICESTATECHANGE_LOCAL"] = time.strftime(
+                "%Y-%m-%d %H:%M:%S %Z", time.localtime(int(service_state_change))
+            )
 
         enriched_context["HOSTURL"] = "/check_mk/index.py?start_url=view.py?%s" % quote(
             urlencode(
@@ -359,7 +395,7 @@ def complete_raw_context(
         if (value := enriched_context.get("LASTSERVICEOK")) is not None:
             enriched_context["LASTSERVICEOK_REL"] = get_readable_rel_date(value)
 
-        add_rulebased_macros(enriched_context, ensure_nagios, contacts_needed)
+        add_rulebased_macros(enriched_context, ensure_nagios, contacts_needed, debug=debug)
 
         # For custom notifications the number is set to 0 by the core (Nagios and CMC). We force at least
         # number 1 here, so that rules with conditions on numbers do not fail (the minimum is 1 here)
@@ -426,7 +462,7 @@ def complete_raw_context(
         _update_enriched_context_from_notify_host_file(enriched_context)
 
     except Exception as e:
-        logger.info("Error on completing raw context: %s", e)
+        logger.info("Error on completing raw context: %(error)s", {"error": e})
 
     if with_dump:
         log_context = "\n".join(
@@ -438,13 +474,15 @@ def complete_raw_context(
                 ]
             )
         )
-        logger.info("Computed variables:\n%s", log_context)
+        logger.info("Computed variables:\n%(log_context)s", {"log_context": log_context})
 
     return enriched_context
 
 
 def _update_enriched_context_from_notify_host_file(enriched_context: EnrichedEventContext) -> None:
-    notify_host_config = read_notify_host_file(HostName(enriched_context["HOSTNAME"]))
+    # FIXME: using "latest" here is subject to race conditions
+    config_path = VersionedConfigPath.make_latest_path(cmk.utils.paths.omd_root)
+    notify_host_config = read_notify_host_file(HostName(enriched_context["HOSTNAME"]), config_path)
     for k, v in notify_host_config.host_labels.items():
         # Dynamically added keys...
         enriched_context["HOSTLABEL_" + k] = v  # type: ignore[literal-required]
@@ -454,13 +492,15 @@ def _update_enriched_context_from_notify_host_file(enriched_context: EnrichedEve
         ).items():
             # Dynamically added keys...
             enriched_context["SERVICELABEL_" + k] = v  # type: ignore[literal-required]
+    else:
+        enriched_context["HOSTCHILDREN"] = ",".join(notify_host_config.descendants)
 
     for k, v in notify_host_config.tags.items():
         enriched_context["HOSTTAG_" + k] = v  # type: ignore[literal-required]
 
 
 # TODO: Use cmk.utils.render.*?
-def get_readable_rel_date(timestamp: Any) -> str:
+def get_readable_rel_date(timestamp: str) -> str:
     try:
         change = int(timestamp)
     except ValueError:
@@ -476,6 +516,19 @@ def get_readable_rel_date(timestamp: Any) -> str:
 
 # While the rest of the world increasingly embraces lambdas and folds, the
 # Python world moves backwards in time. :-P So let's introduce this helper...
+def _safe_call_matcher(
+    matcher: Matcher,
+    rule: EventRule,
+    context: EnrichedEventContext | EventContext,
+    analyse: bool,
+    all_timeperiods: TimeperiodSpecs,
+) -> str | None:
+    try:
+        return matcher(rule, context, analyse, all_timeperiods)
+    except Exception:
+        return f"Error in matcher: {traceback.format_exc()}"
+
+
 def apply_matchers(
     matchers: Iterable[Matcher],
     rule: EventRule,
@@ -483,14 +536,15 @@ def apply_matchers(
     analyse: bool,
     all_timeperiods: TimeperiodSpecs,
 ) -> str | None:
-    for matcher in matchers:
-        try:
-            result = matcher(rule, context, analyse, all_timeperiods)
-        except Exception:
-            return f"Error in matcher: {traceback.format_exc()}"
-        if result is not None:
-            return result
-    return None
+    return next(
+        (
+            result
+            for matcher in matchers
+            if (result := _safe_call_matcher(matcher, rule, context, analyse, all_timeperiods))
+            is not None
+        ),
+        None,
+    )
 
 
 def event_match_rule(
@@ -498,7 +552,8 @@ def event_match_rule(
     context: EventContext,
     define_servicegroups: Mapping[str, str],
     all_timeperiods: TimeperiodSpecs,
-    analyse: bool = False,
+    analyse: bool,
+    timeperiods_active: CoreTimeperiodsActive,
 ) -> str | None:
     return apply_matchers(
         [
@@ -506,34 +561,10 @@ def event_match_rule(
             event_match_folder,
             event_match_hosttags,
             event_match_hostgroups,
-            lambda rule, context, analyse, all_timeperiods: event_match_servicegroups_fixed(
-                rule,
-                context,
-                define_servicegroups=define_servicegroups,
-                _all_timeperiods=all_timeperiods,
-                _analyse=analyse,
-            ),
-            lambda rule, context, analyse, all_timeperiods: event_match_exclude_servicegroups_fixed(
-                rule,
-                context,
-                define_servicegroups=define_servicegroups,
-                _all_timeperiods=all_timeperiods,
-                _analyse=analyse,
-            ),
-            lambda rule, context, analyse, all_timeperiods: event_match_servicegroups_regex(
-                rule,
-                context,
-                define_servicegroups=define_servicegroups,
-                _all_timeperiods=all_timeperiods,
-                _analyse=analyse,
-            ),
-            lambda rule, context, analyse, all_timeperiods: event_match_exclude_servicegroups_regex(
-                rule,
-                context,
-                define_servicegroups=define_servicegroups,
-                _all_timeperiods=all_timeperiods,
-                _analyse=analyse,
-            ),
+            event_match_servicegroups_fixed(define_servicegroups),
+            event_match_exclude_servicegroups_fixed(define_servicegroups),
+            event_match_servicegroups_regex(define_servicegroups),
+            event_match_exclude_servicegroups_regex(define_servicegroups),
             event_match_contacts,
             event_match_contactgroups,
             event_match_hosts,
@@ -542,7 +573,7 @@ def event_match_rule(
             event_match_exclude_services,
             event_match_plugin_output,
             event_match_checktype,
-            event_match_timeperiod,
+            event_match_timeperiod(timeperiods_active),
             event_match_servicelevel,
             event_match_hostlabels,
             event_match_servicelabels,
@@ -625,27 +656,35 @@ def event_match_hosttags(
 
 
 def event_match_servicegroups_fixed(
-    rule: EventRule,
-    context: EventContext,
     define_servicegroups: Mapping[str, str],
-    _all_timeperiods: TimeperiodSpecs,
-    _analyse: bool,
-) -> str | None:
-    return _event_match_servicegroups(
-        rule, context, define_servicegroups=define_servicegroups, is_regex=False
-    )
+) -> Matcher:
+    def match(
+        rule: EventRule,
+        context: EventContext,
+        _analyse: bool,
+        _all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        return _event_match_servicegroups(
+            rule, context, define_servicegroups=define_servicegroups, is_regex=False
+        )
+
+    return match
 
 
 def event_match_servicegroups_regex(
-    rule: EventRule,
-    context: EventContext,
     define_servicegroups: Mapping[str, str],
-    _all_timeperiods: TimeperiodSpecs,
-    _analyse: bool,
-) -> str | None:
-    return _event_match_servicegroups(
-        rule, context, define_servicegroups=define_servicegroups, is_regex=True
-    )
+) -> Matcher:
+    def match(
+        rule: EventRule,
+        context: EventContext,
+        _analyse: bool,
+        _all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        return _event_match_servicegroups(
+            rule, context, define_servicegroups=define_servicegroups, is_regex=True
+        )
+
+    return match
 
 
 def _event_match_servicegroups(
@@ -686,14 +725,14 @@ def _event_match_servicegroups(
             if is_regex:
                 r = regex(group)
                 for sg in servicegroups:
-                    match_value = define_servicegroups[sg] if match_type == "match_alias" else sg
+                    match_value = define_servicegroups[sg] if match_type == "match_alias" else sg  # type: ignore[possibly-undefined]
                     if r.search(match_value):
                         return None
             elif group in servicegroups:
                 return None
 
         if is_regex:
-            if match_type == "match_alias":
+            if match_type == "match_alias":  # type: ignore[possibly-undefined]
                 return (
                     "The service is only in the groups %s. None of these patterns match: %s"
                     % (
@@ -718,27 +757,35 @@ def _event_match_servicegroups(
 
 
 def event_match_exclude_servicegroups_fixed(
-    rule: EventRule,
-    context: EventContext,
     define_servicegroups: Mapping[str, str],
-    _all_timeperiods: TimeperiodSpecs,
-    _analyse: bool,
-) -> str | None:
-    return _event_match_exclude_servicegroups(
-        rule, context, define_servicegroups=define_servicegroups, is_regex=False
-    )
+) -> Matcher:
+    def match(
+        rule: EventRule,
+        context: EventContext,
+        _analyse: bool,
+        _all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        return _event_match_exclude_servicegroups(
+            rule, context, define_servicegroups=define_servicegroups, is_regex=False
+        )
+
+    return match
 
 
 def event_match_exclude_servicegroups_regex(
-    rule: EventRule,
-    context: EventContext,
     define_servicegroups: Mapping[str, str],
-    _all_timeperiods: TimeperiodSpecs,
-    _analyse: bool,
-) -> str | None:
-    return _event_match_exclude_servicegroups(
-        rule, context, define_servicegroups=define_servicegroups, is_regex=True
-    )
+) -> Matcher:
+    def match(
+        rule: EventRule,
+        context: EventContext,
+        _analyse: bool,
+        _all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        return _event_match_exclude_servicegroups(
+            rule, context, define_servicegroups=define_servicegroups, is_regex=True
+        )
+
+    return match
 
 
 def _event_match_exclude_servicegroups(
@@ -769,7 +816,7 @@ def _event_match_exclude_servicegroups(
             if is_regex:
                 r = regex(group)
                 for sg in servicegroups:
-                    match_value = define_servicegroups[sg] if match_type == "match_alias" else sg
+                    match_value = define_servicegroups[sg] if match_type == "match_alias" else sg  # type: ignore[possibly-undefined]
                     match_value_inverse = (
                         sg if match_type == "match_alias" else define_servicegroups[sg]
                     )
@@ -941,10 +988,7 @@ def event_match_plugin_output(
     if "match_plugin_output" in rule:
         r = regex(rule["match_plugin_output"])
 
-        if context["WHAT"] == "SERVICE":
-            output = context["SERVICEOUTPUT"]
-        else:
-            output = context["HOSTOUTPUT"]
+        output = context["SERVICEOUTPUT"] if context["WHAT"] == "SERVICE" else context["HOSTOUTPUT"]
         if not r.search(output):
             return "The expression '{}' cannot be found in the plug-in output '{}'".format(
                 rule["match_plugin_output"],
@@ -976,21 +1020,32 @@ def event_match_checktype(
 
 
 def event_match_timeperiod(
-    rule: EventRule,
-    _context: EventContext,
-    analyse: bool,
-    _all_timeperiods: TimeperiodSpecs,
-) -> str | None:
-    # don't test on notification tests, in that case this is done within
-    # notify.rbn_match_timeperiod
-    if analyse:
-        return None
+    timeperiods_active: CoreTimeperiodsActive,
+) -> Matcher:
+    def match(
+        rule: EventRule,
+        _context: EventContext,
+        analyse: bool,
+        _all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        # don't test on notification tests, in that case this is done within
+        # notify.rbn_match_timeperiod
+        if analyse:
+            return None
 
-    if "match_timeperiod" in rule:
+        if "match_timeperiod" not in rule:
+            return None
+
         timeperiod = rule["match_timeperiod"]
-        if timeperiod != "24X7" and not check_timeperiod(timeperiod):
-            return "The timeperiod '%s' is currently not active." % timeperiod
-    return None
+        if timeperiod == "24X7":
+            return None
+
+        if timeperiods_active.get(timeperiod, True):
+            return None
+
+        return "The timeperiod '%s' is currently not active." % timeperiod
+
+    return match
 
 
 def event_match_servicelevel(
@@ -1038,7 +1093,6 @@ def event_match_servicelabels(
 def _event_handle_labels(
     rule: EventRule, context: EventContext, what: Literal["host", "service"]
 ) -> str | None:
-    labels: dict[str, Any] = {}
     context_str = "%sLABEL" % what.upper()
     labels = {
         variable.replace("%s_" % context_str, ""): value
@@ -1063,29 +1117,6 @@ def add_context_to_environment(
         os.putenv(prefix + key, value.encode("utf-8"))
 
 
-def convert_proxy_params(params: NotifyPluginParamsDict) -> dict[str, Any]:
-    """
-    This is needed before add_to_event_context() to keep the 2.3 structure for
-    the changes we made in 2.4. The new format can not be handled by add_to_event_context()
-    """
-    params_dict = dict(params)
-    proxy_params = params["proxy_url"]  # type: ignore[typeddict-item]
-    match proxy_params:
-        case "cmk_postprocessed", "environment_proxy", str():
-            params_dict["proxy_url"] = ("environment", "environment")
-        case "cmk_postprocessed", "no_proxy", str():
-            params_dict["proxy_url"] = ("no_proxy", None)
-        case "cmk_postprocessed", "stored_proxy", str(stored_proxy_id):
-            params_dict["proxy_url"] = ("global", stored_proxy_id)
-        case "cmk_postprocessed", "explicit_proxy", str(url):
-            params_dict["proxy_url"] = ("url", url)
-        case _:
-            # unknown format, take it as it is
-            pass
-
-    return params_dict
-
-
 # recursively turns a python object (with lists, dictionaries and pods) containing parameters
 #  into a flat contextlist for use as environment variables in plugins
 #
@@ -1097,7 +1128,7 @@ def add_to_event_context(
     context: EventContext | dict[str, str],
     prefix: str,
     param: object,
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: ProxyGetter,
 ) -> None:
     if isinstance(param, list | tuple):
         if all(isinstance(p, str) for p in param):
@@ -1130,8 +1161,10 @@ def add_to_event_context(
 # int() function that return 0 for strings the
 # cannot be converted to a number
 # TODO: Clean this up!
-def saveint(i: Any) -> int:
+def saveint(i: str | None) -> int:
+    if i is None:
+        return 0
     try:
         return int(i)
-    except (TypeError, ValueError):
+    except ValueError:
         return 0

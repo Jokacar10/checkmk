@@ -3,11 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import time
-from collections.abc import Sequence
-from typing import Literal, Protocol
+# mypy: disable-error-code="no-any-return"
 
-import livestatus
+import json
+import time
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import assert_never, Literal, override, Protocol
 
 import cmk.ccc.version as cmk_version
 from cmk.bi.trees import CompiledAggrLeaf, CompiledAggrRule, CompiledAggrTree
@@ -19,28 +22,73 @@ from cmk.gui.exceptions import MKUserError
 from cmk.gui.forms import open_submit_button_container_div
 from cmk.gui.hooks import request_memoize
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter, TSFunctionCall
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _, _l, _u, ungettext
+from cmk.gui.livestatus_utils.commands.downtimes import child_hosts
 from cmk.gui.logged_in import user
+from cmk.gui.monitor.command import DowntimeRecurrence
 from cmk.gui.permissions import (
     Permission,
     PermissionRegistry,
     PermissionSection,
     PermissionSectionRegistry,
 )
-from cmk.gui.type_defs import Choices, Row, Rows
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
+from cmk.gui.type_defs import Row, Rows
 from cmk.gui.utils.time import timezone_utc_offset_str
-from cmk.gui.utils.urls import makeuri, makeuri_contextless
 from cmk.gui.valuespec import AbsoluteDate, Age, Checkbox, DatePicker, Dictionary, TimePicker
-from cmk.gui.view_utils import render_cre_upgrade_button
+from cmk.gui.view_utils import render_community_upgrade_button
+from cmk.livestatus_client import (
+    AcknowledgeHostProblem,
+    Acknowledgement,
+    AcknowledgeServiceProblem,
+    AddHostComment,
+    AddServiceComment,
+    BaseDeleteDowntime,
+    ChangeHostModifiedAttributes,
+    ChangeServiceModifiedAttributes,
+    DeleteHostComment,
+    DeleteHostDowntime,
+    DeleteServiceComment,
+    DeleteServiceDowntime,
+    DisableHostCheck,
+    DisableHostNotifications,
+    DisablePassiveHostChecks,
+    DisablePassiveServiceChecks,
+    DisableServiceCheck,
+    DisableServiceNotifications,
+    EnableHostCheck,
+    EnableHostNotifications,
+    EnablePassiveHostChecks,
+    EnablePassiveServiceChecks,
+    EnableServiceCheck,
+    EnableServiceNotifications,
+    NotificationOption,
+    ProcessHostCheckResult,
+    ProcessServiceCheckResult,
+    RemoveHostAcknowledgement,
+    RemoveServiceAcknowledgement,
+    ScheduleForcedHostCheck,
+    ScheduleForcedServiceCheck,
+    ScheduleHostDowntime,
+    ScheduleServiceDowntime,
+    SendCustomHostNotification,
+    SendCustomServiceNotification,
+)
+from cmk.livestatus_client import Command as LivestatusCommand
+from cmk.livestatus_client.expressions import And, NothingExpression
+from cmk.livestatus_client.queries import Query
+from cmk.livestatus_client.tables.comments import Comments
+from cmk.livestatus_client.tables.downtimes import Downtimes
+from cmk.livestatus_client.tables.hosts import Hosts
 from cmk.utils import paths
-from cmk.utils.livestatus_helpers.queries import Query
-from cmk.utils.livestatus_helpers.tables.hosts import Hosts
 from cmk.utils.servicename import ServiceName
+from cmk.web.utils import escaping
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri, makeuri_contextless
 
 from .base import Command, CommandActionResult, CommandConfirmDialogOptions, CommandSpec
 from .group import CommandGroup, CommandGroupRegistry
@@ -75,6 +123,13 @@ def register(
     command_registry.register(CommandRemoveDowntimesHostServicesTable)
     command_registry.register(CommandRemoveDowntimesDowntimesTable)
     command_registry.register(CommandRemoveComments)
+    register_permissions(permission_section_registry, permission_registry)
+
+
+def register_permissions(
+    permission_section_registry: PermissionSectionRegistry,
+    permission_registry: PermissionRegistry,
+) -> None:
     permission_section_registry.register(PERMISSION_SECTION_ACTION)
     permission_registry.register(PermissionActionReschedule)
     permission_registry.register(PermissionActionNotifications)
@@ -90,14 +145,17 @@ def register(
 
 class CommandGroupVarious(CommandGroup):
     @property
+    @override
     def ident(self) -> str:
         return "various"
 
     @property
+    @override
     def title(self) -> str:
         return _("Various Commands")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 20
 
@@ -128,9 +186,9 @@ PermissionActionReschedule = Permission(
 
 
 def command_reschedule_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
-    action_rows: Rows,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
+    action_rows: Rows,  # noqa: ARG001
 ) -> HTML:
     return (
         HTMLWriter.render_br()
@@ -139,10 +197,12 @@ def command_reschedule_confirm_dialog_additions(
     )
 
 
-def command_reschedule_render(what: str) -> None:
+def command_reschedule_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.write_text_permissive(_("Spread over") + " ")
-    html.text_input("_resched_spread", default_value="5", size=3, cssclass="number", required=True)
+    html.text_input(
+        varname="_resched_spread", default_value="5", size=3, cssclass="number", required=True
+    )
     html.write_text_permissive(" " + _("minutes"))
     html.help(
         _(
@@ -162,7 +222,7 @@ def command_reschedule_render(what: str) -> None:
 def command_reschedule_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
     row_index: int,
     action_rows: Rows,
@@ -171,14 +231,19 @@ def command_reschedule_action(
         spread = request.get_validated_type_input_mandatory(int, "_resched_spread")
         if spread < 0:
             raise MKUserError(
-                "_resched_spread", _("Spread should be a positive number: %s") % spread
+                "_resched_spread",
+                _("Spread should be a positive number: %(spread)s") % {"spread": spread},
             )
 
         t = time.time()
-        if spread:
-            t += spread * 60.0 * row_index / len(action_rows)
-
-        cmd = "SCHEDULE_FORCED_" + cmdtag + "_CHECK;%s;%d" % (spec, int(t))
+        t += spread * 60.0 * row_index / len(action_rows)
+        dt = datetime.fromtimestamp(t)
+        if cmdtag == "SVC":
+            cmd: LivestatusCommand = ScheduleForcedServiceCheck(
+                HostName(row["host_name"]), dt, row["service_description"]
+            )
+        else:
+            cmd = ScheduleForcedHostCheck(HostName(row["host_name"]), dt)
         return cmd, command.confirm_dialog_options(
             cmdtag,
             row,
@@ -195,7 +260,7 @@ CommandReschedule = Command(
     permission=PermissionActionReschedule,
     group=CommandGroupVarious,
     tables=["host", "service"],
-    icon_name="service_duration",
+    icon_name=DynamicIconName("service_duration"),
     render=command_reschedule_render,
     action=command_reschedule_action,
     confirm_dialog_additions=command_reschedule_confirm_dialog_additions,
@@ -228,9 +293,9 @@ PermissionActionNotifications = Permission(
 
 
 def command_notifications_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
-    action_rows: Rows,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
+    action_rows: Rows,  # noqa: ARG001
 ) -> HTML:
     return (
         HTMLWriter.render_br()
@@ -249,7 +314,7 @@ def command_notifications_confirm_dialog_icon_class() -> Literal["question", "wa
     return "warning"
 
 
-def command_notifications_render(what: str) -> None:
+def command_notifications_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.button("_enable_notifications", _("Enable"), cssclass="border_hot")
     html.button("_disable_notifications", _("Disable"), cssclass="border_hot")
@@ -260,22 +325,34 @@ def command_notifications_render(what: str) -> None:
 def command_notifications_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
-    if request.var("_enable_notifications"):
-        return (
-            "ENABLE_" + cmdtag + "_NOTIFICATIONS;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+    if not (
+        (enable := request.var("_enable_notifications")) or request.var("_disable_notifications")
+    ):
+        return None
+
+    host = row["host_name"]
+    if cmdtag == "HOST":
+        cmd: LivestatusCommand = (
+            EnableHostNotifications(HostName(host))
+            if enable
+            else DisableHostNotifications(HostName(host))
         )
-    if request.var("_disable_notifications"):
-        return (
-            "DISABLE_" + cmdtag + "_NOTIFICATIONS;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+    else:
+        service = row["service_description"]
+        cmd = (
+            EnableServiceNotifications(HostName(host), service)
+            if enable
+            else DisableServiceNotifications(HostName(host), service)
         )
-    return None
+    return (
+        cmd,
+        command.confirm_dialog_options(cmdtag, row, action_rows),
+    )
 
 
 CommandNotifications = Command(
@@ -321,7 +398,7 @@ PermissionActionEnableChecks = Permission(
 )
 
 
-def command_toggle_active_checks_render(what: str) -> None:
+def command_toggle_active_checks_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.button("_enable_checks", _("Enable"), cssclass="border_hot")
     html.button("_disable_checks", _("Disable"), cssclass="border_hot")
@@ -332,27 +409,36 @@ def command_toggle_active_checks_render(what: str) -> None:
 def command_toggle_active_checks_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
-    if request.var("_enable_checks"):
-        return (
-            "ENABLE_" + cmdtag + "_CHECK;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+    if not ((enable := request.var("_enable_checks")) or request.var("_disable_checks")):
+        return None
+
+    host = row["host_name"]
+    if cmdtag == "HOST":
+        cmd: LivestatusCommand = (
+            EnableHostCheck(HostName(host)) if enable else DisableHostCheck(HostName(host))
         )
-    if request.var("_disable_checks"):
-        return (
-            "DISABLE_" + cmdtag + "_CHECK;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+
+    else:
+        service = row["service_description"]
+        cmd = (
+            EnableServiceCheck(HostName(host), service)
+            if enable
+            else DisableServiceCheck(HostName(host), service)
         )
-    return None
+    return (
+        cmd,
+        command.confirm_dialog_options(cmdtag, row, action_rows),
+    )
 
 
 CommandToggleActiveChecks = Command(
     ident="toggle_active_checks",
-    title=_l("Enable/Disable active checks"),
+    title=_l("Enable/disable active checks"),
     confirm_title=lambda: (
         _l("Enable active checks") if request.var("_enable_checks") else _l("Disable active checks")
     ),
@@ -382,7 +468,7 @@ CommandToggleActiveChecks = Command(
 #   '----------------------------------------------------------------------'
 
 
-def command_toggle_passive_checks_render(what: str) -> None:
+def command_toggle_passive_checks_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.button("_enable_passive_checks", _("Enable"), cssclass="border_hot")
     html.button("_disable_passive_checks", _("Disable"), cssclass="border_hot")
@@ -393,27 +479,39 @@ def command_toggle_passive_checks_render(what: str) -> None:
 def command_toggle_passive_checks_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
-    if request.var("_enable_passive_checks"):
-        return (
-            "ENABLE_PASSIVE_" + cmdtag + "_CHECKS;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+    if not (
+        (enable := request.var("_enable_passive_checks")) or request.var("_disable_passive_checks")
+    ):
+        return None
+
+    host = row["host_name"]
+    if cmdtag == "HOST":
+        cmd: LivestatusCommand = (
+            EnablePassiveHostChecks(HostName(host))
+            if enable
+            else DisablePassiveHostChecks(HostName(host))
         )
-    if request.var("_disable_passive_checks"):
-        return (
-            "DISABLE_PASSIVE_" + cmdtag + "_CHECKS;%s" % spec,
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+    else:
+        service = row["service_description"]
+        cmd = (
+            EnablePassiveServiceChecks(HostName(host), service)
+            if enable
+            else DisablePassiveServiceChecks(HostName(host), service)
         )
-    return None
+    return (
+        cmd,
+        command.confirm_dialog_options(cmdtag, row, action_rows),
+    )
 
 
 CommandTogglePassiveChecks = Command(
     ident="toggle_passive_checks",
-    title=_l("Enable/Disable passive checks"),
+    title=_l("Enable/disable passive checks"),
     confirm_title=lambda: (
         _l("Enable passive checks")
         if request.var("_enable_passive_checks")
@@ -455,7 +553,7 @@ PermissionActionClearModifiedAttributes = Permission(
 )
 
 
-def command_clear_modified_attributes_render(what: str) -> None:
+def command_clear_modified_attributes_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.button("_clear_modattr", _("Reset attributes"), cssclass="hot")
     html.button("_cancel", _("Cancel"))
@@ -463,33 +561,41 @@ def command_clear_modified_attributes_render(what: str) -> None:
 
 
 def command_clear_modified_attributes_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
-    action_rows: Rows,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
+    action_rows: Rows,  # noqa: ARG001
 ) -> HTML:
     return (
         HTMLWriter.render_br()
         + HTMLWriter.render_br()
-        + _("Resets the commands '%s', '%s' and '%s' to the default state")
-        % (
-            CommandToggleActiveChecks.title,
-            CommandTogglePassiveChecks.title,
-            CommandNotifications.title,
+        + _(
+            "Resets the commands '%(active_checks)s', '%(passive_checks)s' and '%(notifications)s' to the default state"
         )
+        % {
+            "active_checks": CommandToggleActiveChecks.title,
+            "passive_checks": CommandTogglePassiveChecks.title,
+            "notifications": CommandNotifications.title,
+        }
     )
 
 
 def command_clear_modified_attributes_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if request.var("_clear_modattr"):
+        host = row["host_name"]
+        if cmdtag == "HOST":
+            cmd: LivestatusCommand = ChangeHostModifiedAttributes(HostName(host), 0)
+        else:
+            service = row["service_description"]
+            cmd = ChangeServiceModifiedAttributes(HostName(host), 0, service)
         return (
-            "CHANGE_" + cmdtag + "_MODATTR;%s;0" % spec,
+            cmd,
             command.confirm_dialog_options(cmdtag, row, action_rows),
         )
     return None
@@ -528,14 +634,17 @@ PermissionActionFakeChecks = Permission(
 
 class CommandGroupFakeCheck(CommandGroup):
     @property
+    @override
     def ident(self) -> str:
         return "fake_check"
 
     @property
+    @override
     def title(self) -> str:
         return _("Fake check results")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 15
 
@@ -571,20 +680,22 @@ def command_fake_check_result_render(what: str) -> None:
     html.write_text_permissive(_("Plug-in output") + " &nbsp; ")
     html.close_td()
     html.open_td()
-    html.text_input("_fake_output", "", size=60, placeholder=_("What is the purpose?"))
+    html.text_input(
+        varname="_fake_output", default_value="", size=60, placeholder=_("What is the purpose?")
+    )
     html.close_td()
     html.close_tr()
 
     html.open_tr()
     html.open_td()
-    html.write_text_permissive(_("Performance data") + " &nbsp; ")
+    html.write_text_permissive(_("Metrics") + " &nbsp; ")
     html.close_td()
     html.open_td()
     html.text_input(
-        "_fake_perfdata",
-        "",
+        varname="_fake_perfdata",
+        default_value="",
         size=60,
-        placeholder=_("Enter performance data to show in notifications etc. ..."),
+        placeholder=_("Enter metrics to show in notifications etc. ..."),
     )
     html.close_td()
     html.close_tr()
@@ -607,13 +718,13 @@ def _link_to_test_notifications() -> HTML:
 
 def _render_test_notification_tip() -> None:
     html.open_div(class_="info")
-    html.icon("toggle_details")
+    html.static_icon(StaticIcon(IconNames.toggle_details))
     html.write_text_permissive(
         " &nbsp; "
         + _(
-            "If you are looking for a way to test your notification settings, try '%s' in Setup > Test notifications"
+            "If you are looking for a way to test your notification settings, try '%(link)s' in Setup > Test notifications"
         )
-        % _link_to_test_notifications()
+        % {"link": _link_to_test_notifications()}
     )
     html.close_div()
 
@@ -628,9 +739,9 @@ def _get_states(what: str) -> list[tuple[int, str]]:
 def command_fake_check_result_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if request.var("_fake_check_result"):
@@ -639,21 +750,25 @@ def command_fake_check_result_action(
         pluginoutput = request.get_str_input_mandatory("_fake_output").strip()
 
         if not pluginoutput:
-            pluginoutput = _("Manually set to %s by %s") % (
-                escaping.escape_attribute(statename),
-                user.id,
-            )
+            pluginoutput = _("Manually set to %(state)s by %(user)s") % {
+                "state": escaping.escape_attribute(statename),
+                "user": user.id,
+            }
 
         perfdata = request.var("_fake_perfdata")
         if perfdata:
             pluginoutput += "|" + perfdata
 
-        cmd = "PROCESS_{}_CHECK_RESULT;{};{};{}".format(
-            "SERVICE" if cmdtag == "SVC" else cmdtag,
-            spec,
-            state,
-            livestatus.lqencode(pluginoutput),
-        )
+        host = row["host_name"]
+        if cmdtag == "HOST":
+            cmd: LivestatusCommand = ProcessHostCheckResult(
+                HostName(host), int(state) if state else None, pluginoutput
+            )
+        else:
+            service = row["service_description"]
+            cmd = ProcessServiceCheckResult(
+                HostName(host), int(state) if state else None, pluginoutput, service
+            )
 
         return cmd, command.confirm_dialog_options(cmdtag, row, action_rows)
 
@@ -663,12 +778,14 @@ def command_fake_check_result_action(
 CommandFakeCheckResult = Command(
     ident="fake_check_result",
     title=_l("Fake check results"),
-    confirm_title=lambda: _l("Set fake check result to ‘%s’?") % _get_target_state(),
-    confirm_button=lambda: _l("Set to '%s'") % _get_target_state(),
+    confirm_title=lambda: (
+        _l("Set fake check result to ‘%(state)s’?") % {"state": _get_target_state()}
+    ),
+    confirm_button=lambda: _l("Set to '%(state)s'") % {"state": _get_target_state()},
     permission=PermissionActionFakeChecks,
     tables=["host", "service"],
     group=CommandGroupFakeCheck,
-    icon_name="fake_check_result",
+    icon_name=DynamicIconName("fake_check_result"),
     is_show_more=True,
     render=command_fake_check_result_render,
     action=command_fake_check_result_action,
@@ -703,10 +820,10 @@ PermissionActionCustomNotification = Permission(
 )
 
 
-def command_custom_notification_render(what: str) -> None:
+def command_custom_notification_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.text_input(
-        "_cusnot_comment",
+        varname="_cusnot_comment",
         id_="cusnot_comment",
         size=60,
         submit="_customnotification",
@@ -741,16 +858,26 @@ def command_custom_notification_render(what: str) -> None:
 def command_custom_notification_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if request.var("_customnotification"):
         comment = request.get_str_input_mandatory("_cusnot_comment")
         broadcast = 1 if html.get_checkbox("_cusnot_broadcast") else 0
         forced = 2 if html.get_checkbox("_cusnot_forced") else 0
-        cmd = f"SEND_CUSTOM_{cmdtag}_NOTIFICATION;{spec};{broadcast + forced};{user.id};{livestatus.lqencode(comment)}"
+        option = NotificationOption(broadcast + forced)
+        host = row["host_name"]
+        if cmdtag == "HOST":
+            cmd: LivestatusCommand = SendCustomHostNotification(
+                HostName(host), option, user.ident, comment
+            )
+        else:
+            service = row["service_description"]
+            cmd = SendCustomServiceNotification(
+                HostName(host), option, user.ident, comment, service
+            )
         return cmd, command.confirm_dialog_options(cmdtag, row, action_rows)
     return None
 
@@ -760,7 +887,7 @@ CommandCustomNotification = Command(
     title=_l("Send custom notification"),
     confirm_title=_l("Send custom notification?"),
     confirm_button=_l("Send"),
-    icon_name="notifications",
+    icon_name=DynamicIconName("notifications"),
     permission=PermissionActionCustomNotification,
     group=CommandGroupVarious,
     tables=["host", "service"],
@@ -783,29 +910,32 @@ PermissionActionAcknowledge = Permission(
     section=PERMISSION_SECTION_ACTION,
     name="acknowledge",
     title=_l("Acknowledge"),
-    description=_l("Acknowledge host and service problems and remove acknowledgements"),
+    description=_l("Acknowledge host and service problems and remove acknowledgments"),
     defaults=["user", "admin"],
 )
 
 
 class CommandGroupAcknowledge(CommandGroup):
     @property
+    @override
     def ident(self) -> str:
         return "acknowledge"
 
     @property
+    @override
     def title(self) -> str:
         return _("Acknowledge")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 5
 
 
 def command_acknowledge_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
-    action_rows: Rows,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
+    action_rows: Rows,  # noqa: ARG001
 ) -> HTML:
     if request.var("_ack_expire"):
         date = request.get_str_input("_ack_expire_date")
@@ -819,7 +949,8 @@ def command_acknowledge_confirm_dialog_additions(
         else _("If state changes OR on recovery (OK/UP)")
     )
     expire_time_li = html.render_li(
-        _("On %s (server time).") % formatted_datetime_str
+        _("On %(formatted_datetime_str)s (server time).")
+        % {"formatted_datetime_str": formatted_datetime_str}  # type: ignore[possibly-undefined]
         if request.var("_ack_expire")
         else _("No expiration date")
     )
@@ -841,22 +972,29 @@ def command_acknowledge_confirm_dialog_additions(
     )
 
 
-def command_acknowledge_render(what: str) -> None:
+# Activates the expiration of an acknowledgement when its date or time is changed
+_ACK_EXPIRATION_ON_CHANGE = TSFunctionCall(function_name="ack_problems_expiration_on_change")
+
+
+def command_acknowledge_render(what: str) -> None:  # noqa: ARG001
     submit_id = "_acknowledge"
     html.open_div(class_="group")
     html.text_input(
-        "_ack_comment",
+        varname="_ack_comment",
         id_="ack_comment",
         size=60,
         submit=submit_id,
         label=_("Comment"),
         required=True,
         placeholder=_("e.g. ticket ID"),
-        oninput=f"cmk.forms.enable_submit_buttons_on_nonempty_input(this, ['{submit_id}']);",
+        ts_function=TSFunctionCall(
+            function_name="enable_submit_buttons_on_input", arguments={"button_ids": [submit_id]}
+        ),
     )
     if request.get_str_input("_ack_comment"):
-        html.final_javascript(
-            f"cmk.forms.enable_submit_buttons_on_nonempty_input(document.getElementById('ack_comment'), ['{submit_id}']);"
+        html.call_ts_function(
+            function_name="enable_submit_buttons_on_nonempty_input",
+            arguments={"input_id": "ack_comment", "button_ids": [submit_id]},
         )
 
     html.close_div()
@@ -873,30 +1011,34 @@ def command_acknowledge_render(what: str) -> None:
     date, time_ = _expiration_date_and_time(
         active_config.acknowledge_problems.get("ack_expire", 3600)
     )
-    is_raw_edition: bool = cmk_version.edition(paths.omd_root) is cmk_version.Edition.CRE
-    html.open_div(class_="disabled" if is_raw_edition else "")
+    is_community_edition: bool = (
+        cmk_version.edition(paths.omd_root) is cmk_version.Edition.COMMUNITY
+    )
+    html.open_div(class_="ack_expire_row" + (" disabled" if is_community_edition else ""))
     html.checkbox(
         "_ack_expire",
         False,
         label=_("Expire on"),
-        onclick="cmk.page_menu.ack_problems_update_expiration_active_state(this);",
+        **ClickAction(action="ack_problems_update_expiration_active_state").data_attributes(),
     )
-    html.open_div(class_="date_time_picker")
-    _vs_date().render_input("_ack_expire_date", date)
-    _vs_time().render_input("_ack_expire_time", time_)
-    html.close_div()
-
-    html.span(
-        timezone_utc_offset_str()
-        + " "
-        + _("Server time (currently: %s)")
-        % time.strftime("%m/%d/%Y %H:%M", time.localtime(time.time())),
-        class_="server_time",
+    html.vue_component(
+        "cmk-date-time-picker",
+        data={
+            "date_varprefix": "_ack_expire_date",
+            "time_varprefix": "_ack_expire_time",
+            "date_value": date,
+            "time_value": time_,
+            "server_time_text": timezone_utc_offset_str()
+            + " "
+            + _("Server time (currently: %(current_time)s)")
+            % {"current_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time()))},
+        },
+        **_ACK_EXPIRATION_ON_CHANGE.data_attributes(),
     )
-    if is_raw_edition:
-        render_cre_upgrade_button()
+    if is_community_edition:
+        render_community_upgrade_button()
     html.help(
-        _("Note: Expiration of acknowledgements only works when using the Checkmk Micro Core.")
+        _("Note: Expiration of acknowledgments only works when using the Checkmk Micro Core.")
     )
     html.close_div()
 
@@ -927,8 +1069,8 @@ def command_acknowledge_render(what: str) -> None:
         html.render_checkbox(
             "_ack_notify",
             active_config.acknowledge_problems["ack_notify"],
-            label=_("Notify affected users if %s are in place (send notifications)")
-            % _link_to_notification_rules(),
+            label=_("Notify affected users if %(link)s are in place (send notifications)")
+            % {"link": _link_to_notification_rules()},
         )
     )
     html.close_div()
@@ -950,8 +1092,8 @@ def command_acknowledge_render(what: str) -> None:
 def _action_defaults_url() -> str:
     return makeuri_contextless(
         request,
-        [("mode", "edit_configvar"), ("varname", "acknowledge_problems")],
-        filename="wato.py",
+        [("varname", "acknowledge_problems")],
+        filename="global_settings.py",
     )
 
 
@@ -972,20 +1114,9 @@ def command_acknowledge_action(
     cmdtag: Literal["HOST", "SVC"],
     spec: str,
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
-    if "aggr_tree" in row:  # BI mode
-        specs = []
-        for site, host, service in _find_all_leaves(row["aggr_tree"]):
-            if service:
-                spec = f"{host};{service}"
-                cmdtag = "SVC"
-            else:
-                spec = host
-                cmdtag = "HOST"
-            specs.append((site, spec, cmdtag))
-
     if request.var("_acknowledge"):
         comment = request.get_str_input("_ack_comment")
         if not comment:
@@ -994,9 +1125,9 @@ def command_acknowledge_action(
             raise MKUserError("_ack_comment", _("The comment must not contain semicolons."))
         non_empty_comment = comment
 
-        sticky = 2 if request.var("_ack_sticky") else 0
-        sendnot = 1 if request.var("_ack_notify") else 0
-        perscomm = 1 if request.var("_ack_persistent") else 0
+        sticky = Acknowledgement.STICKY if request.var("_ack_sticky") else Acknowledgement.NONE
+        sendnot = bool(request.var("_ack_notify"))
+        perscomm = bool(request.var("_ack_persistent"))
 
         if request.var("_ack_expire"):
             expire_date = _vs_date().from_html_vars("_ack_expire_date")
@@ -1013,25 +1144,57 @@ def command_acknowledge_action(
                     _("You cannot set an expiration date and time that is in the past:")
                     + f' "{expire_date} {expire_time}"',
                 )
-            expire_text = ";%d" % expire_timestamp
+            expire_on = datetime.fromtimestamp(expire_timestamp)
         else:
-            expire_text = ""
+            expire_on = None
 
-        def make_command_ack(spec, cmdtag):
-            return (
-                "ACKNOWLEDGE_"
-                + cmdtag
-                + "_PROBLEM;%s;%d;%d;%d;%s" % (spec, sticky, sendnot, perscomm, user.id)
-                + (";%s" % livestatus.lqencode(non_empty_comment))
-                + expire_text
+        def make_command_ack(spec: str, cmdtag: str) -> LivestatusCommand:
+            if cmdtag == "HOST":
+                host = spec
+                return AcknowledgeHostProblem(
+                    HostName(host),
+                    sticky,
+                    sendnot,
+                    perscomm,
+                    user.ident,
+                    non_empty_comment,
+                    expire_on,
+                )
+
+            host, service = spec.split(";", 1)
+            return AcknowledgeServiceProblem(
+                HostName(host),
+                service,
+                sticky,
+                sendnot,
+                perscomm,
+                user.ident,
+                non_empty_comment,
+                expire_on,
             )
 
-        if "aggr_tree" in row:  # BI mode
-            commands = [(site, make_command_ack(spec_, cmdtag_)) for site, spec_, cmdtag_ in specs]
+        dialog_options = command.confirm_dialog_options(cmdtag, row, action_rows)
+
+        if _is_bi_aggregation_row(row):
+            commands: list[CommandSpec] = []
+            for site, host, service in _find_all_leaves(row["aggr_tree"]):
+                cmd = (
+                    make_command_ack(f"{host};{service}", "SVC")
+                    if service
+                    else make_command_ack(host, "HOST")
+                )
+                commands.append((site, cmd))
+
+            dialog_options.affected = HTML.with_escaping(
+                _("Affected aggregations: %(count)d") % {"count": len(action_rows)}
+            )
+            dialog_options.additions = dialog_options.additions + HTMLWriter.render_p(
+                _("Command applies to all nested hosts and services in aggregation.")
+            )
         else:
             commands = [make_command_ack(spec, cmdtag)]
 
-        return commands, command.confirm_dialog_options(cmdtag, row, action_rows)
+        return commands, dialog_options
 
     return None
 
@@ -1043,8 +1206,8 @@ CommandAcknowledge = Command(
     confirm_button=_l("Yes, acknowledge"),
     cancel_button=_l("No, discard"),
     deny_button=_l("No, adjust settings"),
-    deny_js_function='function () { cmk.page_menu.toggle_popup("popup_command_acknowledge"); }',
-    icon_name="ack",
+    deny_popup_id="popup_command_acknowledge",
+    icon_name=DynamicIconName("ack"),
     is_shortcut=True,
     is_suggested=True,
     permission=PermissionActionAcknowledge,
@@ -1059,14 +1222,14 @@ CommandAcknowledge = Command(
 def _vs_date() -> DatePicker:
     return DatePicker(
         title=_("Acknowledge problems date picker"),
-        onchange="cmk.page_menu.ack_problems_update_expiration_active_state(this);",
+        on_change=_ACK_EXPIRATION_ON_CHANGE,
     )
 
 
 def _vs_time() -> TimePicker:
     return TimePicker(
         title=_("Acknowledge problems time picker"),
-        onchange="cmk.page_menu.ack_problems_update_expiration_active_state(this);",
+        on_change=_ACK_EXPIRATION_ON_CHANGE,
     )
 
 
@@ -1086,37 +1249,49 @@ def command_remove_acknowledgements_action(
     cmdtag: Literal["HOST", "SVC"],
     spec: str,
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if not request.var("_remove_acknowledgments"):
         return None
 
-    def make_command_rem(spec, cmdtag):
-        return "REMOVE_" + cmdtag + "_ACKNOWLEDGEMENT;%s" % spec
+    def make_command_rem(spec: str, cmdtag: Literal["HOST", "SVC"]) -> LivestatusCommand:
+        if cmdtag == "HOST":
+            host = spec
+            return RemoveHostAcknowledgement(HostName(host))
 
-    if "aggr_tree" in row:  # BI mode
-        specs = []
+        host, service = spec.split(";", 1)
+        return RemoveServiceAcknowledgement(HostName(host), service)
+
+    dialog_options = command.confirm_dialog_options(cmdtag, row, action_rows)
+
+    if _is_bi_aggregation_row(row):
+        commands: list[CommandSpec] = []
         for site, host, service in _find_all_leaves(row["aggr_tree"]):
-            if service:
-                spec = f"{host};{service}"
-                cmdtag = "SVC"
-            else:
-                spec = host
-                cmdtag = "HOST"
-            specs.append((site, spec, cmdtag))
-        commands = [(site, make_command_rem(spec, cmdtag)) for site, spec_, cmdtag_ in specs]
+            cmd = (
+                make_command_rem(f"{host};{service}", "SVC")
+                if service
+                else make_command_rem(host, "HOST")
+            )
+            commands.append((site, cmd))
+
+        dialog_options.affected = HTML.with_escaping(
+            _("Affected aggregations: %(count)d") % {"count": len(action_rows)}
+        )
+        dialog_options.additions = dialog_options.additions + HTMLWriter.render_p(
+            _("Command applies to all nested hosts and services in aggregation.")
+        )
     else:
         commands = [make_command_rem(spec, cmdtag)]
 
-    return commands, command.confirm_dialog_options(cmdtag, row, action_rows)
+    return commands, dialog_options
 
 
 def _number_of_acknowledgements(
     row: Row, action_rows: Rows, cmdtag: Literal["HOST", "SVC"]
 ) -> int | None:
     # TODO: Can we also find out the number of acknowledgments for BI aggregation rows?
-    if "aggr_tree" in row:  # BI mode
+    if _is_bi_aggregation_row(row):
         return None
 
     return len(
@@ -1143,7 +1318,7 @@ CommandRemoveAcknowledgments = Command(
     title=_l("Remove acknowledgments"),
     confirm_title=_l("Remove all acknowledgments?"),
     confirm_button=_l("Remove all"),
-    icon_name="ack",
+    icon_name=DynamicIconName("ack"),
     permission=PermissionActionAcknowledge,
     group=CommandGroupAcknowledge,
     tables=["host", "service", "aggr"],
@@ -1172,10 +1347,10 @@ PermissionActionAddComment = Permission(
 )
 
 
-def command_add_comment_render(what: str) -> None:
+def command_add_comment_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.text_input(
-        "_comment",
+        varname="_comment",
         id_="comment",
         size=60,
         submit="_add_comment",
@@ -1189,7 +1364,9 @@ def command_add_comment_render(what: str) -> None:
     html.jsbutton(
         "_cancel",
         _("Cancel"),
-        onclick="cmk.page_menu.close_popup(this);document.getElementById('comment').value=''",
+        click_action=ClickAction(
+            action="page_menu_close_popup", arguments={"reset_input_id": "comment"}
+        ),
     )
     html.close_div()
 
@@ -1197,21 +1374,23 @@ def command_add_comment_render(what: str) -> None:
 def command_add_comment_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if request.var("_add_comment"):
         comment = request.get_str_input("_comment")
         if not comment:
             raise MKUserError("_comment", _("You need to supply a comment."))
-        cmd = (
-            "ADD_"
-            + cmdtag
-            + f"_COMMENT;{spec};1;{user.id}"
-            + (";%s" % livestatus.lqencode(comment))
-        )
+
+        host = row["host_name"]
+        if cmdtag == "HOST":
+            cmd: LivestatusCommand = AddHostComment(HostName(host), comment, True, user.ident)
+        else:
+            service = row["service_description"]
+            cmd = AddServiceComment(HostName(host), comment, True, user.ident, service)
+
         return cmd, command.confirm_dialog_options(cmdtag, row, action_rows)
     return None
 
@@ -1221,7 +1400,7 @@ CommandAddComment = Command(
     title=_l("Add comment"),
     confirm_title=_l("Add comment?"),
     confirm_button=_l("Add"),
-    icon_name="comment",
+    icon_name=DynamicIconName("comment"),
     permission=PermissionActionAddComment,
     tables=["host", "service"],
     group=CommandGroupVarious,
@@ -1268,20 +1447,25 @@ def hosts_user_can_see(users_sites: list[SiteId] | None = None) -> Sequence[str]
 
 class CommandGroupDowntimes(CommandGroup):
     @property
+    @override
     def ident(self) -> str:
         return "downtimes"
 
     @property
+    @override
     def title(self) -> str:
         return _("Schedule downtimes")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 10
 
 
 class RecurringDowntimes(Protocol):
-    def choices(self) -> Choices: ...
+    def choices(self) -> list[Choice]: ...
+
+    def recurrences(self) -> Sequence[DowntimeRecurrence]: ...
 
     def show_input_elements(self, default: str) -> None: ...
 
@@ -1291,8 +1475,11 @@ class RecurringDowntimes(Protocol):
 
 
 class NoRecurringDowntimes:
-    def choices(self) -> Choices:
+    def choices(self) -> list[Choice]:
         return [("0", "never")]
+
+    def recurrences(self) -> Sequence[DowntimeRecurrence]:
+        return [DowntimeRecurrence(recur="fixed", title=_("never"))]
 
     def show_input_elements(self, default: str) -> None:
         html.open_div(class_="group")
@@ -1302,18 +1489,19 @@ class NoRecurringDowntimes:
             deflt=default,
             read_only=True,
         )
-        render_cre_upgrade_button()
+        render_community_upgrade_button()
         html.close_div()
 
     def number(self) -> int:
         return 0
 
-    def title_prefix(self, recurring_number: int) -> str:
+    def title_prefix(self, recurring_number: int) -> str:  # noqa: ARG002
         return _("Schedule an immediate downtime")
 
 
 class CommandScheduleDowntimes(Command):
     def __init__(self, recurring_downtimes: RecurringDowntimes) -> None:
+        self.recurring_downtimes = recurring_downtimes
         super().__init__(
             ident="schedule_downtimes",
             title=_l("Schedule downtimes"),
@@ -1321,8 +1509,8 @@ class CommandScheduleDowntimes(Command):
             confirm_button=_l("Yes, schedule"),
             cancel_button=_l("No, discard"),
             deny_button=_l("No, adjust settings"),
-            deny_js_function='function() { cmk.page_menu.toggle_popup("popup_command_schedule_downtimes"); }',
-            icon_name="downtime",
+            deny_popup_id="popup_command_schedule_downtimes",
+            icon_name=DynamicIconName("downtime"),
             is_shortcut=True,
             is_suggested=True,
             permission=PermissionActionDowntimes,
@@ -1335,14 +1523,15 @@ class CommandScheduleDowntimes(Command):
             ).confirm_dialog_additions,
         )
 
+    @override
     def user_confirm_options(
         self, len_rows: int, cmdtag: Literal["HOST", "SVC"]
     ) -> list[tuple[str, str]]:
         if cmdtag == "SVC" and not request.var("_down_remove"):
             return [
                 (
-                    _("Schedule downtime for %d %s")
-                    % (len_rows, ungettext("service", "services", len_rows)),
+                    _("Schedule downtime for %(count)d %(services)s")
+                    % {"count": len_rows, "services": ungettext("service", "services", len_rows)},
                     "_do_confirm_service_downtime",
                 ),
                 (_("Schedule downtime on host"), "_do_confirm_host_downtime"),
@@ -1362,11 +1551,14 @@ class CommandScheduleDowntimesForm:
         self._render_advanced_options(what)
         self._render_confirm_buttons(what)
 
-    def _render_adhoc_comment(self, what: str) -> None:
+    def _render_adhoc_comment(self, what: str) -> None:  # noqa: ARG002
         adhoc_duration = active_config.adhoc_downtime.get("duration")
         adhoc_comment = active_config.adhoc_downtime.get("comment", "")
         html.open_div(class_="group")
-        html.button("_down_adhoc", _("Ad hoc for %d minutes") % adhoc_duration)
+        html.button(
+            "_down_adhoc",
+            _("Ad hoc for %(adhoc_duration)d minutes") % {"adhoc_duration": adhoc_duration},
+        )
         html.nbsp()
         html.write_text_permissive(_("Comment") + ": " + adhoc_comment)
         html.hr()
@@ -1375,18 +1567,25 @@ class CommandScheduleDowntimesForm:
     def _render_comment(self) -> None:
         html.open_div(class_="group")
         html.text_input(
-            "_down_comment",
+            varname="_down_comment",
             id_="down_comment",
             size=60,
             label=_("Comment"),
             required=not self._adhoc_downtime_configured(),
             placeholder=_("What is the occasion?"),
             submit="_down_custom",
-            oninput="cmk.forms.enable_submit_buttons_on_nonempty_input(this, ['_down_host', '_down_service']);",
+            ts_function=TSFunctionCall(
+                function_name="enable_submit_buttons_on_input",
+                arguments={"button_ids": ["_down_host", "_down_service"]},
+            ),
         )
         if request.get_str_input("_down_comment"):
-            html.final_javascript(
-                "cmk.forms.enable_submit_buttons_on_nonempty_input(document.getElementById('down_comment'), ['_down_host', '_down_service']);"
+            html.call_ts_function(
+                function_name="enable_submit_buttons_on_nonempty_input",
+                arguments={
+                    "input_id": "down_comment",
+                    "button_ids": ["_down_host", "_down_service"],
+                },
             )
         html.close_div()
 
@@ -1401,42 +1600,58 @@ class CommandScheduleDowntimesForm:
         html.td(_("Duration"))
         html.open_td(class_="down_duration")
         html.write_html(self._get_duration_options())
-        html.a(_("(Edit presets)"), href=self._get_presets_url(), class_="down_presets")
+        html.a(_("(edit presets)"), href=self._get_presets_url(), class_="down_presets")
         html.close_td()
         html.close_tr()
 
         html.open_tr()
-        html.open_td()
+        html.open_td(style="vertical-align:middle;")
         html.write_text_permissive(_("Start"))
         html.close_td()
         html.open_td()
-        _vs_date().render_input("_down_from_date", time.strftime("%Y-%m-%d"))
-        _vs_time().render_input("_down_from_time", time.strftime("%H:%M"))
-        html.span(
-            timezone_utc_offset_str()
-            + " "
-            + _("Server time (currently: %s)") % time.strftime("%m/%d/%Y %H:%M", time.localtime()),
-            class_="server_time",
+        html.vue_component(
+            "cmk-date-time-picker",
+            data={
+                "date_varprefix": "_down_from_date",
+                "time_varprefix": "_down_from_time",
+                "date_value": time.strftime("%Y-%m-%d"),
+                "time_value": time.strftime("%H:%M"),
+                "server_time_text": timezone_utc_offset_str()
+                + " "
+                + _("Server time (currently: %(current_time)s)")
+                % {"current_time": time.strftime("%Y-%m-%d %H:%M", time.localtime())},
+            },
+            **TSFunctionCall(
+                function_name="update_down_duration_button_on_change"
+            ).data_attributes(),
         )
         html.close_td()
         html.close_tr()
 
         # End section
         html.open_tr()
-        html.open_td()
+        html.open_td(style="vertical-align:middle;")
         html.write_text_permissive(_("End"))
         html.close_td()
         html.open_td()
-        _vs_date().render_input("_down_to_date", time.strftime("%Y-%m-%d"))
         default_endtime: float = time.time() + 7200
-        _vs_time().render_input(
-            "_down_to_time", time.strftime("%H:%M", time.localtime(default_endtime))
-        )
-        html.span(
-            timezone_utc_offset_str(default_endtime) + " " + _("Server time"),
-            class_="server_time",
+        html.vue_component(
+            "cmk-date-time-picker",
+            data={
+                "date_varprefix": "_down_to_date",
+                "time_varprefix": "_down_to_time",
+                "date_value": time.strftime("%Y-%m-%d"),
+                "time_value": time.strftime("%H:%M", time.localtime(default_endtime)),
+                "server_time_text": timezone_utc_offset_str(default_endtime)
+                + " "
+                + _("Server time"),
+            },
+            **TSFunctionCall(
+                function_name="update_down_duration_button_on_change"
+            ).data_attributes(),
         )
         html.close_td()
+        html.close_tr()
 
         # Repeat section
         html.open_tr()
@@ -1447,69 +1662,73 @@ class CommandScheduleDowntimesForm:
         self.recurring_downtimes.show_input_elements(default="0")
 
         html.close_td()
+        html.close_tr()
 
         html.close_table()
         html.close_div()
 
     def _get_duration_options(self) -> HTML:
         duration_options = HTML.empty()
-        for nr, time_range in enumerate(active_config.user_downtime_timeranges):
+        is_first_rendered = True
+        for time_range in active_config.user_downtime_timeranges:
             css_class = ["button", "duration"]
             time_range_end = time_range["end"]
-            if nr == 0:
-                end_time = time_interval_end(time_range_end, self._current_local_time())
-                html.final_javascript(
-                    f'cmk.utils.update_time("date__down_to_date","{time.strftime("%Y-%m-%d", time.localtime(end_time))}");'
-                )
-                html.final_javascript(
-                    f'cmk.utils.update_time("time__down_to_time","{time.strftime("%H:%M", time.localtime(end_time))}");'
+            end_time = time_interval_end(time_range_end, self._current_local_time())
+            if (local_end_time := _local_time_if_representable(end_time)) is None:
+                continue
+            if is_first_rendered:
+                is_first_rendered = False
+                duration_options += self._render_update_time(
+                    "date__down_to_date", time.strftime("%Y-%m-%d", local_end_time)
+                ) + self._render_update_time(
+                    "time__down_to_time", time.strftime("%H:%M", local_end_time)
                 )
                 css_class += ["active"]
 
+            varname = f"_downrange__{time_range['end']}"
             duration_options += html.render_input(
-                name=(varname := f"_downrange__{time_range['end']}"),
+                name=varname,
                 type_="button",
                 id_=varname,
                 class_=css_class,
                 value=_u(time_range["title"]),
-                onclick=self._get_onclick(time_range_end, varname),
+                **self._get_click_action(time_range_end, varname).data_attributes(),
                 submit="_set_date_and_time",
             )
         return duration_options
 
+    @staticmethod
+    def _render_update_time(target: str, value: str) -> HTML:
+        return HTMLWriter.render_div(
+            "",
+            data_cmk_call_ts_function="update_time",
+            data_cmk_call_ts_arguments=json.dumps({"target": target, "time": value}),
+        )
+
     def _get_presets_url(self) -> str:
         return makeuri_contextless(
             request,
-            [("mode", "edit_configvar"), ("varname", "user_downtime_timeranges")],
-            filename="wato.py",
+            [("varname", "user_downtime_timeranges")],
+            filename="global_settings.py",
         )
 
-    def _vs_date(self) -> DatePicker:
-        return DatePicker(
-            title=_("Downtime date picker"),
-            onchange="cmk.page_menu.update_down_duration_button();",
-        )
-
-    def _vs_time(self) -> TimePicker:
-        return TimePicker(
-            title=_("Downtime time picker"),
-            onchange="cmk.page_menu.update_down_duration_button();",
-        )
-
-    def _get_onclick(
+    def _get_click_action(
         self,
         time_range_end: int | Literal["next_day", "next_week", "next_month", "next_year"],
         id_: str,
-    ) -> str:
+    ) -> ClickAction:
         start_time = self._current_local_time()
         end_time = time_interval_end(time_range_end, start_time)
 
-        return (
-            f'cmk.page_menu.update_down_duration_button("{id_}");'
-            f'cmk.utils.update_time("date__down_from_date","{time.strftime("%Y-%m-%d", time.localtime(start_time))}");'
-            f'cmk.utils.update_time("time__down_from_time","{time.strftime("%H:%M", time.localtime(start_time))}");'
-            f'cmk.utils.update_time("date__down_to_date","{time.strftime("%Y-%m-%d", time.localtime(end_time))}");'
-            f'cmk.utils.update_time("time__down_to_time","{time.strftime("%H:%M", time.localtime(end_time))}");'
+        return ClickAction(
+            action="downtime_duration_select",
+            arguments={
+                "id": id_,
+                "from_date": time.strftime("%Y-%m-%d", time.localtime(start_time)),
+                "from_time": time.strftime("%H:%M", time.localtime(start_time)),
+                "to_date": time.strftime("%Y-%m-%d", time.localtime(end_time)),
+                "to_time": time.strftime("%H:%M", time.localtime(end_time)),
+            },
         )
 
     def _render_advanced_options(self, what: str) -> None:
@@ -1518,7 +1737,7 @@ class CommandScheduleDowntimesForm:
         with foldable_container(
             treename="advanced_down_options",
             id_="adv_down_opts",
-            isopen=False,
+            isopen=user.get_tree_state("advanced_down_options", "adv_down_opts", False),
             title=_("Advanced options"),
             indent=False,
         ):
@@ -1602,7 +1821,7 @@ class CommandScheduleDowntimesForm:
         cmdtag: Literal["HOST", "SVC"],
         spec: str,
         row: Row,
-        row_index: int,
+        row_index: int,  # noqa: ARG002
         action_rows: Rows,
     ) -> CommandActionResult:
         """Prepares the livestatus command for any received downtime information through WATO"""
@@ -1615,30 +1834,22 @@ class CommandScheduleDowntimesForm:
                 start_time = self._custom_start_time()
                 end_time = self._custom_end_time(start_time)
 
-            if recurring_number == 8 and not 1 <= time.localtime(start_time).tm_mday <= 28:
-                raise MKUserError(
-                    None,
-                    _(
-                        "The start of a recurring downtime can only be set for "
-                        "days 1-28 of a month."
-                    ),
-                )
-
             comment = self._comment()
             delayed_duration = self._flexible_option()
             mode = _determine_downtime_mode(recurring_number, delayed_duration)
             downtime = DowntimeSchedule(start_time, end_time, mode, delayed_duration, comment)
             cmdtag, specs, action_rows = self._downtime_specs(cmdtag, row, action_rows, spec)
-            if "aggr_tree" in row:  # BI mode
+            dialog_options = command.confirm_dialog_options(cmdtag, row, action_rows)
+            if _is_bi_aggregation_row(row):
                 node: CompiledAggrTree = row["aggr_tree"]
-                return (
-                    _bi_commands(downtime, node),
-                    command.confirm_dialog_options(cmdtag, row, action_rows),
+                dialog_options.affected = HTML.with_escaping(
+                    _("Affected aggregations: %(count)d") % {"count": len(action_rows)}
                 )
-            return (
-                [downtime.livestatus_command(spec_, cmdtag) for spec_ in specs],
-                command.confirm_dialog_options(cmdtag, row, action_rows),
-            )
+                dialog_options.additions = dialog_options.additions + HTMLWriter.render_p(
+                    _("Command applies to all nested hosts and services in aggregation.")
+                )
+                return _bi_commands(downtime, node), dialog_options
+            return [downtime.livestatus_command(spec_, cmdtag) for spec_ in specs], dialog_options
 
         return None
 
@@ -1648,7 +1859,7 @@ class CommandScheduleDowntimesForm:
     def confirm_dialog_additions(
         self,
         cmdtag: Literal["HOST", "SVC"],
-        row: Row,
+        row: Row,  # noqa: ARG002
         action_rows: Rows,
     ) -> HTML:
         start_at = self._custom_start_time()
@@ -1672,8 +1883,8 @@ class CommandScheduleDowntimesForm:
         attributes = HTML.empty()
         if recurring_number_from_html := self.recurring_downtimes.number():
             attributes += HTMLWriter.render_li(
-                _("Repeats every %s")
-                % self.recurring_downtimes.choices()[recurring_number_from_html][1]
+                _("Repeats every %(interval)s")
+                % {"interval": self.recurring_downtimes.choices()[recurring_number_from_html][1]}
             )
 
         vs_host_downtime = self._vs_host_downtime()
@@ -1692,17 +1903,17 @@ class CommandScheduleDowntimesForm:
             minutes, _seconds = divmod(remaining_seconds, 60)
             attributes += HTMLWriter.render_li(
                 _(
-                    "Starts if host/service goes DOWN/UNREACH with a max. duration of %d hours and %d %s."
+                    "Starts if host/service goes DOWN/UNREACH with a max. duration of %(hours)d hours and %(minutes)d %(minute_label)s."
                 )
-                % (
-                    hours,
-                    minutes,
-                    ungettext(
+                % {
+                    "hours": hours,
+                    "minutes": minutes,
+                    "minute_label": ungettext(
                         "minute",
                         "minutes",
                         minutes,
                     ),
-                )
+                }
             )
 
         if attributes:
@@ -1713,12 +1924,14 @@ class CommandScheduleDowntimesForm:
             )
 
         return additions + HTMLWriter.render_p(
-            _("<u>Info</u>: Downtime also applies to all services of the %s.")
-            % ungettext(
-                "host",
-                "hosts",
-                len(action_rows),
-            )
+            _("<u>Info</u>: Downtime also applies to all services of the %(hosts)s.")
+            % {
+                "hosts": ungettext(
+                    "host",
+                    "hosts",
+                    len(action_rows),
+                )
+            }
             if cmdtag == "HOST"
             else _("<u>Info</u>: Downtime does not apply to host.")
         )
@@ -1800,34 +2013,53 @@ class CommandScheduleDowntimesForm:
         vs_host_downtime = self._vs_host_downtime()
         included_from_html = vs_host_downtime.from_html_vars("_include_children")
         vs_host_downtime.validate_value(included_from_html, "_include_children")
+
+        downtime_from_bi_aggregation = _is_bi_aggregation_row(row)
+
         if "_include_children" in included_from_html:  # only for hosts
             if (recurse := included_from_html.get("_include_children")) is not None:
-                specs = [spec] + self._get_child_hosts(row["site"], [spec], recurse=recurse)
+                specs = [spec] + child_hosts(sites.live(), row["site"], [spec], recurse=recurse)
         elif request.var("_down_host"):  # set on hosts instead of services
-            specs = [spec.split(";")[0]]
+            specs = [spec.split(";", maxsplit=1)[0]]
             cmdtag = "HOST"
             # We do not want to count the services but the affected hosts in this case.
             # Since we can not get actual host rows here, we use one row per affected host
             # as an approximation. This is good enough to count the affected hosts.
 
             if not user.may("general.see_all"):
-                user_hosts = hosts_user_can_see(
-                    users_sites=list({SiteId(row["site"]) for row in action_rows})
-                )
+                if downtime_from_bi_aggregation:
+                    # BI rows can refer to multiple sites and have no top-level "site".
+                    users_sites = list(
+                        {
+                            SiteId(site_id)
+                            for action_row in action_rows
+                            for site_id, _hostname in action_row["aggr_hosts"]
+                        }
+                    )
+                else:
+                    users_sites = list({SiteId(action_row["site"]) for action_row in action_rows})
+                user_hosts = hosts_user_can_see(users_sites=users_sites)
                 specs = [spec for spec in specs if spec in user_hosts]
-                action_rows = [ar for ar in action_rows if ar["host_name"] in user_hosts]
+                if downtime_from_bi_aggregation:
+                    action_rows = [
+                        ar
+                        for ar in action_rows
+                        if all(host[1] in user_hosts for host in ar["aggr_hosts"])
+                    ]
+                else:
+                    action_rows = [ar for ar in action_rows if ar.get("host_name") in user_hosts]
 
-            seen = set()
-            host_action_rows = []
-            for action_row in action_rows:
-                if action_row["host_name"] not in seen:
-                    seen.add(action_row["host_name"])
-                    host_action_rows.append(action_row)
-            action_rows = host_action_rows
-
+            if not downtime_from_bi_aggregation:
+                seen = set()
+                host_action_rows = []
+                for action_row in action_rows:
+                    if (host_name := action_row.get("host_name")) not in seen:
+                        seen.add(host_name)
+                        host_action_rows.append(action_row)
+                action_rows = host_action_rows
         else:
             specs = [spec]
-        return cmdtag, specs, action_rows
+        return cmdtag, specs, action_rows  # type: ignore[possibly-undefined]
 
     def _vs_down_from(self) -> AbsoluteDate:
         return AbsoluteDate(
@@ -1850,23 +2082,6 @@ class CommandScheduleDowntimesForm:
             cssclass="inline",
         )
 
-    def _get_child_hosts(self, site, hosts, recurse):
-        hosts = set(hosts)
-
-        sites.live().set_only_sites([site])
-        query = "GET hosts\nColumns: name\n"
-        query += "".join([f"Filter: parents >= {host}\n" for host in hosts])
-        query += f"Or: {len(hosts)}\n"
-        children = sites.live().query_column(query)
-        sites.live().set_only_sites(None)
-
-        # Recursion, but try to avoid duplicate work
-        new_children = set(children) - hosts
-        if new_children and recurse:
-            rec_childs = self._get_child_hosts(site, new_children, True)
-            new_children.update(rec_childs)
-        return list(new_children)
-
     def _adhoc_downtime_configured(self) -> bool:
         return bool(active_config.adhoc_downtime and active_config.adhoc_downtime.get("duration"))
 
@@ -1879,12 +2094,7 @@ def _determine_downtime_mode(recurring_number: int, delayed_duration: int) -> in
     """
     fixed_downtime = 0 if delayed_duration else 1
 
-    if recurring_number:
-        mode = recurring_number * 2 + fixed_downtime
-    else:
-        mode = fixed_downtime
-
-    return mode
+    return recurring_number * 2 + fixed_downtime if recurring_number else fixed_downtime
 
 
 class DowntimeSchedule:
@@ -1895,22 +2105,34 @@ class DowntimeSchedule:
         self.end_time = end_time
         self.mode = mode
         self.delayed_duration = delayed_duration
-        self.comment = comment
+        self.comment = f"Author ({user.id}): {comment}"
 
-    def livestatus_command(self, specification: str, cmdtag: Literal["HOST", "SVC"]) -> str:
-        return (
-            ("SCHEDULE_" + cmdtag + "_DOWNTIME;%s;" % specification)
-            + (
-                "%d;%d;%d;0;%d;%s;"
-                % (
-                    self.start_time,
-                    self.end_time,
-                    self.mode,
-                    self.delayed_duration,
-                    user.id,
-                )
+    def livestatus_command(
+        self, specification: str, cmdtag: Literal["HOST", "SVC"]
+    ) -> LivestatusCommand:
+        if cmdtag == "HOST":
+            host = specification
+            return ScheduleHostDowntime(
+                HostName(host),
+                datetime.fromtimestamp(self.start_time),
+                datetime.fromtimestamp(self.end_time),
+                self.mode,
+                0,
+                self.delayed_duration,
+                user.ident,
+                self.comment,
             )
-            + livestatus.lqencode(self.comment)
+        host, service = specification.split(";", 1)
+        return ScheduleServiceDowntime(
+            HostName(host),
+            datetime.fromtimestamp(self.start_time),
+            datetime.fromtimestamp(self.end_time),
+            self.mode,
+            0,
+            self.delayed_duration,
+            user.ident,
+            self.comment,
+            service,
         )
 
 
@@ -1919,6 +2141,7 @@ def _confirm_dialog_date_and_time_format(timestamp: float, show_timezone: bool =
     'Mon, 01. January 2042 at 01:23 [UTC+01:00]'"""
     local_time = time.localtime(timestamp)
     return (
+        # astrein: disable=localization-named-placeholder
         time.strftime(_("%a, %d. %B %Y at %H:%M"), local_time)
         + (" " + timezone_utc_offset_str(timestamp))
         if show_timezone
@@ -1940,6 +2163,13 @@ def _bi_commands(downtime: DowntimeSchedule, node: CompiledAggrTree) -> Sequence
     return commands_aggr
 
 
+def _is_bi_aggregation_row(row: Row) -> bool:
+    """Identify whether a row belongs to a BI aggregation."""
+    # INFO: this is a legacy detection mechanism that was copy and pasted all over the place.
+    # Although the check is a bit hacky, it at least brings it to one place.
+    return "aggr_tree" in row
+
+
 def _find_all_leaves(
     node: CompiledAggrRule | CompiledAggrLeaf,
 ) -> list[tuple[SiteId | None, HostName, ServiceName | None]]:
@@ -1955,13 +2185,19 @@ def _find_all_leaves(
             entries += _find_all_leaves(n)
         return entries
 
-    # place holders
-    return []
+    assert_never(node)
+
+
+def _local_time_if_representable(timestamp: float) -> time.struct_time | None:
+    try:
+        return time.localtime(timestamp)
+    except OverflowError, OSError, ValueError:
+        return None
 
 
 def time_interval_end(
     time_value: int | Literal["next_day", "next_week", "next_month", "next_year"], start_time: float
-) -> float | None:
+) -> float:
     now = time.localtime(start_time)
     if isinstance(time_value, int):
         return start_time + time_value
@@ -1987,10 +2223,10 @@ def time_interval_end(
         return time.mktime((new_year, new_month, 1, 0, 0, 0, 0, 0, now.tm_isdst))
     if time_value == "next_year":
         return time.mktime((now.tm_year, 12, 31, 23, 59, 59, 0, 0, now.tm_isdst)) + 1
-    return None
+    assert_never(time_value)
 
 
-def command_remove_downtime_render(what: str) -> None:
+def command_remove_downtime_render(what: str) -> None:  # noqa: ARG001
     html.button("_remove_downtimes", _("Remove"))
 
 
@@ -1999,12 +2235,14 @@ def command_remove_downtime_action(
     cmdtag: Literal["HOST", "SVC"],
     spec: str,
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if request.has_var("_remove_downtimes"):
         if "downtime_id" in row:
             return _rm_downtime_from_downtime_datasource(command, cmdtag, spec, row, action_rows)
+        if _is_bi_aggregation_row(row):
+            return _rm_downtime_from_bi_aggregation(command, row, action_rows)
         return _rm_downtime_from_hst_or_svc_datasource(command, cmdtag, row, action_rows)
     return None
 
@@ -2012,38 +2250,95 @@ def command_remove_downtime_action(
 def _rm_downtime_from_downtime_datasource(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
     action_rows: Rows,
 ) -> CommandActionResult:
     return (
-        f"DEL_{cmdtag}_DOWNTIME;{spec}",
-        command.confirm_dialog_options(
-            cmdtag,
-            row,
-            action_rows,
-        ),
-    )
+        DeleteHostDowntime(int(row["downtime_id"]))
+        if cmdtag == "HOST"
+        else DeleteServiceDowntime(int(row["downtime_id"]))
+    ), command.confirm_dialog_options(cmdtag, row, action_rows)
 
 
 def _rm_downtime_from_hst_or_svc_datasource(
     command: Command, cmdtag: Literal["HOST", "SVC"], row: Row, action_rows: Rows
-) -> tuple[list[str], CommandConfirmDialogOptions] | None:
+) -> tuple[Sequence[LivestatusCommand], CommandConfirmDialogOptions] | None:
     if not user.may("action.remove_all_downtimes"):
         return None
 
-    downtime_ids = []
     if cmdtag == "HOST":
         prefix = "host_"
+        cmd: type[BaseDeleteDowntime] = DeleteHostDowntime
     else:
         prefix = "service_"
-    for id_ in row[prefix + "downtimes"]:
-        if id_ != "":
-            downtime_ids.append(int(id_))
+        cmd = DeleteServiceDowntime
+
+    downtime_ids = []
+    if (downtimes := row.get(prefix + "downtimes")) is None:
+        downtime_ids = _query_downtime_ids_for_leaf(
+            row.get("site"),
+            row["host_name"],
+            row["service_description"] if cmdtag == "SVC" else None,
+        )
+    else:
+        for id_ in downtimes:
+            if id_ != "":
+                downtime_ids.append(int(id_))
+
     commands = []
     for dtid in downtime_ids:
-        commands.append(f"DEL_{cmdtag}_DOWNTIME;{dtid}\n")
+        commands.append(cmd(dtid))
     return commands, command.confirm_dialog_options(cmdtag, row, action_rows)
+
+
+def _rm_downtime_from_bi_aggregation(
+    command: Command,
+    row: Row,
+    action_rows: Rows,
+) -> tuple[Sequence[CommandSpec], CommandConfirmDialogOptions] | None:
+    if not user.may("action.remove_all_downtimes"):
+        return None
+
+    # TODO: look into a better way of doing this in bulk. This code is following an established
+    # pattern of traversing the tree and collecting commands, but we could probably do this in one
+    # query to livestatus instead of N+1.
+    commands: list[CommandSpec] = [
+        (site, DeleteServiceDowntime(id_) if service else DeleteHostDowntime(id_))
+        for site, host, service in _find_all_leaves(row["aggr_tree"])
+        for id_ in _query_downtime_ids_for_leaf(site, host, service)
+    ]
+
+    # HACK: the confirm dialog only accepts HOST or SVC as the cmdtag. We don't want to add support
+    # for BI aggregations in the core command logic. Already too much BI logic has bled into this
+    # module. So instead, we will generate the options and then patch the values after the fact.
+    dialog_options = command.confirm_dialog_options("HOST", row, action_rows)
+    dialog_options.affected = HTML.with_escaping(
+        _("Affected aggregations: %(count)d") % {"count": len(action_rows)}
+    )
+    dialog_options.additions = dialog_options.additions + HTMLWriter.render_p(
+        _("Command applies to all nested hosts and services in aggregation.")
+    )
+
+    return commands, dialog_options
+
+
+def _query_downtime_ids_for_leaf(
+    site: SiteId | None,
+    host: HostName,
+    service: ServiceName | None,
+) -> list[int]:
+    q = Query(
+        columns=[Downtimes.id],
+        filter_expr=And(
+            Downtimes.host_name.equals(host),
+            Downtimes.service_description.equals(str(service)) if service else NothingExpression(),
+            Downtimes.is_service.equals(1 if service else 0),
+        ),
+    )
+    only_sites = [site] if site else None
+
+    return [int(row["id"]) for row in q.fetchall(sites.live(), only_sites=only_sites)]
 
 
 CommandRemoveDowntimesHostServicesTable = Command(
@@ -2052,8 +2347,9 @@ CommandRemoveDowntimesHostServicesTable = Command(
     confirm_title=_l("Remove scheduled downtimes?"),
     confirm_button=_l("Remove"),
     permission=PermissionActionDowntimes,
+    additional_permissions=(PermissionRemoveAllDowntimes,),
     group=CommandGroupDowntimes,
-    tables=["host", "service"],
+    tables=["host", "service", "aggr"],
     is_shortcut=False,
     is_suggested=False,
     render=command_remove_downtime_render,
@@ -2075,45 +2371,43 @@ CommandRemoveDowntimesDowntimesTable = Command(
 )
 
 
-@request_memoize()
-def _ack_host_comments() -> set[str]:
-    return {
-        str(comment)
-        for comment in sites.live().query_column(
-            "GET comments\nColumns: comment_id\nFilter: is_service = 0\nFilter: entry_type = 4"
-        )
-    }
+# Host comments have an empty service description.
+type _CommentOwner = tuple[SiteId, HostName, str]
+
+
+def _comment_owner(row: Row) -> _CommentOwner:
+    return row["site"], row["host_name"], row["service_description"]
 
 
 @request_memoize()
-def _ack_service_comments() -> set[str]:
-    return {
-        str(comment)
-        for comment in sites.live().query_column(
-            "GET comments\nColumns: comment_id\nFilter: is_service = 1\nFilter: entry_type = 4"
-        )
-    }
-
-
-def _acknowledgement_needs_removal(
-    cmdtag: Literal["HOST", "SVC"], comments_to_be_removed: set[str]
-) -> bool:
-    return (cmdtag == "HOST" and _ack_host_comments().issubset(comments_to_be_removed)) or (
-        cmdtag == "SVC" and _ack_service_comments().issubset(comments_to_be_removed)
+def _ack_comment_ids_by_owner() -> Mapping[_CommentOwner, set[int]]:
+    query = Query(
+        columns=[Comments.host_name, Comments.service_description, Comments.id],
+        filter_expr=Comments.entry_type.equals(4),
     )
+    ids: defaultdict[_CommentOwner, set[int]] = defaultdict(set)
+    for row in query.fetchall(sites.live(), include_site_ids=True):
+        ids[_comment_owner(row)].add(row["id"])
+    return ids
+
+
+def _acknowledgement_needs_removal(row: Row, action_rows: Rows) -> bool:
+    owner = _comment_owner(row)
+    to_be_removed = {r["comment_id"] for r in action_rows if _comment_owner(r) == owner}
+    return _ack_comment_ids_by_owner().get(owner, set()) <= to_be_removed
 
 
 def command_remove_comments_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
     row: Row,
     action_rows: Rows,
 ) -> HTML:
     if len(action_rows) > 1:
-        return HTML.without_escaping(_("Total comments: %d") % len(action_rows))
+        return HTML.without_escaping(_("Total comments: %(count)d") % {"count": len(action_rows)})
     return HTML.without_escaping(_("Author: ")) + row["comment_author"]
 
 
-def command_remove_comments_render(what: str) -> None:
+def command_remove_comments_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     html.button("_delete_comments", _("Delete"), cssclass="hot")
     html.button("_cancel", _("Cancel"))
@@ -2125,7 +2419,7 @@ def command_remove_comments_action(
     cmdtag: Literal["HOST", "SVC"],
     spec: str,
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if not request.has_var("_delete_comments"):
@@ -2134,25 +2428,24 @@ def command_remove_comments_action(
     # general one. The latter one only removes the comment itself, not the "acknowledged" state.
     # NOTE: We get the commend ID (an int) as a str via the spec parameter (why???), but we need
     # the specification of the host or service for REMOVE_FOO_ACKNOWLEDGEMENT.
-    commands = []
-    if row.get("comment_entry_type") == 4:  # an acknowledgement
-        # NOTE: REMOVE_FOO_ACKNOWLEDGEMENT removes all non-persistent acknowledgement comments.
-        # This means if we remove some acknowledgement comments, we should only fire
-        # REMOVE_FOO_ACKNOWLEDGEMENT if there are no other acknowledgement comments left.
-        comments_to_be_removed = {str(r["comment_id"]) for r in action_rows}
-        if _acknowledgement_needs_removal(cmdtag, comments_to_be_removed):
-            if cmdtag == "HOST":
-                rm_ack = f"REMOVE_HOST_ACKNOWLEDGEMENT;{row['host_name']}"
-            else:
-                rm_ack = (
-                    f"REMOVE_SVC_ACKNOWLEDGEMENT;{row['host_name']};{row['service_description']}"
-                )
-            commands.append(rm_ack)
+    commands: list[LivestatusCommand] = []
+    # NOTE: REMOVE_FOO_ACKNOWLEDGEMENT removes all non-persistent acknowledgement comments.
+    # This means if we remove some acknowledgement comments, we should only fire
+    # REMOVE_FOO_ACKNOWLEDGEMENT if that host or service has no other acknowledgement
+    # comments left. comment_entry_type 4 is an acknowledgement.
+    if row.get("comment_entry_type") == 4 and _acknowledgement_needs_removal(row, action_rows):
+        if cmdtag == "HOST":
+            rm_ack: LivestatusCommand = RemoveHostAcknowledgement(HostName(row["host_name"]))
+        else:
+            rm_ack = RemoveServiceAcknowledgement(
+                HostName(row["host_name"]), row["service_description"]
+            )
+        commands.append(rm_ack)
     # Nevertheless, we need the general command, too, even for acknowledgements: The
     # acknowledgement might be persistent, so REMOVE_FOO_ACKNOWLEDGEMENT leaves the comment
     # itself, that's the whole point of being persistent. The only way to get rid of such a
     # comment is via DEL_FOO_COMMENT.
-    del_cmt = f"DEL_HOST_COMMENT;{spec}" if cmdtag == "HOST" else f"DEL_SVC_COMMENT;{spec}"
+    del_cmt = DeleteHostComment(int(spec)) if cmdtag == "HOST" else DeleteServiceComment(int(spec))
     commands.append(del_cmt)
     return commands, command.confirm_dialog_options(
         cmdtag,

@@ -16,6 +16,10 @@ def test_natural_sort() -> None:
     assert sorted_items == correct_order
 
 
+def test_natural_sort_with_empty_string() -> None:
+    assert natural_sort(["", "host1", "host2"]) == ["", "host1", "host2"]
+
+
 def test_natural_sort_dict() -> None:
     items = {
         "key1": "_2host",

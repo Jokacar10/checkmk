@@ -5,7 +5,7 @@ Release:        SET BY MAKEFILE
 License:        GPL
 URL:            https://checkmk.com
 Group:          Application/System
-Source:         check-mk-%{edition}-%{version}.tar.gz
+Source:         check-mk-%{edition}-%{pkg_version}.tar.gz
 BuildRoot:      %{_tmppath}/%{name}-%{version}-%{release}-root
 AutoReq:        off
 AutoProv:       off
@@ -142,13 +142,35 @@ if [ $ACTIVATE_INIT -eq 1 ]; then
     fi
 fi
 
+BASE_PATH="/omd/versions/%{version}"
+# Keep in sync with omd/debian/postinst.in!
+# Remember to adopt tests/system/singlesite/bundled_software/test_python.py:test_python_is_bytecode_compiled
+# in case you modify exclusions!
+echo "pre-compile bytecode (.pyc) for Python files.."
+"${BASE_PATH}/bin/python3" -m compileall \
+    -x "check_mk/agents/plugins|/skel/" \
+    -s "${BASE_PATH}" \
+    "${BASE_PATH}" \
+>/dev/null
+
+# Unpack the signed Windows agent plugins shipped as a tar, if present and
+# non-empty. The tar is produced by the Windows signing CI job; on builds
+# without signing it is empty or zero-size, in which case unpacking is a
+# no-op or skipped. Keep in sync with omd/debian/postinst.in!
+SIGNED_PLUGINS_DIR="${BASE_PATH}/share/check_mk/agents/windows/plugins/signed"
+if [ -s "${SIGNED_PLUGINS_DIR}/signed_plugins.tar" ]; then
+    echo "Unpacking signed Windows agent plugins.."
+    tar xf "${SIGNED_PLUGINS_DIR}/signed_plugins.tar" -C "${SIGNED_PLUGINS_DIR}"
+fi
+
 # SLES: make sure apache modules are activated
 if which a2enmod >/dev/null 2>&1
 then
-    echo "Making sure that Apache modules proxy, http_proxy and rewrite are activated."
+    echo "Making sure that Apache modules proxy, http_proxy, rewrite and headers are activated."
     a2enmod proxy 2>/dev/null || true
     a2enmod proxy_http 2>/dev/null || true
     a2enmod rewrite 2>/dev/null || true
+    a2enmod headers 2>/dev/null || true
 %if 0%{?suse_version} > 1200
     # Only relevant for SLES12 or newer (having apache 2.4)
     # This still allows old permission configs like "Order: ..."
@@ -193,10 +215,25 @@ if [ $1 = 0 ] ; then
             exit 1
         fi
     done
+
+    # Remove .ps1 files unpacked from signed_plugins.tar during %post.
+    # These are not tracked by rpm and would be left behind on uninstall.
+    SIGNED_PLUGINS_DIR="/omd/versions/%{version}/share/check_mk/agents/windows/plugins/signed"
+    if [ -d "${SIGNED_PLUGINS_DIR}" ]; then
+        find "${SIGNED_PLUGINS_DIR}" -name '*.ps1' -type f -delete
+    fi
 fi
 
 
 %postun
+BASE_PATH="/omd/versions/%{version}"
+find "${BASE_PATH}" -type d -name __pycache__ \
+  | awk '{print length, $0}' | sort -n -r | cut -d' ' -f2- \
+  | xargs -I{} sh -c 'rm -rf "$1"' cmd {}
+find "${BASE_PATH}" -type d \
+  | awk '{print length, $0}' | sort -n -r | cut -d' ' -f2- \
+  | xargs -I{} sh -c 'rmdir "$1"' cmd {}
+
 v=$(ls -A /omd/versions 2>/dev/null| sort -n | tail -n 1)
 if [ -n "$v" ]
 then

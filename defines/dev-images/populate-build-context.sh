@@ -14,9 +14,7 @@ TARGET_DIR="$(realpath "${1:-.}")"
     cp \
         build_lib.sh \
         Check_MK-pubkey.gpg \
-        install-iwyu.sh install-clang.sh \
         install-docker.sh \
-        install-nodejs.sh \
         install-packer.sh \
         install-make-dist-deps.sh \
         install-aws-cli.sh \
@@ -25,10 +23,10 @@ TARGET_DIR="$(realpath "${1:-.}")"
         install-cmk-dependencies.sh \
         install-gdb.sh \
         install-gnu-toolchain.sh \
+        install-lz4-parallel.sh \
         install-openssl.sh \
         install-patchelf.sh \
         install-protobuf-cpp.sh \
-        install-python.sh \
         install-valgrind.sh \
         ci.bazelrc \
         "${TARGET_DIR}"
@@ -46,5 +44,5 @@ cp \
     "${REPO_ROOT}/defines.make" \
     "${REPO_ROOT}/package_versions.bzl" \
     "${REPO_ROOT}/.bazelversion" \
-    "${REPO_ROOT}/omd/strip_binaries" \
+    "${REPO_ROOT}/omd/strip_binaries.sh" \
     "${TARGET_DIR}"

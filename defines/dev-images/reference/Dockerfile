@@ -25,7 +25,7 @@ RUN apt-get install -y \
     msitools \
     wget \
     tree  \
-    libaio1
+    libaio1t64
 
 # Despite files needed for builds might already be available in build images
 # copy them again, in case they changed
@@ -40,24 +40,11 @@ COPY \
     Check_MK-pubkey.gpg \
     /opt/
 
-# timing: real 1m57.766s user 4m42.879s sys 0m14.978s
-COPY \
-    install-iwyu.sh \
-    install-clang.sh \
-    /opt/
-RUN /opt/install-clang.sh
-
 # timing: real 0m27.583s user 0m15.425s sys 0m2.999s
 COPY \
     install-docker.sh \
     /opt/
 RUN /opt/install-docker.sh
-
-# timing: real 0m13.629s user 0m9.842s sys 0m1.944s
-COPY \
-    install-nodejs.sh \
-    /opt/
-RUN /opt/install-nodejs.sh
 
 # timing: real 0m9.257s user 0m5.424s sys 0m1.103s
 COPY \

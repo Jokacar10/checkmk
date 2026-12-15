@@ -13,6 +13,31 @@ from typing import ClassVar, Literal, TypeVar
 from .._localize import Label, Message, Title
 from ._base import DefaultValue, FormSpec, InputHint, Prefill
 
+__all__ = [
+    "BooleanChoice",
+    "SIMagnitude",
+    "IECMagnitude",
+    "DataSize",
+    "FileUpload",
+    "FixedValue",
+    "Float",
+    "HostState",
+    "Integer",
+    "MultilineText",
+    "Percentage",
+    "MatchingScope",
+    "RegularExpression",
+    "ServiceState",
+    "FieldSize",
+    "String",
+    "TimeMagnitude",
+    "TimeSpan",
+    "InvalidElementMode",
+    "InvalidElementValidator",
+    "SingleChoiceElement",
+    "SingleChoice",
+]
+
 
 @dataclass(frozen=True, kw_only=True)
 class BooleanChoice(FormSpec[bool]):
@@ -255,6 +280,9 @@ class Percentage(FormSpec[float]):
     Consumer model:
     ***************
     **Type**: ``float``
+
+    The value represents the percentage directly, not as a fraction, eg. a value
+    of 80% is represented as 80.0
 
     Arguments:
     **********

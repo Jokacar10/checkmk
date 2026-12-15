@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -24,6 +27,8 @@ from cmk.plugins.lib.df import (
     MAGIC_FACTOR_DEFAULT_PARAMS,
     TREND_DEFAULT_PARAMS,
 )
+
+from .liboracle import classify_line, Error, Ok, Parsed
 
 # future todos in checkcode
 # - RAC: 1 of 3 nodes has a DISMOUNTED DG. This is not a CRIT!
@@ -79,7 +84,10 @@ class Diskgroup(NamedTuple):
 
 
 class Section(NamedTuple):
-    diskgroups: Mapping[str, Diskgroup]
+    # Diskgroups are keyed by their name. An error row carries the ASM
+    # instance name, "+ASM", so it is keyed by that. oracle_instance reports
+    # the error entries, this check only reads the Ok entries.
+    diskgroups: Mapping[str, Parsed[Diskgroup]]
     found_deprecated_agent_output: bool = False
 
 
@@ -104,9 +112,19 @@ def parse_oracle_asm_diskgroup(
     string_table: StringTable,
 ) -> Section:
     tmp_section: dict[str, Diskgroup] = {}
+    errors: dict[str, str] = {}
     found_deprecated_agent_output = False
 
     for line in string_table:
+        match classify_line(line):
+            case str() as message:
+                errors.setdefault(line[0], message)
+                continue
+            case False:
+                continue
+            case None:
+                pass
+
         # Filuregroups are usually REGULAR.
         # Other types are possible from Version 11.2 onwards
         fg_type = "REGULAR"
@@ -215,13 +233,13 @@ def parse_oracle_asm_diskgroup(
             failgroups: list[Failgroup] = []
             if dgstate == "MOUNTED":
                 this_failgroup = Failgroup(
-                    fg_name=fg_name,
+                    fg_name=fg_name,  # type: ignore[possibly-undefined]
                     fg_voting_files=voting_files,
                     fg_type=fg_type,
                     fg_free_mb=int(free_mb),
                     fg_total_mb=int(total_mb),
-                    fg_disks=int(fg_disks),
-                    fg_min_repair_time=int(fg_min_repair_time),
+                    fg_disks=int(fg_disks),  # type: ignore[possibly-undefined]
+                    fg_min_repair_time=int(fg_min_repair_time),  # type: ignore[possibly-undefined]
                 )
 
                 if dgname in tmp_section:
@@ -246,8 +264,13 @@ def parse_oracle_asm_diskgroup(
                     fail_groups=failgroups,
                 ),
             )
+    diskgroups: dict[str, Parsed[Diskgroup]] = {
+        name: Ok(diskgroup) for name, diskgroup in tmp_section.items() if name not in errors
+    }
+    for name, message in errors.items():
+        diskgroups[name] = Error(message)
     return Section(
-        found_deprecated_agent_output=found_deprecated_agent_output, diskgroups={**tmp_section}
+        found_deprecated_agent_output=found_deprecated_agent_output, diskgroups=diskgroups
     )
 
 
@@ -258,8 +281,8 @@ agent_section_oracle_asm_diskgroup = AgentSection(
 
 
 def discovery_oracle_asm_diskgroup(section: Section) -> DiscoveryResult:
-    for asm_diskgroup_name, attrs in section.diskgroups.items():
-        if attrs.dgstate in ["MOUNTED", "DISMOUNTED"]:
+    for asm_diskgroup_name, result in section.diskgroups.items():
+        if isinstance(result, Ok) and result.value.dgstate in ["MOUNTED", "DISMOUNTED"]:
             yield Service(item=asm_diskgroup_name)
 
 
@@ -268,14 +291,18 @@ def check_oracle_asm_diskgroup(
     params: Mapping[str, Any],
     section: Section,
 ) -> CheckResult:
-    if item not in section.diskgroups:
+    result = section.diskgroups.get(item)
+    if result is None:
         # In case of missing information we assume that the ASM-Instance is
         # checked at a later time.
         # This reduce false notifications for not running ASM-Instances
         yield IgnoreResults("Diskgroup %s not found" % item)
         return
+    if isinstance(result, Error):
+        yield Result(state=State.UNKNOWN, summary=result.message)
+        return
 
-    data = section.diskgroups[item]
+    data = result.value
 
     if section.found_deprecated_agent_output:
         yield Result(
@@ -311,21 +338,12 @@ def check_oracle_asm_diskgroup(
             dg_sizefactor = 1
 
         elif dgtype == "NORMAL":
-            if fg_count == 1:
-                # we miss the 2nd required fg.
-                # => factor is down from 2 to 1
-                dg_sizefactor = 1
-
-            else:
-                dg_sizefactor = 2
+            # if fg_count == 1: we miss the 2nd required fg. => factor is down from 2 to 1
+            dg_sizefactor = 1 if fg_count == 1 else 2
 
         elif dgtype == "HIGH":
-            if fg_count <= 3:
-                # we are under the minimum required fgs for the dg.
-                dg_sizefactor = fg_count
-
-            else:
-                dg_sizefactor = 3
+            # if fg_count <= 3: we are under the minimum required fgs for the dg.
+            dg_sizefactor = fg_count if fg_count <= 3 else 3
 
         elif dgtype == "FLEX":
             dg_sizefactor = 1
@@ -385,18 +403,12 @@ def check_oracle_asm_diskgroup(
             add_text += ", old plug-in data, possible wrong used and free space"
 
             if dgtype == "NORMAL":
-                if voting_files == "Y":
-                    # NORMAL Redundancy Disk-Groups with Voting requires 3 Failgroups
-                    dg_sizefactor = 3
-                else:
-                    dg_sizefactor = 2
+                # NORMAL Redundancy Disk-Groups with Voting requires 3 Failgroups
+                dg_sizefactor = 3 if voting_files == "Y" else 2
 
             elif dgtype == "HIGH":
-                if voting_files == "Y":
-                    # HIGH Redundancy Disk-Groups with Voting requires 5 Failgroups
-                    dg_sizefactor = 5
-                else:
-                    dg_sizefactor = 3
+                # HIGH Redundancy Disk-Groups with Voting requires 5 Failgroups
+                dg_sizefactor = 5 if voting_files == "Y" else 3
 
     total_mb = total_mb // dg_sizefactor
     free_space_mb = free_mb // dg_sizefactor
@@ -431,16 +443,16 @@ def check_oracle_asm_diskgroup(
         if data.fail_groups:
             # => New agentformat!
 
-            infotext += ", %i disks" % dg_disks
+            infotext += ", %i disks" % dg_disks  # type: ignore[possibly-undefined]
 
             if dgtype != "EXTERN":
                 # EXTERN Redundancy has only 1 FG. => useless information
-                infotext += " in %i failgroups" % fg_count
+                infotext += " in %i failgroups" % fg_count  # type: ignore[possibly-undefined]
 
-            if not fg_uniform_size:
+            if not fg_uniform_size:  # type: ignore[possibly-undefined]
                 infotext += ", failgroups with unequal size"
 
-            if dg_votecount > 0:
+            if dg_votecount > 0:  # type: ignore[possibly-undefined]
                 votemarker = ""
                 if dgtype == "HIGH" and dg_votecount < 5:
                     # HIGH redundancy allows a loss of 2 votes. => 1 is only a WARN
@@ -456,7 +468,7 @@ def check_oracle_asm_diskgroup(
                 infotext += ", %i votings" % dg_votecount
                 infotext += votemarker
 
-            if dg_min_repair < 8640000:
+            if dg_min_repair < 8640000:  # type: ignore[possibly-undefined]
                 # no need to set a state due to offline disks
                 infotext += ", disk repair timer for offline disks at %s (!)" % render.timespan(
                     dg_min_repair

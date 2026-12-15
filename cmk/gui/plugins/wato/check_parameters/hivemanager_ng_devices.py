@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_hivemanager_ng_devices():
+def _parameter_valuespec_hivemanager_ng_devices() -> Dictionary:
     return Dictionary(
         elements=[
             (

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_pdu_gude():
+def _parameter_valuespec_pdu_gude() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -28,7 +28,7 @@ def _parameter_valuespec_pdu_gude():
             (
                 "W",
                 Tuple(
-                    title=_("Active Power"),
+                    title=_("Active power"),
                     elements=[
                         Integer(title=_("warning at"), unit=_("W")),
                         Integer(title=_("critical at"), unit=_("W")),
@@ -38,7 +38,7 @@ def _parameter_valuespec_pdu_gude():
             (
                 "A",
                 Tuple(
-                    title=_("Current on Power Channel"),
+                    title=_("Current on power channel"),
                     elements=[
                         Integer(title=_("warning at"), unit=_("A")),
                         Integer(title=_("critical at"), unit=_("A")),
@@ -48,7 +48,7 @@ def _parameter_valuespec_pdu_gude():
             (
                 "V",
                 Tuple(
-                    title=_("Voltage on Power Channel"),
+                    title=_("Voltage on power channel"),
                     elements=[
                         Integer(title=_("warning if below"), unit=_("V")),
                         Integer(title=_("critical if below"), unit=_("V")),
@@ -74,7 +74,7 @@ rulespec_registry.register(
         check_group_name="pdu_gude",
         group=RulespecGroupCheckParametersEnvironment,
         item_spec=lambda: TextInput(
-            title=_("Phase Number"), help=_("The Number of the power Phase.")
+            title=_("Phase Number"), help=_("The number of the power phase.")
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_pdu_gude,

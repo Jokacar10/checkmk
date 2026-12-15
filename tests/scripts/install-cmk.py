@@ -16,13 +16,13 @@ import requests
 # Make the tests.testlib available
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
-from tests.testlib.common.repo import add_python_paths
-from tests.testlib.package_manager import ABCPackageManager
-from tests.testlib.version import (
+
+from tests.testlib.common.version import (
     CMKPackageInfo,
     edition_from_env,
     version_from_env,
 )
+from tests.testlib.system.package_manager import ABCPackageManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)-15s %(filename)s %(message)s")
 logger = logging.getLogger()
@@ -33,7 +33,7 @@ CMK_INSTALL_ERROR = 22
 
 
 class InstallCmkArgs(argparse.Namespace):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.uninstall: bool = False
 
@@ -44,7 +44,6 @@ def parse_args() -> tuple[InstallCmkArgs, list[str]]:
     parser.add_argument(
         "--uninstall",
         dest="uninstall",
-        type=bool,
         help="Perform an uninstallation instead of an installation",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -52,11 +51,12 @@ def parse_args() -> tuple[InstallCmkArgs, list[str]]:
     return parser.parse_known_args(namespace=InstallCmkArgs())
 
 
-def main():
+def main() -> int:
     args, _ = parse_args()
     operation = "uninstall" if args.uninstall else "install"
-    add_python_paths()
+
     pkg = CMKPackageInfo(version_from_env(), edition_from_env())
+
     logger.info(
         "Version: %s (%s), Edition: %s, Branch: %s",
         pkg.version.version,
@@ -67,8 +67,10 @@ def main():
 
     if pkg.is_installed() != args.uninstall:
         logger.info(
-            f"Can not {operation}; {pkg} is %s!. Terminating.",
-            ("not installed" if args.uninstall else "already installed"),
+            "Can not %s; %s is %s!. Terminating.",
+            operation,
+            pkg,
+            "not installed" if args.uninstall else "already installed",
         )
         return CMK_OK
     manager = ABCPackageManager.factory()

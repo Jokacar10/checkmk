@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, TextInput, Tuple
 
 
-def _parameter_valuespec_oracle_locks():
+def _parameter_valuespec_oracle_locks() -> Dictionary:
     return Dictionary(
         elements=[
             (

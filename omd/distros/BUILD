@@ -1,21 +1,40 @@
-#TODO: Replace those *.mk files with bazel files and replace these genrules: CMK-24412
-genrule(
+load("//bazel/rules:write_os_dependencies.bzl", "write_os_dependencies")
+
+exports_files([
+    "ALMALINUX_8.mk",
+    "ALMALINUX_9.mk",
+    "ALMALINUX_10.mk",
+    "DEBIAN_12.mk",
+    "DEBIAN_13.mk",
+    "SLES_15SP7.mk",
+    "SLES_16.1.mk",
+    "UBUNTU_22.04.mk",
+    "UBUNTU_24.04.mk",
+    "UBUNTU_26.04.mk",
+])
+
+write_os_dependencies(
     name = "dependencies",
-    srcs = select(
+    src = select(
         {
-            "@cmk//distro:almalinux-8": ["ALMALINUX_8.mk"],
-            "@cmk//distro:almalinux-9": ["ALMALINUX_9.mk"],
-            "@cmk//distro:debian-12": ["DEBIAN_12.mk"],
-            "@cmk//distro:sles-15sp5": ["SLES_15SP5.mk"],
-            "@cmk//distro:sles-15sp6": ["SLES_15SP6.mk"],
-            "@cmk//distro:ubuntu-22.04": ["UBUNTU_22.04.mk"],
-            "@cmk//distro:ubuntu-24.04": ["UBUNTU_24.04.mk"],
+            "@cmk//distro:almalinux-10": "ALMALINUX_10.mk",
+            "@cmk//distro:almalinux-8": "ALMALINUX_8.mk",
+            "@cmk//distro:almalinux-9": "ALMALINUX_9.mk",
+            "@cmk//distro:debian-12": "DEBIAN_12.mk",
+            "@cmk//distro:debian-13": "DEBIAN_13.mk",
+            "@cmk//distro:sles-15sp7": "SLES_15SP7.mk",
+            "@cmk//distro:sles-16.1": "SLES_16.1.mk",
+            "@cmk//distro:ubuntu-22.04": "UBUNTU_22.04.mk",
+            "@cmk//distro:ubuntu-24.04": "UBUNTU_24.04.mk",
+            "@cmk//distro:ubuntu-26.04": "UBUNTU_26.04.mk",
         },
     ),
-    outs = ["dependencies.txt"],
-    cmd = """
-            grep -e "^OS_PACKAGES\\s\\++" $< | sed 's/^OS_PACKAGES\\s\\++=\\s\\([^[:space:]]*\\).*/\\1/' | tr '\n\r' ', ' > $@
-        """,
+    out_name = "dependencies.txt",
+    separator = select({
+        "@cmk//distro:almalinux": " ",
+        "@cmk//distro:sles": " ",
+        "//conditions:default": ",",
+    }),
     visibility = ["//omd:__pkg__"],
 )
 
@@ -23,13 +42,16 @@ genrule(
     name = "distro_version_file",
     srcs = select(
         {
+            "@cmk//distro:almalinux-10": ["ALMALINUX_10.mk"],
             "@cmk//distro:almalinux-8": ["ALMALINUX_8.mk"],
             "@cmk//distro:almalinux-9": ["ALMALINUX_9.mk"],
             "@cmk//distro:debian-12": ["DEBIAN_12.mk"],
-            "@cmk//distro:sles-15sp5": ["SLES_15SP5.mk"],
-            "@cmk//distro:sles-15sp6": ["SLES_15SP6.mk"],
+            "@cmk//distro:debian-13": ["DEBIAN_13.mk"],
+            "@cmk//distro:sles-15sp7": ["SLES_15SP7.mk"],
+            "@cmk//distro:sles-16.1": ["SLES_16.1.mk"],
             "@cmk//distro:ubuntu-22.04": ["UBUNTU_22.04.mk"],
             "@cmk//distro:ubuntu-24.04": ["UBUNTU_24.04.mk"],
+            "@cmk//distro:ubuntu-26.04": ["UBUNTU_26.04.mk"],
         },
     ),
     outs = ["distro_version_file.txt"],

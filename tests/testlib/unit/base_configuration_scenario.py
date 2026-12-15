@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """This module provides helper classes to modify the Checkmk base configuration.
 
 It includes functionality to add hosts and clusters, set rulesets, and mock autochecks,
@@ -9,28 +12,30 @@ ensuring a controlled environment for testing.
 """
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import Any, override
 
 from pytest import MonkeyPatch
 
-import cmk.utils.tags
-from cmk.base import config
-from cmk.base.config import ConfigCache
+import cmk.ruleset_matcher.tags
+import cmk.utils.paths
+from cmk.base.config import ConfigCache, LoadingResult, make_host_tags, make_hosts_config
 from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.ccc.site import SiteId
+from cmk.ccc.version import Edition
 from cmk.checkengine.discovery import AutochecksMemoizer
-from cmk.checkengine.plugins import AutocheckEntry
-from cmk.utils.rulesets.ruleset_matcher import RuleSpec
-from cmk.utils.tags import TagGroupID, TagID
-from tests.testlib.utils import get_standard_linux_agent_output
-from tests.unit.cmk.base.empty_config import EMPTY_CONFIG
+from cmk.checkengine.plugins import AutocheckEntry, ServiceID
+from cmk.ruleset_matcher.labels import BuiltinHostLabelsStore
+from cmk.ruleset_matcher.matcher import RuleSpec
+from cmk.ruleset_matcher.tags import TagGroupID, TagID
+from tests.testlib.common.utils2 import get_standard_linux_agent_output
+from tests.testlib.unit.empty_config import EMPTY_CONFIG
 
 
 class _AutochecksMocker(AutochecksMemoizer):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(cmk.utils.paths.autochecks_dir, debug=True)
         self.raw_autochecks: dict[HostName, Sequence[AutocheckEntry]] = {}
 
     @override
@@ -41,22 +46,55 @@ class _AutochecksMocker(AutochecksMemoizer):
 class Scenario:
     """Helper class to modify the Check_MK base configuration for unit tests"""
 
-    def _get_config_cache(self) -> ConfigCache:
-        return ConfigCache(
-            replace(
-                EMPTY_CONFIG,
-                # This only works as long as the attribute names of LoadedConfigFragment
-                # are the same as the variabele names in config.py
-                # But it's probably less confusing if we stick to that pattern anyway.
-                **{k: v for k, v in self.config.items() if k in asdict(EMPTY_CONFIG)},
-            ),
+    def _make_loading_result(self) -> LoadingResult:
+        loaded_config = replace(
+            EMPTY_CONFIG,
+            # This only works as long as the attribute names of BaseConfig
+            # are the same as the variabele names in config.py
+            # But it's probably less confusing if we stick to that pattern anyway.
+            **{k: v for k, v in self.config.items() if k in asdict(EMPTY_CONFIG)},
+        )
+        hosts_config = make_hosts_config(loaded_config)
+        host_tags = make_host_tags(loaded_config, hosts_config)
+        # Mimic the builtin host labels file written at activation time.
+        builtin_host_labels: dict[str, str] = {"cmk/site": self.site_id}
+        if self._edition is Edition.ULTIMATEMT:
+            builtin_host_labels["cmk/customer"] = loaded_config.current_customer
+        BuiltinHostLabelsStore(cmk.utils.paths.builtin_host_labels_file).save(builtin_host_labels)
+        config_cache = ConfigCache(
+            loaded_config,
+            hosts_config,
+            host_tags,
+            autochecks_dir=cmk.utils.paths.autochecks_dir,
+            discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+            builtin_host_labels_file=cmk.utils.paths.builtin_host_labels_file,
+            excluded_service_ids=self._excluded_service_ids,
+            relay_supported_active_checks=self._relay_supported_active_checks,
+            debug=self._debug,
+        )
+        return LoadingResult(
+            loaded_config=loaded_config,
+            hosts_config=hosts_config,
+            host_tags=host_tags,
+            config_cache=config_cache,
         )
 
-    def __init__(self, site_id: str = "unit") -> None:
+    def __init__(
+        self,
+        site_id: str = "unit",
+        edition: Edition = Edition.COMMUNITY,
+        excluded_service_ids: Container[ServiceID] = frozenset(),
+        relay_supported_active_checks: Container[str] = frozenset(),
+        debug: bool = True,
+    ) -> None:
         super().__init__()
 
-        tag_config = cmk.utils.tags.sample_tag_config()
-        self.tags = cmk.utils.tags.get_effective_tag_config(tag_config)
+        self._edition = edition
+        self._debug = debug
+        self._excluded_service_ids = excluded_service_ids
+        self._relay_supported_active_checks = relay_supported_active_checks
+        tag_config = cmk.ruleset_matcher.tags.sample_tag_config()
+        self.tags = cmk.ruleset_matcher.tags.get_effective_tag_config(tag_config)
         self.site_id = site_id
         self._autochecks_mocker = _AutochecksMocker()
 
@@ -70,7 +108,7 @@ class Scenario:
             "host_attributes": {},
             "clusters": {},
         }
-        self.config_cache = self._get_config_cache()
+        self.config_cache = self._make_loading_result().config_cache
 
     def add_host(
         self,
@@ -136,7 +174,7 @@ class Scenario:
 
     # TODO: This immitates the logic of cmk.gui.watolib.Host.tag_groups which
     # is currently responsible for calulcating the host tags of a host.
-    # Would be better to untie the GUI code there and move it over to cmk.utils.tags.
+    # Would be better to untie the GUI code there and move it over to cmk.ruleset_matcher.tags.
     def _get_effective_tag_config(
         self,
         tags: Mapping[TagGroupID, TagID],
@@ -185,6 +223,11 @@ class Scenario:
     def set_ruleset(self, varname: str, ruleset: Sequence[RuleSpec[Any]]) -> None:
         self.config[varname] = ruleset
 
+    def add_to_ruleset_bundle(
+        self, bundle_name: str, varname: str, ruleset: Sequence[RuleSpec[Any]]
+    ) -> None:
+        self.config.setdefault(bundle_name, {})[varname] = ruleset
+
     def set_ruleset_bundle(
         self, varname: str, ruleset: Mapping[str, Sequence[RuleSpec[Any]]]
     ) -> None:
@@ -194,19 +237,15 @@ class Scenario:
     def set_autochecks(self, hostname: HostName, entries: Sequence[AutocheckEntry]) -> None:
         self._autochecks_mocker.raw_autochecks[hostname] = entries
 
-    def apply(self, monkeypatch: MonkeyPatch) -> ConfigCache:
-        for key, value in self.config.items():
-            monkeypatch.setattr(config, key, value)
-
-        self.config_cache = self._get_config_cache()
-        self.config_cache.initialize()
+    def apply(self, monkeypatch: MonkeyPatch) -> LoadingResult:
+        loading_result = self._make_loading_result()
+        self.config_cache = loading_result.config_cache
 
         if self._autochecks_mocker.raw_autochecks:
             monkeypatch.setattr(
                 self.config_cache,
                 "autochecks_memoizer",
                 self._autochecks_mocker,
-                raising=False,
             )
 
-        return self.config_cache
+        return loading_result

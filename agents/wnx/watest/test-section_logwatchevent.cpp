@@ -7,6 +7,7 @@
 #include <ranges>
 
 #include "common/wtools.h"
+#include "eventlog/eventlogbase.h"
 #include "providers/logwatch_event.h"
 #include "providers/logwatch_event_details.h"
 #include "tools/_misc.h"
@@ -48,6 +49,7 @@ static void LoadTestConfigAll(YAML::Node node) {
         "  timeout: 44\n");
 }
 
+constexpr int LogWatchSections_Ids = 1;
 constexpr int LogWatchSections_Main = 3;
 constexpr int LogWatchSections_Test = 5;
 
@@ -84,25 +86,25 @@ public:
     cma::evl::EventLogDebug event_log{tst::SimpleLogData()};
     State state{"Application", cfg::kFromBegin, true};
     const size_t max_pos{tst::SimpleLogData().size()};
-    static constexpr LogWatchLimits lwl_all_with_skip{
+    static inline const LogWatchLimits lwl_all_with_skip{
         .max_size = 10'000,
         .max_line_length = -1,
         .max_entries = -1,
         .timeout = -1,
         .skip = SkipDuplicatedRecords::yes};
-    static constexpr LogWatchLimits lwl_all_without_skip{
+    static inline const LogWatchLimits lwl_all_without_skip{
         .max_size = 10'000,
         .max_line_length = -1,
         .max_entries = -1,
         .timeout = -1,
         .skip = SkipDuplicatedRecords::no};
-    static constexpr LogWatchLimits lwl_all_with_skip_and_cut_same{
+    static inline const LogWatchLimits lwl_all_with_skip_and_cut_same{
         .max_size = 10'000,
         .max_line_length = -1,
         .max_entries = 2,
         .timeout = -1,
         .skip = SkipDuplicatedRecords::yes};
-    static constexpr LogWatchLimits lwl_all_with_skip_and_cut_diff{
+    static inline const LogWatchLimits lwl_all_with_skip_and_cut_diff{
         .max_size = 10'000,
         .max_line_length = -1,
         .max_entries = 4,
@@ -111,7 +113,7 @@ public:
 };
 
 TEST_F(LogWatchEventFixture, DumpEventLogWithSkip) {
-    auto [pos, out] = DumpEventLog(event_log, state, lwl_all_with_skip);
+    auto [pos, out] = DumpEventLog(event_log, state, lwl_all_with_skip, {});
     EXPECT_EQ(pos, max_pos - 1);
     auto table = tools::SplitString(out, "\n");
     EXPECT_EQ(table.size(), 5);  // 3 unique entry + 2 repeated messages
@@ -123,7 +125,7 @@ TEST_F(LogWatchEventFixture, DumpEventLogWithSkip) {
 }
 
 TEST_F(LogWatchEventFixture, DumpEventLogWithoutSkip) {
-    auto [pos, out] = DumpEventLog(event_log, state, lwl_all_without_skip);
+    auto [pos, out] = DumpEventLog(event_log, state, lwl_all_without_skip, {});
     EXPECT_EQ(pos, max_pos - 1);
     auto table = tools::SplitString(out, "\n");
     EXPECT_EQ(table.size(), max_pos);
@@ -135,8 +137,8 @@ TEST_F(LogWatchEventFixture, DumpEventLogWithoutSkip) {
 TEST_F(LogWatchEventFixture, DumpEventLogWithSkipAndCutOnSameEntry) {
     // special case when cut occurs at the repeating entry
     // we can cut  at the entries+1 !
-    auto lwl = lwl_all_with_skip_and_cut_same;
-    auto [pos, out] = DumpEventLog(event_log, state, lwl);
+    const auto &lwl = lwl_all_with_skip_and_cut_same;
+    auto [pos, out] = DumpEventLog(event_log, state, lwl, {});
     EXPECT_EQ(pos, lwl.max_entries);
     auto table = tools::SplitString(out, "\n");
     EXPECT_EQ(table.size(), lwl.max_entries + 1);
@@ -145,8 +147,8 @@ TEST_F(LogWatchEventFixture, DumpEventLogWithSkipAndCutOnSameEntry) {
 }
 
 TEST_F(LogWatchEventFixture, DumpEventLogWithSkipAndCutOnDiffEntry) {
-    auto lwl = lwl_all_with_skip_and_cut_diff;
-    auto [pos, out] = DumpEventLog(event_log, state, lwl);
+    const auto &lwl = lwl_all_with_skip_and_cut_diff;
+    auto [pos, out] = DumpEventLog(event_log, state, lwl, {});
     EXPECT_EQ(pos, lwl.max_entries - 1);
     auto table = tools::SplitString(out, "\n");
     EXPECT_EQ(table.size(), lwl.max_entries);
@@ -154,63 +156,118 @@ TEST_F(LogWatchEventFixture, DumpEventLogWithSkipAndCutOnDiffEntry) {
     EXPECT_NE(table[0].find("Message "), std::string::npos);
 }
 
-TEST(LogWatchEventTest, DumpEventLog) {
-    auto ptr = cma::evl::OpenEvl(L"Application", false);
-    ASSERT_TRUE(ptr);
-
-    State state("Application", 0, true);
-    {
-        LogWatchLimits lwl{.max_size = 10'000,
-                           .max_line_length = -1,
-                           .max_entries = -1,
-                           .timeout = -1,
-                           .skip = SkipDuplicatedRecords::no};
-        auto [pos, out] = DumpEventLog(*ptr, state, lwl);
-        EXPECT_TRUE(pos > 0);
-        EXPECT_TRUE(out.length() < 12'000);
+namespace {
+// Error-level records of the test's own, long enough that each limit below
+// cuts the output.
+std::vector<tst::EventRecordData> OwnErrorRecords() {
+    std::vector<tst::EventRecordData> data;
+    for (uint16_t i = 0; i < 25; ++i) {
+        data.push_back({.event_id = 100,
+                        .event_qualifiers = 0,
+                        .time_generated = i + 1,
+                        .source = L"watest",
+                        .message = L"DumpEventLog entry " + std::to_wstring(i) +
+                                   L' ' + std::wstring(60, L'x'),
+                        .event_level = evl::EventLogRecordBase::Level::error});
     }
+    return data;
+}
 
-    {
-        LogWatchLimits lwl{.max_size = -1,
-                           .max_line_length = 10,
-                           .max_entries = 19,
-                           .timeout = -1,
-                           .skip = SkipDuplicatedRecords::no};
-        auto [pos, out] = DumpEventLog(*ptr, state, lwl);
-        EXPECT_TRUE(pos > 0);
-        EXPECT_TRUE(out.length() < 20000);
-        auto table = cma::tools::SplitString(out, "\n");
-        ASSERT_EQ(table.size(), 19);
-        for (auto &t : table) EXPECT_TRUE(t.size() <= 10);
-    }
+constexpr LogWatchLimits kNoLimits{.max_size = -1,
+                                   .max_line_length = -1,
+                                   .max_entries = -1,
+                                   .timeout = -1,
+                                   .skip = SkipDuplicatedRecords::no};
 
-    {
-        LogWatchLimits lwl{.max_size = -1,
-                           .max_line_length = 10,
-                           .max_entries = -1,
-                           .timeout = -1,
-                           .skip = SkipDuplicatedRecords::no};
-        auto start = steady_clock::now();
-        auto [_, out] = DumpEventLog(*ptr, state, lwl);
-        auto end = steady_clock::now();
-        EXPECT_LE(std::chrono::duration_cast<std::chrono::seconds>(end - start)
-                      .count(),
-                  3);
+/// EventLogDebug that takes a while per record, for the timeout
+class SlowEventLog final : public evl::EventLogBase {
+public:
+    SlowEventLog(const std::vector<tst::EventRecordData> &data,
+                 std::chrono::milliseconds delay)
+        : log_{data}, delay_{delay} {}
+
+    [[nodiscard]] std::wstring getName() const override { return L"slow"; }
+    void seek(uint64_t record_id) override { log_.seek(record_id); }
+    evl::EventLogRecordBase *readRecord() override {
+        std::this_thread::sleep_for(delay_);
+        return log_.readRecord();
     }
+    uint64_t getLastRecordId() override { return log_.getLastRecordId(); }
+    [[nodiscard]] bool isLogValid() const override { return true; }
+
+private:
+    evl::EventLogDebug log_;
+    std::chrono::milliseconds delay_;
+};
+}  // namespace
+
+TEST(LogWatchEventTest, DumpEventLogStopsAtMaxSize) {
+    const auto data = OwnErrorRecords();
+    evl::EventLogDebug event_log{data};
+    const State state{"Application", cfg::kFromBegin, true};
+    auto lwl = kNoLimits;
+    lwl.max_size = 1'000;
+
+    const auto [pos, out] = DumpEventLog(event_log, state, lwl, {});
+
+    // The limit is checked after appending a record: the output reaches
+    // max_size with its last record, and was below it before that record.
+    const auto lines = tools::SplitString(out, "\n");
+    ASSERT_FALSE(lines.empty());
+    const auto size = static_cast<int64_t>(out.length());
+    const auto last = static_cast<int64_t>(lines.back().length() + 1);
+    EXPECT_GE(size, lwl.max_size);
+    EXPECT_LT(size - last, lwl.max_size);
+    EXPECT_EQ(pos, lines.size() - 1);  // the last printed record
+    EXPECT_LT(pos, data.size() - 1);   // the rest is not printed
+}
+
+TEST(LogWatchEventTest, DumpEventLogCutsLongLines) {
+    const auto data = OwnErrorRecords();
+    evl::EventLogDebug event_log{data};
+    const State state{"Application", cfg::kFromBegin, true};
+    auto lwl = kNoLimits;
+    lwl.max_line_length = 10;
+
+    const auto [pos, out] = DumpEventLog(event_log, state, lwl, {});
+
+    const auto lines = tools::SplitString(out, "\n");
+    EXPECT_EQ(lines.size(), data.size());
+    for (const auto &line : lines) {
+        EXPECT_EQ(static_cast<int64_t>(line.length()), lwl.max_line_length);
+    }
+    EXPECT_EQ(pos, data.size() - 1);
+}
+
+TEST(LogWatchEventTest, DumpEventLogStopsOnTimeout) {
+    const auto data = OwnErrorRecords();
+    // 25 records x 200 ms: 5 s for the whole log
+    SlowEventLog event_log{data, std::chrono::milliseconds{200}};
+    const State state{"Application", cfg::kFromBegin, true};
+    auto lwl = kNoLimits;
+    lwl.timeout = 1;
+
+    const auto start = steady_clock::now();
+    const auto [pos, out] = DumpEventLog(event_log, state, lwl, {});
+    const auto elapsed = steady_clock::now() - start;
+
+    // Whole seconds, compared with '>': a timeout of 1 s stops after 2 s, long
+    // before the last record. Only a lower bound on the time: load can only
+    // make the run longer, and stop it after fewer records.
+    EXPECT_GE(elapsed, std::chrono::seconds{lwl.timeout + 1});
+    EXPECT_LT(pos, data.size() - 1);
+    EXPECT_EQ(tools::SplitString(out, "\n").size(), pos + 1);
 }
 
 // check how good can we find objects in entries
 TEST(LogWatchEventTest, UpdateState) {
     State state("xx", 1, true);
 
-    LogWatchEntryVector entries;
+    LogWatchEntries entries;
     EXPECT_FALSE(UpdateState(state, entries));
 
-    LogWatchEntry lwe;
-
-    // make good entry to test
-    lwe.loadFrom("XX: warn context");
-    entries.push_back(LogWatchEntry(lwe));
+    const auto lwe = *LoadFromString("XX: warn context");
+    entries.emplace_back(lwe);
 
     EXPECT_TRUE(UpdateState(state, entries));
     EXPECT_EQ(state.level_, cfg::EventLevels::kWarn);
@@ -221,61 +278,45 @@ TEST(LogWatchEventTest, UpdateState) {
 
 TEST(LogWatchEventTest, LoadFrom) {
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom("  Abc :   ccc context ddd ");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString("  Abc :   ccc context ddd ");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kOff);
         EXPECT_EQ(lwe.name(), "Abc");
         EXPECT_EQ(lwe.context(), cfg::EventContext::with);
     }
 
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom("  Abc :   warn ncontext ddd ");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString("  Abc :   warn ncontext ddd ");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kWarn);
         EXPECT_EQ(lwe.name(), "Abc");
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
     }
 
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom("Abc:all context");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString("Abc:all context");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kAll);
         EXPECT_EQ(lwe.name(), "Abc");
         EXPECT_EQ(lwe.context(), cfg::EventContext::with);
     }
 
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom("A :");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString("A :");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kOff);
         EXPECT_EQ(lwe.name(), "A");
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
     }
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom(R"("":aaa)");
-        EXPECT_FALSE(lwe.loaded());
-        lwe.loadFrom(R"("    ":aaa)");
-        EXPECT_FALSE(lwe.loaded());
-        lwe.loadFrom("'  \t\t ':aaa");
-        EXPECT_FALSE(lwe.loaded());
+        EXPECT_FALSE(LoadFromString(R"("":aaa)").has_value());
+        EXPECT_FALSE(LoadFromString(R"("    ":aaa)").has_value());
+        EXPECT_FALSE(LoadFromString("'  \t\t ':aaa").has_value());
     }
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom(R"("*" : crit nocontext )");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString(R"("*" : crit nocontext )");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kCrit);
         EXPECT_EQ(lwe.name(), "*");
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
     }
     {
-        LogWatchEntry lwe;
-        lwe.loadFrom(R"(' *  ' : crit nocontext )");
-        EXPECT_TRUE(lwe.loaded());
+        const auto lwe = *LoadFromString(R"(' *  ' : crit nocontext )");
         EXPECT_EQ(lwe.level(), cfg::EventLevels::kCrit);
         EXPECT_EQ(lwe.name(), "*");
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
@@ -309,7 +350,7 @@ TEST(LogWatchEventTest, CheckFabricConfig) {
     EXPECT_EQ(tout, -1);
 
     auto max_entries = cfg::GetVal(cfg::groups::kLogWatchEvent,
-                                   cfg::vars::kLogWatchEventTimeout, 445);
+                                   cfg::vars::kLogWatchEventMaxEntries, 445);
     EXPECT_EQ(max_entries, -1);
 
     auto sections = cfg::GetNode(cfg::groups::kLogWatchEvent,
@@ -318,13 +359,12 @@ TEST(LogWatchEventTest, CheckFabricConfig) {
     ASSERT_EQ(sections.size(), LogWatchSections_Main);
 
     // data to be tested against
-    constexpr RawLogWatchData base[LogWatchSections_Test] = {
-        //{false, "", cfg::EventLevels::kOff, false},
+    const std::array<RawLogWatchData, LogWatchSections_Test> expected = {{
         {true, "Parameters", cfg::EventLevels::kIgnore,
          cfg::EventContext::hide},
         {true, "State", cfg::EventLevels::kIgnore, cfg::EventContext::hide},
         {true, "*", cfg::EventLevels::kWarn, cfg::EventContext::hide},
-    };
+    }};
 
     int pos = 0;
     for (const auto &sec : sections) {
@@ -333,15 +373,33 @@ TEST(LogWatchEventTest, CheckFabricConfig) {
         }
         YAML::Emitter emit;
         emit << sec;
-        LogWatchEntry lwe;
-        lwe.loadFrom(emit.c_str());
-        EXPECT_EQ(lwe.loaded(), base[pos].loaded_);
-        EXPECT_EQ(lwe.level(), base[pos].level_);
-        EXPECT_EQ(lwe.name(), base[pos].name_);
-        EXPECT_EQ(lwe.context(), base[pos].context_);
+        const auto lwe = *LoadFromString(emit.c_str());
+        EXPECT_EQ(lwe.level(), expected[pos].level_);
+        EXPECT_EQ(lwe.name(), expected[pos].name_);
+        EXPECT_EQ(lwe.context(), expected[pos].context_);
         pos++;
     }
     EXPECT_EQ(pos, 3);
+
+    auto ids_node = cfg::GetNode(cfg::groups::kLogWatchEvent,
+                                 cfg::vars::kLogWatchEventFilterIds);
+    ASSERT_TRUE(ids_node.IsSequence());
+    EXPECT_EQ(ids_node.size(), LogWatchSections_Ids);
+    pos = 0;
+    for (const auto &line : ids_node) {
+        if (!line.IsMap()) {
+            continue;
+        }
+        YAML::Emitter emit;
+        emit << line;
+        auto l = std::string(emit.c_str());
+        EXPECT_EQ(l, "\"*\": ;;");
+        const auto ids = IdsFilter(l);
+        EXPECT_EQ(ids.name(), "*");
+        EXPECT_TRUE(ids.intervals().check(0));
+        pos++;
+    }
+    EXPECT_EQ(pos, 1);
 }
 
 TEST(LogWatchEventTest, CheckTestConfig) {
@@ -363,13 +421,13 @@ TEST(LogWatchEventTest, CheckTestConfig) {
     ASSERT_EQ(sections.size(), LogWatchSections_Test);
 
     // data to be tested against
-    const RawLogWatchData base[LogWatchSections_Test] = {
+    const std::array<RawLogWatchData, LogWatchSections_Test> base = {{
         {true, "Application", cfg::EventLevels::kCrit, cfg::EventContext::with},
         {true, "System", cfg::EventLevels::kWarn, cfg::EventContext::hide},
         {true, "Demo", cfg::EventLevels::kAll, cfg::EventContext::hide},
         {false, "", cfg::EventLevels::kOff, cfg::EventContext::hide},
         {true, "*", cfg::EventLevels::kWarn, cfg::EventContext::with},
-    };
+    }};
 
     int pos = 0;
     for (const auto &sec : sections) {
@@ -378,12 +436,13 @@ TEST(LogWatchEventTest, CheckTestConfig) {
         }
         YAML::Emitter emit;
         emit << sec;
-        LogWatchEntry lwe;
-        lwe.loadFrom(emit.c_str());
-        EXPECT_EQ(lwe.loaded(), base[pos].loaded_);
-        EXPECT_EQ(lwe.level(), base[pos].level_);
-        EXPECT_EQ(lwe.name(), base[pos].name_);
-        EXPECT_EQ(lwe.context(), base[pos].context_);
+        const auto lwe = LoadFromString(emit.c_str());
+        ASSERT_EQ(lwe.has_value(), base[pos].loaded_);
+        if (lwe.has_value()) {
+            EXPECT_EQ(lwe->level(), base[pos].level_);
+            EXPECT_EQ(lwe->name(), base[pos].name_);
+            EXPECT_EQ(lwe->context(), base[pos].context_);
+        }
         pos++;
     }
     EXPECT_EQ(pos, 5);
@@ -403,40 +462,34 @@ TEST(LogWatchEventTest, ConfigStruct) {
         EXPECT_EQ(lwe.name(), "");
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kOff);
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
-        EXPECT_EQ(lwe.loaded(), false);
-
-        lwe.init("Name", "WARN", cfg::EventContext::with);
+    }
+    {
+        provider::LogWatchEntry lwe("Name", "WARN", cfg::EventContext::with);
         EXPECT_EQ(lwe.name(), "Name");
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kWarn);
         EXPECT_EQ(lwe.context(), cfg::EventContext::with);
-        EXPECT_EQ(lwe.loaded(), true);
     }
     {
-        provider::LogWatchEntry lwe;
-        lwe.init("Name", "off", cfg::EventContext::with);
+        provider::LogWatchEntry lwe("Name", "off", cfg::EventContext::with);
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kOff);
     }
 
     {
-        provider::LogWatchEntry lwe;
-        lwe.init("Name", "ignore", cfg::EventContext::with);
+        provider::LogWatchEntry lwe("Name", "ignore", cfg::EventContext::with);
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kIgnore);
     }
 
     {
-        provider::LogWatchEntry lwe;
-        lwe.init("Name", "warn", cfg::EventContext::hide);
+        provider::LogWatchEntry lwe("Name", "warn", cfg::EventContext::hide);
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kWarn);
         EXPECT_EQ(lwe.context(), cfg::EventContext::hide);
     }
     {
-        provider::LogWatchEntry lwe;
-        lwe.init("Name", "crit", cfg::EventContext::with);
+        provider::LogWatchEntry lwe("Name", "crit", cfg::EventContext::with);
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kCrit);
     }
     {
-        provider::LogWatchEntry lwe;
-        lwe.init("Name", "all", cfg::EventContext::with);
+        provider::LogWatchEntry lwe("Name", "all", cfg::EventContext::with);
         EXPECT_TRUE(lwe.level() == cfg::EventLevels::kAll);
     }
 }
@@ -480,8 +533,6 @@ TEST(LogWatchEventTest, ConfigLoad) {
     EXPECT_EQ(lwl.timeout, cfg::logwatch::kTimeout);
     auto e = lw.entries();
     ASSERT_TRUE(e.size() > 2);
-    EXPECT_TRUE(e[0].loaded());
-    EXPECT_TRUE(e[1].loaded());
     EXPECT_EQ(e[0].context(), cfg::EventContext::with);
     EXPECT_EQ(e[1].context(), cfg::EventContext::hide);
     EXPECT_EQ(e[0].name(), "Application");
@@ -538,7 +589,7 @@ TEST(LogWatchEventTest, ParseStateLine) {
     }
 }
 
-#define TEST_FILE "test_file.tmp"
+constexpr auto TEST_FILE = "test_file.tmp";
 TEST(LogWatchEventTest, TestStateFileLoad) {
     fs::path p(TEST_FILE);
     std::ofstream f;
@@ -559,7 +610,7 @@ TEST(LogWatchEventTest, TestStateFileLoad) {
     f.close();
 
     PathVector filelist;
-    filelist.push_back(TEST_FILE);
+    filelist.emplace_back(TEST_FILE);
 
     {
         auto states = details::LoadEventlogOffsets(filelist, false);
@@ -568,7 +619,7 @@ TEST(LogWatchEventTest, TestStateFileLoad) {
         EXPECT_EQ(states[9].name_, "Windows PowerShell");
         EXPECT_EQ(states[0].pos_, 396747);
         EXPECT_EQ(states[9].pos_, 22012);
-        for (auto &s : states) {
+        for (const auto &s : states) {
             EXPECT_FALSE(s.presented_);
             EXPECT_FALSE(s.name_.empty());
         }
@@ -577,7 +628,7 @@ TEST(LogWatchEventTest, TestStateFileLoad) {
     {
         auto states = details::LoadEventlogOffsets(filelist, true);
         ASSERT_EQ(states.size(), 10);
-        for (auto &s : states) {
+        for (const auto &s : states) {
             EXPECT_TRUE(s.pos_ == 0)
                 << "with sendall in true we have reset pos to 0!";
         }
@@ -586,7 +637,7 @@ TEST(LogWatchEventTest, TestStateFileLoad) {
 
     {
         PathVector statefiles_bad;
-        filelist.push_back(TEST_FILE);
+        filelist.emplace_back(TEST_FILE);
         auto states = details::LoadEventlogOffsets(statefiles_bad,
                                                    false);  // offsets stored
         EXPECT_EQ(states.size(), 0);
@@ -594,42 +645,42 @@ TEST(LogWatchEventTest, TestStateFileLoad) {
 }
 
 TEST(LogWatchEventTest, TestAddLog) {
-    StateVector states;
-    AddLogState(states, false, "xxx", SendMode::normal);
     {
-        auto &s0 = states[0];
-
-        EXPECT_EQ(s0.context_, cfg::EventContext::hide);  // default
-        EXPECT_EQ(s0.level_, cfg::EventLevels::kCrit);    // default
-        EXPECT_EQ(s0.pos_, cfg::kFromBegin);              // 4 parameter
-        EXPECT_EQ(s0.name_, std::string("xxx"));          // 3 param
-        EXPECT_EQ(s0.in_config_, false);                  // 2 param
-        EXPECT_EQ(s0.presented_, true);                   // default
-
-        s0.presented_ = false;
+        StateVector states;
         AddLogState(states, false, "xxx", SendMode::normal);
-        EXPECT_EQ(s0.presented_, true);  // reset for found
+        {
+            auto &s0 = states[0];
 
-        AddLogState(states, true, "xxx", SendMode::normal);
-        EXPECT_EQ(s0.in_config_, true);  // reset with 2 param
-    }
+            EXPECT_EQ(s0.context_, cfg::EventContext::hide);  // default
+            EXPECT_EQ(s0.level_, cfg::EventLevels::kCrit);    // default
+            EXPECT_EQ(s0.pos_, cfg::kFromBegin);              // 4 parameter
+            EXPECT_EQ(s0.name_, std::string("xxx"));          // 3 param
+            EXPECT_EQ(s0.in_config_, false);                  // 2 param
+            EXPECT_EQ(s0.presented_, true);                   // default
 
-    {
-        AddLogState(states, true, "yyy", SendMode::all);
-        auto &s1 = states[1];
-        EXPECT_EQ(s1.pos_, 0);                    // 4 parameter
-        EXPECT_EQ(s1.name_, std::string("yyy"));  // 3 param
-        EXPECT_EQ(s1.in_config_, true);           // 2 param
-        EXPECT_EQ(s1.presented_, true);           // default
+            s0.presented_ = false;
+            AddLogState(states, false, "xxx", SendMode::normal);
+            EXPECT_EQ(s0.presented_, true);  // reset for found
+
+            AddLogState(states, true, "xxx", SendMode::normal);
+            EXPECT_EQ(s0.in_config_, true);  // reset with 2 param
+        }
+
+        {
+            AddLogState(states, true, "yyy", SendMode::all);
+            const auto &s1 = states[1];
+            EXPECT_EQ(s1.pos_, 0);                    // 4 parameter
+            EXPECT_EQ(s1.name_, std::string("yyy"));  // 3 param
+            EXPECT_EQ(s1.in_config_, true);           // 2 param
+            EXPECT_EQ(s1.presented_, true);           // default
+        }
     }
     {
         StateVector states;
-        LogWatchEntry lwe;
-        // new entry
-        lwe.init("a", "off", cfg::EventContext::hide);
-        AddConfigEntry(states, lwe, false);
+        AddConfigEntry(
+            states, LogWatchEntry("a", "off", cfg::EventContext::hide), false);
         {
-            auto &s = states.back();
+            const auto &s = states.back();
             EXPECT_EQ(s.name_, std::string("a"));
             EXPECT_EQ(s.in_config_, true);
             EXPECT_EQ(s.context_, cfg::EventContext::hide);
@@ -638,10 +689,10 @@ TEST(LogWatchEventTest, TestAddLog) {
             EXPECT_EQ(s.level_, cfg::EventLevels::kOff);
         }
 
-        lwe.init("a", "warn", cfg::EventContext::with);
-        AddConfigEntry(states, lwe, true);
+        AddConfigEntry(
+            states, LogWatchEntry("a", "warn", cfg::EventContext::with), true);
         {
-            auto &s = states.back();
+            const auto &s = states.back();
             EXPECT_EQ(s.name_, std::string("a"));
             EXPECT_EQ(s.context_, cfg::EventContext::with);  // changed
             EXPECT_EQ(s.presented_, true);                   // no change
@@ -649,10 +700,10 @@ TEST(LogWatchEventTest, TestAddLog) {
             EXPECT_EQ(s.level_, cfg::EventLevels::kWarn);
         }
 
-        lwe.init("b", "crit", cfg::EventContext::with);
-        AddConfigEntry(states, lwe, true);
+        AddConfigEntry(
+            states, LogWatchEntry("b", "crit", cfg::EventContext::with), true);
         {
-            auto &s = states.back();
+            const auto &s = states.back();
             EXPECT_EQ(states.size(), 2);
             EXPECT_EQ(s.name_, std::string("b"));
             EXPECT_EQ(s.in_config_, true);
@@ -716,7 +767,6 @@ private:
 TEST_F(LogWatchEventProviderFixture, ConfigLoaderWarn) {
     loadFrom("'*': warn context");
     const auto &e = lw_.entries()[0];
-    EXPECT_TRUE(e.loaded());
     EXPECT_EQ(e.level(), cfg::EventLevels::kWarn);
     EXPECT_EQ(e.context(), cfg::EventContext::with);
     EXPECT_TRUE(st_[0].in_config_);
@@ -727,7 +777,6 @@ TEST_F(LogWatchEventProviderFixture, ConfigLoaderWarn) {
 TEST_F(LogWatchEventProviderFixture, ConfigLoaderOff) {
     loadFrom("'*': off context");
     const auto &e = lw_.entries()[0];
-    EXPECT_TRUE(e.loaded());
     EXPECT_EQ(e.level(), cfg::EventLevels::kOff);
     EXPECT_EQ(e.context(), cfg::EventContext::with);
     EXPECT_FALSE(st_[0].in_config_);
@@ -763,7 +812,7 @@ TEST(LogWatchEventTest, TestMakeBody) {
     auto states = details::LoadEventlogOffsets(statefiles,
                                                send_all);  // offsets stored
 
-    states.push_back(State("zzz", 1, false));
+    states.emplace_back("zzz", 1, false);
 
     // check by registry, which logs are presented
     auto logs_in_registry = GatherEventLogEntriesFromRegistry();
@@ -777,7 +826,7 @@ TEST(LogWatchEventTest, TestMakeBody) {
             UpdateEventLogStates(st, logs_in, SendMode::normal);
         EXPECT_TRUE(processed == logs_in.size());
         int count = 0;
-        for (auto &s : st) {
+        for (const auto &s : st) {
             auto found = rs::find(logs_in, s.name_);
             if (found == std::end(logs_in)) {
                 EXPECT_FALSE(s.presented_);
@@ -799,7 +848,7 @@ TEST(LogWatchEventTest, TestMakeBody) {
         auto processed = UpdateEventLogStates(st, logs_in, SendMode::all);
         EXPECT_EQ(processed, 1);
         int count = 0;
-        for (auto &s : st) {
+        for (const auto &s : st) {
             auto found = rs::find(logs_in, s.name_);
             if (found == std::end(logs_in)) {
                 EXPECT_FALSE(s.presented_);
@@ -821,7 +870,7 @@ TEST(LogWatchEventTest, TestMakeBody) {
     int system_index = -1;
     bool security_found = false;
     int index = 0;
-    for (auto &s : states) {
+    for (const auto &s : states) {
         if (s.name_ == std::string("Application")) application_index = index;
         if (s.name_ == std::string("System")) system_index = index;
         if (s.name_ == std::string("Security")) security_found = true;
@@ -839,10 +888,10 @@ TEST(LogWatchEventTest, TestMakeBody) {
     int demo_index = -1;
     {
         // add Demo
-        for (auto &e : lwe.entries())
+        for (const auto &e : lwe.entries())
             AddLogState(states, true, e.name(), SendMode::normal);
 
-        for (auto &s : states) {
+        for (const auto &s : states) {
             if (s.name_ == std::string("Demo")) demo_index = index;
         }
 
@@ -903,7 +952,6 @@ TEST(LogWatchEventTest, TestNotSendAll) {
     EXPECT_TRUE(!result.empty());
     EXPECT_TRUE(result.size() < 100000);
     EXPECT_TRUE(result.find("EventLog <GTEST>") != std::string::npos);
-    // printf("OUTPUT:\n%s\n", result.c_str());
 
     x[cfg::vars::kLogWatchEventSendall] = old;
 }
@@ -935,10 +983,233 @@ TEST(LogWatchEventTest, TestNotSendAllVista) {
     EXPECT_TRUE(!result.empty());
     EXPECT_TRUE(result.size() < 100000);
     EXPECT_TRUE(result.find("EventLog Vista <GTEST>") != std::string::npos);
-    // printf("OUTPUT:\n%s\n", result.c_str());
 
     x[cfg::vars::kLogWatchEventSendall] = old;
     x[cfg::vars::kLogWatchEventVistaApi] = old_vista;
+}
+
+std::string WriteStampReadEventLog(const char *stamp) {
+    XLOG::l(XLOG::kEvent)(stamp);
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+    lwe.generateContent();
+    XLOG::l(XLOG::kEvent)(stamp);
+    return lwe.generateContent();
+}
+
+constexpr char stamp[] = "EventLog Vista <GTEST>";
+namespace {
+auto is_found_stamp(const std::string_view &result) {
+    return result.contains(stamp);
+};
+}  // namespace
+
+TEST(LogWatchEventTest, TestFilterIds) {
+    constexpr const char config[] = R"(
+global:
+    enabled: yes
+    sections: logwatch
+logwatch:
+    enabled: yes
+    sendall: no
+    vista_api: yes
+    logfile: #
+        - 'Application': warn context # allowed <crit|warn|all|off> + [context|nocontext]
+        - '*': off nocontext # allowed crit, warn, all, off, do not remove this
+    filter_ids:
+)";
+    auto temp_fs = tst::TempCfgFs::CreateNoIo();
+    const auto cfg = std::string(config);
+
+    ASSERT_TRUE(temp_fs->loadContent(config));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - '*': ;;20"));
+    EXPECT_FALSE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - '*': 20;;"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - 'Application': ;;20\n"
+                                           "        - '*': 20;;"));
+    EXPECT_FALSE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - 'Application': 20;;"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - 'NonExisting': ;;20"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+}
+
+TEST(LogWatchEventTest, Pattern) {
+    auto malformed = PatternFilter("\"*:a.*");
+    EXPECT_EQ(malformed.name(), "");
+
+    auto x = PatternFilter("*:a.*");
+    EXPECT_EQ(x.name(), "*");
+    EXPECT_TRUE(x.checkTag("a1111111"));
+    EXPECT_FALSE(x.checkTag("b"));
+
+    auto empty = PatternFilter("*:(abc");
+    EXPECT_TRUE(empty.name().empty());
+}
+
+TEST(LogWatchEventTest, TestFilterPattern) {
+    constexpr const char config[] = R"(
+global:
+    enabled: yes
+    sections: logwatch
+logwatch:
+    enabled: yes
+    sendall: no
+    vista_api: yes
+    logfile: #
+        - 'Application': warn context # allowed <crit|warn|all|off> + [context|nocontext]
+        - '*': off nocontext # allowed crit, warn, all, off, do not remove this
+    text_pattern:
+)";
+    auto temp_fs = tst::TempCfgFs::CreateNoIo();
+    const auto cfg = std::string(config);
+
+    ASSERT_TRUE(temp_fs->loadContent(config));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - '*:NOT-GTEST'"));
+    EXPECT_FALSE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(
+        temp_fs->loadContent(cfg + "        - 'Application:.*GT.*ST.*'"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+}
+
+TEST(LogWatchEventTest, TestFilterSources) {
+    constexpr const char config[] = R"(
+global:
+    enabled: yes
+    sections: logwatch
+logwatch:
+    enabled: yes
+    sendall: no
+    vista_api: yes
+    logfile: #
+        - 'Application': warn context # allowed <crit|warn|all|off> + [context|nocontext]
+        - '*': off nocontext # allowed crit, warn, all, off, do not remove this
+    filter_sources:
+)";
+    auto temp_fs = tst::TempCfgFs::CreateNoIo();
+    const auto cfg = std::string(config);
+    ASSERT_TRUE(temp_fs->loadContent(config));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - '*': ;;checkmk;x"));
+    EXPECT_FALSE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - '*': xx;checkmk;;"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg +
+                                     "        - '*': checkmk;;\n"
+                                     "        - 'application': ;;checkmk;x"));
+    EXPECT_FALSE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(
+        temp_fs->loadContent(cfg + "        - 'application': checkmk;a;;"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+
+    ASSERT_TRUE(temp_fs->loadContent(cfg + "        - 'Nope': ;;checkmk;b"));
+    EXPECT_TRUE(is_found_stamp(WriteStampReadEventLog(stamp)));
+}
+
+namespace {
+constexpr const wchar_t *kBySystemMessage =
+    L"watest TestFilterUsers record by SYSTEM";
+constexpr const wchar_t *kByNoUserMessage =
+    L"watest TestFilterUsers record by no user";
+
+/// Writes a warning recorded by SYSTEM and one recorded by no user to the
+/// Application log and returns what the section shows of the new records.
+std::string WriteUsersReadEventLog(PSID system_sid) {
+    const auto log = evl::OpenEvl(L"Application", false);
+    const auto last_before = log->getLastRecordId();
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+    lwe.generateContent();
+    // Pass the SIDs explicitly: the user running the tests differs between
+    // machines.
+    EXPECT_EQ(tst::WriteApplicationLogRecord(EVENTLOG_WARNING_TYPE, system_sid,
+                                             kBySystemMessage),
+              ERROR_SUCCESS);
+    EXPECT_EQ(tst::WriteApplicationLogRecord(EVENTLOG_WARNING_TYPE, nullptr,
+                                             kByNoUserMessage),
+              ERROR_SUCCESS);
+
+    // The event log service may show a record only some time after it is
+    // written.
+    const auto own_records_visible = [&log, from = last_before + 1] {
+        log->seek(from);
+        int count = 0;
+        while (true) {
+            const evl::EventLogRecordBase::ptr record{log->readRecord()};
+            if (!record) {
+                return count >= 2;
+            }
+            if (record->source() == tst::kOwnEventSource) {
+                ++count;
+            }
+        }
+    };
+    EXPECT_TRUE(
+        tst::WaitForSuccessSilent(std::chrono::seconds{5}, own_records_visible))
+        << "the records written are not in the log";
+    return lwe.generateContent();
+}
+}  // namespace
+
+TEST(LogWatchEventTest, TestFilterUsers) {
+    const auto config = [](bool vista_api) {
+        return fmt::format(R"(
+global:
+    enabled: yes
+    sections: logwatch
+logwatch:
+    enabled: yes
+    sendall: no
+    vista_api: {}
+    logfile: #
+        - 'Application': warn nocontext
+        - '*': off nocontext
+    filter_users:
+)",
+                           vista_api ? "yes" : "no");
+    };
+    BYTE system_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size = sizeof(system_sid);
+    ASSERT_TRUE(::CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
+                                     &sid_size));
+    const auto by_system = wtools::ToUtf8(kBySystemMessage);
+    const auto by_no_user = wtools::ToUtf8(kByNoUserMessage);
+    for (auto vista_api : {false, true}) {
+        SCOPED_TRACE(vista_api ? "vista_api: yes" : "vista_api: no");
+        auto temp_fs = tst::TempCfgFs::CreateNoIo();
+        const auto cfg = config(vista_api);
+
+        ASSERT_TRUE(temp_fs->loadContent(cfg));
+        const auto all = WriteUsersReadEventLog(system_sid);
+        EXPECT_TRUE(all.contains(by_system));
+        EXPECT_TRUE(all.contains(by_no_user));
+
+        ASSERT_TRUE(
+            temp_fs->loadContent(cfg + "        - 'Application': ;;SYSTEM"));
+        const auto no_system = WriteUsersReadEventLog(system_sid);
+        EXPECT_FALSE(no_system.contains(by_system));
+        EXPECT_TRUE(no_system.contains(by_no_user));
+
+        ASSERT_TRUE(
+            temp_fs->loadContent(cfg + "        - 'Application': SYSTEM;;"));
+        const auto only_system = WriteUsersReadEventLog(system_sid);
+        EXPECT_TRUE(only_system.contains(by_system));
+        EXPECT_FALSE(only_system.contains(by_no_user));
+    }
 }
 
 TEST(LogWatchEventTest, TestSkip) {
@@ -974,4 +1245,355 @@ TEST(LogWatchEventTest, TestSkip) {
                 std::string::npos);
 }
 
+TEST(LogWatchEventTest, TestIntervals) {
+    IntervalSetBuilder<uint32_t> empty;
+    EXPECT_EQ(empty.build(), std::nullopt);
+
+    IntervalSetBuilder<uint32_t> b;
+    b.add(3, 6);
+    {
+        auto r = b.build().value();
+        EXPECT_TRUE(r.contains(3));
+        EXPECT_TRUE(r.contains(5));
+        EXPECT_FALSE(r.contains(2));
+        EXPECT_FALSE(r.contains(6));
+    }
+
+    b.add(8, 11);
+    {
+        auto r = b.build().value();
+        EXPECT_TRUE(r.contains(8));
+        EXPECT_TRUE(r.contains(10));
+        EXPECT_FALSE(r.contains(7));
+        EXPECT_FALSE(r.contains(11));
+    }
+
+    b.add(6, 8);
+    {
+        auto r = b.build().value();
+        EXPECT_TRUE(r.contains(6));
+        EXPECT_TRUE(r.contains(10));
+        EXPECT_TRUE(r.contains(7));
+        EXPECT_FALSE(r.contains(11));
+    }
+
+    b.add(2, 12);
+    {
+        auto r = b.build().value();
+        EXPECT_TRUE(r.contains(2));
+        EXPECT_TRUE(r.contains(11));
+        EXPECT_FALSE(r.contains(1));
+        EXPECT_FALSE(r.contains(12));
+    }
+}
+
+TEST(LogWatchEventTest, TestIntervalsApi) {
+    {
+        const auto r = EventIdIntervals();
+        EXPECT_TRUE(r.check(2123312));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_TRUE(r.check(2));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        excludes.add(3, 4);
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_TRUE(r.check(1));
+        EXPECT_TRUE(r.check(2));
+        EXPECT_FALSE(r.check(3));
+        EXPECT_TRUE(r.check(4));
+        EXPECT_TRUE(r.check(5));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        includes.add(2, 5);
+        excludes.add(3, 4);
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_FALSE(r.check(1));
+        EXPECT_TRUE(r.check(2));
+        EXPECT_FALSE(r.check(3));
+        EXPECT_TRUE(r.check(4));
+        EXPECT_FALSE(r.check(5));
+    }
+}
+
+TEST(LogWatchEventTest, TestIds) {
+    {
+        const auto r = EventIdIntervals();
+        EXPECT_TRUE(r.check(2123312));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_TRUE(r.check(2));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        excludes.add(3, 4);
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_TRUE(r.check(1));
+        EXPECT_TRUE(r.check(2));
+        EXPECT_FALSE(r.check(3));
+        EXPECT_TRUE(r.check(4));
+        EXPECT_TRUE(r.check(5));
+    }
+
+    {
+        IntervalSetBuilder<uint64_t> includes;
+        IntervalSetBuilder<uint64_t> excludes;
+        includes.add(2, 5);
+        excludes.add(3, 4);
+        const auto r = EventIdIntervals(includes.build(), excludes.build());
+        EXPECT_FALSE(r.check(1));
+        EXPECT_TRUE(r.check(2));
+        EXPECT_FALSE(r.check(3));
+        EXPECT_TRUE(r.check(4));
+        EXPECT_FALSE(r.check(5));
+    }
+}
+
+TEST(LogWatchEventTest, TestIdsFromString) {
+    {
+        const auto ids = IdsFilter("\"*\" :   ;;");
+        EXPECT_EQ(ids.name(), "*");
+        EXPECT_TRUE(ids.intervals().check(0));
+    }
+    {
+        const auto ids = IdsFilter("\"*\" :   ;;0;2-3");
+        EXPECT_EQ(ids.name(), "*");
+        EXPECT_FALSE(ids.intervals().check(0));
+        EXPECT_TRUE(ids.intervals().check(1));
+        EXPECT_FALSE(ids.intervals().check(2));
+        EXPECT_FALSE(ids.intervals().check(3));
+        EXPECT_TRUE(ids.intervals().check(4));
+    }
+    {
+        const auto ids = IdsFilter("\"XX\" :   0;3-4;;");
+        EXPECT_EQ(ids.name(), "xx");
+        EXPECT_TRUE(ids.intervals().check(0));
+        EXPECT_FALSE(ids.intervals().check(1));
+        EXPECT_TRUE(ids.intervals().check(3));
+        EXPECT_TRUE(ids.intervals().check(4));
+    }
+    {
+        const auto ids = IdsFilter("\"*\" :   0;3-4;;3-4;0");
+        EXPECT_EQ(ids.name(), "*");
+        EXPECT_FALSE(ids.intervals().check(0));
+        EXPECT_FALSE(ids.intervals().check(1));
+        EXPECT_FALSE(ids.intervals().check(3));
+        EXPECT_FALSE(ids.intervals().check(4));
+    }
+}
+
+TEST(LogWatchEventTest, TestTagsFromString) {
+    {
+        const auto tags = TagsFilter("\"*\" :   ;;");
+        EXPECT_EQ(tags.name(), "*");
+        EXPECT_TRUE(tags.checkTag("anything"));
+    }
+    {
+        const auto tags = TagsFilter("\"*\" :   ;;Au;Ba");
+        EXPECT_EQ(tags.name(), "*");
+        EXPECT_FALSE(tags.checkTag("Au"));
+        EXPECT_FALSE(tags.checkTag("Ba"));
+        EXPECT_TRUE(tags.checkTag("anything"));
+    }
+    {
+        const auto tags = TagsFilter("\"A\" :   Au;Ba;;");
+        EXPECT_EQ(tags.name(), "a");
+        EXPECT_TRUE(tags.checkTag("Au"));
+        EXPECT_TRUE(tags.checkTag("Ba"));
+        EXPECT_FALSE(tags.checkTag("anything"));
+    }
+    {
+        const auto tags = TagsFilter("\"*\" :   Au;Ba;;Au");
+        EXPECT_EQ(tags.name(), "*");
+        EXPECT_FALSE(tags.checkTag("Au"));
+        EXPECT_TRUE(tags.checkTag("Ba"));
+        EXPECT_FALSE(tags.checkTag("anything"));
+    }
+}
+
+class LogWatchEventMakeStateFilesTableTest : public ::testing::Test {
+protected:
+    void SetUp() override { temp_fs_ = tst::TempCfgFs::CreateNoIo(); }
+
+    void createConfigWithClusters() const {
+        auto cfg = cfg::GetLoadedConfig();
+        cfg["logwatch"] = YAML::Load(R"(
+enabled: yes
+sendall: no
+vista_api: no
+skip_duplicated: no
+logfile:
+  - '*': warn context
+clusters:
+  cluster1:
+    - "192.168.1.10"
+    - "192.168.1.11"
+  cluster2:
+    - "10.0.0.1"
+    - "10.0.0.2"
+)");
+    }
+
+    void createConfigWithoutClusters() const {
+        auto cfg = cfg::GetLoadedConfig();
+        cfg["logwatch"] = YAML::Load(R"(
+enabled: yes
+sendall: no
+vista_api: no
+skip_duplicated: no
+logfile:
+  - '*': warn context)");
+    }
+
+private:
+    tst::TempCfgFs::ptr temp_fs_;
+};
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, IpInCluster) {
+    createConfigWithClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    // Set IP that belongs to cluster1
+    lwe.registerCommandLine("192.168.1.10 test_section");
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    // Should have 3 files: cluster-specific, IP-specific, and default
+    ASSERT_EQ(state_files.size(), 3);
+
+    auto cluster_filename = state_files[0].filename().string();
+    EXPECT_EQ(cluster_filename, "eventstate_cluster1.txt");
+
+    auto ip_filename = state_files[1].filename().string();
+    EXPECT_EQ(ip_filename, "eventstate_192_168_1_10.txt");
+
+    auto default_filename = state_files[2].filename().string();
+    EXPECT_EQ(default_filename, "eventstate.txt");
+
+    auto state_dir = cfg::GetStateDir();
+    for (const auto &file : state_files) {
+        EXPECT_EQ(file.parent_path(), state_dir);
+    }
+}
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, IpButNoCluster) {
+    createConfigWithClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    // Set IP that doesn't belong to any cluster
+    lwe.registerCommandLine("172.16.0.1 test_section");
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    // Should have 2 files: IP-specific and default (no cluster file)
+    ASSERT_EQ(state_files.size(), 2);
+
+    auto ip_filename = state_files[0].filename().string();
+    EXPECT_EQ(ip_filename, "eventstate_172_16_0_1.txt");
+
+    auto default_filename = state_files[1].filename().string();
+    EXPECT_EQ(default_filename, "eventstate.txt");
+
+    for (const auto &file : state_files) {
+        auto filename = file.filename().string();
+        EXPECT_TRUE(filename.find("cluster") == std::string::npos);
+    }
+}
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, NoIpNoCluster) {
+    createConfigWithClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    // Should have only 1 file: default
+    ASSERT_EQ(state_files.size(), 1);
+
+    auto default_filename = state_files[0].filename().string();
+    EXPECT_EQ(default_filename, "eventstate.txt");
+
+    EXPECT_EQ(state_files[0].parent_path(), cfg::GetStateDir());
+}
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, NoClustersConfigured) {
+    createConfigWithoutClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    // Set an IP address
+    lwe.registerCommandLine("192.168.1.10 test_section");
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    // Should have 2 files: IP-specific and default (no clusters defined)
+    ASSERT_EQ(state_files.size(), 2);
+
+    auto ip_filename = state_files[0].filename().string();
+    EXPECT_EQ(ip_filename, "eventstate_192_168_1_10.txt");
+
+    auto default_filename = state_files[1].filename().string();
+    EXPECT_EQ(default_filename, "eventstate.txt");
+
+    for (const auto &file : state_files) {
+        auto filename = file.filename().string();
+        EXPECT_TRUE(filename.find("cluster") == std::string::npos);
+    }
+}
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, IpWithPort) {
+    createConfigWithClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    // Although the IP belongs to the cluster, but port not, so IP specific
+    // state file created
+    lwe.registerCommandLine("192.168.1.10:8080 test_section");
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    ASSERT_GE(state_files.size(), 2U);
+
+    auto filename = state_files.front().filename().string();
+    EXPECT_EQ(filename, "eventstate_192_168_1_10_8080.txt");
+}
+
+TEST_F(LogWatchEventMakeStateFilesTableTest, EmptyCommandLine) {
+    createConfigWithClusters();
+
+    LogWatchEvent lwe;
+    lwe.loadConfig();
+
+    lwe.registerCommandLine("");
+
+    auto state_files = lwe.makeStateFilesTable();
+
+    ASSERT_EQ(state_files.size(), 1);
+
+    auto default_filename = state_files[0].filename().string();
+    EXPECT_EQ(default_filename, "eventstate.txt");
+}
 }  // namespace cma::provider

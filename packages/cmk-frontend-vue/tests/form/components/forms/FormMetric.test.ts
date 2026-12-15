@@ -5,29 +5,20 @@
  */
 import { fireEvent, render, screen } from '@testing-library/vue'
 import type { Metric, Validator } from 'cmk-shared-typing/typescript/vue_formspec_components'
-import { vi } from 'vitest'
+import { useMswServer } from 'cmk-ui-library/vitest.msw'
 
-import { Response } from '@/components/suggestions'
+import FormMetric from '@/form/private/forms/FormMetric.vue'
 
-import FormMetric from '@/form/components/forms/FormMetric.vue'
+import { restAutocompleter } from '@tests/lib/autocompleters'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
-vi.mock(import('@/form/components/utils/autocompleter'), async (importOriginal) => {
-  const mod = await importOriginal() // type is inferred
-  return {
-    ...mod,
-    fetchSuggestions: vi.fn(async (_config: unknown, value: string) => {
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      return new Response(
-        [
-          { name: 'choicea', title: 'Choice A' },
-          { name: 'choiceb', title: 'Choice B' }
-        ].filter((item) => item.name.includes(value))
-      )
-    })
-  }
-})
+const CHOICES: Array<[string, string]> = [
+  ['choicea', 'Choice A'],
+  ['choiceb', 'Choice B']
+]
+
+useMswServer(restAutocompleter(({ value }) => CHOICES.filter(([name]) => name.includes(value))))
 
 const validators: Validator[] = [
   {
@@ -45,7 +36,7 @@ const spec: Metric = {
   validators: validators,
   label: null,
   input_hint: '(Select metric)',
-  field_size: 'MEDIUM',
+  field_size: 'medium',
   autocompleter: {
     data: {
       ident: 'monitored_metrics',
@@ -55,7 +46,7 @@ const spec: Metric = {
         escape_regex: false
       }
     },
-    fetch_method: 'ajax_vs_autocomplete'
+    fetch_method: 'rest_autocomplete'
   },
   service_filter_autocompleter: {
     data: {
@@ -66,7 +57,7 @@ const spec: Metric = {
         escape_regex: false
       }
     },
-    fetch_method: 'ajax_vs_autocomplete'
+    fetch_method: 'rest_autocomplete'
   },
   host_filter_autocompleter: {
     data: {
@@ -77,7 +68,7 @@ const spec: Metric = {
         escape_regex: false
       }
     },
-    fetch_method: 'ajax_vs_autocomplete'
+    fetch_method: 'rest_autocomplete'
   },
   i18n: {
     host_input_hint: '(Select host)',
@@ -102,7 +93,7 @@ test.skip('FormMetric renders value', () => {
 })
 
 test.skip('FormMetric updates data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: 'choicea',
     backendValidation: []

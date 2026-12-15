@@ -3,12 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
 
+
+import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import partial
 from typing import (
     Any,
     Literal,
@@ -17,50 +20,45 @@ from typing import (
     overload,
     override,
     Protocol,
-    TypedDict,
     TypeVar,
 )
 
 from marshmallow import Schema as marshmallow_Schema
 
-from livestatus import LivestatusResponse, Query
-
+from cmk.bi.fields import ReqBoolean, ReqList, ReqNested, ReqString
 from cmk.bi.schema import Schema
 from cmk.bi.type_defs import (
-    ActionConfig,
+    ActionArgument,
+    ActionKind,
+    ActionSerialized,
+    AggregationFunctionKind,
+    AggregationFunctionSerialized,
     ComputationConfigDict,
     GroupConfigDict,
+    HostChoice,
+    HostConditions,
+    HostRegexMatches,
+    HostServiceConditions,
     HostState,
-    SearchConfig,
+    SearchKind,
+    SearchMetadata,
+    SearchSerialized,
+    ServiceDetails,
+    ServiceState,
 )
 from cmk.ccc import plugin_registry
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
-from cmk.checkengine.submitters import (  # pylint: disable=cmk-module-layer-violation
-    ServiceDetails,
-    ServiceState,
-)
-from cmk.fields import Boolean, Constant, Dict, Integer, List, Nested, String
-from cmk.utils.macros import MacroMapping, replace_macros_in_str
-from cmk.utils.rulesets.ruleset_matcher import TagCondition
+from cmk.fields import Boolean, List, Nested, String
+from cmk.livestatus_client import LivestatusResponse, Query
+from cmk.ruleset_matcher.labels import LabelGroups
+from cmk.ruleset_matcher.matcher import TagCondition
+from cmk.ruleset_matcher.tags import TagGroupID, TagID
+from cmk.utils.macros import replace_macros_in_str
 from cmk.utils.servicename import ServiceName
-from cmk.utils.tags import TagGroupID, TagID
-
-ReqList = partial(List, required=True)
-ReqDict = partial(Dict, required=True)
-ReqConstant = partial(Constant, required=True)
-ReqInteger = partial(Integer, required=True)
-ReqString = partial(String, required=True)
-ReqNested = partial(Nested, required=True)
-ReqBoolean = partial(Boolean, required=True)
-
-SearchResult = dict[str, str]
-SearchResults = list[SearchResult]
-ActionArgument = tuple[str, ...]
-ActionArguments = list[ActionArgument]
 
 
-class BIStates:
+class BIState(enum.IntEnum):
     OK = 0
     WARN = 1
     CRIT = 2
@@ -117,8 +115,8 @@ class BIHostData(NamedTuple):
     labels: MapGroup2Value
     folder: str
     services: dict[str, BIServiceData]
-    children: tuple[HostName]
-    parents: tuple[HostName]
+    children: tuple[HostName, ...]
+    parents: tuple[HostName, ...]
     alias: str
     name: HostName
 
@@ -173,7 +171,7 @@ class ABCWithSchema(ABC):
     @classmethod
     @abstractmethod
     def schema(cls) -> type[Schema]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 def create_nested_schema_for_class(
@@ -193,14 +191,6 @@ def create_nested_schema(
     description: str | None = None,
 ) -> Nested:
     """
-
-    >>> from cmk.fields import String
-    >>> class Foo(Schema):
-    ...      field = String()
-
-    >>> nested = create_nested_schema(Foo)
-    >>> nested.dump_default
-    {}
 
     Args:
         base_schema: Schema
@@ -226,16 +216,6 @@ def get_schema_default_config(
 ) -> dict[str, Any]:
     """
 
-    >>> from marshmallow import fields
-    >>> class Foo(Schema):
-    ...       field = fields.String(dump_default="bar")
-
-    >>> get_schema_default_config(Foo)
-    {'field': 'bar'}
-
-    >>> get_schema_default_config(Foo, {'field': 'foo', 'omit': 'this'})
-    {'field': 'foo'}
-
     Args:
         schema:
         params:
@@ -258,19 +238,24 @@ class BIAggregationComputationOptions(ABCWithSchema):
         self.disabled = computation_config["disabled"]
         self.use_hard_states = computation_config["use_hard_states"]
         self.escalate_downtimes_as_warn = computation_config["escalate_downtimes_as_warn"]
+        self.downtime_only_on_full_problem_coverage = computation_config.get(
+            "downtime_only_on_full_problem_coverage", False
+        )
         self.freeze_aggregations = computation_config.get("freeze_aggregations", False)
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIAggregationComputationOptionsSchema]:
         return BIAggregationComputationOptionsSchema
 
-    def serialize(self):
+    def serialize(self) -> ComputationConfigDict:
         return {
             "disabled": self.disabled,
             "freeze_aggregations": self.freeze_aggregations,
             "use_hard_states": self.use_hard_states,
             "escalate_downtimes_as_warn": self.escalate_downtimes_as_warn,
+            "downtime_only_on_full_problem_coverage": self.downtime_only_on_full_problem_coverage,
         }
 
 
@@ -287,6 +272,11 @@ class BIAggregationComputationOptionsSchema(Schema):
         dump_default=False,
         example=False,
         description="Escalates downtimes based on aggregated WARN state instead of CRIT state.",
+    )
+    downtime_only_on_full_problem_coverage = Boolean(
+        dump_default=False,
+        example=False,
+        description="Show downtime only when all current problems are covered",
     )
     freeze_aggregations = Boolean(
         dump_default=False,
@@ -305,14 +295,15 @@ class BIAggregationGroups(ABCWithSchema):
         return len(self.names) + len(self.paths)
 
     def combined_groups(self) -> set[str]:
-        return set(self.names + ["/".join(x) for x in self.paths])
+        return set(self.names + ["/".join(path) for path in self.paths])
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIAggregationGroupsSchema]:
         return BIAggregationGroupsSchema
 
-    def serialize(self):
+    def serialize(self) -> GroupConfigDict:
         return {
             "names": self.names,
             "paths": self.paths,
@@ -343,10 +334,11 @@ class BIParams(ABCWithSchema):
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIParamsSchema]:
         return BIParamsSchema
 
-    def serialize(self):
+    def serialize(self) -> dict[str, list[str]]:
         return {
             "arguments": self.arguments,
         }
@@ -362,23 +354,23 @@ T = TypeVar("T", str, dict, list)
 
 
 @overload
-def replace_macros(pattern: str, macros: MacroMapping) -> str: ...
+def replace_macros(pattern: str, macros: Mapping[str, str]) -> str: ...
 
 
 @overload
-def replace_macros(pattern: tuple[str, ...], macros: MacroMapping) -> list[str]: ...
+def replace_macros(pattern: tuple[str, ...], macros: Mapping[str, str]) -> list[str]: ...
 
 
 @overload
-def replace_macros(pattern: list[str], macros: MacroMapping) -> list[str]: ...
+def replace_macros(pattern: list[str], macros: Mapping[str, str]) -> list[str]: ...
 
 
 @overload
-def replace_macros(pattern: dict[str, str], macros: MacroMapping) -> dict[str, str]: ...
+def replace_macros(pattern: dict[str, str], macros: Mapping[str, str]) -> dict[str, str]: ...
 
 
 def replace_macros(
-    pattern: str | tuple[str, ...] | list[str] | dict[str, str], macros: MacroMapping
+    pattern: str | tuple[str, ...] | list[str] | dict[str, str], macros: Mapping[str, str]
 ) -> str | tuple[str, ...] | list[str] | dict[str, str]:
     if isinstance(pattern, str):
         return replace_macros_in_str(pattern, macros)
@@ -388,25 +380,27 @@ def replace_macros(
         return replace_macros_in_list(pattern, macros)
     if isinstance(pattern, dict):
         return replace_macros_in_dict(pattern, macros)
-    return NoReturn
+    return NoReturn  # type: ignore[unreachable]
 
 
-def replace_macros_in_tuple(elements: tuple[str, ...], macros: MacroMapping) -> tuple[str, ...]:
+def replace_macros_in_tuple(
+    elements: tuple[str, ...], macros: Mapping[str, str]
+) -> tuple[str, ...]:
     return tuple(replace_macros(element, macros) for element in elements)
 
 
-def replace_macros_in_list(elements: list[str], macros: MacroMapping) -> list[str]:
+def replace_macros_in_list(elements: list[str], macros: Mapping[str, str]) -> list[str]:
     return [replace_macros(element, macros) for element in elements]
 
 
-def replace_macros_in_dict(old_dict: dict[str, str], macros: MacroMapping) -> dict[str, str]:
+def replace_macros_in_dict(old_dict: dict[str, str], macros: Mapping[str, str]) -> dict[str, str]:
     return {
         replace_macros(key, macros): replace_macros(value, macros)
         for key, value in old_dict.items()
     }
 
 
-def replace_macros_in_string(pattern: str, macros: MacroMapping) -> str:
+def replace_macros_in_string(pattern: str, macros: Mapping[str, str]) -> str:
     for macro, replacement in macros.items():
         pattern = pattern.replace(macro, replacement)
     return pattern
@@ -426,34 +420,34 @@ class ABCBISearcher(ABC):
     def __init__(self) -> None:
         # The key may be a pattern / regex, so `str` is the correct type for the key.
         self.hosts: dict[str, BIHostData] = {}
-        self._host_regex_match_cache: dict[str, dict] = {}
-        self._host_regex_miss_cache: dict[str, dict] = {}
+        self._host_regex_match_cache: dict[str, HostRegexMatches] = {}
+        self._host_regex_miss_cache: dict[str, dict[str, bool]] = {}
 
     @abstractmethod
-    def search_hosts(self, conditions: dict) -> list[BIHostSearchMatch]:
-        raise NotImplementedError()
+    def search_hosts(self, conditions: HostConditions) -> list[BIHostSearchMatch]:
+        raise NotImplementedError
 
     @abstractmethod
-    def search_services(self, conditions: dict) -> list[BIServiceSearchMatch]:
-        raise NotImplementedError()
+    def search_services(self, conditions: HostServiceConditions) -> list[BIServiceSearchMatch]:
+        raise NotImplementedError
 
     @abstractmethod
     def get_host_name_matches(
         self, hosts: list[BIHostData], pattern: str
-    ) -> tuple[list[BIHostData], dict]:
-        raise NotImplementedError()
+    ) -> tuple[list[BIHostData], HostRegexMatches]:
+        raise NotImplementedError
 
     @abstractmethod
     def get_service_description_matches(
         self, host_matches: list[BIHostSearchMatch], pattern: str
     ) -> list[BIServiceSearchMatch]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def filter_host_choice(
-        self, hosts: list[BIHostData], condition: dict
-    ) -> tuple[Iterable[BIHostData], dict]:
-        raise NotImplementedError()
+        self, hosts: list[BIHostData], condition: HostChoice
+    ) -> tuple[Iterable[BIHostData], HostRegexMatches]:
+        raise NotImplementedError
 
     @abstractmethod
     def filter_host_tags(
@@ -471,7 +465,7 @@ class ABCBISearcher(ABC):
 
     @abstractmethod
     def filter_host_labels(
-        self, hosts: Iterable[BIHostData], required_label_groups: Any
+        self, hosts: Iterable[BIHostData], required_label_groups: LabelGroups
     ) -> Iterable[BIHostData]: ...
 
 
@@ -480,6 +474,10 @@ class ABCBIStatusFetcher(ABC):
         self.sites_callback = sites_callback
         self.states: BIStatusInfo = {}
         self.assumed_states: dict[RequiredBIElement, HostState | ServiceState] = {}
+
+    @abstractmethod
+    def entity_exists(self, element: RequiredBIElement) -> bool:
+        raise NotImplementedError
 
 
 CompiledNodeKind = Literal[
@@ -491,7 +489,9 @@ CompiledNodeKind = Literal[
 
 @dataclass(frozen=True)
 class FrozenMarker:
-    status: Literal["missing", "new", "ok"]
+    status: Literal["missing", "new", "ok", "parent", "changed"]
+    # What exactly was reconfigured, for "changed". Rendered next to the node.
+    details: str = ""
 
 
 @dataclass(frozen=True)
@@ -507,31 +507,31 @@ class ABCBICompiledNode(ABC):
         self._frozen_marker: FrozenMarker | None = None
 
     @property
-    def frozen_marker(self):
+    def frozen_marker(self) -> FrozenMarker | None:
         return self._frozen_marker
 
     def set_frozen_marker(self, frozen_marker: FrozenMarker) -> None:
         """Sets branch comparison result info"""
         self._frozen_marker = frozen_marker
 
-    def get_identifiers(self, parent_id: tuple, used_ids: set[tuple]) -> list[NodeIdentifierInfo]:
+    def get_identifiers(self, parent_id: tuple, used_ids: set[tuple]) -> list[NodeIdentifierInfo]:  # noqa: ARG002
         return []
 
     @classmethod
     @abstractmethod
     def kind(cls) -> CompiledNodeKind:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def __lt__(self, other: ABCBICompiledNode) -> bool:
         return self._get_comparable_name() < other._get_comparable_name()
 
     @abstractmethod
     def _get_comparable_name(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def services_of_host(self, host_name: HostName) -> set[ServiceName]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def compile_postprocess(
@@ -540,7 +540,7 @@ class ABCBICompiledNode(ABC):
         services_of_host: dict[HostName, set[ServiceName]],
         bi_searcher: ABCBISearcher,
     ) -> list[ABCBICompiledNode]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def compute(
@@ -549,15 +549,16 @@ class ABCBICompiledNode(ABC):
         bi_status_fetcher: ABCBIStatusFetcher,
         use_assumed: bool = False,
     ) -> NodeResultBundle | None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @property
     @abstractmethod
     def required_elements(self) -> set[RequiredBIElement]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def serialize(self) -> dict[str, Any]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 #   .--Action--------------------------------------------------------------.
@@ -569,52 +570,47 @@ class ABCBICompiledNode(ABC):
 #   |                                                                      |
 #   +----------------------------------------------------------------------+
 
-ActionKind = Literal[
-    "call_a_rule",
-    "state_of_host",
-    "state_of_remaining_services",
-    "state_of_service",
-]
-
 
 class ABCBIAction(ABC):
-    def __init__(self, action_config: dict[str, Any]) -> None:
+    def __init__(self, action_config: ActionSerialized) -> None:  # noqa: ARG002
         super().__init__()
 
     @classmethod
     @abstractmethod
     def kind(cls) -> ActionKind:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     @abstractmethod
     def schema(cls) -> type[Schema]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
-    def serialize(self) -> dict[str, Any]:
-        raise NotImplementedError()
+    def serialize(self) -> ActionSerialized:
+        raise NotImplementedError
 
     def _generate_action_arguments(
-        self, search_results: list[dict[str, str]], macros: MacroMapping
-    ) -> ActionArguments:
-        raise NotImplementedError()
+        self, search_results: list[dict[str, str]], macros: Mapping[str, str]
+    ) -> list[ActionArgument]:
+        raise NotImplementedError
 
     def execute_search_results(
-        self, search_results: list[dict], macros: MacroMapping, bi_searcher: ABCBISearcher
+        self, search_results: list[dict], macros: Mapping[str, str], bi_searcher: ABCBISearcher
     ) -> Iterable[ABCBICompiledNode]:
         action_arguments = self._generate_action_arguments(search_results, macros)
         for argument in self._deduplicate_action_arguments(action_arguments):
             yield from self.execute(argument, bi_searcher)
 
-    def _deduplicate_action_arguments(self, arguments: ActionArguments) -> ActionArguments:
+    def _deduplicate_action_arguments(
+        self, arguments: list[ActionArgument]
+    ) -> list[ActionArgument]:
         return list(dict.fromkeys(arguments).keys())
 
     @abstractmethod
     def execute(
         self, argument: ActionArgument, bi_searcher: ABCBISearcher
     ) -> list[ABCBICompiledNode]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIActionRegistry(plugin_registry.Registry[type[ABCBIAction]]):
@@ -622,7 +618,7 @@ class BIActionRegistry(plugin_registry.Registry[type[ABCBIAction]]):
     def plugin_name(self, instance: type[ABCBIAction]) -> str:
         return instance.kind()
 
-    def instantiate(self, action_config: ActionConfig) -> ABCBIAction:
+    def instantiate(self, action_config: ActionSerialized) -> ABCBIAction:
         return self._entries[action_config["type"]](action_config)
 
 
@@ -637,35 +633,33 @@ bi_action_registry = BIActionRegistry()
 #   |                                                                      |
 #   +----------------------------------------------------------------------+
 
-SearchKind = Literal[
-    "empty",
-    "fixed_arguments",
-    "host_search",
-    "service_search",
-]
-
 
 class ABCBISearch(ABC):
-    def __init__(self, search_config: dict[str, Any]) -> None:
+    def __init__(self, search_config: SearchSerialized) -> None:  # noqa: ARG002
         super().__init__()
 
     @classmethod
     @abstractmethod
     def kind(cls) -> SearchKind:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     @abstractmethod
     def schema(cls) -> type[Schema]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
-    def serialize(self) -> dict[str, Any]:
-        raise NotImplementedError()
+    def serialize(self) -> SearchSerialized:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def metadata(self) -> SearchMetadata:
+        raise NotImplementedError
 
     @abstractmethod
-    def execute(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[dict]:
-        raise NotImplementedError()
+    def execute(self, macros: Mapping[str, str], bi_searcher: ABCBISearcher) -> list[dict]:
+        raise NotImplementedError
 
 
 class BISearchRegistry(plugin_registry.Registry[type[ABCBISearch]]):
@@ -673,7 +667,7 @@ class BISearchRegistry(plugin_registry.Registry[type[ABCBISearch]]):
     def plugin_name(self, instance: type[ABCBISearch]) -> str:
         return instance.kind()
 
-    def instantiate(self, search_config: SearchConfig) -> ABCBISearch:
+    def instantiate(self, search_config: SearchSerialized) -> ABCBISearch:
         return self._entries[search_config["type"]](search_config)
 
 
@@ -688,38 +682,28 @@ bi_search_registry = BISearchRegistry()
 #   |          |___/ |___/                                                 |
 #   +----------------------------------------------------------------------+
 
-AggregationFunctionKind = Literal[
-    "best",
-    "count_ok",
-    "worst",
-]
-
-
-class AggregationFunctionSerialized(TypedDict):
-    type: AggregationFunctionKind
-
 
 class ABCBIAggregationFunction(ABC):
-    def __init__(self, aggr_function_config: AggregationFunctionSerialized) -> None:
+    def __init__(self, aggr_function_config: AggregationFunctionSerialized) -> None:  # noqa: ARG002
         super().__init__()
 
     @classmethod
     @abstractmethod
     def kind(cls) -> AggregationFunctionKind:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def aggregate(self, states: list[int]) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     @abstractmethod
     def schema(cls) -> type[Schema]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def serialize(self) -> AggregationFunctionSerialized:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIAggregationFunctionRegistry(plugin_registry.Registry[type[ABCBIAggregationFunction]]):

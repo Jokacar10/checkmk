@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_palo_alto_sessions():
+def _parameter_valuespec_palo_alto_sessions() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -35,6 +35,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_palo_alto_sessions,
-        title=lambda: _("Palo Alto Active Sessions"),
+        title=lambda: _("Palo Alto active sessions"),
     )
 )

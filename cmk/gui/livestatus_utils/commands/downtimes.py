@@ -5,9 +5,8 @@
 """This module contains commands for managing downtimes through LiveStatus."""
 
 import datetime as dt
+from collections.abc import Collection
 from typing import Literal
-
-from livestatus import MultiSiteConnection
 
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import omd_site, SiteId
@@ -15,21 +14,23 @@ from cmk.ccc.user import UserId
 from cmk.gui.exceptions import MKAuthException
 from cmk.gui.livestatus_utils.commands.type_defs import LivestatusCommand
 from cmk.gui.logged_in import user as _user
-from cmk.livestatus_client.commands import (
+from cmk.livestatus_client import (
     Command,
     DeleteHostDowntime,
     DeleteServiceDowntime,
+    LivestatusClient,
     ModifyHostDowntime,
     ModifyServiceDowntime,
+    MultiSiteConnection,
     ScheduleHostDowntime,
     ScheduleServiceDowntime,
+    tables,
 )
-from cmk.utils.livestatus_helpers import tables
-from cmk.utils.livestatus_helpers.expressions import And, Or, QueryExpression
-from cmk.utils.livestatus_helpers.queries import detailed_connection, Query
-from cmk.utils.livestatus_helpers.tables.downtimes import Downtimes
-from cmk.utils.livestatus_helpers.tables.hosts import Hosts
-from cmk.utils.livestatus_helpers.tables.services import Services
+from cmk.livestatus_client.expressions import And, Or, QueryExpression
+from cmk.livestatus_client.queries import detailed_connection, Query
+from cmk.livestatus_client.tables.downtimes import Downtimes
+from cmk.livestatus_client.tables.hosts import Hosts
+from cmk.livestatus_client.tables.services import Services
 
 # TODO: Test duration option
 
@@ -79,7 +80,7 @@ def _del_host_downtime(
 
     """
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         DeleteHostDowntime(downtime_id=downtime_id),
         site_id if site_id else omd_site(),
     )
@@ -104,7 +105,7 @@ def _del_service_downtime(
 
 
     """
-    connection.command_obj(
+    LivestatusClient(connection).command(
         DeleteServiceDowntime(downtime_id=downtime_id),
         site_id if site_id else omd_site(),
     )
@@ -135,7 +136,7 @@ def modify_downtimes(
     connection: MultiSiteConnection,
     query: QueryExpression,
     site_id: SiteId | None,
-    end_time: str | None = None,
+    end_time: dt.datetime | dt.timedelta | None = None,
     comment: str | None = None,
     user_id: UserId = UserId.builtin(),
 ) -> None:
@@ -157,7 +158,7 @@ def modify_downtimes(
             command,
             downtime["id"],
             downtime["site"],
-            end_time="" if end_time is None else end_time,
+            end_time,
             comment=comment if comment is not None else "",
             user_id=user_id,
         )
@@ -208,7 +209,6 @@ def schedule_services_downtimes_with_query(
 
 def schedule_service_downtime(
     connection: MultiSiteConnection,
-    site_id: SiteId | None,
     host_name: HostName,
     service_description: list[str] | str,
     start_time: dt.datetime,
@@ -249,7 +249,7 @@ def schedule_service_downtime(
                 * weekday_end
                 * day_of_month
 
-            This only works when using the Enterprise Editions.
+            This only works in the commercial editions of Checkmk.
 
         trigger_id:
             The id of another downtime-entry. If given (other than 0) then this downtime will be
@@ -264,9 +264,6 @@ def schedule_service_downtime(
 
         comment:
             A comment which will be added to the downtime.
-
-        site_id:
-            An optional Site which is targeted by the command. Defaults to the local site if 'None'.
 
     See Also:
         https://assets.nagios.com/downloads/nagioscore/docs/externalcmds/cmdinfo.php?command_id=119
@@ -299,7 +296,7 @@ def schedule_service_downtime(
         _schedule_downtime(
             sites=connection,
             command=DOWNTIME.SCHEDULE_SERVICE,
-            site_id=site_id,
+            site_id=row["site"],
             host_or_group=host_name,
             service_description=row[Services.description.name],
             start_time=start_time,
@@ -356,7 +353,9 @@ def schedule_servicegroup_service_downtime(
                 * weekday_end
                 * day_of_month
 
-            This only works when using the Enterprise Editions. Defaults to 'fixed'.
+            This only works in the commercial editions of Checkmk.
+
+            Defaults to 'fixed'.
 
         trigger_id:
             The id of another downtime-entry. If given (other than 0) then this downtime will be
@@ -469,7 +468,9 @@ def schedule_hostgroup_host_downtime(
                 * weekday_end
                 * day_of_month
 
-            This only works when using the Enterprise Editions. Defaults to 'fixed'.
+            This only works in the commercial editions of Checkmk.
+
+            Defaults to 'fixed'.
 
         trigger_id:
             The id of another downtime-entry. If given (other than 0) then this downtime will be
@@ -523,7 +524,7 @@ def schedule_hostgroup_host_downtime(
     if include_all_services:
         _schedule_service_downtime_for_hosts_services(
             connection=connection,
-            host_entries=[host for entry in result for host in entry["members"]],
+            host_entries=[*entry["members"] for entry in result],
             start_time=start_time,
             end_time=end_time,
             recur=recur,
@@ -587,6 +588,32 @@ def schedule_hosts_downtimes_with_query(
         )
 
 
+def child_hosts(
+    connection: MultiSiteConnection,
+    site_id: SiteId,
+    host_names: Collection[str],
+    *,
+    recurse: bool,
+) -> list[HostName]:
+    """Return the hosts on the site that have one of the hosts as parent.
+
+    Only the site itself is asked, because a core knows only the parents it monitors itself.
+    With recurse, the children of the children follow, and so on.
+    """
+    seen = set(host_names)
+    children: list[HostName] = []
+    frontier: Collection[str] = host_names
+    while frontier:
+        rows = Query([Hosts.name], Or(*(Hosts.parents.equals(name) for name in frontier))).fetchall(
+            connection, only_sites=[site_id]
+        )
+        new = [HostName(row.name) for row in rows if row.name not in seen]
+        seen.update(new)
+        children.extend(new)
+        frontier = new if recurse else []
+    return children
+
+
 def schedule_host_downtime(
     connection: MultiSiteConnection,
     host_entry: str | list[str],
@@ -635,7 +662,9 @@ def schedule_host_downtime(
                 * weekday_end
                 * day_of_month
 
-            This only works when using the Enterprise Editions. Defaults to 'fixed'.
+            This only works in the commercial editions of Checkmk.
+
+            Defaults to 'fixed'.
 
         trigger_id:
             The id of another downtime-entry. If given (other than 0) then this downtime will be
@@ -762,14 +791,14 @@ def _schedule_downtime(
     # TODO: provide reference documents for recurring magic numbers
     _user.need_permission("action.downtimes")
 
-    recur_mode = _recur_mode(recur, duration)
+    mode = recur_mode(recur, duration)
     cmd: Command
     if command == DOWNTIME.SCHEDULE_HOST:
         cmd = ScheduleHostDowntime(
             host_name=host_or_group,
             start_time=start_time,
             end_time=end_time,
-            recur_mode=recur_mode,
+            recur_mode=mode,
             trigger_id=trigger_id,
             duration=60 * duration,
             user=user_id,
@@ -782,7 +811,7 @@ def _schedule_downtime(
             host_name=host_or_group,
             start_time=start_time,
             end_time=end_time,
-            recur_mode=recur_mode,
+            recur_mode=mode,
             trigger_id=trigger_id,
             duration=60 * duration,
             user=user_id,
@@ -791,13 +820,13 @@ def _schedule_downtime(
         )
     else:
         raise ValueError(f"Unsupported command: {command}")
-    sites.command_obj(
+    LivestatusClient(sites).command(
         cmd,
         site_id if site_id else omd_site(),
     )
 
 
-def _recur_mode(recur: RecurMode, duration: int) -> int:
+def recur_mode(recur: RecurMode, duration: int) -> int:
     """Translate the recur-mode to livestatus' internally used magic-numbers.
 
     The numbers are defined like this:
@@ -844,44 +873,18 @@ def _recur_mode(recur: RecurMode, duration: int) -> int:
     return rv
 
 
-# not type checked due to mypy restrictions. this could be anything hashable but you can't type it
-# correctly. :-/
-def _deduplicate(seq):
-    """Like set() but retains sorting order of input.
-
-    Args:
-        seq:
-            Any sequence with hashable contents.
-
-    Returns:
-        Deduplicated sequence. The first entry of duplications is kept, any repeating entries
-        are discarded.
-
-
-    """
-    result = []
-    seen = set()
-    for entry in seq:
-        if entry in seen:
-            continue
-        seen.add(entry)
-        result.append(entry)
-
-    return result
-
-
 def _modify_downtime(
     sites: MultiSiteConnection,
     command: LivestatusCommand,
     downtime_id: int,
     site_id: SiteId | None,
-    end_time: str = "",
+    end_time: dt.datetime | dt.timedelta | None,
     comment: str = "",
     user_id: UserId = UserId.builtin(),
 ) -> None:
     _user.need_permission("action.downtimes")
 
-    sites.command_obj(
+    LivestatusClient(sites).command(
         ModifyHostDowntime(
             downtime_id=downtime_id,
             end_time=end_time,

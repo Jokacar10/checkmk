@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 import os
 import platform
 import re
@@ -10,7 +13,7 @@ import shutil
 import sys
 import time
 from collections.abc import Iterator
-from itertools import chain, repeat
+from itertools import repeat
 
 import pytest
 
@@ -158,17 +161,16 @@ def expected_output_engine():
             [r"%s" % ("" if Globals.alone else r"|" + re.escape(r"<<<systemtime>>>") + r"|\d+")]
         )
 
-    return chain(main_label, plugin_fixed, plugin_variadic)
+    return (*it for it in (main_label, plugin_fixed, plugin_variadic))
 
 
 @pytest.fixture(name="plugin_dir", params=["plugins", "local"])
 def plugin_dir_engine(request):
     Globals.plugintype = request.param
-    target_dir = os.path.join(user_dir, request.param)
-    return target_dir
+    return os.path.join(user_dir, request.param)
 
 
-@pytest.fixture(name="manage_plugins", params=["windows_if.ps1"], autouse=True)
+@pytest.fixture(name="manage_plugins", params=["windows_if.ps1"])
 def manage_plugins_engine(request, plugin_dir):
     Globals.pluginname = request.param
     source_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "files\\regression")
@@ -181,7 +183,7 @@ def manage_plugins_engine(request, plugin_dir):
     yield
     if platform.system() == "Windows":
         for plugin in [request.param, Globals.binaryplugin]:
-            for _ in range(0, 5):
+            for _ in range(5):
                 try:
                     os.unlink(os.path.join(plugin_dir, plugin))
                     break
@@ -193,8 +195,12 @@ def manage_plugins_engine(request, plugin_dir):
 
 
 @pytest.mark.skip("This test is not conform with latest changes on Monitoring Site")
-def test_section_plugin_windows_if(  # type: ignore[no-untyped-def]
-    request, testconfig, expected_output, actual_output, testfile
+@pytest.mark.usefixtures("manage_plugins", "testconfig")
+def test_section_plugin_windows_if(  # type: ignore[misc]
+    request,
+    expected_output,
+    actual_output,
+    testfile,
 ) -> None:
     # request.node.name gives test name
     if Globals.executionmode == "async+cached" and Globals.plugintype == "local":

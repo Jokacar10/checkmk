@@ -3,22 +3,34 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+# mypy: disable-error-code="type-arg"
+
 import abc
 import copy
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import override
 
-from cmk.bi import actions
+from cmk.bi.actions import (
+    BICallARuleAction,
+    BIStateOfHostAction,
+    BIStateOfRemainingServicesAction,
+    BIStateOfServiceAction,
+)
 from cmk.bi.aggregation_functions import (
     BIAggregationFunctionBest,
     BIAggregationFunctionCountOK,
     BIAggregationFunctionWorst,
 )
-from cmk.bi.lib import ABCBIAction, ABCBIAggregationFunction, ABCBISearch, ActionKind, SearchKind
+from cmk.bi.lib import ABCBIAction, ABCBIAggregationFunction, ABCBISearch
 from cmk.bi.packs import BIAggregationPack
 from cmk.bi.search import BIEmptySearch, BIFixedArgumentsSearch, BIHostSearch, BIServiceSearch
+from cmk.bi.type_defs import ActionKind, SearchKind
 from cmk.ccc import plugin_registry
 from cmk.gui import userdb
 from cmk.gui.exceptions import MKUserError
+from cmk.gui.htmllib.generator import TSFunctionCall
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.valuespec import (
@@ -33,16 +45,19 @@ from cmk.gui.valuespec import (
     ListOf,
     ListOfStrings,
     Percentage,
+    RegExp,
     TextInput,
     Transform,
     Tuple,
     ValueSpec,
 )
 from cmk.gui.wato import DictHostTagCondition
-from cmk.gui.watolib.hosts_and_folders import folder_tree
 from cmk.utils.statename import short_service_state_name
 
 from ._packs import get_cached_bi_packs
+
+# Evaluated lazily by the folder dropdown of the host and service searches
+FolderChoices = Callable[[], Sequence[tuple[str, str]]]
 
 
 def register() -> None:
@@ -63,7 +78,7 @@ def get_bi_state_dropdown() -> DropdownChoice[int]:
     return DropdownChoice[int](
         title=_("Restrict severity to at worst"),
         help=_(
-            "Here a maximum severity of the node state can be set. This severity is not "
+            "Here, a maximum severity of the node state can be set. This severity is not "
             "exceeded, even if some of the children have more severe states."
         ),
         default_value=2,
@@ -136,15 +151,15 @@ def _convert_bi_aggr_from_vs(value):
     }
 
 
-def get_bi_aggregation_node_choices() -> ValueSpec:
+def get_bi_aggregation_node_choices(folder_choices: FolderChoices) -> ValueSpec:
     return Transform(
-        valuespec=CascadingDropdown(choices=_get_aggregation_choices()),
+        valuespec=CascadingDropdown(choices=_get_aggregation_choices(folder_choices)),
         to_valuespec=_convert_bi_aggr_to_vs,
         from_valuespec=_convert_bi_aggr_from_vs,
     )
 
 
-def _get_aggregation_choices() -> CascadingDropdownChoices:
+def _get_aggregation_choices(folder_choices: FolderChoices) -> CascadingDropdownChoices:
     # These choices are currently hardcoded
     # A more dynamic approach will be introduced once the BI GUI gets an overhaul
     elements: list[tuple[str, str, ValueSpec]] = []
@@ -152,7 +167,7 @@ def _get_aggregation_choices() -> CascadingDropdownChoices:
     elements.append(call_a_rule.cascading_dropdown_choice_element())
     for search_plugin in ["host_search", "service_search"]:
         plugin = bi_config_search_registry[search_plugin]
-        plugin_type, title, valuespec = plugin.cascading_dropdown_choice_element()
+        plugin_type, title, valuespec = plugin.cascading_dropdown_choice_element(folder_choices)
         elements.append(
             (
                 plugin_type,
@@ -214,20 +229,20 @@ def _convert_bi_rule_from_vs(value):
     return {"search": search, "action": action}
 
 
-def get_bi_rule_node_choices_vs() -> ValueSpec:
+def get_bi_rule_node_choices_vs(folder_choices: FolderChoices) -> ValueSpec:
     return Transform(
-        valuespec=CascadingDropdown(choices=_get_rule_choices(), sorted=False),
+        valuespec=CascadingDropdown(choices=_get_rule_choices(folder_choices), sorted=False),
         to_valuespec=_convert_bi_rule_to_vs,
         from_valuespec=_convert_bi_rule_from_vs,
     )
 
 
-def _get_rule_choices() -> CascadingDropdownChoices:
+def _get_rule_choices(folder_choices: FolderChoices) -> CascadingDropdownChoices:
     action_choices = _get_action_cascading_dropdown_choices()
     choices: list[tuple[str, str, ValueSpec]] = list(action_choices)
     for search_plugin in ["host_search", "service_search"]:
         plugin = bi_config_search_registry[search_plugin]
-        plugin_type, title, valuespec = plugin.cascading_dropdown_choice_element()
+        plugin_type, title, valuespec = plugin.cascading_dropdown_choice_element(folder_choices)
         choices.append(
             (
                 plugin_type,
@@ -259,16 +274,19 @@ def _get_action_cascading_dropdown_choices() -> list[tuple[ActionKind, str, Valu
 class ABCBIConfigSearch(ABCBISearch):
     @classmethod
     @abc.abstractmethod
-    def cascading_dropdown_choice_element(cls) -> tuple[SearchKind, str, ValueSpec]:
-        raise NotImplementedError()
+    def cascading_dropdown_choice_element(
+        cls, folder_choices: FolderChoices
+    ) -> tuple[SearchKind, str, ValueSpec]:
+        raise NotImplementedError
 
     @classmethod
     @abc.abstractmethod
-    def valuespec(cls) -> ValueSpec:
-        raise NotImplementedError()
+    def valuespec(cls, folder_choices: FolderChoices) -> ValueSpec:
+        raise NotImplementedError
 
 
 class BIConfigSearchRegistry(plugin_registry.Registry[type[ABCBIConfigSearch]]):
+    @override
     def plugin_name(self, instance: type[ABCBIConfigSearch]) -> str:
         return instance.kind()
 
@@ -295,12 +313,12 @@ def _bi_host_choice_vs(title):
                 (
                     "host_name_regex",
                     _("Regex for host name"),
-                    TextInput(label=_("Pattern"), size=60),
+                    RegExp(label=_("Pattern"), size=60, mode=RegExp.complete),
                 ),
                 (
                     "host_alias_regex",
                     _("Regex for host alias"),
-                    TextInput(label=_("Pattern"), size=60),
+                    RegExp(label=_("Pattern"), size=60, mode=RegExp.prefix),
                 ),
             ],
             help=_(
@@ -318,26 +336,33 @@ def _bi_host_choice_vs(title):
 
 class BIConfigEmptySearch(BIEmptySearch, ABCBIConfigSearch):
     @classmethod
-    def cascading_dropdown_choice_element(cls) -> tuple[SearchKind, str, ValueSpec]:
+    @override
+    def cascading_dropdown_choice_element(
+        cls, folder_choices: FolderChoices
+    ) -> tuple[SearchKind, str, ValueSpec]:
         return (
             cls.kind(),
             _("No search"),
             Transform(
-                valuespec=cls.valuespec(),
-                to_valuespec=lambda x: "",
-                from_valuespec=lambda x: {"type": cls.kind()},
+                valuespec=cls.valuespec(folder_choices),
+                to_valuespec=lambda x: "",  # noqa: ARG005
+                from_valuespec=lambda x: {"type": cls.kind()},  # noqa: ARG005
             ),
         )
 
     @classmethod
-    def valuespec(cls) -> ValueSpec:
+    @override
+    def valuespec(cls, folder_choices: FolderChoices) -> ValueSpec:
         return FixedValue(value="")
 
 
 class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
     @classmethod
-    def cascading_dropdown_choice_element(cls) -> tuple[SearchKind, str, ValueSpec]:
-        return (cls.kind(), _("Create nodes based on a host search"), cls.valuespec())
+    @override
+    def cascading_dropdown_choice_element(
+        cls, folder_choices: FolderChoices
+    ) -> tuple[SearchKind, str, ValueSpec]:
+        return (cls.kind(), _("Create nodes based on a host search"), cls.valuespec(folder_choices))
 
     @classmethod
     def _convert_child_with_to_vs(cls, value):
@@ -358,13 +383,16 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
         return {"type": "child_with", "conditions": value[1]}
 
     @classmethod
-    def valuespec(cls) -> ValueSpec:
+    @override
+    def valuespec(cls, folder_choices: FolderChoices) -> ValueSpec:
         return Dictionary(
             elements=[
                 (
                     "conditions",
                     Dictionary(
-                        title=_("Conditions"), elements=cls.get_host_conditions(), optional_keys=[]
+                        title=_("Conditions"),
+                        elements=cls.get_host_conditions(folder_choices),
+                        optional_keys=[],
                     ),
                 ),
                 (
@@ -380,7 +408,7 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
                                     _("The found hosts' children (with child filtering)"),
                                     Dictionary(
                                         title=_("Child conditions"),
-                                        elements=cls.get_host_conditions(),
+                                        elements=cls.get_host_conditions(folder_choices),
                                         optional_keys=[],
                                     ),
                                 ),
@@ -390,12 +418,12 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
                                 "When selecting <i>The found hosts' children</i>, the conditions "
                                 "(tags and host name) are used to match a host, but you will get one "
                                 "node created for each child of the matched host. The "
-                                "place holder <tt>$HOSTNAME$</tt> contains the name of the found child "
-                                "and the place holder <tt>$HOSTALIAS$</tt> contains it's alias.<br><br>"
+                                "placeholder <tt>$HOSTNAME$</tt> contains the name of the found child, "
+                                "and the placeholder <tt>$HOSTALIAS$</tt> contains its alias.<br><br>"
                                 "When selecting <i>The found hosts' parents</i>, the conditions "
                                 "(tags and host name) are used to match a host, but you will get one "
                                 "node created for each of the parent hosts of the matched host. "
-                                "The place holder <tt>$HOSTNAME$</tt> contains the name of the child "
+                                "The placeholder <tt>$HOSTNAME$</tt> contains the name of the child "
                                 "host and <tt>$2$</tt> the name of the parent host."
                             ),
                         ),
@@ -408,14 +436,14 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
         )
 
     @classmethod
-    def get_host_conditions(cls):
+    def get_host_conditions(cls, folder_choices: FolderChoices):
         return [
             (
                 "host_folder",
                 DropdownChoice(
                     title=_("Folder"),
                     help=_("The rule is only applied to hosts directly in or below this folder."),
-                    choices=folder_tree().folder_choices(),
+                    choices=folder_choices,
                     encode_value=False,
                 ),
             ),
@@ -427,6 +455,7 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
                     add_label=_("Add to condition"),
                     title=_("Host labels"),
                     help="",
+                    object_type="host",
                 ),
             ),
             ("host_choice", _bi_host_choice_vs(_("Filter host"))),
@@ -435,18 +464,26 @@ class BIConfigHostSearch(BIHostSearch, ABCBIConfigSearch):
 
 class BIConfigServiceSearch(BIServiceSearch, ABCBIConfigSearch):
     @classmethod
-    def cascading_dropdown_choice_element(cls) -> tuple[SearchKind, str, ValueSpec]:
-        return (cls.kind(), _("Create nodes based on a service search"), cls.valuespec())
+    @override
+    def cascading_dropdown_choice_element(
+        cls, folder_choices: FolderChoices
+    ) -> tuple[SearchKind, str, ValueSpec]:
+        return (
+            cls.kind(),
+            _("Create nodes based on a service search"),
+            cls.valuespec(folder_choices),
+        )
 
     @classmethod
-    def valuespec(cls) -> ValueSpec:
+    @override
+    def valuespec(cls, folder_choices: FolderChoices) -> ValueSpec:
         return Dictionary(
             title=_("Conditions"),
             elements=[
                 (
                     "conditions",
                     Dictionary(
-                        elements=BIConfigHostSearch.get_host_conditions()
+                        elements=BIConfigHostSearch.get_host_conditions(folder_choices)
                         + cls.get_service_conditions(),
                         optional_keys=[],
                     ),
@@ -460,7 +497,8 @@ class BIConfigServiceSearch(BIServiceSearch, ABCBIConfigSearch):
         return [
             (
                 "service_regex",
-                TextInput(
+                RegExp(
+                    mode=RegExp.prefix,
                     title=_("Service Regex"),
                     help=_(
                         "Subexpressions enclosed in <tt>(</tt> and <tt>)</tt> will be available "
@@ -476,6 +514,7 @@ class BIConfigServiceSearch(BIServiceSearch, ABCBIConfigSearch):
                     add_label=_("Add to condition"),
                     title=_("Service Labels"),
                     help="",
+                    object_type="service",
                 ),
             ),
         ]
@@ -483,11 +522,19 @@ class BIConfigServiceSearch(BIServiceSearch, ABCBIConfigSearch):
 
 class BIConfigFixedArgumentsSearch(BIFixedArgumentsSearch, ABCBIConfigSearch):
     @classmethod
-    def cascading_dropdown_choice_element(cls) -> tuple[SearchKind, str, ValueSpec]:
-        return (cls.kind(), _("No search, specify list of arguments"), cls.valuespec())
+    @override
+    def cascading_dropdown_choice_element(
+        cls, folder_choices: FolderChoices
+    ) -> tuple[SearchKind, str, ValueSpec]:
+        return (
+            cls.kind(),
+            _("No search, specify list of arguments"),
+            cls.valuespec(folder_choices),
+        )
 
     @classmethod
-    def valuespec(cls) -> ValueSpec:
+    @override
+    def valuespec(cls, folder_choices: FolderChoices) -> ValueSpec:
         return Dictionary(
             elements=[
                 (
@@ -536,15 +583,16 @@ class ABCBIConfigAction(ABCBIAction):
     @classmethod
     @abc.abstractmethod
     def cascading_dropdown_choice_element(cls) -> tuple[ActionKind, str, ValueSpec]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     @abc.abstractmethod
     def valuespec(cls) -> ValueSpec:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIConfigActionRegistry(plugin_registry.Registry[type[ABCBIConfigAction]]):
+    @override
     def plugin_name(self, instance: type[ABCBIConfigAction]) -> str:
         return instance.kind()
 
@@ -552,12 +600,14 @@ class BIConfigActionRegistry(plugin_registry.Registry[type[ABCBIConfigAction]]):
 bi_config_action_registry = BIConfigActionRegistry()
 
 
-class BIConfigCallARuleAction(actions.BICallARuleAction, ABCBIConfigAction):
+class BIConfigCallARuleAction(BICallARuleAction, ABCBIConfigAction):
     @classmethod
+    @override
     def cascading_dropdown_choice_element(cls) -> tuple[ActionKind, str, ValueSpec]:
-        return (cls.kind(), _("Call a Rule"), cls.valuespec())
+        return (cls.kind(), _("Call a rule"), cls.valuespec())
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         def convert_to_vs(value):
             if value.get("rule_id") is None:
@@ -614,10 +664,14 @@ class BIConfigCallARuleAction(actions.BICallARuleAction, ABCBIConfigAction):
             raise MKUserError(
                 varprefix + "_1_0",
                 _(
-                    "The rule you selected needs %d argument(s) (%s), "
-                    "but you configured %d arguments."
+                    "The rule you selected needs %(needed)d argument(s) (%(params)s), "
+                    "but you configured %(configured)d arguments."
                 )
-                % (len(rule_params), ", ".join(rule_params), len(arguments)),
+                % {
+                    "needed": len(rule_params),
+                    "params": ", ".join(rule_params),
+                    "configured": len(arguments),
+                },
             )
 
     @classmethod
@@ -637,7 +691,9 @@ class BIConfigCallARuleAction(actions.BICallARuleAction, ABCBIConfigAction):
                         DropdownChoice[str](
                             choices=sorted(pack_choices),
                             empty_text=_("There are no configured rules in this aggregation pack"),
-                            on_change="cmk.bi.update_argument_hints();",
+                            on_change=TSFunctionCall(
+                                function_name="bi_update_argument_hints_on_change"
+                            ),
                         ),
                     )
                 )
@@ -654,22 +710,17 @@ def is_contact_for_pack(bi_pack: BIAggregationPack) -> bool:
         return True  # meaning I am admin
 
     assert user.id is not None
-    contact_groups = userdb.contactgroups_of_user(user.id)
-    if contact_groups is None:
-        return True
-
-    for group in contact_groups:
-        if group in bi_pack.contact_groups:
-            return True
-    return False
+    return any(group in bi_pack.contact_groups for group in userdb.contactgroups_of_user(user.id))
 
 
-class BIConfigStateOfHostAction(actions.BIStateOfHostAction, ABCBIConfigAction):
+class BIConfigStateOfHostAction(BIStateOfHostAction, ABCBIConfigAction):
     @classmethod
+    @override
     def cascading_dropdown_choice_element(cls) -> tuple[ActionKind, str, ValueSpec]:
         return (cls.kind(), _("State of a host"), cls.valuespec())
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         return Dictionary(
             help=_(
@@ -684,7 +735,8 @@ class BIConfigStateOfHostAction(actions.BIStateOfHostAction, ABCBIConfigAction):
     def get_state_of_host_choice(cls):
         return (
             "host_regex",
-            TextInput(
+            RegExp(
+                mode=RegExp.complete,
                 title=_("Host:"),
                 help=_(
                     "Either an exact host name or a regular expression exactly matching the host "
@@ -695,12 +747,14 @@ class BIConfigStateOfHostAction(actions.BIStateOfHostAction, ABCBIConfigAction):
         )
 
 
-class BIConfigStateOfServiceAction(actions.BIStateOfServiceAction, ABCBIConfigAction):
+class BIConfigStateOfServiceAction(BIStateOfServiceAction, ABCBIConfigAction):
     @classmethod
+    @override
     def cascading_dropdown_choice_element(cls) -> tuple[ActionKind, str, ValueSpec]:
         return (cls.kind(), _("State of a service"), cls.valuespec())
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         return Dictionary(
             help=_("Will create child nodes representing the state of services."),
@@ -715,7 +769,8 @@ class BIConfigStateOfServiceAction(actions.BIStateOfServiceAction, ABCBIConfigAc
     def _get_state_of_service_choice(cls):
         return (
             "service_regex",
-            TextInput(
+            RegExp(
+                mode=RegExp.prefix,
                 title=_("Service Regex:"),
                 help=_(
                     "A regular expression matching the <b>beginning</b> of a service "
@@ -728,14 +783,14 @@ class BIConfigStateOfServiceAction(actions.BIStateOfServiceAction, ABCBIConfigAc
         )
 
 
-class BIConfigStateOfRemainingServicesAction(
-    actions.BIStateOfRemainingServicesAction, ABCBIConfigAction
-):
+class BIConfigStateOfRemainingServicesAction(BIStateOfRemainingServicesAction, ABCBIConfigAction):
     @classmethod
+    @override
     def cascading_dropdown_choice_element(cls) -> tuple[ActionKind, str, ValueSpec]:
         return (cls.kind(), _("State of remaining services"), cls.valuespec())
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         return Dictionary(
             help=_(
@@ -758,19 +813,18 @@ class BIConfigStateOfRemainingServicesAction(
 
 
 def get_aggregation_function_choices() -> Transform:
-    choices: list[Any] = []
-    for aggr_func_id, bi_aggr_func in bi_config_aggregation_function_registry.items():
-        choices.append((aggr_func_id, bi_aggr_func.title(), bi_aggr_func.valuespec()))
-
     return Transform(
         valuespec=CascadingDropdown(
-            title=_("Aggregation Function"),
+            title=_("Aggregation function"),
             help=_(
                 "The aggregation function decides how the status of a node "
                 "is constructed from the states of the child nodes."
             ),
             orientation="horizontal",
-            choices=choices,
+            choices=[
+                (aggr_func_id, bi_aggr_func.title(), bi_aggr_func.valuespec())
+                for aggr_func_id, bi_aggr_func in bi_config_aggregation_function_registry.items()
+            ],
         ),
         to_valuespec=convert_to_cascading_vs_choice,
         from_valuespec=convert_from_cascading_vs_choice,
@@ -780,16 +834,17 @@ def get_aggregation_function_choices() -> Transform:
 class ABCBIConfigAggregationFunction(ABCBIAggregationFunction):
     @classmethod
     def title(cls):
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     def valuespec(cls) -> ValueSpec:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIConfigAggregationFunctionRegistry(
     plugin_registry.Registry[type[ABCBIConfigAggregationFunction]]
 ):
+    @override
     def plugin_name(self, instance: type[ABCBIConfigAggregationFunction]) -> str:
         return instance.kind()
 
@@ -798,17 +853,20 @@ bi_config_aggregation_function_registry = BIConfigAggregationFunctionRegistry()
 
 
 class BIConfigAggregationFunctionBest(BIAggregationFunctionBest, ABCBIConfigAggregationFunction):
+    @override
     def __str__(self) -> str:
-        return _("Best state, %d nodes, restrict to %s") % (
-            self.count,
-            short_service_state_name(self.restrict_state),
-        )
+        return _("Best state, %(count)d nodes, restrict to %(restrict_state)s") % {
+            "count": self.count,
+            "restrict_state": short_service_state_name(self.restrict_state),
+        }
 
     @classmethod
+    @override
     def title(cls):
         return _("Best - take best of all node states")
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         def convert_to_vs(value):
             return value["count"], value["restrict_state"]
@@ -825,10 +883,10 @@ class BIConfigAggregationFunctionBest(BIAggregationFunctionBest, ABCBIConfigAggr
                 elements=[
                     Integer(
                         help=_(
-                            "Normally this value is <tt>1</tt>, which means that the best state "
-                            "of all child nodes is being used as the total state. If you set it for example "
-                            "to <tt>2</tt>, then the node with the best state is not being regarded. "
-                            "If the states of the child nodes would be CRIT, WARN and OK, then to total "
+                            "Normally, this value is <tt>1</tt>, which means that the best state "
+                            "of all child nodes is used as the overall state. If you set it for example "
+                            "to <tt>2</tt>, then the node with the best state will not be regarded. "
+                            "If the states of the child nodes were CRIT, WARN and OK, then the overall "
                             "state would be WARN."
                         ),
                         title=_("Take n'th best state for n = "),
@@ -844,17 +902,20 @@ class BIConfigAggregationFunctionBest(BIAggregationFunctionBest, ABCBIConfigAggr
 
 
 class BIConfigAggregationFunctionWorst(BIAggregationFunctionWorst, ABCBIConfigAggregationFunction):
+    @override
     def __str__(self) -> str:
-        return _("Worst state, %d nodes, restrict to %s") % (
-            self.count,
-            short_service_state_name(self.restrict_state),
-        )
+        return _("Worst state, %(count)d nodes, restrict to %(restrict_state)s") % {
+            "count": self.count,
+            "restrict_state": short_service_state_name(self.restrict_state),
+        }
 
     @classmethod
+    @override
     def title(cls):
         return _("Worst - take worst of all node states")
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         def convert_to_vs(value):
             return value["count"], value["restrict_state"]
@@ -871,12 +932,12 @@ class BIConfigAggregationFunctionWorst(BIAggregationFunctionWorst, ABCBIConfigAg
                 elements=[
                     Integer(
                         help=_(
-                            "Normally this value is <tt>1</tt>, which means that the worst state "
-                            "of all child nodes is being used as the total state. If you set it for example "
+                            "Normally, this value is <tt>1</tt>, which means that the worst state "
+                            "of all child nodes is being used as the total state. If you set it, for example, "
                             "to <tt>3</tt>, then instead the node with the 3rd worst state is being regarded. "
-                            "Example: In the case of five nodes with the states CRIT CRIT WARN OK OK then "
+                            "Example: In the case of five nodes with the states CRIT, CRIT, WARN, OK, OK, the "
                             "resulting state would be WARN. Or you could say that the worst two nodes are "
-                            "first dropped and then the worst of the remaining nodes defines the state. "
+                            "dropped and then the worst of the remaining nodes defines the state. "
                         ),
                         title=_("Take n'th worst state for n = "),
                         default_value=1,
@@ -893,6 +954,7 @@ class BIConfigAggregationFunctionWorst(BIAggregationFunctionWorst, ABCBIConfigAg
 class BIConfigAggregationFunctionCountOK(
     BIAggregationFunctionCountOK, ABCBIConfigAggregationFunction
 ):
+    @override
     def __str__(self) -> str:
         info = []
         for state, settings in [(_("OK"), self.levels_ok), (_("WARN"), self.levels_warn)]:
@@ -909,10 +971,12 @@ class BIConfigAggregationFunctionCountOK(
         return ",".join(info)
 
     @classmethod
+    @override
     def title(cls):
         return _("Count the number of nodes in state OK")
 
     @classmethod
+    @override
     def valuespec(cls) -> ValueSpec:
         def convert_to_vs(value):
             result = []

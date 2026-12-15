@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState
 
 
-def _parameter_valuespec_vm_heartbeat():
+def _parameter_valuespec_vm_heartbeat() -> Dictionary:
     return Dictionary(
         optional_keys=False,
         elements=[

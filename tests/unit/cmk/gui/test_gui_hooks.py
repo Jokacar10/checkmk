@@ -3,22 +3,24 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import datetime
 import threading
 from collections.abc import Generator
+from http import HTTPStatus
+from typing import override
 
 import pytest
 from pytest_mock import MockerFixture
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.gui import hooks
-from cmk.gui.config import Config
-from cmk.gui.pages import Page, page_registry, PageEndpoint
-from tests.unit.cmk.web_test_app import WebTestAppForCMK
+from cmk.gui.pages import Page, page_registry, PageContext, PageEndpoint
+from tests.testlib.unit.gui.web_test_app import WebTestAppForCMK
 
 
 @pytest.fixture()
-def reset_hooks() -> Generator[None, None, None]:
+def reset_hooks() -> Generator[None]:
     old_hooks = hooks.hooks
     try:
         hooks.hooks = {}
@@ -31,7 +33,7 @@ def reset_hooks() -> Generator[None, None, None]:
 @pytest.mark.usefixtures("patch_theme", "reset_hooks")
 def test_flask_request_memoize(wsgi_app: WebTestAppForCMK) -> None:
     @hooks.request_memoize()
-    def cached_function():
+    def cached_function() -> datetime.datetime:
         return datetime.datetime.now()
 
     assert len(hooks.hooks) > 0
@@ -40,20 +42,20 @@ def test_flask_request_memoize(wsgi_app: WebTestAppForCMK) -> None:
 
     # Only Checkmk and REST API Blueprint requests trigger the cache eviction.
     resp = wsgi_app.get("/")
-    assert resp.status_code == 404
+    assert resp.status_code == HTTPStatus.NOT_FOUND
 
     assert prev == cached_function()
 
     # After another request, the cache is evicted.
     resp = wsgi_app.get("/NO_SITE/check_mk/login.py")
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     assert prev != cached_function()
 
 
 @pytest.mark.usefixtures("patch_theme", "reset_hooks")
 def test_request_memoize() -> None:
     @hooks.request_memoize()
-    def blah(a=[]):
+    def blah(a: list[int] = []) -> list[int]:  # noqa: B006
         a.append(1)
         return a
 
@@ -72,11 +74,12 @@ def test_request_memoize_request_integration(
     mock = mocker.MagicMock()
 
     @hooks.request_memoize()
-    def memoized():
+    def memoized() -> object:
         return mock()
 
     class PageClass(Page):
-        def page(self, config: Config) -> None:
+        @override
+        def page(self, ctx: PageContext) -> None:
             mock.return_value = 1
             assert memoized() == 1
 
@@ -84,10 +87,10 @@ def test_request_memoize_request_integration(
             mock.return_value = 2
             assert memoized() == 1
 
-    page_registry.register(PageEndpoint("my_page", PageClass))
+    page_registry.register(PageEndpoint("my_page", PageClass()))
 
     # Try a first request. Memoization within this request is tested in page() above.
-    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=200)
+    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=HTTPStatus.OK)
 
     # After the request has ended we get the new value
     mock.return_value = 2
@@ -97,7 +100,7 @@ def test_request_memoize_request_integration(
 
     # And now try a second request
     mock.return_value = 1
-    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=200)
+    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=HTTPStatus.OK)
 
     page_registry.unregister("my_page")
 
@@ -109,7 +112,7 @@ def test_request_memoize_unregister() -> None:
     # unregistered hooks used by memoize.
 
     @hooks.request_memoize()
-    def blah(a: list[int] = []) -> list[int]:
+    def blah(a: list[int] = []) -> list[int]:  # noqa: B006
         a.append(1)
         return a
 
@@ -137,7 +140,8 @@ def test_threaded_memoize(
         return x * x
 
     class PageClass(Page):
-        def page(self, config: Config) -> None:
+        @override
+        def page(self, ctx: PageContext) -> None:
             def worker(i: int) -> None:
                 cached_function(i)
                 cached_function(i)
@@ -166,9 +170,9 @@ def test_threaded_memoize(
             else:
                 assert cached_function.cache_info() is None  # type: ignore[attr-defined]
 
-    page_registry.register(PageEndpoint("my_page", PageClass))
+    page_registry.register(PageEndpoint("my_page", PageClass()))
 
-    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=200)
+    logged_in_wsgi_app.get("/NO_SITE/check_mk/my_page.py", status=HTTPStatus.OK)
     # Note: Even after the get request from the line above, no request end has been called yet
     # Check both event types
     for clear_event in ["request-end", "request-context-exit"]:
@@ -217,7 +221,7 @@ def test_cache_clear_all() -> None:
     cached_function(42)
     other_cached_function(42)
 
-    hooks._thread_cache.cache_clear_all()
+    hooks._thread_cache.cache_clear_all()  # noqa: SLF001
     assert cached_function.cache_info() is None  # type: ignore[attr-defined]
     assert other_cached_function.cache_info() is None  # type: ignore[attr-defined]
 
@@ -266,7 +270,7 @@ def test_call_exception_handling_for_plugin_register(mocker: MockerFixture) -> N
     hooks.register_from_plugin("bli", lambda: 1.0 / 0.0)
     hook3_mock = mocker.Mock()
     hooks.register("bli", hook3_mock)
-    with pytest.raises(MKGeneralException, match="float division by zero"):
+    with pytest.raises(MKGeneralException, match="division by zero"):
         hooks.call("bli")
     hook3_mock.assert_not_called()
 
@@ -276,7 +280,7 @@ def test_call_exception_handling_for_builtin_register(mocker: MockerFixture) -> 
     hooks.register_builtin("bli", lambda: 1.0 / 0.0)
     hook3_mock = mocker.Mock()
     hooks.register("bli", hook3_mock)
-    with pytest.raises(ZeroDivisionError, match="float division by zero"):
+    with pytest.raises(ZeroDivisionError, match="division by zero"):
         hooks.call("bli")
     hook3_mock.assert_not_called()
 
@@ -289,7 +293,7 @@ def test_builtin_vs_plugin_hooks() -> None:
     hooks.register_from_plugin("blub", lambda: True)
     assert hooks.registered("blub") is True
 
-    hooks.load_plugins()
+    hooks.unregister_plugin_hooks()
 
     assert hooks.registered("bla") is True
     assert hooks.registered("blub") is False

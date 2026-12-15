@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import re
 from collections import abc
 from collections.abc import ItemsView, Mapping, Sequence
@@ -17,7 +19,6 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     RawParameter,
     translate_to_openapi_keys,
 )
-from cmk.utils.datastructures import denilled
 
 PARAM_RE = re.compile(r"{([a-z][a-z0-9_]*)}")
 
@@ -119,24 +120,25 @@ def marshmallow_to_openapi(
             raise ValueError(f"Don't recognize parameter of form: {raw_param!r}")
 
         for name, field in _fields:
-            metadata = denilled(
-                {
-                    "description": field.metadata.get("description"),
-                    "example": field.metadata.get("example"),
-                    "required": (
+            result.append(
+                translate_to_openapi_keys(
+                    name=name,
+                    location=location,
+                    description=field.metadata.get("description"),
+                    example=field.metadata.get("example"),
+                    required=(  # path parameters are always required
                         field.required or location == "path"
-                    ),  # path parameters are always required
-                    "allow_empty": (
+                    ),
+                    allow_empty=(  # only allowed for query parameters
                         field.allow_none if location == "query" else None
-                    ),  # only allowed for query parameters
-                    "schema_enum": field.metadata.get("enum"),
-                    "schema_string_format": field.metadata.get("format"),
-                    "schema_string_pattern": field.metadata.get("pattern"),
-                    "schema_num_minimum": field.metadata.get("minimum"),
-                    "schema_num_maximum": field.metadata.get("maximum"),
-                }
+                    ),
+                    schema_enum=field.metadata.get("enum"),
+                    schema_string_pattern=field.metadata.get("pattern"),
+                    schema_string_format=field.metadata.get("format"),
+                    schema_num_minimum=field.metadata.get("minimum"),
+                    schema_num_maximum=field.metadata.get("maximum"),
+                )
             )
-            result.append(translate_to_openapi_keys(name=name, location=location, **metadata))
     return result
 
 
@@ -189,18 +191,15 @@ def to_schema(params: Sequence[RawParameter] | RawParameter | None) -> type[Sche
 
     """
 
-    def _validate_fields(name, dict_):
+    def _validate_fields(name: str, dict_: Mapping[str, fields.Field]) -> None:
         for key, field in dict_.items():
-            if "description" not in field.metadata:
-                # FIXME: Add descriptions to all BI fields and schemas
-                if not name.startswith("BI"):
-                    raise ValueError(
-                        f"{name}: field {key} has no description."
-                        f"\n\n{field.metadata!r}"
-                        f"\n\n{dict_!r}"
-                    )
+            # FIXME: Add descriptions to all BI fields and schemas
+            if "description" not in field.metadata and not name.startswith("BI"):
+                raise ValueError(
+                    f"{name}: field {key} has no description.\n\n{field.metadata!r}\n\n{dict_!r}"
+                )
 
-    def _from_dict(dict_):
+    def _from_dict(dict_: Mapping[str, fields.Field]) -> type[BaseSchema]:
         needs_validating = False
         for value in dict_.values():
             if isinstance(value, fields.Field):
@@ -208,7 +207,7 @@ def to_schema(params: Sequence[RawParameter] | RawParameter | None) -> type[Sche
 
         if needs_validating:
             _validate_fields("dict", dict_)
-        schema_class = BaseSchema.from_dict(dict_)
+        schema_class = BaseSchema.from_dict(dict(dict_))
         assert issubclass(schema_class, BaseSchema)
         return schema_class
 

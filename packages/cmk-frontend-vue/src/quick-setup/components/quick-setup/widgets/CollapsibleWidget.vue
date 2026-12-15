@@ -4,9 +4,8 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import { CmkCollapsibleTitle } from 'cmk-ui-library/components/CmkCollapsible'
 import { type Ref, ref, watch } from 'vue'
-
-import CollapsibleTitle from '@/components/CmkCollapsibleTitle.vue'
 
 import FormHelp from '@/form/private/FormHelp.vue'
 
@@ -37,9 +36,9 @@ const updateData = (id: string, value: Ref) => {
 </script>
 
 <template>
-  <CollapsibleTitle
+  <CmkCollapsibleTitle
     :title="props.title"
-    :help_text="props.help_text"
+    :help-text="props.help_text"
     :open="isOpen"
     @toggle-open="toggleOpen"
   />

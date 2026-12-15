@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+import ast
+from dataclasses import asdict
 from typing import get_args
 
 import pytest
@@ -12,7 +14,11 @@ from cmk.gui.config import Config
 from cmk.gui.permissions import Permission, PermissionSection
 from cmk.gui.role_types import BuiltInUserRole, BuiltInUserRoleID, CustomUserRole
 from cmk.gui.type_defs import UserSpec
-from cmk.gui.utils.roles import builtin_role_id_from_str, UserPermissions
+from cmk.gui.utils.roles import (
+    builtin_role_id_from_str,
+    UserPermissions,
+    UserPermissionSerializableConfig,
+)
 
 
 def create_sample_roles() -> dict[str, BuiltInUserRole | CustomUserRole]:
@@ -121,9 +127,9 @@ def test_user_permissions_constructor() -> None:
         default_user_profile_roles=["guest"],
     )
 
-    assert user_permissions._roles is roles
-    assert user_permissions._permissions is permissions
-    assert user_permissions._user_roles is user_roles
+    assert user_permissions._roles is roles  # noqa: SLF001
+    assert user_permissions._permissions is permissions  # noqa: SLF001
+    assert user_permissions._user_roles is user_roles  # noqa: SLF001
 
 
 def test_user_permissions_from_config() -> None:
@@ -134,12 +140,46 @@ def test_user_permissions_from_config() -> None:
 
     user_permissions = UserPermissions.from_config(config, permissions)
 
-    assert user_permissions._roles == config.roles
-    assert user_permissions._permissions is permissions
+    assert user_permissions._roles == config.roles  # noqa: SLF001
+    assert user_permissions._permissions is permissions  # noqa: SLF001
     expected_user_roles = {
         UserId(user_id): user_spec["roles"] for user_id, user_spec in config.multisite_users.items()
     }
-    assert user_permissions._user_roles == expected_user_roles
+    assert user_permissions._user_roles == expected_user_roles  # noqa: SLF001
+
+
+def test_user_permissions_from_serializable_config() -> None:
+    roles = create_sample_roles()
+    permissions = create_sample_permissions()
+    users = create_sample_users()
+    config = create_config(roles=roles, users=users)
+
+    serializable = UserPermissionSerializableConfig.from_global_config(config)
+    serialized = repr(asdict(serializable))
+
+    user_permissions = UserPermissions.from_serialized_config(
+        UserPermissionSerializableConfig(**ast.literal_eval(serialized)), permissions
+    )
+
+    assert user_permissions._roles == config.roles  # noqa: SLF001
+    assert user_permissions._permissions is permissions  # noqa: SLF001
+    expected_user_roles = {
+        UserId(user_id): user_spec["roles"] for user_id, user_spec in config.multisite_users.items()
+    }
+    assert user_permissions._user_roles == expected_user_roles  # noqa: SLF001
+
+
+def test_user_permissions_to_serializable_config() -> None:
+    roles = create_sample_roles()
+    permissions = create_sample_permissions()
+    users = create_sample_users()
+    config = create_config(roles=roles, users=users)
+
+    user_permissions = UserPermissions.from_config(config, permissions)
+    assert (
+        user_permissions.to_serializable_config()
+        == UserPermissionSerializableConfig.from_global_config(config)
+    )
 
 
 def test_may_with_roles_admin_default_permissions() -> None:
@@ -304,31 +344,31 @@ def test_user_may_memoization() -> None:
     user_permissions = UserPermissions.from_config(config, permissions)
 
     # Initially memo should be empty
-    assert len(user_permissions._user_may_memo) == 0
+    assert len(user_permissions._user_may_memo) == 0  # noqa: SLF001
 
     # First call should compute and cache the result
     result1 = user_permissions.user_may(UserId("admin_user"), "general.use")
     assert result1 is True
-    assert len(user_permissions._user_may_memo) == 1
-    assert (UserId("admin_user"), "general.use") in user_permissions._user_may_memo
-    assert user_permissions._user_may_memo[(UserId("admin_user"), "general.use")] is True
+    assert len(user_permissions._user_may_memo) == 1  # noqa: SLF001
+    assert (UserId("admin_user"), "general.use") in user_permissions._user_may_memo  # noqa: SLF001
+    assert user_permissions._user_may_memo[(UserId("admin_user"), "general.use")] is True  # noqa: SLF001
 
     # Second call with same parameters should use cached result
     result2 = user_permissions.user_may(UserId("admin_user"), "general.use")
     assert result2 is True
-    assert len(user_permissions._user_may_memo) == 1  # Still only one entry
+    assert len(user_permissions._user_may_memo) == 1  # Still only one entry  # noqa: SLF001
 
     # Different user should create new cache entry
     result3 = user_permissions.user_may(UserId("normal_user"), "general.use")
     assert result3 is True
-    assert len(user_permissions._user_may_memo) == 2
-    assert (UserId("normal_user"), "general.use") in user_permissions._user_may_memo
+    assert len(user_permissions._user_may_memo) == 2  # noqa: SLF001
+    assert (UserId("normal_user"), "general.use") in user_permissions._user_may_memo  # noqa: SLF001
 
     # Different permission should create new cache entry
     result4 = user_permissions.user_may(UserId("admin_user"), "wato.edit")
     assert result4 is True
-    assert len(user_permissions._user_may_memo) == 3
-    assert (UserId("admin_user"), "wato.edit") in user_permissions._user_may_memo
+    assert len(user_permissions._user_may_memo) == 3  # noqa: SLF001
+    assert (UserId("admin_user"), "wato.edit") in user_permissions._user_may_memo  # noqa: SLF001
 
 
 def test_user_may_memoization_preserves_behavior() -> None:
@@ -362,4 +402,4 @@ def test_user_may_memoization_preserves_behavior() -> None:
         assert result1 is result2, f"Memoized result differs for {user_id}, {permission}"
 
     # Verify all test cases were cached
-    assert len(user_permissions._user_may_memo) == len(test_cases)
+    assert len(user_permissions._user_may_memo) == len(test_cases)  # noqa: SLF001

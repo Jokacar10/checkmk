@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Checkbox, Dictionary, TextInput
 
 
-def _parameter_valuespec_brocade_optical():
+def _parameter_valuespec_brocade_optical() -> Dictionary:
     return Dictionary(
         elements=[
             ("temp", Checkbox(title=_("Temperature Alert"), default_value=True)),
@@ -41,7 +42,7 @@ rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="brocade_optical",
         group=RulespecGroupCheckParametersNetworking,
-        item_spec=lambda: TextInput(title=_("Interface id")),
+        item_spec=lambda: TextInput(title=_("Interface ID")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_brocade_optical,
         title=lambda: _("Brocade Optical Signal"),

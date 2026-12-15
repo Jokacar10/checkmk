@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -11,48 +12,44 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
     RulespecGroupCheckParametersEnvironment,
 )
-from cmk.gui.valuespec import Dictionary, DropdownChoice, Migrate, Percentage, TextInput, Tuple
+from cmk.gui.valuespec import Dictionary, DropdownChoice, Percentage, TextInput, Tuple
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_ewon_discovery_rules():
-    return Migrate(
-        Dictionary(
-            title=_("eWON discovery"),
-            elements=[
-                (
-                    "device",
-                    DropdownChoice(
-                        help=_(
-                            "The ewon vpn routers can rely data from a secondary device via snmp. "
-                            "It doesn't however allow discovery of the device type relayed this way. "
-                            "To allow interpretation of the data you need to pick the device manually."
-                        ),
-                        label=_("Select device type"),
-                        choices=[
-                            (None, _("None selected")),
-                            ("oxyreduct", _("Wagner OxyReduct")),
-                        ],
-                        default_value=None,
+def _valuespec_ewon_discovery_rules() -> Dictionary:
+    return Dictionary(
+        title=_("eWON discovery"),
+        elements=[
+            (
+                "device",
+                DropdownChoice(
+                    help=_(
+                        "The eWon VPN routers can rely on data from a secondary device via SNMP. It doesn't however allow discovery of the device type relayed this way. To allow interpretation of the data you need to pick the device manually."
                     ),
+                    label=_("Select device type"),
+                    choices=[
+                        (None, _("None selected")),
+                        ("oxyreduct", _("Wagner OxyReduct")),
+                    ],
+                    default_value=None,
                 ),
-            ],
-            optional_keys=[],
-        ),
-        migrate=lambda x: x if isinstance(x, dict) else {"device": x},
+            ),
+        ],
+        optional_keys=[],
     )
 
 
 rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
-        name="ewon_discovery_rules",
+        name=RuleGroup.DiscoveryParameters("ewon_discovery_rules"),
         valuespec=_valuespec_ewon_discovery_rules,
         match_type="dict",
     )
 )
 
 
-def _item_spec_ewon():
+def _item_spec_ewon() -> TextInput:
     return TextInput(
         title=_("Item name"),
         help=_(
@@ -62,12 +59,11 @@ def _item_spec_ewon():
     )
 
 
-def _parameter_valuespec_ewon():
+def _parameter_valuespec_ewon() -> Dictionary:
     return Dictionary(
-        title=_("Device Type"),
+        title=_("Device type"),
         help=_(
-            "The eWON router can act as a proxy to metrics from a secondary non-snmp device."
-            "Here you can make settings to the monitoring of the proxied device."
+            "The eWON router can act as a proxy to metrics from a secondary non-SNMP device. Here you can make settings to the monitoring of the proxied device."
         ),
         elements=[
             (
@@ -102,6 +98,6 @@ rulespec_registry.register(
         item_spec=_item_spec_ewon,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_ewon,
-        title=lambda: _("eWON SNMP Proxy"),
+        title=lambda: _("eWON SNMP proxy"),
     )
 )

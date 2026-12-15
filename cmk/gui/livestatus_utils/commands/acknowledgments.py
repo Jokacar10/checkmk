@@ -6,24 +6,22 @@
 
 import datetime as dt
 
-from livestatus import MultiSiteConnection
-
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.gui.livestatus_utils.commands.downtimes import QueryException
 from cmk.gui.logged_in import user as _user
-from cmk.livestatus_client.commands import (
+from cmk.livestatus_client import (
     AcknowledgeHostProblem,
     Acknowledgement,
     AcknowledgeServiceProblem,
     Command,
+    LivestatusClient,
+    MultiSiteConnection,
     RemoveHostAcknowledgement,
     RemoveServiceAcknowledgement,
+    tables,
 )
-from cmk.utils.livestatus_helpers import tables
-from cmk.utils.livestatus_helpers.queries import detailed_connection, Query
-from cmk.utils.livestatus_helpers.tables import Hosts
+from cmk.livestatus_client.queries import detailed_connection, Query
 
 
 def _acknowledge_problem(
@@ -79,7 +77,7 @@ def _acknowledge_problem(
             expire_on=expire_on,
         )
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         command,
         site_id,
     )
@@ -108,7 +106,7 @@ def remove_acknowledgement(
     else:
         command = RemoveHostAcknowledgement(host_name=host_name)
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         command,
         site_id,
     )
@@ -116,6 +114,7 @@ def remove_acknowledgement(
 
 def acknowledge_service_problem(
     connection: MultiSiteConnection,
+    site_id: SiteId,
     host_name: HostName,
     service_description: str,
     sticky: bool = False,
@@ -132,6 +131,7 @@ def acknowledge_service_problem(
 
     Args:
         connection: A livestatus connection object.
+        site_id: Site ID of the service.
         host_name: Host name for which this acknowledgement is for.
         service_description: Service name for which this acknowledgement is for.
         sticky: If set, only a state-change to the UP/OK state will discard the acknowledgement.
@@ -141,30 +141,8 @@ def acknowledge_service_problem(
         user: User ID of the user who acknowledged the problem.
         comment: Comment to be stored alongside the acknowledgement.
         expire_on: If set, the acknowledgement will expire at this time.
-
-    Examples:
-
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> from cmk.gui.utils.script_helpers import application_and_request_context
-        >>> from cmk.gui.livestatus_utils.testing import mock_site
-
-        >>> cmd = "COMMAND [...] ACKNOWLEDGE_SVC_PROBLEM;example.com;drain;1;0;0;;;"
-        >>> with simple_expect() as live:
-        ...     _ = live.expect_query("GET hosts\\nColumns: name\\nFilter: name = example.com")
-        ...     _ = live.expect_query(cmd, match_type="ellipsis")
-        ...     acknowledge_service_problem(live, 'example.com', 'drain')
-
-        Not authenticated users can't call this function:
-
-            >>> with mock_site(), application_and_request_context():
-            ...     acknowledge_service_problem(live, 'example.com', 'drain')   # doctest: +ELLIPSIS
-            Traceback (most recent call last):
-            ...
-            cmk.gui.exceptions.MKAuthException: ...
     """
     _user.need_permission("action.acknowledge")
-
-    site_id = _query_site(connection, host_name)
 
     _acknowledge_problem(
         connection,
@@ -237,6 +215,7 @@ def acknowledge_servicegroup_problem(
 
 def acknowledge_host_problem(
     connection: MultiSiteConnection,
+    site_id: SiteId,
     host_name: HostName,
     sticky: bool = False,
     notify: bool = False,
@@ -252,6 +231,7 @@ def acknowledge_host_problem(
 
     Args:
         connection: A livestatus connection object.
+        site_id: Site ID of the host.
         host_name: Host name for which this acknowledgement is for.
         sticky: If set, only a state-change to the UP/OK state will discard the acknowledgement.
                 Otherwise, it will be discarded on any state-change.
@@ -260,31 +240,8 @@ def acknowledge_host_problem(
         user: User ID of the user who acknowledged the problem.
         comment: Comment to be stored alongside the acknowledgement.
         expire_on: If set, the acknowledgement will expire at this time.
-
-    Examples:
-
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> from cmk.gui.utils.script_helpers import application_and_request_context
-        >>> from cmk.gui.livestatus_utils.testing import mock_site
-
-        >>> cmd = "COMMAND [...] ACKNOWLEDGE_HOST_PROBLEM;example.com;1;0;0;;;"
-        >>> with simple_expect() as live:
-        ...     _ = live.expect_query("GET hosts\\nColumns: name\\nFilter: name = example.com")
-        ...     _ = live.expect_query(cmd, match_type="ellipsis")
-        ...     acknowledge_host_problem(live, 'example.com')
-
-        Not authenticated users can't call this function:
-
-            >>> with mock_site(), application_and_request_context():
-            ...     acknowledge_host_problem(live, 'example.com')   # doctest: +ELLIPSIS
-            Traceback (most recent call last):
-            ...
-            cmk.gui.exceptions.MKAuthException: ...
     """
     _user.need_permission("action.acknowledge")
-
-    with detailed_connection(connection) as conn:
-        site_id = Query([Hosts.name], Hosts.name.equals(host_name)).value(conn)
 
     _acknowledge_problem(
         connection,
@@ -350,11 +307,3 @@ def acknowledge_hostgroup_problem(
                 comment=comment,
                 expire_on=expire_on,
             )
-
-
-def _query_site(connection: MultiSiteConnection, host_name: str) -> SiteId:
-    with detailed_connection(connection) as conn:
-        site_id = Query([Hosts.name], Hosts.name.equals(host_name)).first_value(conn)
-        if not isinstance(site_id, str):
-            raise QueryException
-    return SiteId(site_id)

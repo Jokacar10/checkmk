@@ -39,7 +39,7 @@ def _parameter_valuespec_hw_fans() -> Dictionary:
             ),
             (
                 "output_metrics",
-                Checkbox(title=_("Performance data"), label=_("Enable performance data")),
+                Checkbox(title=_("Metrics"), label=_("Enable metrics")),
             ),
         ],
         optional_keys=["lower", "upper", "output_metrics"],
@@ -50,9 +50,9 @@ rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="hw_fans",
         group=RulespecGroupCheckParametersEnvironment,
-        item_spec=lambda: TextInput(title=_("Fan Name"), help=_("The identificator of the fan.")),
+        item_spec=lambda: TextInput(title=_("Fan name"), help=_("The identificator of the fan.")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_hw_fans,
-        title=lambda: _("FAN speed of Hardware devices"),
+        title=lambda: _("Fan speed of hardware devices"),
     )
 )

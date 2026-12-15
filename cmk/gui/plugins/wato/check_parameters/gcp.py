@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Sequence
 
 from cmk.gui.i18n import _
@@ -27,14 +29,14 @@ def _vs_disk_elements() -> Sequence[tuple[str, ValueSpec]]:
     ]
 
 
-def _vs_network_elements() -> Sequence[tuple[str, ValueSpec]]:
+def vs_network_elements() -> Sequence[tuple[str, ValueSpec]]:
     return [
         ("net_data_sent", SimpleLevels(title=_("Data sent"), unit="bytes/s")),
         ("net_data_recv", SimpleLevels(title=_("Data received"), unit="bytes/s")),
     ]
 
 
-def _vs_cpu() -> ValueSpec:
+def vs_cpu() -> ValueSpec:
     return Dictionary(
         title=_("Levels CPU"),
         elements=[
@@ -43,7 +45,7 @@ def _vs_cpu() -> ValueSpec:
     )
 
 
-def _vs_percentile_choice(
+def vs_percentile_choice(
     dropdown_title: str, choice_title: str, choice_unit: str
 ) -> CascadingDropdown:
     return CascadingDropdown(

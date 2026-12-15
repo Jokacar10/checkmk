@@ -3,21 +3,31 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Callable, Iterable, Mapping, Reversible, Sequence
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Callable, Container, Iterable, Mapping, Reversible, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Final
 
 from cmk.ccc.hostaddress import HostName
 from cmk.discover_plugins import PluginLocation
-from cmk.server_side_calls.v1 import ActiveCheckCommand, ActiveCheckConfig, HostConfig
+from cmk.server_side_calls import internal, v1
 from cmk.utils import config_warnings, password_store
 from cmk.utils.servicename import ServiceName
 
-from ._commons import ConfigSet, ExecutableFinderProtocol, replace_passwords
+from ._commons import ConfigSet, ExecutableFinderProtocol, replace_passwords, SecretsConfig
+from ._relay_compatibility import NotSupportedError
 from .config_processing import (
+    GlobalProxiesWithLookup,
+    OAuth2Connection,
     process_configuration_to_parameters,
-    ProxyConfig,
 )
+
+# Active checks of relay hosts that the site runs when asked to run them at once.
+# cmk_inv (HW/SW Inventory) fetches through the relay; scheduled, the Checkmk
+# helpers run it. The CMC config makes only cmk_inv a helper service (see
+# cmk/base/nonfree/cmc/_services.py): scheduled, any other entry would run on the relay.
+SITE_SIDE_ONLY_ACTIVE_CHECKS: Final = frozenset({"cmk_inv"})
 
 
 @dataclass(frozen=True)
@@ -32,34 +42,53 @@ class ActiveServiceData:
 class ActiveCheck:
     def __init__(
         self,
-        plugins: Mapping[PluginLocation, ActiveCheckConfig],
+        plugins: Mapping[PluginLocation, internal.ActiveCheckConfig | v1.ActiveCheckConfig],
         host_name: HostName,
-        host_config: HostConfig,
-        http_proxies: Mapping[str, Mapping[str, str]],
+        host_config: v1.HostConfig,
+        global_proxies_with_lookup: GlobalProxiesWithLookup,
+        oauth2_connections: Mapping[str, OAuth2Connection],
         service_name_finalizer: Callable[[ServiceName], ServiceName],
-        stored_passwords: Mapping[str, str],
-        password_store_file: Path,
+        secrets_config: SecretsConfig,
         finder: ExecutableFinderProtocol,
         *,
         ip_lookup_failed: bool,
+        for_relay: bool,
+        relay_supported_active_checks: Container[str],
+        site_side_only_active_checks: Container[str],
     ):
         self._plugins = {p.name: p for p in plugins.values()}
         self._modules = {p.name: l.module for l, p in plugins.items()}
         self.host_name = host_name
         self.host_config = host_config
-        self._http_proxies = http_proxies
+        self._global_proxies_with_lookup = global_proxies_with_lookup
+        self._oauth2_connections = oauth2_connections
         self._service_name_finalizer = service_name_finalizer
-        self.stored_passwords = stored_passwords or {}
-        self.password_store_file = password_store_file
+        self._secrets_config = secrets_config
         self._finder = finder
         self._ip_lookup_failed = ip_lookup_failed
+        self._for_relay = for_relay
+        self._relay_supported_active_checks = relay_supported_active_checks
+        self._site_side_only_active_checks = site_side_only_active_checks
 
     def get_active_service_data(
         self, plugin_name: str, plugin_params: Iterable[ConfigSet]
     ) -> Sequence[ActiveServiceData]:
-        return self._deduplicate_service_descriptions(
+        active_services_data = self._deduplicate_service_descriptions(
             self._drop_empty_service_descriptions(self._make_services(plugin_name, plugin_params))
         )
+
+        if active_services_data and self._for_relay:
+            self._guard_relay_support(plugin_name)
+
+        return active_services_data
+
+    def _guard_relay_support(self, plugin_name: str) -> None:
+        """Three states: the relay runs it, the site runs it on the relay's data, or reject."""
+        if plugin_name in self._relay_supported_active_checks:
+            return  # the relay runs it
+        if plugin_name in self._site_side_only_active_checks:
+            return  # the site runs it, the relay fetches its data
+        raise NotSupportedError("This active check is not supported on relays.")
 
     def _make_services(
         self, plugin_name: str, plugin_params: Iterable[ConfigSet]
@@ -67,39 +96,63 @@ class ActiveCheck:
         if (active_check := self._plugins.get(plugin_name)) is None:
             return ()
 
-        proxy_config = ProxyConfig(self.host_name, self._http_proxies)
+        original_and_processed_configs = (
+            (
+                config_set,
+                process_configuration_to_parameters(
+                    config_set,
+                    self._global_proxies_with_lookup,
+                    self._oauth2_connections,
+                    usage_hint=f"plugin: {plugin_name}",
+                    is_internal=isinstance(active_check, internal.ActiveCheckConfig),
+                ),
+            )
+            for config_set in plugin_params
+        )
+
         return [
-            self._make_service(active_check, service, proxy_config, configuration_set)
-            for configuration_set in plugin_params
-            for processed in [process_configuration_to_parameters(configuration_set, proxy_config)]
-            for service in active_check(processed.value, self.host_config)
+            self._make_service(active_check, service, config_set, params.surrogates)
+            for config_set, params in original_and_processed_configs
+            for service in active_check(params.value, self.host_config)
         ]
 
     def _make_service(
         self,
-        active_check: ActiveCheckConfig,
-        service: ActiveCheckCommand,
-        proxy_config: ProxyConfig,
+        active_check: v1.ActiveCheckConfig | internal.ActiveCheckConfig,
+        service: v1.ActiveCheckCommand,
         conf_dict: Mapping[str, object],
+        surrogates: Mapping[int, str],
     ) -> ActiveServiceData:
         if self._ip_lookup_failed:
             executable = "check_always_crit"
             arguments: tuple[str, ...] = (
-                "'Failed to lookup IP address and no explicit IP address configured'",
+                # Relay hosts are resolved by the relay (Dyn DNS), so the site's lookup
+                # fallback reaching one points at an unforeseen config path.
+                (
+                    "'Unexpected Error: Unresolved DNS fallback IP 0.0.0.0 from the CMK site"
+                    " reached the Relay, a Dyn DNS was expected instead.'"
+                )
+                if self._for_relay
+                else "'Failed to lookup IP address and no explicit IP address configured'",
             )
         else:
             executable = f"check_{active_check.name}"
-            processed = process_configuration_to_parameters(conf_dict, proxy_config)
             arguments = replace_passwords(
                 self.host_name,
                 service.command_arguments,
-                self.stored_passwords,
-                self.password_store_file,
-                processed.surrogates,
+                self._secrets_config,
+                surrogates,
                 apply_password_store_hack=password_store.hack.HACK_CHECKS.get(
                     active_check.name, False
                 ),
             )
+            if any("\n" in argument for argument in arguments):
+                config_warnings.warn(
+                    f'An argument of the active check "{active_check.name}" for service '
+                    f'"{service.service_description}" on host "{self.host_name}" contains a line break.'
+                )
+                executable = "check_always_crit"
+                arguments = ("'An argument of this check contains a line break.'",)
 
         detected_executable = self._finder(executable, self._modules.get(active_check.name))
 

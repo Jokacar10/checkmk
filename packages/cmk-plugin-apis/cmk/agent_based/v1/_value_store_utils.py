@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Helper functions to work with persisted values"""
 
 from collections.abc import MutableMapping
@@ -16,7 +19,7 @@ class GetRateError(IgnoreResultsError):
     """
 
 
-def get_rate(  # type: ignore[explicit-any]
+def get_rate(
     value_store: MutableMapping[str, Any],
     key: str,
     time: float,
@@ -109,7 +112,7 @@ def get_rate(  # type: ignore[explicit-any]
     return rate
 
 
-def get_average(  # type: ignore[explicit-any]
+def get_average(
     value_store: MutableMapping[str, Any],
     key: str,
     time: float,
@@ -172,7 +175,10 @@ def get_average(  # type: ignore[explicit-any]
 
     # at the current rate, how many values are in the backlog?
     if (time_diff := time - last_time) <= 0:
-        # Gracefully handle time-anomaly of target systems
+        # Time source changed( e.g. epoch -> sysUpTime) or anomaly.
+        # Reset time references but seed with the previous average
+        # so we don't lost history
+        value_store[key] = (time, time, last_average)
         return last_average
 
     backlog_count = (backlog_minutes * 60.0) / time_diff
@@ -180,9 +186,9 @@ def get_average(  # type: ignore[explicit-any]
     relative_series_legth = (time - start_time) / (backlog_minutes * 60.0)
     # go back to regular EMA once the timeseries is twice   ↓ the backlog.
     # float**float is Any to mypy :-(
-    backlog_weight = 0.5 ** min(1.0, relative_series_legth / 2.0)  # type: ignore[misc]
+    backlog_weight = 0.5 ** min(1.0, relative_series_legth / 2.0)
 
-    weight: float = (1 - backlog_weight) ** (1.0 / backlog_count)  # type: ignore[misc]
+    weight: float = (1 - backlog_weight) ** (1.0 / backlog_count)
 
     average = (1.0 - weight) * value + weight * last_average
     value_store[key] = (start_time, time, average)

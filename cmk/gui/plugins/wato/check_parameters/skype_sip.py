@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Integer, Tuple
 
 
-def _parameter_valuespec_skype_sip():
+def _parameter_valuespec_skype_sip() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -40,7 +40,7 @@ def _parameter_valuespec_skype_sip():
             (
                 "incoming_responses_dropped",
                 Dictionary(
-                    title=_("Incoming Responses Dropped"),
+                    title=_("Incoming responses dropped"),
                     elements=[
                         (
                             "upper",
@@ -66,7 +66,7 @@ def _parameter_valuespec_skype_sip():
             (
                 "incoming_requests_dropped",
                 Dictionary(
-                    title=_("Incoming Requests Dropped"),
+                    title=_("Incoming requests dropped"),
                     elements=[
                         (
                             "upper",
@@ -188,7 +188,7 @@ def _parameter_valuespec_skype_sip():
             (
                 "timedout_incoming_messages",
                 Dictionary(
-                    title=_("Incoming Messages Timed out"),
+                    title=_("Incoming messages timed out"),
                     elements=[
                         (
                             "upper",
@@ -228,7 +228,7 @@ def _parameter_valuespec_skype_sip():
             (
                 "flow_controlled_connections",
                 Dictionary(
-                    title=_("Flow-controlled Connections"),
+                    title=_("Flow-controlled connections"),
                     elements=[
                         (
                             "upper",
@@ -246,7 +246,7 @@ def _parameter_valuespec_skype_sip():
             (
                 "outgoing_queue_delay",
                 Dictionary(
-                    title=_("Average Outgoing Queue Delay"),
+                    title=_("Average outgoing queue delay"),
                     elements=[
                         (
                             "upper",

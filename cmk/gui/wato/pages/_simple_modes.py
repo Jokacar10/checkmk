@@ -2,6 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """These modes implement a complete set of modes for managing a set of standard objects
 
 Together with WatoSimpleConfigFile() as store class this implements
@@ -15,31 +19,30 @@ import abc
 import copy
 import json
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, cast, override
 
-import cmk.gui.watolib.changes as _changes
-from cmk.ccc.site import SiteId
+from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
 from cmk.gui.default_name import unique_default_name_suggestion
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.form_specs.generators.dict_to_catalog import Dict2CatalogConverter, Headers
-from cmk.gui.form_specs.generators.setup_site_choice import create_setup_site_choice
-from cmk.gui.form_specs.private import (
-    Catalog,
-    CommentTextArea,
-    LegacyValueSpec,
-    SingleChoiceExtended,
-)
-from cmk.gui.form_specs.vue import (
+from cmk.gui.form_specs import (
     DEFAULT_VALUE,
     IncomingData,
     parse_data_from_field_id,
     RawDiskData,
     RawFrontendData,
     render_form_spec,
+)
+from cmk.gui.form_specs.generators.dict_to_catalog import Dict2CatalogConverter, Headers
+from cmk.gui.form_specs.generators.setup_site_choice import create_setup_site_choice
+from cmk.gui.form_specs.unstable import (
+    Catalog,
+    CommentTextArea,
+    LegacyValueSpec,
 )
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
@@ -54,12 +57,12 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.table import Table, table_element
 from cmk.gui.type_defs import ActionResult, RenderMode
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import make_confirm_delete_link, makeuri_contextless
 from cmk.gui.valuespec import (
     Checkbox,
     Dictionary,
@@ -73,21 +76,32 @@ from cmk.gui.valuespec import (
     ValueSpec,
 )
 from cmk.gui.valuespec import SetupSiteChoice as VSSetupSiteChoice
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.config_domain_name import ABCConfigDomain
-from cmk.gui.watolib.hosts_and_folders import make_action_link
 from cmk.gui.watolib.mode import mode_url, redirect, WatoMode
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
 from cmk.gui.watolib.simple_config_file import WatoSimpleConfigFile
+from cmk.rulesets.internal.form_specs import MultipleChoiceExtended, SingleChoiceExtended
 from cmk.rulesets.v1 import form_specs, Help, Label, Message, Title
 from cmk.rulesets.v1.form_specs import (
     DictElement,
     FieldSize,
     FormSpec,
-    MultipleChoice,
-    SingleChoice,
 )
 from cmk.rulesets.v1.form_specs import Dictionary as FormSpecDictionary
 from cmk.rulesets.v1.form_specs.validators import ValidationError
-from cmk.utils.urls import is_allowed_url
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import is_allowed_url, makeactionuri_contextless, makeuri_contextless
 
 DoValidate = bool
 
@@ -96,26 +110,26 @@ class SimpleModeType[T: Mapping[str, Any]](abc.ABC):
     @abc.abstractmethod
     def type_name(self) -> str:
         """A GUI globally unique identifier (in singular form) for the managed type of object"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def name_singular(self) -> str:
         """Name of the object used. This is used in user visible messages, buttons and titles."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def is_site_specific(self) -> bool:
         """Whether or not an object of this type is site specific
         It has a mandatory "site" attribute in case it is.
         """
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def site_valuespec(self) -> DualListChoice | VSSetupSiteChoice:
         return VSSetupSiteChoice()
 
     def site_form_spec(
         self,
-    ) -> SingleChoice | MultipleChoice | SingleChoiceExtended:
+    ) -> SingleChoiceExtended | MultipleChoiceExtended:
         return create_setup_site_choice()
 
     @abc.abstractmethod
@@ -124,12 +138,12 @@ class SimpleModeType[T: Mapping[str, Any]](abc.ABC):
 
         If True the user can set an attribute named "disabled" for each object.
         """
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def affected_config_domains(self) -> list[ABCConfigDomain]:
         """List of config domains that are affected by changes to objects of this type"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def mode_ident(self) -> str:
         """A GUI wide unique identifier which is used to create the Setup mode identifiers"""
@@ -165,7 +179,13 @@ class _SimpleWatoModeBase[T: Mapping[str, Any]](WatoMode):
     classes. It should not be used directly by specific mode classes.
     """
 
-    def __init__(self, mode_type: SimpleModeType[T], store: WatoSimpleConfigFile[T]) -> None:
+    def __init__(
+        self,
+        edition: Edition,
+        ctx: PageContext,
+        mode_type: SimpleModeType[T],
+        store: WatoSimpleConfigFile[T],
+    ) -> None:
         self._mode_type = mode_type
         self._store = store
 
@@ -173,25 +193,28 @@ class _SimpleWatoModeBase[T: Mapping[str, Any]](WatoMode):
         # to be set before it is executed. Therefore we execute the super constructor
         # here.
         # TODO: Make the _from_vars() mechanism more explicit
-        super().__init__()
+        super().__init__(edition, ctx)
 
     def _add_change(
         self,
         *,
         action: str,
         text: str,
-        user_id: UserId | None,
         affected_sites: list[SiteId] | None,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
         """Add a Setup change entry for this object type modifications"""
-        _changes.add_change(
-            action_name=f"{action}-{self._mode_type.type_name()}",
-            text=text,
-            user_id=user_id,
-            domains=self._mode_type.affected_config_domains(),
-            sites=affected_sites,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name=f"{action}-{self._mode_type.type_name()}",
+                text=text,
+                domains=[d.ident() for d in self._mode_type.affected_config_domains()],
+            ),
+            (
+                ChangeScope.all_activation_sites()
+                if affected_sites is None
+                else ChangeScope.sites(affected_sites)
+            ),
         )
 
 
@@ -201,12 +224,12 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
     @abc.abstractmethod
     def _table_title(self) -> str:
         """The user visible title shown on top of the list table"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _show_entry_cells(self, table: Table, ident: str, entry: T) -> None:
         """Shows the HTML code for the cells of an object row"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _handle_custom_action(self, action: str) -> ActionResult:
         """Gives the mode the option to implement custom actions
@@ -218,8 +241,11 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
 
         The "delete" action is automatically handled by the SimpleListMode implementation.
         """
-        raise MKUserError("_action", _("The action '%s' is not implemented") % action)
+        raise MKUserError(
+            "_action", _("The action '%(action)s' is not implemented") % {"action": action}
+        )
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -232,7 +258,7 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
                             entries=[
                                 PageMenuEntry(
                                     title=self._new_button_label(),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
                                         makeuri_contextless(
                                             request,
@@ -252,10 +278,11 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         )
 
     def _new_button_label(self) -> str:
-        return _("Add %s") % self._mode_type.name_singular()
+        return _("Add %(name)s") % {"name": self._mode_type.name_singular()}
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.transaction_valid():
+        if not transactions.transaction_valid(request):
             return None
 
         action_var = request.get_str_input("_action")
@@ -265,7 +292,7 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         if action_var != "delete":
             return self._handle_custom_action(action_var)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url(self._mode_type.list_mode_name()))
 
         entries = self._store.load_for_modification()
@@ -273,13 +300,15 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         ident = request.get_ascii_input("_delete")
         if ident not in entries:
             raise MKUserError(
-                "_delete", _("This %s does not exist.") % self._mode_type.name_singular()
+                "_delete",
+                _("This %(name)s does not exist.") % {"name": self._mode_type.name_singular()},
             )
 
-        if ident not in self._store.filter_editable_entries(entries):
+        if ident not in self._store.filter_editable_entries(entries, user):
             raise MKUserError(
                 "_delete",
-                _("You are not allowed to delete this %s.") % self._mode_type.name_singular(),
+                _("You are not allowed to delete this %(name)s.")
+                % {"name": self._mode_type.name_singular()},
             )
 
         self._validate_deletion(ident, entries[ident], debug=config.debug)
@@ -287,30 +316,36 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         entry = entries.pop(ident)
         self._add_change(
             action="delete",
-            text=_("Removed the %s '%s'") % (self._mode_type.name_singular(), ident),
-            user_id=user.id,
+            text=_("Removed the %(name)s '%(ident)s'")
+            % {"name": self._mode_type.name_singular(), "ident": ident},
             affected_sites=self._mode_type.affected_sites(entry),
-            use_git=config.wato_use_git,
+            pending_changes=_pending_changes(config, omd_site(), user.id),
         )
         self._store.save(entries, pprint_value=config.wato_pprint_config)
 
-        flash(_("The %s has been deleted.") % self._mode_type.name_singular())
+        flash(_("The %(name)s has been deleted.") % {"name": self._mode_type.name_singular()})
         return redirect(mode_url(self._mode_type.list_mode_name()))
 
     def _validate_deletion(self, ident: str, entry: T, *, debug: bool) -> None:
         """Override this to implement custom validations"""
 
     def _delete_confirm_title(self, nr: int) -> str:
-        return _("Delete %s #%d") % (self._mode_type.name_singular(), nr)
+        return _("Delete %(name)s #%(nr)d") % {"name": self._mode_type.name_singular(), "nr": nr}
 
     def _delete_confirm_message(self) -> str:
         return ""
 
+    @override
     def page(self, config: Config) -> None:
-        self._show_table(self._store.filter_editable_entries(self._store.load_for_reading()))
+        self._show_table(
+            self._store.filter_editable_entries(self._store.load_for_reading(), user),
+            table_row_limit=config.table_row_limit,
+        )
 
-    def _show_table(self, entries: dict[str, T]) -> None:
-        with table_element(self._mode_type.type_name(), self._table_title()) as table:
+    def _show_table(self, entries: dict[str, T], *, table_row_limit: int) -> None:
+        with table_element(
+            self._mode_type.type_name(), self._table_title(), limit=table_row_limit
+        ) as table:
             for nr, (ident, entry) in enumerate(
                 sorted(entries.items(), key=lambda e: e[1]["title"])
             ):
@@ -334,7 +369,11 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
                 ("ident", ident),
             ],
         )
-        html.icon_button(edit_url, _("Edit this %s") % self._mode_type.name_singular(), "edit")
+        html.icon_button(
+            edit_url,
+            _("Edit this %(name)s") % {"name": self._mode_type.name_singular()},
+            StaticIcon(IconNames.edit),
+        )
 
         clone_url = makeuri_contextless(
             request,
@@ -343,45 +382,63 @@ class SimpleListMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
                 ("clone", ident),
             ],
         )
-        html.icon_button(clone_url, _("Clone this %s") % self._mode_type.name_singular(), "clone")
+        html.icon_button(
+            clone_url,
+            _("Clone this %(name)s") % {"name": self._mode_type.name_singular()},
+            StaticIcon(IconNames.clone),
+        )
 
         self._show_delete_action(nr, ident, entry)
 
     def _show_delete_action(self, nr: int, ident: str, entry: T) -> None:
-        confirm_delete: str = _("ID: %s") % ident
+        confirm_delete: str = _("ID: %(ident)s") % {"ident": ident}
         if delete_confirm_msg := self._delete_confirm_message():
             confirm_delete += "<br><br>" + delete_confirm_msg
         delete_url = make_confirm_delete_link(
-            url=make_action_link(
+            i18n=_,
+            url=makeactionuri_contextless(
+                request,
+                transactions.get(),
                 [
                     ("mode", self._mode_type.list_mode_name()),
                     ("_action", "delete"),
                     ("_delete", ident),
-                ]
+                ],
+                filename="wato.py",
             ),
             title=self._delete_confirm_title(nr),
             suffix=entry["title"],
             message=confirm_delete,
+            post_confirm_waiting_text=_("Deleting %(name)s...")
+            % {"name": self._mode_type.name_singular()},
         )
         html.icon_button(
-            delete_url, _("Delete this %s") % self._mode_type.name_singular(), "delete"
+            delete_url,
+            _("Delete this %(name)s") % {"name": self._mode_type.name_singular()},
+            StaticIcon(IconNames.delete),
         )
 
 
 class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
     """Base class for edit modes"""
 
-    def __init__(self, mode_type, store):
+    def __init__(
+        self,
+        edition: Edition,
+        ctx: PageContext,
+        mode_type: SimpleModeType[T],
+        store: WatoSimpleConfigFile[T],
+    ):
         self._ident: str | None = None
         self._clone: str | None = None
         self._new: bool = True
-        super().__init__(mode_type, store)
+        super().__init__(edition, ctx, mode_type, store)
 
     def _vs_individual_elements(self) -> list[DictionaryEntry]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _fs_individual_elements(self) -> dict[str, DictElement]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _individual_elements(self) -> dict[str, DictElement]:
         return self._fs_individual_elements()
@@ -396,14 +453,18 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
     def entry(self) -> T:
         return self._entry
 
+    @override
     def _from_vars(self, ident_var: str = "ident") -> None:
         ident = request.get_ascii_input(ident_var)
         if ident is not None:
             try:
-                entry = self._store.filter_editable_entries(self._store.load_for_reading())[ident]
+                entry = self._store.filter_editable_entries(self._store.load_for_reading(), user)[
+                    ident
+                ]
             except KeyError:
                 raise MKUserError(
-                    "ident", _("This %s does not exist.") % self._mode_type.name_singular()
+                    "ident",
+                    _("This %(name)s does not exist.") % {"name": self._mode_type.name_singular()},
                 )
 
             self._new = False
@@ -414,10 +475,13 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         clone = request.get_ascii_input("clone")
         if clone is not None:
             try:
-                entry = self._store.filter_editable_entries(self._store.load_for_reading())[clone]
+                entry = self._store.filter_editable_entries(self._store.load_for_reading(), user)[
+                    clone
+                ]
             except KeyError:
                 raise MKUserError(
-                    "clone", _("This %s does not exist.") % self._mode_type.name_singular()
+                    "clone",
+                    _("This %(name)s does not exist.") % {"name": self._mode_type.name_singular()},
                 )
 
             self._clone = self._default_id()
@@ -433,11 +497,16 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         # This is only relevant when rendering with form specs
         return cast(T, {})
 
+    @override
     def title(self) -> str:
         if self._new:
-            return _("Add %s") % self._mode_type.name_singular()
-        return _("Edit %s: %s") % (self._mode_type.name_singular(), self._entry["title"])
+            return _("Add %(name)s") % {"name": self._mode_type.name_singular()}
+        return _("Edit %(name)s: %(title)s") % {
+            "name": self._mode_type.name_singular(),
+            "title": self._entry["title"],
+        }
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Actions"), breadcrumb, form_name="edit", button_name="_save"
@@ -452,7 +521,10 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         individual_keys = individual_elements.keys()
         headers: Headers = [
             (_("General properties"), list(general_keys)),
-            (_("%s properties") % self._mode_type.name_singular().title(), list(individual_keys)),
+            (
+                _("%(name)s properties") % {"name": self._mode_type.name_singular().title()},
+                list(individual_keys),
+            ),
         ]
         return Dict2CatalogConverter.build_from_dictionary(
             FormSpecDictionary(
@@ -486,7 +558,10 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
             show_more_keys=["docu_url"],
             headers=[
                 (_("General properties"), general_keys),
-                (_("%s properties") % self._mode_type.name_singular().title(), individual_keys),
+                (
+                    _("%(name)s properties") % {"name": self._mode_type.name_singular().title()},
+                    individual_keys,
+                ),
             ],
             render="form",
             validate=self._validate_vs,
@@ -532,28 +607,28 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
                 (
                     "disabled",
                     Checkbox(
-                        title=_("Activation"),
+                        title=_("Configuration activation"),
                         help=_(
-                            "Selecting this option will disable the %s, but "
+                            "Selecting this option will disable the %(name)s, but "
                             "it will remain in the configuration."
                         )
-                        % self._mode_type.name_singular(),
-                        label=_("do not activate this %s") % self._mode_type.name_singular(),
+                        % {"name": self._mode_type.name_singular()},
+                        label=_("Do not apply this configuration"),
                     ),
                 ),
             ]
         else:
             disable_attr = []
 
-        elements = (
+        return (
             ident_attr
             + [
                 (
                     "title",
                     TextInput(
                         title=_("Title"),
-                        help=_("Name your %s for easy recognition.")
-                        % (self._mode_type.name_singular()),
+                        help=_("Name your %(name)s for easy recognition.")
+                        % {"name": self._mode_type.name_singular()},
                         allow_empty=False,
                         size=80,
                     ),
@@ -565,19 +640,22 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
             + site_attr
         )
 
-        return elements
-
     def _fs_general_properties(self) -> dict[str, form_specs.DictElement]:
         elements: dict[str, form_specs.DictElement[Any]] = {}
         if self._new:
             elements["ident"] = form_specs.DictElement(
+                required=True,
                 parameter_form=form_specs.String(
                     title=Title("Unique ID"),
                     help_text=Help(
                         "The ID must be unique. It acts as internal key when objects reference it."
                     ),
                     prefill=form_specs.DefaultValue(self._default_id()),
-                    custom_validate=(form_specs.validators.LengthInRange(min_value=1),),
+                    custom_validate=(
+                        form_specs.validators.LengthInRange(
+                            min_value=1, error_msg=Message("Unique ID should not be empty.")
+                        ),
+                    ),
                     field_size=FieldSize.LARGE,
                 ),
             )
@@ -605,15 +683,21 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
             )
 
         elements["title"] = form_specs.DictElement(
+            required=True,
             parameter_form=form_specs.String(
                 title=Title("Title"),
-                help_text=Help("Name your %s for easy recognition.")
-                % self._mode_type.name_singular(),
-                custom_validate=(form_specs.validators.LengthInRange(min_value=1),),
+                help_text=Help("Name your %(name)s for easy recognition.")
+                % {"name": self._mode_type.name_singular()},
+                custom_validate=(
+                    form_specs.validators.LengthInRange(
+                        min_value=1, error_msg=Message("Title should not be empty.")
+                    ),
+                ),
                 field_size=FieldSize.LARGE,
             ),
         )
         elements["comment"] = form_specs.DictElement(
+            required=True,
             parameter_form=CommentTextArea(
                 title=Title("Comment"),
                 help_text=Help(
@@ -628,10 +712,11 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         def _validate_documentation_url(value: str) -> None:
             if not is_allowed_url(value, cross_domain=True, schemes=["http", "https"]):
                 raise ValidationError(
-                    Message("Not a valid URL (Only http and https URLs are allowed)."),
+                    Message("Not a valid URL (only HTTP and HTTPS URLs are allowed)."),
                 )
 
         elements["docu_url"] = form_specs.DictElement(
+            required=True,
             parameter_form=form_specs.String(
                 title=Title("Documentation URL"),
                 help_text=Help(
@@ -649,20 +734,21 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
 
         if self._mode_type.can_be_disabled():
             elements["disabled"] = form_specs.DictElement(
+                required=True,
                 parameter_form=form_specs.BooleanChoice(
-                    title=Title("Activation"),
+                    title=Title("Configuration activation"),
                     help_text=Help(
-                        "Selecting this option will disable the %s, but "
+                        "Selecting this option will disable the %(name)s, but "
                         "it will remain in the configuration."
                     )
-                    % self._mode_type.name_singular(),
-                    label=Label("do not activate this %s") % self._mode_type.name_singular(),
+                    % {"name": self._mode_type.name_singular()},
+                    label=Label("Do not apply this configuration"),
                 ),
             )
 
         if self._mode_type.is_site_specific():
             elements["site"] = form_specs.DictElement(
-                parameter_form=self._mode_type.site_form_spec()
+                required=True, parameter_form=self._mode_type.site_form_spec()
             )
 
         return elements
@@ -679,7 +765,7 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
     def _update_entry_from_vars(self) -> None:
         render_mode, form_spec = self._get_render_mode()
         match render_mode:
-            case RenderMode.FRONTEND | RenderMode.BACKEND_AND_FRONTEND:
+            case RenderMode.FRONTEND:
                 assert form_spec is not None
                 self._update_entry_from_vars_form_spec(form_spec)
             case RenderMode.BACKEND:
@@ -729,10 +815,11 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         # No typing support from form specs here, so we need to cast
         self._entry = cast(T, config)
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.transaction_valid():
+        if not transactions.transaction_valid(request):
             return redirect(mode_url(self._mode_type.list_mode_name()))
 
         self._update_entry_from_vars()
@@ -743,19 +830,22 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
         if self._new and self._ident in entries:
             raise MKUserError("ident", _("This ID is already in use. Please choose another one."))
 
-        if not self._new and self._ident not in self._store.filter_editable_entries(entries):
+        if not self._new and self._ident not in self._store.filter_editable_entries(entries, user):
             raise MKUserError(
-                "ident", _("You are not allowed to edit this %s.") % self._mode_type.name_singular()
+                "ident",
+                _("You are not allowed to edit this %(name)s.")
+                % {"name": self._mode_type.name_singular()},
             )
 
+        pending_changes = _pending_changes(config, omd_site(), user.id)
         if self._new:
             entries[self._ident] = self._entry
             self._add_change(
                 action="add",
-                text=_("Added the %s '%s'") % (self._mode_type.name_singular(), self._ident),
-                user_id=user.id,
+                text=_("Added the %(name)s '%(ident)s'")
+                % {"name": self._mode_type.name_singular(), "ident": self._ident},
                 affected_sites=self._mode_type.affected_sites(self._entry),
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
             )
         else:
             current_sites = self._mode_type.affected_sites(self._entry)
@@ -771,26 +861,32 @@ class SimpleEditMode[T: Mapping[str, Any]](_SimpleWatoModeBase[T]):
 
             self._add_change(
                 action="edit",
-                text=_("Edited the %s '%s'") % (self._mode_type.name_singular(), self._ident),
-                user_id=user.id,
+                text=_("Edited the %(name)s '%(ident)s'")
+                % {"name": self._mode_type.name_singular(), "ident": self._ident},
                 affected_sites=affected_sites,
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
             )
 
         self._save(
             entries,
             pprint_value=config.wato_pprint_config,
             debug=config.debug,
-            use_git=config.wato_use_git,
+            pending_changes=pending_changes,
         )
 
         return redirect(mode_url(self._mode_type.list_mode_name()))
 
     def _save(
-        self, entries: dict[str, T], *, pprint_value: bool, debug: bool, use_git: bool
+        self,
+        entries: dict[str, T],
+        *,
+        pprint_value: bool,
+        debug: bool,  # noqa: ARG002
+        pending_changes: PendingChanges,  # noqa: ARG002
     ) -> None:
         self._store.save(entries, pprint_value=pprint_value)
 
+    @override
     def page(self, config: Config, form_name: str = "edit") -> None:
         with html.form_context(form_name, method="POST"):
             self._page_form_quick_setup_warning()
@@ -875,3 +971,17 @@ def convert_dict_elements_vs2fs(elements: list[DictionaryEntry]) -> dict[str, Di
             parameter_form=LegacyValueSpec.wrap(element),
         )
     return fs_elements
+
+
+def _pending_changes(config: Config, local_site: SiteId, user_id: UserId | None) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(config.sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=config.wato_use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

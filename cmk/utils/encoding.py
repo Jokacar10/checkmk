@@ -73,7 +73,7 @@ def json_encode(value: object) -> str:
 
     """
 
-    def _json_serializer(obj):
+    def _json_serializer(obj: object) -> object:
         if hasattr(obj, "__json__") and callable(obj.__json__):
             return obj.__json__()
 

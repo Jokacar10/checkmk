@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,6 +13,7 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, Integer, ListOf, TextInput, Tuple
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _valuespec_winperf_msx_queues_inventory() -> Dictionary:
@@ -45,7 +47,7 @@ def _valuespec_winperf_msx_queues_inventory() -> Dictionary:
                         "offsets manually."
                     ),
                     movable=False,
-                    add_label=_("Add Counter"),
+                    add_label=_("Add counter"),
                 ),
             )
         ],
@@ -56,15 +58,15 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="winperf_msx_queues_inventory",
+        name=RuleGroup.DiscoveryParameters("winperf_msx_queues_inventory"),
         valuespec=_valuespec_winperf_msx_queues_inventory,
     )
 )
 
 
-def _item_spec_msx_queues():
+def _item_spec_msx_queues() -> TextInput:
     return TextInput(
-        title=_("Explicit Queue Names"),
+        title=_("Explicit queue names"),
         help=_("Specify queue names that the rule should apply to"),
     )
 

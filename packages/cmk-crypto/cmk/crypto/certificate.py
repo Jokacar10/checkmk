@@ -29,11 +29,14 @@ Certificate
 PublicKey/PrivateKey
     probably don't have a direct use case on their own in our code base, at the moment.
 
+CertificateRevocationList
+    lists the serial numbers of the certificates a CA has revoked.
+
 """
 
-from __future__ import annotations
-
 import re
+import warnings as warnings_module
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, UTC
 from pathlib import Path
@@ -45,7 +48,9 @@ from cryptography.hazmat import primitives as pyca_primitives
 from dateutil.relativedelta import relativedelta
 
 from . import MKCryptoException
+from .der import DERData, DERDecodingError
 from .hash import HashAlgorithm
+from .issued_certificates import IssuedCertificateEntry
 from .keys import (
     EncryptedPrivateKeyPEM,
     InvalidSignatureError,
@@ -56,19 +61,34 @@ from .keys import (
     PublicKey,
 )
 from .password import Password
-from .pem import _PEMData, PEMDecodingError
+from .pem import PEMData, PEMDecodingError
 from .x509 import (
     SubjectAlternativeNames,
     X509Name,
 )
 
 
-class CertificatePEM(_PEMData):
+class CertificatePEM(PEMData):
     """A certificate in pem format"""
+
+
+class CertificateDER(DERData):
+    """A certificate in X.690 DER format"""
 
 
 class InvalidExpiryError(MKCryptoException):
     """The certificate is either not yet valid or not valid anymore"""
+
+
+class NegativeSerialException(MKCryptoException):
+    def __init__(self, message: str, subject: str, fingerprint: str) -> None:
+        super().__init__(message)
+        self.subject = subject
+        self.fingerprint = fingerprint
+
+
+def serial_number_string(serial_number: int) -> str:
+    return serial_number.to_bytes((serial_number.bit_length() + 7) // 8).hex(":")
 
 
 class CertificateWithPrivateKey(NamedTuple):
@@ -155,6 +175,9 @@ class CertificateWithPrivateKey(NamedTuple):
                 raise PEMDecodingError("Could not find private key")
             key = PrivateKey.load_pem(PlaintextPrivateKeyPEM(key_match.group(0)), None)
 
+        if cert.public_key != key.public_key:
+            raise PEMDecodingError("Certificate and private key do not belong together")
+
         return cls(
             certificate=cert,
             private_key=key,
@@ -170,6 +193,7 @@ class CertificateWithPrivateKey(NamedTuple):
         expiry: relativedelta = relativedelta(years=2),
         key_size: int = 4096,
         is_ca: bool = False,
+        cert_log: Path,
     ) -> CertificateWithPrivateKey:
         """Create a new certificate signed by this certificate's private key."""
 
@@ -194,6 +218,8 @@ class CertificateWithPrivateKey(NamedTuple):
             issuer_name=self.certificate.subject,
         )
 
+        IssuedCertificateEntry.from_certificate(issued_certificate, "issued").append_to(cert_log)
+
         return CertificateWithPrivateKey(issued_certificate, issued_key)
 
     def sign_csr(
@@ -201,6 +227,8 @@ class CertificateWithPrivateKey(NamedTuple):
         csr: CertificateSigningRequest,
         expiry: relativedelta,
         subject_alternative_names: SubjectAlternativeNames | None = None,
+        *,
+        cert_log: Path,
     ) -> Certificate:
         """
         Create a certificate by signing a certificate signing request.
@@ -221,7 +249,7 @@ class CertificateWithPrivateKey(NamedTuple):
 
         effective_sans = subject_alternative_names or csr.subject_alternative_names
 
-        return Certificate.create(
+        signed = Certificate.create(
             subject_public_key=csr.public_key,
             subject_name=csr.subject,
             subject_alternative_names=effective_sans,
@@ -231,6 +259,10 @@ class CertificateWithPrivateKey(NamedTuple):
             issuer_signing_key=self.private_key,
             issuer_name=self.certificate.subject,
         )
+
+        IssuedCertificateEntry.from_certificate(signed, "issued").append_to(cert_log)
+
+        return signed
 
 
 class PersistedCertificateWithPrivateKey(CertificateWithPrivateKey):
@@ -370,6 +402,17 @@ class Certificate:
             critical=False,
         )
 
+        # RFC 5280 4.2.1.1.  Authority Key Identifier
+        #     this extension MUST appear in all conforming CA certificates
+        #     ...
+        #     this extension SHOULD be included in all certificates
+        builder = builder.add_extension(
+            pyca_x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                issuer_signing_key.public_key.key
+            ),
+            critical=False,
+        )
+
         # RFC 5280 4.2.1.9.  Key Usage
         #
         # Note that some combinations of usage bits may have security implications. See
@@ -400,8 +443,14 @@ class Certificate:
         )
 
         if subject_alternative_names is not None:
+            # RFC 5280 4.2.1.6.  Subject Alternative Name
+            #
+            # ... When including the subjectAltName extension in a certificate
+            # that has a non-empty subject distinguished name, conforming CAs
+            # SHOULD mark the subjectAltName extension as non-critical
             builder = builder.add_extension(
-                subject_alternative_names.to_extension(), critical=False
+                subject_alternative_names.to_extension(),
+                critical=not subject_name.name,
             )
 
         hash_algo = (
@@ -415,9 +464,38 @@ class Certificate:
     @classmethod
     def load_pem(cls, pem_data: CertificatePEM) -> Certificate:
         try:
-            return cls(pyca_x509.load_pem_x509_certificate(pem_data.bytes))
+            with warnings_module.catch_warnings(record=True, category=UserWarning):
+                cert = cls(pyca_x509.load_pem_x509_certificate(pem_data.bytes))
+
+                if cert.serial_number < 0:
+                    raise NegativeSerialException(
+                        f"Certificate with a negative serial number {cert.serial_number!r}",
+                        cert.subject.rfc4514_string(),
+                        cert.show_fingerprint(),
+                    )
+
+            return cert
+
         except ValueError as exc:
             raise PEMDecodingError("Unable to load certificate.") from exc
+
+    @classmethod
+    def load_der(cls, der_data: CertificateDER) -> Certificate:
+        try:
+            with warnings_module.catch_warnings(record=True, category=UserWarning):
+                cert = cls(pyca_x509.load_der_x509_certificate(der_data.bytes))
+
+                if cert.serial_number < 0:
+                    raise NegativeSerialException(
+                        f"Certificate with a negative serial number {cert.serial_number!r}",
+                        cert.subject.rfc4514_string(),
+                        cert.show_fingerprint(),
+                    )
+
+            return cert
+
+        except ValueError as exc:
+            raise DERDecodingError("Unable to load certificate.") from exc
 
     def dump_pem(self) -> CertificatePEM:
         return CertificatePEM(self._cert.public_bytes(pyca_primitives.serialization.Encoding.PEM))
@@ -425,18 +503,17 @@ class Certificate:
     @property
     def serial_number(self) -> int:
         """The serial as a Python integer."""
-        return self._cert.serial_number
+        with warnings_module.catch_warnings(record=True, category=UserWarning):
+            # We raise on negative serials. But there are a lot of certs with a zero serial.
+            # See also: https://github.com/pyca/cryptography/issues/13287
+            # > Yes, we will not end the deprecation period until these CAs are removed
+            # > from certifi or other major trust stores.
+            # So lets suppress for now.
+            return self._cert.serial_number
 
     @property
     def serial_number_string(self) -> str:
-        """
-        The serial as a ':' separated hex string.
-
-        This is the same format shown by 'openssl x509' and it looks like this:
-            65:2e:18:0f:3f:a7:4b:c8:a6:fb:da:ea:bc:f8:57:f1:d0:96:5e:47
-        """
-        sn = self.serial_number
-        return sn.to_bytes((sn.bit_length() + 7) // 8).hex(":")
+        return serial_number_string(self.serial_number)
 
     @property
     def public_key(self) -> PublicKey:
@@ -451,6 +528,19 @@ class Certificate:
     @property
     def issuer(self) -> X509Name:
         return X509Name(self._cert.issuer)
+
+    @property
+    def authority_key_identifier(self) -> bytes | None:
+        """The issuing CA's key ID, taken from the authority key identifier extension.
+
+        Returns None if the extension is not present or does not contain a key identifier.
+        """
+        try:
+            return self.get_extension_for_class(
+                pyca_x509.AuthorityKeyIdentifier
+            ).value.key_identifier
+        except pyca_x509.ExtensionNotFound:
+            return None
 
     @property
     def common_name(self) -> str | None:
@@ -526,6 +616,13 @@ class Certificate:
 
         return True
 
+    def has_authority_key_identifier(self) -> bool:
+        try:
+            self.get_extension_for_class(pyca_x509.AuthorityKeyIdentifier)
+            return True
+        except pyca_x509.ExtensionNotFound:
+            return False
+
     def is_self_signed(self) -> bool:
         """Is the issuer the same as the subject?"""
         return self._cert.subject == self._cert.issuer
@@ -571,8 +668,18 @@ class Certificate:
         """
         return (self.not_valid_after - datetime.now(tz=UTC)).days
 
+    def show_fingerprint(self) -> str:
+        """
+        Return the fingerprint in the preferred format for display purposes,
+        i.e. as a ':' separated hex string using SHA256.
+        """
+        return self.fingerprint(HashAlgorithm.Sha256).hex(":").upper()
+
     def fingerprint(self, algorithm: HashAlgorithm) -> bytes:
-        """return the fingerprint
+        """
+        Return the fingerprint as bytes.
+
+        Prefer `show_fingerprint()` for display purposes.
 
         >>> Certificate.load_pem(
         ...     CertificatePEM("\\n".join([
@@ -624,8 +731,43 @@ class Certificate:
             case unreachable:
                 assert_never(unreachable)
 
+    def get_san_checkmk_sites(self) -> list[str]:
+        """
+        Retrieves Checkmk site identifiers from the certificate's Subject Alternative Names (SAN).
 
-class CertificateSigningRequestPEM(_PEMData):
+        If no matching SANs are found or if the SAN extension is missing, an empty list is returned.
+
+        Returns:
+            A list of site IDs extracted from the matching URI SAN entries.
+        """
+        prefix = "urn:checkmk-site:"
+        return [
+            san.name.value[len(prefix) :]
+            for san in self.subject_alternative_names or []
+            if isinstance(san.name, pyca_x509.UniformResourceIdentifier)
+            and san.name.value.startswith(prefix)
+        ]
+
+    def get_san_customer_ids(self) -> list[str]:
+        """
+        Retrieves Customer IDs from the certificate's Subject Alternative Names (SAN).
+
+        If no matching SANs are found or if the SAN extension is missing, an empty list is returned.
+
+        Returns:
+            list[str]: A list of raw customer ID strings extracted by stripping
+                the URN prefix from matching SAN entries.
+        """
+        prefix = "urn:customer-id:"
+        return [
+            san.name.value[len(prefix) :]
+            for san in self.subject_alternative_names or []
+            if isinstance(san.name, pyca_x509.UniformResourceIdentifier)
+            and san.name.value.startswith(prefix)
+        ]
+
+
+class CertificateSigningRequestPEM(PEMData):
     """A Certificate Signing Request in pem format"""
 
 
@@ -701,3 +843,106 @@ class CertificateSigningRequest:
             return cls(pyca_x509.load_pem_x509_csr(pem_data.bytes))
         except ValueError as exc:
             raise PEMDecodingError("Unable to load CSR.") from exc
+
+
+class CertificateRevocationListPEM(PEMData):
+    """A certificate revocation list in pem format"""
+
+
+@dataclass(frozen=True)
+class RevokedCertificate:
+    serial_number: int
+    revocation_date: datetime
+
+
+class CertificateRevocationList:
+    """An X.509 CRL, listing the serial numbers of the certificates a CA has revoked"""
+
+    def __init__(self, crl: pyca_x509.CertificateRevocationList) -> None:
+        self._crl = crl
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        issuer: CertificateWithPrivateKey,
+        revoked_certificates: Iterable[RevokedCertificate] = (),
+        crl_number: int = 0,
+        validity: relativedelta = relativedelta(years=10),
+    ) -> CertificateRevocationList:
+        """Create a revocation list signed by the issuing CA."""
+        last_update = datetime.now(tz=UTC)
+        builder = (
+            pyca_x509.CertificateRevocationListBuilder()
+            .issuer_name(issuer.certificate.subject.name)
+            .last_update(last_update)
+            .next_update(last_update + validity)
+            # RFC 5280 5.2.3.  CRL Number
+            #     Conforming CRL issuers MUST include this extension in all CRLs
+            .add_extension(pyca_x509.CRLNumber(crl_number), critical=False)
+            # RFC 5280 5.2.1.  Authority Key Identifier
+            #     Conforming CRL issuers MUST use the key identifier method
+            .add_extension(
+                pyca_x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    issuer.private_key.public_key.key
+                ),
+                critical=False,
+            )
+        )
+        for revoked in revoked_certificates:
+            builder = builder.add_revoked_certificate(
+                pyca_x509.RevokedCertificateBuilder()
+                .serial_number(revoked.serial_number)
+                .revocation_date(revoked.revocation_date)
+                .build()
+            )
+
+        hash_algo = (
+            hash_.value
+            if (hash_ := Certificate.preferred_signing_hash_algorithm(issuer.private_key.key))
+            is not None
+            else None
+        )
+        return cls(builder.sign(private_key=issuer.private_key.key, algorithm=hash_algo))
+
+    @classmethod
+    def load_pem(cls, pem_data: CertificateRevocationListPEM) -> CertificateRevocationList:
+        try:
+            return cls(pyca_x509.load_pem_x509_crl(pem_data.bytes))
+        except ValueError as exc:
+            raise PEMDecodingError("Unable to load certificate revocation list.") from exc
+
+    def dump_pem(self) -> CertificateRevocationListPEM:
+        return CertificateRevocationListPEM(
+            self._crl.public_bytes(pyca_primitives.serialization.Encoding.PEM)
+        )
+
+    @property
+    def crl_number(self) -> int:
+        return self._crl.extensions.get_extension_for_class(pyca_x509.CRLNumber).value.crl_number
+
+    @property
+    def revoked_certificates(self) -> Sequence[RevokedCertificate]:
+        return [
+            RevokedCertificate(entry.serial_number, entry.revocation_date_utc)
+            for entry in self._crl
+        ]
+
+    def is_revoked(self, serial_number: int) -> bool:
+        return self._crl.get_revoked_certificate_by_serial_number(serial_number) is not None
+
+    def revoke(
+        self, serial_number: int, issuer: CertificateWithPrivateKey
+    ) -> CertificateRevocationList:
+        """Return a newly signed list that also lists the serial number, unless it already does."""
+        if self.is_revoked(serial_number):
+            return self
+
+        return self.create(
+            issuer=issuer,
+            revoked_certificates=[
+                *self.revoked_certificates,
+                RevokedCertificate(serial_number, datetime.now(tz=UTC)),
+            ],
+            crl_number=self.crl_number + 1,
+        )

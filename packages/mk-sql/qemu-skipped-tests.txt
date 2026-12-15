@@ -1,0 +1,2 @@
+# mk-sql tests skipped in the QEMU tier (mk-sql-tests-qemu), passed to
+# the test binaries as --skip (substring match).

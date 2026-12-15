@@ -57,7 +57,13 @@ PermissionGeneralUse = Permission(
     name="use",
     title=_l("Use the GUI at all"),
     description=_l("Users without this permission are not let in at all"),
-    defaults=config.default_authorized_builtin_role_ids,
+    defaults=[
+        *config.default_authorized_builtin_role_ids,
+        # For now, the agent_registration role needs access to the GUI do be able to register
+        # for agent updates.
+        # When providing REST-API endpoints for agent deployment, this can be removed again.
+        "agent_registration",
+    ],
 )
 
 PermissionServerSideRequests = Permission(
@@ -110,8 +116,8 @@ PermissionPainterOptions = Permission(
     title=_l("Change column display options"),
     description=_l(
         "Some of the display columns offer options for customizing their output. "
-        "For example time stamp columns can be displayed absolute, relative or "
-        "in a mixed style. This permission allows the user to modify display options"
+        "For example timestamp columns can be displayed absolute, relative or "
+        "in a mixed style. This permission allows the user to modify display options."
     ),
     defaults=config.default_authorized_builtin_role_ids,
 )
@@ -277,7 +283,7 @@ PermissionSeeFailedNotifications = Permission(
         "If Checkmk is unable to notify users about problems, the site will warn about this situation "
         "very visibly inside the UI (both in the tactical overview and the dashboard). This affects only "
         "users with this permission. Users with this permission will see failed notifications between now "
-        'and the configured <a href="wato.py?mode=edit_configvar&varname=failed_notification_horizon">Failed notification horizon</a>.'
+        'and the configured <a href="global_settings.py?varname=failed_notification_horizon">Failed notification horizon</a>.'
     ),
     defaults=["admin"],
 )

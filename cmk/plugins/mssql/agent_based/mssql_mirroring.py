@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 #################################################################################
 # NOTE: This check really only makes sense as a cluster check!
 #       Read comment in parse function to understand why.
@@ -201,7 +203,7 @@ def cluster_check_mssql_mirroring(
         )
         return
 
-    yield from (result for result_set in results.values() for result in result_set)
+    yield from (*result_set for result_set in results.values())
 
 
 check_plugin_mssql_mirroring = CheckPlugin(

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -16,7 +18,7 @@ from cmk.agent_based.v2 import (
     StringTable,
 )
 from cmk.plugins.lib.elphase import check_elphase, ElPhase, ReadingWithState
-from cmk.plugins.lib.ups_modulys import DETECT_UPS_MODULYS
+from cmk.plugins.ups.lib_modulys import DETECT_UPS_MODULYS
 
 
 def parse_ups_modulys_inphase(string_table: StringTable) -> dict[str, ElPhase] | None:

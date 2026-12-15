@@ -1,0 +1,36 @@
+set noparent  # don't inherit owners information from parent folders
+
+file:/component_owners/agent_bakery_updater/OWNERS_DEFINITION
+
+per-file mk_mongodb*=file:/component_owners/plugins_mongodb/OWNERS_DEFINITION
+per-file mk_mongodb*=set noparent
+per-file mk_postgres*=file:/component_owners/plugins_postgres/OWNERS_DEFINITION
+per-file mk_postgres*=set noparent
+per-file mk_redis*=file:/component_owners/plugins_redis/OWNERS_DEFINITION
+per-file mk_redis*=set noparent
+per-file mk_sap_hana*=file:/component_owners/plugins_sap_hana/OWNERS_DEFINITION
+per-file mk_sap_hana*=set noparent
+per-file mssql*=file:/component_owners/plugins_sql/OWNERS_DEFINITION
+per-file mssql*=set noparent
+per-file ibm_mq.py=file:/component_owners/plugins_ibm_mq/OWNERS_DEFINITION
+per-file ibm_mq.py=set noparent
+per-file fileinfo.py=file:/component_owners/plugins_fileinfo/OWNERS_DEFINITION
+per-file fileinfo.py=set noparent
+per-file mk_logwatch.py=file:/component_owners/logwatch/OWNERS_DEFINITION
+per-file mk_logwatch.py=set noparent
+per-file agent_encryption.py=file:/component_owners/plugins_generic_agent_options/OWNERS_DEFINITION
+per-file agent_encryption.py=set noparent
+per-file agent_port.py=file:/component_owners/plugins_generic_agent_options/OWNERS_DEFINITION
+per-file agent_port.py=set noparent
+per-file only_from.py=file:/component_owners/plugins_generic_agent_options/OWNERS_DEFINITION
+per-file only_from.py=set noparent
+per-file runas.py=file:/component_owners/plugins_generic_agent_options/OWNERS_DEFINITION
+per-file runas.py=set noparent
+
+# Please
+#  - don't add individual owners here but provide a reference to an OWNERS_DEFINITION file instead
+#  - consider a `per-file <PATH>=set noparent` line for each `per-file` rule
+#
+# Find information about code-owners (+ find-owners syntax) here:
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners-cookbook.html
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners.html#syntax

@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.interface_utils import vs_interface_traffic
 from cmk.gui.plugins.wato.utils import (
@@ -21,7 +22,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_fcp():
+def _parameter_valuespec_fcp() -> Dictionary:
     return Dictionary(
         ignored_keys=["inv_speed", "inv_state"],
         elements=[
@@ -30,7 +31,7 @@ def _parameter_valuespec_fcp():
                 OptionalDropdownChoice(
                     title=_("Operating speed"),
                     help=_(
-                        "If you use this parameter then the check goes warning if the "
+                        "If you use this parameter then the check goes WARNING if the "
                         "interface is not operating at the expected speed (e.g. it "
                         "is working with 8Gbit/s instead of 16Gbit/s)."
                     ),
@@ -53,7 +54,7 @@ def _parameter_valuespec_fcp():
                         title=_("Direction"),
                         orientation="horizontal",
                         choices=[
-                            ("both", _("In / Out"), vs_interface_traffic()),
+                            ("both", _("In / out"), vs_interface_traffic()),
                             ("in", _("In"), vs_interface_traffic()),
                             ("out", _("Out"), vs_interface_traffic()),
                         ],
@@ -103,6 +104,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Port"), allow_empty=False),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fcp,
-        title=lambda: _("Fibrechannel Interfaces"),
+        title=lambda: _("Fibre Channel interfaces"),
     )
 )

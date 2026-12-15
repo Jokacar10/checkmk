@@ -4,6 +4,19 @@
  * conditions defined in the file COPYING, which is part of this source code package.
  */
 import FormApp from './FormApp.vue'
-import { type ValidationMessages } from './components/utils/validation'
+import FormEdit from './FormEdit.vue'
+import FormReadonly from './FormReadonly.vue'
+import {
+  type EntityDescription,
+  type Payload,
+  type SetDataResult,
+  configEntityAPI
+} from './configuration_entity'
+import { type ValidationMessages } from './private/validation'
 
-export { FormApp, type ValidationMessages }
+export { FormEdit, FormReadonly, FormApp, type ValidationMessages }
+export { configEntityAPI, type EntityDescription, type Payload, type SetDataResult }
+export {
+  registerFormComponents,
+  type FormComponents
+} from './private/FormEditDispatcher/componentRegistry'

@@ -1,4 +1,5 @@
 @charset "UTF-8";
+/* stylelint-disable-next-line no-invalid-double-slash-comments */
 // Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
@@ -6,31 +7,32 @@
 // TODO Render flashed messages in Sweetalert style, maybe we can implement
 // this one day in VUE including a button to make it disappear.
 
-@mixin flashed-mixin($color, $icon) {
+@mixin flashed-mixin($color, $icon, $bg-size: auto) {
   padding: 16px 16px 16px 34px;
   background-color: $ux-theme-4;
-  box-shadow: 0 2px rgba(0, 0, 0, 0.4);
   position: relative;
   box-sizing: border-box;
 
   &::before {
-    content: "";
+    content: '';
     position: absolute;
     top: 0;
     left: 0;
     width: 22px;
     height: 100%;
     background-color: $color;
-    border-radius: 4px 0 0 4px;
+    border-radius: $theme-border-radius 0 0 $theme-border-radius;
 
+    /* stylelint-disable-next-line declaration-empty-line-before */
     background-image: $icon;
     background-repeat: no-repeat;
     background-position: center;
-    background-size: auto;
+    background-size: $bg-size;
     z-index: 1;
   }
 }
 
+/* stylelint-disable-next-line at-rule-no-unknown */
 @mixin floating-text-mixin {
   display: inline-block;
   height: $input-field-height;
@@ -40,6 +42,7 @@
   box-sizing: border-box;
 }
 
+/* stylelint-disable-next-line at-rule-no-unknown */
 @mixin ellipsis-text-overflow {
   display: block;
   overflow: hidden;
@@ -47,6 +50,7 @@
   white-space: nowrap;
 }
 
+/* stylelint-disable-next-line at-rule-no-unknown */
 @mixin label-groups-mixin {
   td.vlof_buttons,
   td.vlof_content {
@@ -79,8 +83,8 @@
     }
   }
 
-  tr[id*="label_groups_entry"],
-  tr[id*="labels_entry"] {
+  tr[id*='label_groups_entry'],
+  tr[id*='labels_entry'] {
     > td.vlof_buttons a.delete_button img {
       opacity: 0.5;
 
@@ -96,6 +100,7 @@
 
       span.vs_label {
         margin-right: 4px;
+        /* stylelint-disable-next-line declaration-block-no-shorthand-property-overrides */
         margin: 4px 7px 0;
       }
 
@@ -132,18 +137,21 @@
         padding-bottom: 0;
       }
 
+      /* stylelint-disable-next-line no-descending-specificity */
       span.select2-container--default {
         opacity: $inactive-opacity;
       }
 
       &.active,
       &:hover {
+        /* stylelint-disable-next-line no-descending-specificity */
         span.select2-container--default {
           opacity: 1;
         }
       }
     }
 
+    /* stylelint-disable-next-line no-descending-specificity */
     td.vlof_buttons a.delete_button img {
       right: 0;
       top: 0.5 * $spacing;
@@ -151,6 +159,7 @@
       padding-right: 2px;
     }
 
+    /* stylelint-disable-next-line no-descending-specificity */
     div.line {
       display: none;
     }
@@ -159,15 +168,17 @@
       margin: 0;
     }
 
+    /* stylelint-disable-next-line no-invalid-double-slash-comments */
     // Boolean operator dropdowns
-    select[id$="_bool"] {
+    select[id$='_bool'] {
       & + span.select2-container--default {
         width: 6 * $spacing !important;
       }
     }
 
+    /* stylelint-disable-next-line no-invalid-double-slash-comments */
     // Valuespec (label) dropdowns
-    select[id$="_vs"] {
+    select[id$='_vs'] {
       + span.select2-container--default {
         flex-grow: 1;
         margin-left: 4px;
@@ -191,11 +202,13 @@
       display: none;
     }
 
+    /* stylelint-disable-next-line no-descending-specificity */
     a.delete_button img {
       position: absolute;
     }
   }
 
+  /* stylelint-disable-next-line no-descending-specificity */
   a.vlof_add_button {
     display: inline-block;
     margin: $spacing 2px;
@@ -203,28 +216,33 @@
     text-decoration: none;
     font-weight: $font-weight-bold;
 
+    /* stylelint-disable-next-line no-descending-specificity */
     img {
       margin: 0 4px 2px 0;
     }
   }
 
+  /* stylelint-disable-next-line no-descending-specificity */
   br {
     display: none;
   }
 }
 
+/* stylelint-disable-next-line at-rule-no-unknown */
 @mixin table-header-mixin {
   padding: 6px 0 4px 8px;
   font-weight: $font-weight-bold;
   background-color: $headline-color;
 }
 
+/* stylelint-disable-next-line at-rule-no-unknown */
 @mixin button-mixin {
   display: inline-block;
   width: auto;
   margin-top: 8px;
   margin-right: 8px;
   margin-bottom: 8px;
+  /* stylelint-disable-next-line declaration-block-no-redundant-longhand-properties */
   margin-left: 0;
   font-weight: $font-weight-bold;
   letter-spacing: $letter-spacing-table;
@@ -233,8 +251,53 @@
   border: 1px solid $default-button-border-color;
   box-shadow: none;
 
+  /* stylelint-disable nesting-selector-no-missing-scoping-root */
   &:hover,
   &:active {
     background-color: $input-button-hover-bg-color;
+  }
+  /* stylelint-enable nesting-selector-no-missing-scoping-root */
+}
+
+/* stylelint-disable-next-line at-rule-no-unknown */
+@mixin pre-gui-frame-mixin(
+  $window-width: 370px,
+  $window-background: $navigation-bg-color,
+  $text-align: center
+) {
+  display: flex;
+
+  /* Bound the height to the viewport so overflowing content scrolls inside
+     #main_page_content instead of scrolling the document. */
+  height: 100vh;
+  margin: 0;
+  text-align: $text-align;
+  vertical-align: middle;
+
+  /* stylelint-disable-next-line selector-id-pattern */
+  div#main_page_content {
+    display: flex;
+    overflow: auto;
+  }
+
+  div#login {
+    position: relative;
+    width: 770px;
+    padding: 20px 0;
+    margin: auto;
+    color: $font-color;
+    background: transparent;
+  }
+
+  /* stylelint-disable-next-line selector-id-pattern */
+  #login_window {
+    width: $window-width;
+    height: auto;
+    margin: 0 auto 10px;
+    background: $window-background;
+    border-radius: $theme-border-radius;
+    /* stylelint-disable-next-line declaration-property-value-no-unknown */
+    padding: 2.5 * $spacing 4 * $spacing;
+    box-sizing: border-box;
   }
 }

@@ -1,11 +1,46 @@
-# Component Agent Bakery, Updater
-#
-# This file is auto-generated but won't be kept up to date automatically.
-# So it might contain errors or lack information and has to be maintained manually.
-# Find information about code-owners (+ find-owners syntax) here:
-#  https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners-cookbook.html
-#  https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners.html#syntax
-
 set noparent  # don't inherit owners information from parent folders
 
 file:/component_owners/agent_bakery_updater/OWNERS_DEFINITION
+
+per-file mk_informix*=file:/component_owners/plugins_ibm/OWNERS_DEFINITION
+per-file mk_informix*=set noparent
+per-file mk_mongodb*=file:/component_owners/plugins_mongodb/OWNERS_DEFINITION
+per-file mk_mongodb*=set noparent
+per-file mk_mysql*=file:/component_owners/plugins_mysql/OWNERS_DEFINITION
+per-file mk_mysql*=set noparent
+per-file mk_oracle*=file:/component_owners/plugins_oracle/OWNERS_DEFINITION
+per-file mk_oracle*=set noparent
+per-file mk_postgres*=file:/component_owners/plugins_postgres/OWNERS_DEFINITION
+per-file mk_postgres*=set noparent
+per-file mk_redis*=file:/component_owners/plugins_redis/OWNERS_DEFINITION
+per-file mk_redis*=set noparent
+per-file mk_sap_hana*=file:/component_owners/plugins_sap_hana/OWNERS_DEFINITION
+per-file mk_sap_hana*=set noparent
+per-file ibm_mq=file:/component_owners/plugins_ibm_mq/OWNERS_DEFINITION
+per-file ibm_mq=set noparent
+per-file asmcmd.sh=file:/component_owners/plugins_oracle/OWNERS_DEFINITION
+per-file asmcmd.sh=set noparent
+per-file hpux_lunstats=file:/component_owners/plugins_hp/OWNERS_DEFINITION
+per-file hpux_lunstats=set noparent
+per-file lnx_container_host_if.linux=file:/component_owners/plugins_network/OWNERS_DEFINITION
+per-file lnx_container_host_if.linux=set noparent
+per-file mk_apt=file:/component_owners/plugins_apt/OWNERS_DEFINITION
+per-file mk_apt=set noparent
+per-file mk_haproxy.freebsd=file:/component_owners/plugins_haproxy/OWNERS_DEFINITION
+per-file mk_haproxy.freebsd=set noparent
+per-file mk_logwatch.py=file:/component_owners/logwatch/OWNERS_DEFINITION
+per-file mk_logwatch.py=set noparent
+per-file mk_omreport=file:/component_owners/plugins_dell/OWNERS_DEFINITION
+per-file mk_omreport=set noparent
+per-file mk_tinkerforge.py=file:/component_owners/plugins_tinkerforge/OWNERS_DEFINITION
+per-file mk_tinkerforge.py=set noparent
+per-file runas=file:/component_owners/plugins_generic_agent_options/OWNERS_DEFINITION
+per-file runas=set noparent
+
+# Please
+#  - don't add individual owners here but provide a reference to an OWNERS_DEFINITION file instead
+#  - consider a `per-file <PATH>=set noparent` line for each `per-file` rule
+#
+# Find information about code-owners (+ find-owners syntax) here:
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners-cookbook.html
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners.html#syntax

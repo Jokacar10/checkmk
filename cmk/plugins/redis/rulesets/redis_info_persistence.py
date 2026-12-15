@@ -17,7 +17,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostAndItemCondition, Topic
 
 
-def _parameter_form_redis_info_persistence():
+def _parameter_form_redis_info_persistence() -> Dictionary:
     return Dictionary(
         elements={
             "rdb_last_bgsave_state": DictElement(

@@ -2,22 +2,25 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Sequence, Sized
 from enum import Enum
 from typing import Any
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.gui.form_specs.converter import (
-    SimplePassword,
+from cmk.gui.form_specs import DefaultValue as VueDefaultValue
+from cmk.gui.form_specs.unstable import not_empty
+from cmk.gui.form_specs.unstable.legacy_converter import (
     TransformDataForLegacyFormatOrRecomposeFunction,
     Tuple,
 )
-from cmk.gui.form_specs.private import (
-    not_empty,
+from cmk.rulesets.internal.form_specs import (
+    SimplePassword,
     SingleChoiceElementExtended,
     SingleChoiceExtended,
 )
-from cmk.gui.form_specs.vue import DefaultValue as VueDefaultValue
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoice,
@@ -76,7 +79,7 @@ def _snmp_not_set_element() -> FixedValue[None]:
 
 def _snmp_community_element() -> SimplePassword:
     return SimplePassword(
-        title=Title("SNMP community (SNMP Versions 1 and 2c)"), custom_validate=(not_empty(),)
+        title=Title("SNMP community (SNMP versions 1 and 2c)"), custom_validate=(not_empty(),)
     )
 
 
@@ -121,6 +124,10 @@ def _snmpv3_auth_priv_element(for_ec: bool = False) -> Tuple:
         ("AES-192", Title("AES-192")),
         ("AES-256", Title("AES-256")),
     ]
+    # There is a naming mismatch in "AES-xxx" between pysnmp and net-snmp!
+    # In pysnmp, "AES-xxx" means Cisco key-localization.
+    # In net-snmp, "AES-xxx" means Blumenthal.
+    # TODO: Clean up this ambiguity and fix the comment in the `if` branch!
     if for_ec:
         # EC uses pysnmp which supports these protocols
         # netsnmp/inline + classic do not support these protocols
@@ -131,6 +138,10 @@ def _snmpv3_auth_priv_element(for_ec: bool = False) -> Tuple:
                 ("AES-256-Blumenthal", Title("AES-256-Blumenthal")),
             ]
         )
+    else:
+        # AES-256-C is Cisco's key-localization variant of AES-256.
+        # It is known to SNMP-pull backends (net-snmp) but not to the EC (pysnmp).
+        priv_protocol_choices.append(("AES-256-C", Title("AES-256-C (Cisco)")))
 
     elements1: list[FormSpec[Any]] = [
         FixedValue(
@@ -221,7 +232,7 @@ def _get_elements(
             ),
             CascadingSingleChoiceElement(
                 name="community",
-                title=Title("SNMP community (SNMP Versions 1 and 2c)"),
+                title=Title("SNMP community (SNMP versions 1 and 2c)"),
                 parameter_form=_snmp_community_element(),
             ),
         ]
@@ -270,8 +281,6 @@ def create_snmp_credentials(
             default_value = "community"
 
     return TransformDataForLegacyFormatOrRecomposeFunction(
-        title=title,
-        help_text=help_text,
         from_disk=lambda value: convert_from_disk(value, only_v3, allow_none),
         to_disk=convert_to_disk,
         wrapped_form_spec=CascadingSingleChoice(

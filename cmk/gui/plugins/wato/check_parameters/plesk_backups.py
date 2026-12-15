@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
 from cmk.gui.valuespec import Age, Dictionary, Filesize, MonitoringState, TextInput
 
 
-def _parameter_valuespec_plesk_backups():
+def _parameter_valuespec_plesk_backups() -> Dictionary:
     return Dictionary(
         help=_("This check monitors backups configured for domains in plesk."),
         elements=[
@@ -57,6 +57,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Service names"), allow_empty=False),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_plesk_backups,
-        title=lambda: _("Plesk Backups"),
+        title=lambda: _("Plesk backups"),
     )
 )

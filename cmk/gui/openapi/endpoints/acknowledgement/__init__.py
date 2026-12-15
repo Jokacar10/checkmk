@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Acknowledge problems
 
 A problem occurs if a host is not UP or a service ist not OK.
@@ -15,6 +18,7 @@ You can find an introduction to the acknowledgement of problems in the
 from collections.abc import Mapping
 
 # TODO: List acknowledgments
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import unquote
 
@@ -37,10 +41,10 @@ from cmk.gui.openapi.endpoints.acknowledgement.request_schemas import (
 from cmk.gui.openapi.restful_objects import constructors, Endpoint
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.utils import ProblemException
-from cmk.gui.utils import permission_verification as permissions
-from cmk.utils.livestatus_helpers.expressions import And, QueryExpression
-from cmk.utils.livestatus_helpers.queries import Query
-from cmk.utils.livestatus_helpers.tables import Hosts, Services
+from cmk.livestatus_client.expressions import And, QueryExpression
+from cmk.livestatus_client.queries import Query
+from cmk.livestatus_client.tables import Hosts, Services
+from cmk.web.utils import permission_verification as permissions
 
 SERVICE_DESCRIPTION = {
     "service_description": fields.String(
@@ -72,9 +76,9 @@ RW_PERMISSIONS = permissions.AllPerm(
     method="post",
     tag_group="Monitoring",
     skip_locking=True,
-    additional_status_codes=[422],
+    additional_status_codes=[HTTPStatus.FORBIDDEN, HTTPStatus.UNPROCESSABLE_ENTITY],
     status_descriptions={
-        422: "The query yielded no result.",
+        HTTPStatus.UNPROCESSABLE_ENTITY: "The query yielded no result.",
     },
     request_schema=AcknowledgeHostRelatedProblem,
     output_empty=True,
@@ -96,23 +100,31 @@ def set_acknowledgement_on_hosts(params: Mapping[str, Any]) -> Response:
 
     if acknowledge_type == "host":
         name = body["host_name"]
-        host_state = Query([Hosts.state], Hosts.name == name).value(live)
-        if not host_state:
+        problem_hosts = [
+            host
+            for host in Query([Hosts.name, Hosts.state], Hosts.name == name).fetchall(
+                live, include_site_ids=True
+            )
+            if host.state
+        ]
+        if not problem_hosts:
             raise ProblemException(
-                status=422,
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
                 title=f"Host {name!r} has no problem.",
                 detail="You can't acknowledge a problem that doesn't exist.",
             )
-        acknowledge_host_problem(
-            live,
-            name,
-            sticky=sticky,
-            notify=notify,
-            persistent=persistent,
-            user=user.ident,
-            comment=comment,
-            expire_on=expire_on,
-        )
+        for host in problem_hosts:
+            acknowledge_host_problem(
+                live,
+                host.site,
+                host.name,
+                sticky=sticky,
+                notify=notify,
+                persistent=persistent,
+                user=user.ident,
+                comment=comment,
+                expire_on=expire_on,
+            )
     elif acknowledge_type == "hostgroup":
         host_group = body["hostgroup_name"]
         try:
@@ -128,22 +140,23 @@ def set_acknowledgement_on_hosts(params: Mapping[str, Any]) -> Response:
             )
         except ValueError:
             raise ProblemException(
-                400,
+                HTTPStatus.BAD_REQUEST,
                 title="Host group could not be found.",
                 detail=f"Unknown host group: {host_group}",
             )
     elif acknowledge_type == "host_by_query":
         query = body["query"]
-        hosts = Query([Hosts.name], query).fetchall(live)
+        hosts = Query([Hosts.name], query).fetchall(live, include_site_ids=True)
         if not hosts:
             raise ProblemException(
-                status=422,
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
                 title="No hosts found",
                 detail="The provided query returned no monitored hosts",
             )
         for host in hosts:
             acknowledge_host_problem(
                 live,
+                host.site,
                 host.name,
                 sticky=sticky,
                 notify=notify,
@@ -154,12 +167,12 @@ def set_acknowledgement_on_hosts(params: Mapping[str, Any]) -> Response:
             )
     else:
         raise ProblemException(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title="Unhandled acknowledge-type.",
             detail=f"The acknowledge-type {acknowledge_type!r} is not supported.",
         )
 
-    return http.Response(status=204)
+    return http.Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -168,9 +181,9 @@ def set_acknowledgement_on_hosts(params: Mapping[str, Any]) -> Response:
     method="post",
     tag_group="Monitoring",
     skip_locking=True,
-    additional_status_codes=[422],
+    additional_status_codes=[HTTPStatus.FORBIDDEN, HTTPStatus.UNPROCESSABLE_ENTITY],
     status_descriptions={
-        422: "Service was not in a problem state.",
+        HTTPStatus.UNPROCESSABLE_ENTITY: "Service was not in a problem state.",
     },
     request_schema=AcknowledgeServiceRelatedProblem,
     output_empty=True,
@@ -192,33 +205,36 @@ def set_acknowledgement_on_services(params: Mapping[str, Any]) -> Response:
     if acknowledge_type == "service":
         description: str = unquote(body["service_description"])
         host_name: str = body["host_name"]
-        service = Query(
+        services = Query(
             [Services.host_name, Services.description, Services.state],
             And(Services.host_name == host_name, Services.description == description),
-        ).first(live)
-        if not service:
+        ).fetchall(live, include_site_ids=True)
+        if not services:
             raise ProblemException(
-                status=400,
+                status=HTTPStatus.BAD_REQUEST,
                 title="Service not found",
                 detail=f"Service {description!r}@{host_name!r} could not be found.",
             )
-        if not service.state:
+        problem_services = [service for service in services if service.state]
+        if not problem_services:
             raise ProblemException(
-                status=422,
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
                 title="This service has no problem",
                 detail=f"Service {description!r}@{host_name!r} has no problem.",
             )
-        acknowledge_service_problem(
-            live,
-            service.host_name,
-            service.description,
-            sticky=sticky,
-            notify=notify,
-            persistent=persistent,
-            user=user.ident,
-            comment=comment,
-            expire_on=expire_on,
-        )
+        for service in problem_services:
+            acknowledge_service_problem(
+                live,
+                service.site,
+                service.host_name,
+                service.description,
+                sticky=sticky,
+                notify=notify,
+                persistent=persistent,
+                user=user.ident,
+                comment=comment,
+                expire_on=expire_on,
+            )
     elif acknowledge_type == "servicegroup":
         service_group = body["servicegroup_name"]
         try:
@@ -234,7 +250,7 @@ def set_acknowledgement_on_services(params: Mapping[str, Any]) -> Response:
             )
         except ValueError:
             raise ProblemException(
-                status=400,
+                status=HTTPStatus.BAD_REQUEST,
                 title="Service group could not be found.",
                 detail=f"Unknown service group: {service_group}",
             )
@@ -242,10 +258,10 @@ def set_acknowledgement_on_services(params: Mapping[str, Any]) -> Response:
         services = Query(
             [Services.host_name, Services.description, Services.state],
             body["query"],
-        ).fetchall(live)
+        ).fetchall(live, include_site_ids=True)
         if not services:
             raise ProblemException(
-                status=422,
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
                 title="No services with problems found.",
                 detail="All queried services are OK.",
             )
@@ -257,6 +273,7 @@ def set_acknowledgement_on_services(params: Mapping[str, Any]) -> Response:
                 continue
             acknowledge_service_problem(
                 live,
+                service.site,
                 service.host_name,
                 service.description,
                 sticky=sticky,
@@ -268,12 +285,12 @@ def set_acknowledgement_on_services(params: Mapping[str, Any]) -> Response:
             )
     else:
         raise ProblemException(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title="Unhandled acknowledge-type.",
             detail=f"The acknowledge-type {acknowledge_type!r} is not supported.",
         )
 
-    return http.Response(status=204)
+    return http.Response(status=HTTPStatus.NO_CONTENT)
 
 
 def _delete_host_acknowledgements_with_query(
@@ -311,6 +328,7 @@ def _delete_service_acknowledgements_with_query(
     method="post",
     tag_group="Monitoring",
     skip_locking=True,
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     request_schema=RemoveProblemAcknowledgement,
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
@@ -356,15 +374,15 @@ def delete_acknowledgement(params: Mapping[str, Any]) -> Response:
 
     else:
         raise ProblemException(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title="Unhandled acknowledge-type.",
             detail=f"The acknowledge-type {acknowledge_type!r} is not supported.",
         )
 
-    return http.Response(status=204)
+    return http.Response(status=HTTPStatus.NO_CONTENT)
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(set_acknowledgement_on_hosts, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(set_acknowledgement_on_services, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_acknowledgement, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(set_acknowledgement_on_hosts)
+    endpoint_registry.register(set_acknowledgement_on_services)
+    endpoint_registry.register(delete_acknowledgement)

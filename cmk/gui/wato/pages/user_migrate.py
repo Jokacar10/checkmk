@@ -3,9 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import base64
 from collections.abc import Collection, Sequence
 from datetime import datetime
+from typing import override
 
 from cmk.ccc.user import UserId
 from cmk.gui import userdb
@@ -25,7 +28,7 @@ from cmk.gui.page_menu import (
     PageMenuEntry,
     PageMenuTopic,
 )
-from cmk.gui.type_defs import ActionResult, PermissionName
+from cmk.gui.type_defs import ActionResult
 from cmk.gui.user_connection_config_types import UserConnectionConfig
 from cmk.gui.userdb import (
     connections_by_type,
@@ -34,13 +37,16 @@ from cmk.gui.userdb import (
     get_user_attributes,
     UserAttribute,
 )
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
 from cmk.gui.utils.selection_id import SelectionId
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import makeuri_contextless
 from cmk.gui.valuespec import CascadingDropdown, Dictionary, ListChoice
 from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeuri_contextless
 
 
 def register(mode_registry: ModeRegistry) -> None:
@@ -49,16 +55,20 @@ def register(mode_registry: ModeRegistry) -> None:
 
 class ModeUserMigrate(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "user_migrate"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["user_migrate"]
 
+    @override
     def title(self) -> str:
         return _("Migrate users to another connection")
 
+    @override
     def breadcrumb(self) -> Breadcrumb:
         breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_setup(), self.title())
         breadcrumb.insert(
@@ -66,12 +76,14 @@ class ModeUserMigrate(WatoMode):
             BreadcrumbItem(
                 title=_("Users"),
                 url="wato.py?mode=users",
+                id="users",
             ),
         )
         return breadcrumb
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = PageMenu(
+        return PageMenu(
             dropdowns=[
                 PageMenuDropdown(
                     name="users",
@@ -83,7 +95,7 @@ class ModeUserMigrate(WatoMode):
                                 PageMenuEntry(
                                     title=_("Migrate users"),
                                     shortcut_title=_("Migrate selected users"),
-                                    icon_name="migrate",
+                                    icon_name=StaticIcon(IconNames.migrate_users),
                                     item=make_confirmed_form_submit_link(
                                         form_name="user_migrate",
                                         button_name="_migrate",
@@ -112,7 +124,7 @@ class ModeUserMigrate(WatoMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Users"),
-                                    icon_name="users",
+                                    icon_name=StaticIcon(IconNames.users),
                                     item=make_simple_link(
                                         makeuri_contextless(
                                             request,
@@ -131,8 +143,7 @@ class ModeUserMigrate(WatoMode):
             breadcrumb=breadcrumb,
         )
 
-        return menu
-
+    @override
     def page(self, config: Config) -> None:
         if request.var("selection"):
             self._show_form_page(get_user_attributes(config.wato_user_attrs))
@@ -141,15 +152,16 @@ class ModeUserMigrate(WatoMode):
 
     def _show_form_page(self, user_attributes: Sequence[tuple[str, UserAttribute]]) -> None:
         if not (selected_users := _get_selected_users()):
-            raise MKUserError("users", _("You have to select at least one user."))
+            html.show_error(_("You have to select at least one user."))
+            return
 
         html.show_message(
-            _("You have selected %d %s for migration: %s")
-            % (
-                len(selected_users),
-                ungettext("user", "users", len(selected_users)),
-                _format_users(selected_users),
-            )
+            _("You have selected %(count)d %(user_label)s for migration: %(user_list)s")
+            % {
+                "count": len(selected_users),
+                "user_label": ungettext("user", "users", len(selected_users)),
+                "user_list": _format_users(selected_users),
+            }
         )
 
         with html.form_context("user_migrate", method="POST"):
@@ -170,10 +182,11 @@ class ModeUserMigrate(WatoMode):
             _("Back to users page"),
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         user_attributes = get_user_attributes(config.wato_user_attrs)
@@ -192,12 +205,14 @@ class ModeUserMigrate(WatoMode):
             pprint_value=config.wato_pprint_config,
         )
 
-        flashed_msg: str = _("Migrated %d %s to connector '%s': %s") % (
-            len(users_migrated),
-            ungettext("user", "users", len(users_migrated)),
-            connector,
-            _format_users(users_migrated),
-        )
+        flashed_msg: str = _(
+            "Migrated %(count)d %(user_label)s to connector '%(connector)s': %(user_list)s"
+        ) % {
+            "count": len(users_migrated),
+            "user_label": ungettext("user", "users", len(users_migrated)),
+            "connector": connector,
+            "user_list": _format_users(users_migrated),
+        }
 
         connection = get_connection(connector)
         if connection is not None and (connection_type := connection.type()) in [
@@ -205,14 +220,20 @@ class ModeUserMigrate(WatoMode):
             ConnectorType.LDAP,
         ]:
             flashed_msg += "<br>" + _(
-                "Please note: Connector specific user attributes may be set on the next %s."
-            ) % (_("login") if connection_type == ConnectorType.SAML2 else _("synchronization"))
+                "Please note: Connector-specific user attributes may be set on the next %(event)s."
+            ) % {
+                "event": _("login")
+                if connection_type == ConnectorType.SAML2
+                else _("synchronization")
+            }
 
         if users_with_warning:
-            flashed_msg += "<br><br>" + _("The following %s could not be found: %s") % (
-                ungettext("user", "users", len(users_with_warning)),
-                _format_users(users_with_warning),
-            )
+            flashed_msg += "<br><br>" + _(
+                "The following %(user_label)s could not be found: %(user_list)s"
+            ) % {
+                "user_label": ungettext("user", "users", len(users_with_warning)),
+                "user_list": _format_users(users_with_warning),
+            }
 
         flash(flashed_msg, "warning" if users_with_warning else "message")
 
@@ -252,7 +273,8 @@ class ModeUserMigrate(WatoMode):
         users_with_warning: list[str] = []
         users_migrated: list[str] = []
         all_users = userdb.load_users()
-        for username in _get_selected_users():
+        selected_users = _get_selected_users()
+        for username in selected_users:
             user_id = UserId(username)
             if username not in all_users:
                 users_with_warning.append(username)
@@ -282,6 +304,7 @@ class ModeUserMigrate(WatoMode):
             now=datetime.now(),
             pprint_value=pprint_value,
             call_users_saved_hook=True,
+            changed_users=[UserId(name) for name in selected_users],
         )
 
         return users_with_warning, users_migrated

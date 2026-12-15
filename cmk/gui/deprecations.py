@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import abc
 import datetime
 import json
@@ -12,9 +13,7 @@ from enum import auto, Enum
 from pathlib import Path
 from typing import override
 
-from livestatus import SiteConfigurations
-
-import cmk.ec.export as ec  # pylint: disable=cmk-module-layer-violation
+import cmk.ec.export as ec  # astrein: disable=module-layers
 from cmk.ccc import store
 from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
@@ -28,18 +27,24 @@ from cmk.gui.i18n import _
 from cmk.gui.job_scheduler_client import JobSchedulerClient
 from cmk.gui.log import logger
 from cmk.gui.message import create_message, get_gui_messages, MessageText, send_message
-from cmk.gui.permissions import permission_registry
+from cmk.gui.permissions import all_permissions
 from cmk.gui.site_config import is_distributed_setup_remote_site
 from cmk.gui.sites import states
 from cmk.gui.type_defs import Users
 from cmk.gui.userdb import load_users
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.roles import UserPermissions
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.gui.watolib.analyze_configuration import ACResultState, ACTestResult, perform_tests
+from cmk.gui.watolib.analyze_configuration import (
+    ACResultState,
+    ACTestResult,
+    gui_plugin_effect,
+    perform_tests,
+)
+from cmk.livestatus_client import SiteConfigurations
 from cmk.mkp_tool import get_stored_manifests, Manifest, PackageStore, PathConfig
+from cmk.ruleset_matcher.matcher import RulesetName
 from cmk.utils import paths
-from cmk.utils.html import replace_state_markers
+from cmk.web.utils.html import HTML
+from cmk.web.utils.urls import makeuri_contextless
 
 
 @dataclass(frozen=True)
@@ -70,16 +75,20 @@ class _MarkerFileStore:
                 try:
                     path.rmdir()
                 except OSError:
-                    logger.error("Cannot remove %r", path)
+                    logger.error("Cannot remove %(path)r", {"path": path})
 
 
-def _filter_non_ok_ac_test_results(
+def _filter_ac_test_results(
     ac_test_results_by_site_id: Mapping[SiteId, Sequence[ACTestResult]],
 ) -> Mapping[SiteId, Sequence[ACTestResult]]:
     return {
-        s: not_ok_rs
+        s: warn_or_crit_rs
         for s, rs in ac_test_results_by_site_id.items()
-        if (not_ok_rs := [r for r in rs if r.state is not ACResultState.OK])
+        if (
+            warn_or_crit_rs := [
+                r for r in rs if r.state in (ACResultState.WARN, ACResultState.CRIT)
+            ]
+        )
     }
 
 
@@ -172,15 +181,12 @@ class _ACTestResultProblem:
     def _create_error_box_message(self, version: str, state: ACResultState) -> str:
         match state:
             case ACResultState.CRIT:
-                return _("This does not work in Checkmk %s.") % version
+                return _("This does not work in Checkmk %(version)s.") % {"version": version}
             case ACResultState.WARN:
-                return (
-                    _(
-                        "This may partially work in Checkmk %s but will stop working from the"
-                        " next major version onwards."
-                    )
-                    % version
-                )
+                return _(
+                    "This may partially work in Checkmk %(version)s but might not work from the"
+                    " next major version onwards."
+                ) % {"version": version}
             case _:
                 return ""
 
@@ -204,7 +210,10 @@ class _ACTestResultProblem:
 
         html_code = HTMLWriter.render_h2(self._create_title())
         if error_box_message := self._create_error_box_message(version, overall_state):
-            html_code += HTMLWriter.render_div(error_box_message, class_="error")
+            html_code += HTMLWriter.render_div(
+                error_box_message,
+                class_="error" if overall_state is ACResultState.CRIT else "warning",
+            )
 
         if info := self._create_info(version):
             html_code += HTMLWriter.render_p(info)
@@ -215,7 +224,7 @@ class _ACTestResultProblem:
             html_code += HTMLWriter.render_p(recommendation)
 
         html_code += HTMLWriter.render_p(
-            _("Affected sites: %s") % ", ".join(sorted(self._ac_test_results))
+            _("Affected sites: %(sites)s") % {"sites": ", ".join(sorted(self._ac_test_results))}
         )
         html_code += HTMLWriter.render_p(_("Details:"))
 
@@ -226,20 +235,20 @@ class _ACTestResultProblem:
             match state:
                 case ACResultState.CRIT:
                     state_td = HTMLWriter.render_td(
-                        HTML(replace_state_markers("(!!)"), escape=False),
-                        class_="state svcstate",
+                        HTMLWriter.render_span("CRIT", class_="state_rounded_fill"),
+                        class_="state svcstate state2",
                     )
                 case ACResultState.WARN:
                     state_td = HTMLWriter.render_td(
-                        HTML(replace_state_markers("(!)"), escape=False),
-                        class_="state svcstate",
+                        HTMLWriter.render_span("WARN", class_="state_rounded_fill"),
+                        class_="state svcstate state1",
                     )
                 case _:
                     state_td = HTMLWriter.render_td("")
 
             table_content += HTMLWriter.render_tr(
                 HTMLWriter.render_td(text) + state_td,
-                class_="even0" if idx % 2 == 0 else "odd0",
+                class_=["data", "even0" if idx % 2 == 0 else "odd0"],
             )
 
         html_code += HTMLWriter.render_table(table_content, class_="data table")
@@ -249,18 +258,15 @@ class _ACTestResultProblem:
 class _ACTestResultProblemMKP(_ACTestResultProblem):
     @override
     def _create_title(self) -> str:
-        return _("Deprecated extension package: %s") % self.ident
+        return _("Deprecated extension package: %(ident)s") % {"ident": self.ident}
 
     @override
     def _create_info(self, version: str) -> str:
-        return (
-            _(
-                "The extension package uses APIs which are deprecated or removed in"
-                " Checkmk %s so that this extension will not work anymore once you upgrade"
-                " your site to next major version."
-            )
-            % version
-        )
+        return _(
+            "The extension package uses APIs which are deprecated or removed in"
+            " Checkmk %(version)s so that this extension will not work anymore once you upgrade"
+            " your site to next major version."
+        ) % {"version": version}
 
     @override
     def _create_recommendation(self) -> HTML | str:
@@ -274,18 +280,15 @@ class _ACTestResultProblemMKP(_ACTestResultProblem):
 class _ACTestResultProblemFile(_ACTestResultProblem):
     @override
     def _create_title(self) -> str:
-        return _("Deprecated plug-in: %s") % self.ident
+        return _("Deprecated plug-in: %(ident)s") % {"ident": self.ident}
 
     @override
     def _create_info(self, version: str) -> str:
-        return (
-            _(
-                "The plug-in uses APIs which are deprecated or removed in"
-                " Checkmk %s, so that this extension will not work anymore once you upgrade"
-                " your site to next major version."
-            )
-            % version
-        )
+        return _(
+            "The plug-in uses APIs which are deprecated or removed in"
+            " Checkmk %(version)s, so that this extension will not work anymore once you upgrade"
+            " your site to next major version."
+        ) % {"version": version}
 
     @override
     def _create_recommendation(self) -> HTML | str:
@@ -295,26 +298,56 @@ class _ACTestResultProblemFile(_ACTestResultProblem):
         )
 
 
+class _ACTestResultProblemGUIPlugin(_ACTestResultProblem):
+    @override
+    def _create_info(self, version: str) -> str:
+        return ""
+
+    @override
+    def _create_recommendation(self) -> HTML | str:
+        return _("The details below give the reason.")
+
+
+class _ACTestResultProblemGUIPluginFile(_ACTestResultProblemGUIPlugin):
+    @override
+    def _create_title(self) -> str:
+        return _("Plug-in: %(ident)s") % {"ident": self.ident}
+
+    @override
+    def _create_error_box_message(self, version: str, state: ACResultState) -> str:
+        return gui_plugin_effect(self.ident, state)
+
+
+class _ACTestResultProblemGUIPluginPackage(_ACTestResultProblemGUIPlugin):
+    @override
+    def _create_title(self) -> str:
+        return _("Extension package: %(ident)s") % {"ident": self.ident}
+
+    @override
+    def _create_error_box_message(self, version: str, state: ACResultState) -> str:
+        match state:
+            case ACResultState.CRIT:
+                return _("The extension package contains plug-ins which have no effect in Checkmk.")
+            case _:
+                return _(
+                    "The extension package contains plug-ins which may break with any update of"
+                    " Checkmk."
+                )
+
+
 class _ACTestResultProblemUnsorted(_ACTestResultProblem):
     @override
     def _create_title(self) -> str:
         return self.ident
 
-    @property
-    def _is_unknown_check_params_rule_set_problem(self) -> bool:
-        return all(
-            r.test_id == "ACTestUnknownCheckParameterRuleSets"
-            for rs in self._ac_test_results.values()
-            for r in rs
-        )
+    def _is_problem_of(self, test_id: str) -> bool:
+        return all(r.test_id == test_id for rs in self._ac_test_results.values() for r in rs)
 
     @override
     def _create_error_box_message(self, version: str, state: ACResultState) -> str:
-        return (
-            ""
-            if self._is_unknown_check_params_rule_set_problem
-            else super()._create_error_box_message(version, state)
-        )
+        if self._is_problem_of("ACTestUnknownCheckParameterRuleSets"):
+            return _("These rules have no effect in Checkmk %(version)s.") % {"version": version}
+        return super()._create_error_box_message(version, state)
 
     @override
     def _create_info(self, version: str) -> str:
@@ -322,74 +355,134 @@ class _ACTestResultProblemUnsorted(_ACTestResultProblem):
 
     @override
     def _create_recommendation(self) -> HTML | str:
-        if self._is_unknown_check_params_rule_set_problem:
+        if self._is_problem_of("ACTestUnknownCheckParameterRuleSets"):
             return HTMLWriter.render_p(
                 _(
                     "This configuration has no effect in the current installation. It may be"
                     " associated with an older version of Checkmk or an unused extension package,"
                     " in which case it can be safely removed. Alternatively, it might belong to a"
                     " temporarily disabled extension package, so you may want to retain it for now."
-                    " You can use the %s page in case you want to remove the rule."
+                    " You can use the %(link)s page in case you want to remove the rule."
                 )
-                % HTMLWriter.render_a(
-                    _("unknown rulesets"),
-                    href=makeuri_contextless(
-                        request,
-                        [("mode", "unknown_rulesets")],
-                        filename="wato.py",
-                    ),
-                ),
+                % {
+                    "link": HTMLWriter.render_a(
+                        _("unknown rule sets"),
+                        href=makeuri_contextless(
+                            request,
+                            [("mode", "unknown_rulesets")],
+                            filename="wato.py",
+                        ),
+                    )
+                },
             )
         return _("We highly recommend solving this issue already in your installation.")
 
 
+@dataclass(frozen=True)
+class _ACTestResultProblemDeprecatedRuleSet(_ACTestResultProblem):
+    ruleset: RulesetName | None = None
+
+    @override
+    def _create_title(self) -> str:
+        return self.ident
+
+    @override
+    def _create_error_box_message(self, version: str, state: ACResultState) -> str:
+        return _(
+            "These rules work in Checkmk %(version)s, but not after the update to the next"
+            " major version."
+        ) % {"version": version}
+
+    @override
+    def _create_info(self, version: str) -> str:
+        return ""
+
+    @override
+    def _create_recommendation(self) -> HTML | str:
+        recommendation = _(
+            "Migrate the rules to the successor of the rule set or remove them before the"
+            " update. The Werk which deprecated the rule set describes its successor."
+        )
+        if self.ruleset is None:
+            return recommendation
+        return HTMLWriter.render_p(recommendation) + HTMLWriter.render_p(
+            HTMLWriter.render_a(
+                _("Show the rules of this rule set"),
+                href=makeuri_contextless(
+                    request,
+                    [("mode", "edit_ruleset"), ("varname", self.ruleset)],
+                    filename="wato.py",
+                ),
+            )
+        )
+
+
+_GUI_PLUGIN_TEST_IDS = frozenset(
+    {
+        "ACTestBrokenGUIExtension",
+        "ACTestDeprecatedGUIExtensions",
+        "ACTestDeprecatedLegacyGUIExtensions",
+        "ACTestDeprecatedPNPTemplates",
+    }
+)
+
+_PACKAGE_MANAGEMENT_TEST_IDS = _GUI_PLUGIN_TEST_IDS | {"ACTestUnknownCheckParameterRuleSets"}
+
+
 def _find_ac_test_result_problems(
-    not_ok_ac_test_results: Mapping[SiteId, Sequence[ACTestResult]],
+    filtered_ac_test_results: Mapping[SiteId, Sequence[ACTestResult]],
     manifests_by_path: Mapping[Path, Manifest],
 ) -> Sequence[_ACTestResultProblem]:
-    problem_by_ident: dict[str, _ACTestResultProblem] = {}
-    for site_id, ac_test_results in not_ok_ac_test_results.items():
+    problem_by_key: dict[tuple[type[_ACTestResultProblem], str], _ACTestResultProblem] = {}
+    for site_id, ac_test_results in filtered_ac_test_results.items():
         for ac_test_result in ac_test_results:
             if ac_test_result.path:
                 path = _try_rel_path(site_id, ac_test_result.path)
+                package_problem: type[_ACTestResultProblem]
+                file_problem: type[_ACTestResultProblem]
+                if ac_test_result.test_id in _GUI_PLUGIN_TEST_IDS:
+                    package_problem = _ACTestResultProblemGUIPluginPackage
+                    file_problem = _ACTestResultProblemGUIPluginFile
+                else:
+                    package_problem = _ACTestResultProblemMKP
+                    file_problem = _ACTestResultProblemFile
 
                 if manifest := manifests_by_path.get(path):
-                    problem = problem_by_ident.setdefault(
-                        manifest.name,
-                        _ACTestResultProblemMKP(manifest.name, _NotificationCategory.manage_mkps),
+                    problem = problem_by_key.setdefault(
+                        (package_problem, manifest.name),
+                        package_problem(manifest.name, _NotificationCategory.manage_mkps),
                     )
                 else:
-                    problem = problem_by_ident.setdefault(
-                        str(path),
-                        _ACTestResultProblemFile(str(path), _NotificationCategory.manage_mkps),
+                    problem = problem_by_key.setdefault(
+                        (file_problem, str(path)),
+                        file_problem(str(path), _NotificationCategory.manage_mkps),
                     )
+
+            elif ac_test_result.test_id == "ACTestDeprecatedRuleSets":
+                problem = problem_by_key.setdefault(
+                    (_ACTestResultProblemDeprecatedRuleSet, ac_test_result.text),
+                    _ACTestResultProblemDeprecatedRuleSet(
+                        ac_test_result.text,
+                        _NotificationCategory.rule_sets,
+                        ruleset=ac_test_result.ruleset,
+                    ),
+                )
 
             else:
                 match ac_test_result.test_id:
-                    case (
-                        "ACTestUnknownCheckParameterRuleSets"
-                        | "ACTestDeprecatedV1CheckPlugins"
-                        | "ACTestDeprecatedCheckPlugins"
-                        | "ACTestDeprecatedInventoryPlugins"
-                        | "ACTestDeprecatedCheckManpages"
-                        | "ACTestDeprecatedGUIExtensions"
-                        | "ACTestDeprecatedLegacyGUIExtensions"
-                        | "ACTestDeprecatedPNPTemplates"
-                    ):
+                    case test_id if test_id in _PACKAGE_MANAGEMENT_TEST_IDS:
                         notification_category = _NotificationCategory.manage_mkps
-                    case "ACTestDeprecatedRuleSets":
-                        notification_category = _NotificationCategory.rule_sets
                     case _:
                         notification_category = _NotificationCategory.log
 
-                problem = problem_by_ident.setdefault(
-                    ac_test_result.text,
+                problem = problem_by_key.setdefault(
+                    (_ACTestResultProblemUnsorted, ac_test_result.text),
                     _ACTestResultProblemUnsorted(ac_test_result.text, notification_category),
                 )
 
             problem.add_ac_test_result(site_id, ac_test_result)
 
-    return list(problem_by_ident.values())
+    return list(problem_by_key.values())
 
 
 @dataclass(frozen=True)
@@ -403,8 +496,6 @@ def _filter_notifiable_users(
     users: Users, user_permissions: UserPermissions
 ) -> Iterator[_NotifiableUser]:
     for user_id, user_spec in users.items():
-        if user_id is None:
-            continue
         notification_categories = []
         if user_permissions.user_may(user_id, "wato.manage_mkps"):
             notification_categories.append(_NotificationCategory.manage_mkps)
@@ -456,7 +547,7 @@ def execute_deprecation_tests_and_notify_users(config: Config) -> None:
     }
 
     if not (
-        not_ok_ac_test_results := _filter_non_ok_ac_test_results(
+        filtered_ac_test_results := _filter_ac_test_results(
             perform_tests(
                 logger,
                 config,
@@ -471,7 +562,7 @@ def execute_deprecation_tests_and_notify_users(config: Config) -> None:
     ):
         return
 
-    for site_id, ac_test_results in not_ok_ac_test_results.items():
+    for site_id, ac_test_results in filtered_ac_test_results.items():
         marker_file_store.save(site_id, site_versions_by_site_id[site_id], ac_test_results)
         marker_file_store.cleanup_site_dir(site_id)
 
@@ -495,11 +586,11 @@ def execute_deprecation_tests_and_notify_users(config: Config) -> None:
 
     for problem_to_send in _find_problems_to_send(
         Version.from_str(__version__).version_base,
-        _find_ac_test_result_problems(not_ok_ac_test_results, manifests_by_path),
+        _find_ac_test_result_problems(filtered_ac_test_results, manifests_by_path),
         list(
             _filter_notifiable_users(
                 load_users(),
-                UserPermissions.from_config(config, permission_registry),
+                UserPermissions.from_config(config, all_permissions()),
             )
         ),
     ):
@@ -527,7 +618,7 @@ def execute_deprecation_tests_and_notify_users(config: Config) -> None:
 
 def register(cron_job_registry: CronJobRegistry) -> None:
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_deprecation_tests_and_notify_users",
             callable=execute_deprecation_tests_and_notify_users,
             interval=datetime.timedelta(days=1),
@@ -541,4 +632,4 @@ def reset_scheduling() -> None:
         {"job_id": "execute_deprecation_tests_and_notify_users"},
     )
     if response.is_error():
-        logger.error("Cannot reset scheduler: %r", response.error)
+        logger.error("Cannot reset scheduler: %(error)r", {"error": response.error})

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "title": "custom_services_wizard",
+  "properties": {
+    "activate_changes_url": { "type": "string" },
+    "configuration_name": {
+      "anyOf": [{ "type": "null" }, { "type": "string" }]
+    },
+    "create_alert_url": {
+      "anyOf": [{ "type": "null" }, { "type": "string" }]
+    },
+    "time_picker": { "$ref": "global_time_picker.json#" }
+  },
+  "required": ["activate_changes_url", "configuration_name", "create_alert_url", "time_picker"]
+}

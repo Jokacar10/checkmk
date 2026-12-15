@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_oracle_crs_res():
+def _parameter_valuespec_oracle_crs_res() -> Dictionary:
     return Dictionary(
         elements=[
             (

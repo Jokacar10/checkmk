@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="type-arg"
+
 import collections
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -59,21 +63,22 @@ class BaseSchema(Schema):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: str | None = None,
     ) -> None:
+        # marshmallow 3 warns about a context handed to its constructor, and marshmallow 4 drops
+        # the parameter. The schema keeps the context itself.
         super().__init__(
             only=only,
             exclude=exclude,
             many=many,
-            context=context,
             load_only=load_only,
             dump_only=dump_only,
             partial=partial,
             unknown=unknown,
         )
-        self.context = context or {}  # TODO: why???
+        self.context = context or {}
 
     @post_load(pass_many=True)
     @post_dump(pass_many=True)
-    def remove_ordered_dict(self, data: object, **kwargs: object) -> object:
+    def remove_ordered_dict(self, data: object, **kwargs: object) -> object:  # type: ignore[misc]  # noqa: ARG002
         def _remove_ordered_dict(obj: object) -> object:
             if self.cast_to_dict and isinstance(obj, collections.OrderedDict):
                 return dict(obj)
@@ -87,7 +92,7 @@ class BaseSchema(Schema):
         return _remove_ordered_dict(data)
 
     @pre_dump(pass_many=True)
-    def validate_dump_fields(self, data: object, **kwargs: object) -> object:
+    def validate_dump_fields(self, data: object, **kwargs: object) -> object:  # type: ignore[misc]  # noqa: ARG002
         if not self.validate_on_dump:
             return data
 
@@ -180,10 +185,10 @@ class ValueTypedDictSchema(BaseSchema):
     ) -> dict[str, object]:
         result = {}
         for key, value in data.items():
-            target_field = self.fields[key] if key in self.fields else field
+            target_field = self.fields.get(key, field)
 
             try:
-                target_field._validate(value)
+                target_field._validate(value)  # noqa: SLF001
             except ValidationError as exc:
                 raise ValidationError({key: exc.messages}) from exc
             try:
@@ -197,9 +202,9 @@ class ValueTypedDictSchema(BaseSchema):
     ) -> dict[str, object]:
         result = {}
         for key, value in data.items():
-            target_field = self.fields[key] if key in self.fields else field
+            target_field = self.fields.get(key, field)
             try:
-                target_field._validate(value)
+                target_field._validate(value)  # noqa: SLF001
             except ValidationError as exc:
                 raise ValidationError({key: exc.messages}) from exc
             result[key] = target_field.deserialize(value=value, data=data, attr=key)
@@ -238,8 +243,8 @@ class ValueTypedDictSchema(BaseSchema):
                 self._serialize_field(dynamic_fields, field=self.ValueTypedDict.value_type.field)
             )
 
-        elif isinstance(self.ValueTypedDict.value_type, BaseSchema) or (
-            isinstance(self.ValueTypedDict.value_type, type)
+        elif isinstance(self.ValueTypedDict.value_type, BaseSchema) or (  # type: ignore[redundant-expr]
+            isinstance(self.ValueTypedDict.value_type, type)  # type: ignore[redundant-expr]
             and issubclass(self.ValueTypedDict.value_type, Schema)
         ):
             schema = common.resolve_schema_instance(self.ValueTypedDict.value_type)
@@ -280,8 +285,8 @@ class ValueTypedDictSchema(BaseSchema):
                 self._deserialize_field(dynamic_fields, field=self.ValueTypedDict.value_type.field)
             )
 
-        elif isinstance(self.ValueTypedDict.value_type, BaseSchema) or (
-            isinstance(self.ValueTypedDict.value_type, type)
+        elif isinstance(self.ValueTypedDict.value_type, BaseSchema) or (  # type: ignore[redundant-expr]
+            isinstance(self.ValueTypedDict.value_type, type)  # type: ignore[redundant-expr]
             and issubclass(self.ValueTypedDict.value_type, Schema)
         ):
             schema = common.resolve_schema_instance(self.ValueTypedDict.value_type)
@@ -305,13 +310,13 @@ class LazySequence(Sequence):
     def _items(self) -> list[Schema]:
         return self._compute_items()
 
-    @override
     @overload
+    @override
     def __getitem__(self, i: int) -> Schema:
         return self._items[i]
 
-    @override
     @overload
+    @override
     def __getitem__(self, i: slice) -> Sequence[Schema]:
         return self._items[i]
 
@@ -649,7 +654,7 @@ Keys 'optional1', 'required1' occur more than once.
         errors: str | list | dict,
     ) -> None:
         if isinstance(errors, dict):
-            error_store.store_error(errors)  # type: ignore[no-untyped-call]
+            error_store.store_error(errors)
         elif isinstance(errors, list):
             error_store.errors.setdefault("_schema", []).extend(errors)
         elif isinstance(errors, str):
@@ -659,7 +664,7 @@ Keys 'optional1', 'required1' occur more than once.
 
     def _dump_schemas(self, scalar: Result) -> Result | list[Result]:
         rv = []
-        error_store = ErrorStore()  # type: ignore[no-untyped-call]
+        error_store = ErrorStore()
         value = dict(scalar)
         value_initially_empty = not value
 
@@ -682,7 +687,7 @@ Keys 'optional1', 'required1' occur more than once.
                     )
                     # We check what could actually pass through the load() call, because some
                     # schemas validate keys without having them defined in their _declared_fields.
-                    for key in loaded.keys():
+                    for key in loaded:
                         if key in value:
                             del value[key]
             except ValidationError as exc:
@@ -710,7 +715,7 @@ Keys 'optional1', 'required1' occur more than once.
         obj: typing.Any,
         **kwargs: typing.Any,
     ) -> Result | list[Result]:
-        error_store = ErrorStore()  # type: ignore[no-untyped-call]
+        error_store = ErrorStore()
 
         result: list[MultiNested.Result] = []
         if self.many:
@@ -722,7 +727,7 @@ Keys 'optional1', 'required1' occur more than once.
                     )
                     result.extend(schemas)
             else:
-                error_store.store_error(self._make_type_error(value))  # type: ignore[no-untyped-call]
+                error_store.store_error(self._make_type_error(value))
         else:
             schemas = self._dump_schemas(value)
             assert isinstance(schemas, list), f"Expected a collection of schemas, got {schemas!r}"
@@ -753,7 +758,7 @@ Keys 'optional1', 'required1' occur more than once.
         self, scalar: Result, partial: bool | types.StrSequenceOrSet | None = None
     ) -> Result:
         rv = {}
-        error_store = ErrorStore()  # type: ignore[no-untyped-call]
+        error_store = ErrorStore()
 
         try:
             value = dict(scalar)
@@ -836,5 +841,4 @@ Keys 'optional1', 'required1' occur more than once.
                 raise self._make_type_error(value)
 
             return result
-        else:
-            return self._load_schemas(value)
+        return self._load_schemas(value)

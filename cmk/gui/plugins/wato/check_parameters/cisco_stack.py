@@ -56,7 +56,7 @@ def _parameter_valuespec_cisco_stack() -> Dictionary:
                 MonitoringState(
                     title="newMasterInit",
                     default_value=0,
-                    help=_("Waiting for new master initialization"),
+                    help=_("Waiting for new central site initialization"),
                 ),
             ),
             (
@@ -91,6 +91,6 @@ rulespec_registry.register(
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_cisco_stack,
-        title=lambda: _("Cisco Stack Switch Status"),
+        title=lambda: _("Cisco stack switch status"),
     )
 )

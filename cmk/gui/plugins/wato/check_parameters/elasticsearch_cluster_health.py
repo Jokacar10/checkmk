@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, MonitoringState, Percentage, Tuple
 
 
-def _parameter_valuespec_elasticsearch_cluster_health():
+def _parameter_valuespec_elasticsearch_cluster_health() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -67,12 +67,12 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_elasticsearch_cluster_health,
-        title=lambda: _("Elasticsearch Cluster Health"),
+        title=lambda: _("Elasticsearch cluster health"),
     )
 )
 
 
-def _parameter_valuespec_elasticsearch_cluster_shards():
+def _parameter_valuespec_elasticsearch_cluster_shards() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -175,12 +175,12 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_elasticsearch_cluster_shards,
-        title=lambda: _("Elasticsearch Cluster Shards"),
+        title=lambda: _("Elasticsearch cluster shards"),
     )
 )
 
 
-def _parameter_valuespec_elasticsearch_cluster_tasks():
+def _parameter_valuespec_elasticsearch_cluster_tasks() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -214,6 +214,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_elasticsearch_cluster_tasks,
-        title=lambda: _("Elasticsearch Cluster Tasks"),
+        title=lambda: _("Elasticsearch cluster tasks"),
     )
 )

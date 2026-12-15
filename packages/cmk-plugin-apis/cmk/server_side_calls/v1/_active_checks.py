@@ -5,11 +5,8 @@
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, TypeVar
 
 from ._utils import HostConfig, Secret
-
-_ParsedParameters = TypeVar("_ParsedParameters")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,9 +24,10 @@ class ActiveCheckCommand:
         command_arguments: Arguments that are passed to the active checks command-line interface
 
     Example:
-        >>> from cmk.server_side_calls.v1 import Secret
 
-        >>> ActiveCheckCommand(
+        >>> from cmk.server_side_calls.v1 import Secret
+        ...
+        >>> command = ActiveCheckCommand(
         ...     service_description="Example description",
         ...     command_arguments=[
         ...         "--user",
@@ -38,15 +36,13 @@ class ActiveCheckCommand:
         ...         Secret(0)
         ...     ]
         ... )
-        ActiveCheckCommand(service_description='Example description', command_arguments=['--user', \
-'example-user', '--password', Secret(id=0, format='%s', pass_safely=True)])
     """
 
     service_description: str
     command_arguments: Sequence[str | Secret]
 
 
-class ActiveCheckConfig(Generic[_ParsedParameters]):
+class ActiveCheckConfig[ParsedParameters]:
     """
     Defines an active check
 
@@ -74,7 +70,7 @@ class ActiveCheckConfig(Generic[_ParsedParameters]):
     Example:
 
         >>> from cmk.server_side_calls.v1 import noop_parser
-
+        ...
         >>> def generate_example_commands(
         ...     params: Mapping[str, object],
         ...     host_config: HostConfig,
@@ -84,7 +80,7 @@ class ActiveCheckConfig(Generic[_ParsedParameters]):
         ...         service_description="Example description",
         ...         command_arguments=args
         ...         )
-
+        ...
         >>> active_check_example = ActiveCheckConfig(
         ...     name="norris",
         ...     parameter_parser=noop_parser,
@@ -106,8 +102,8 @@ class ActiveCheckConfig(Generic[_ParsedParameters]):
         self,
         *,
         name: str,
-        parameter_parser: Callable[[Mapping[str, object]], _ParsedParameters],
-        commands_function: Callable[[_ParsedParameters, HostConfig], Iterable[ActiveCheckCommand]],
+        parameter_parser: Callable[[Mapping[str, object]], ParsedParameters],
+        commands_function: Callable[[ParsedParameters, HostConfig], Iterable[ActiveCheckCommand]],
     ):
         self.name = name
         self._parameter_parser = parameter_parser

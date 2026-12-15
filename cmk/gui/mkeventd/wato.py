@@ -3,56 +3,62 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import abc
 import ast
-import io
+import contextlib
+import copy
+import functools
+import hashlib
+import logging
 import re
 import socket
 import sys
 import time
-import zipfile
+import warnings
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from html import escape as html_escape
 from pathlib import Path
-from typing import Any, cast, Literal, overload, TypeVar
+from typing import Any, cast, Literal, override, Self
 
-from livestatus import (
-    LocalConnection,
-    MKLivestatusSocketError,
-    SiteConfiguration,
-    SiteConfigurations,
-)
+import cmk.ccc.translations
 
 # It's OK to import centralized config load logic
-import cmk.ec.export as ec  # pylint: disable=cmk-module-layer-violation
-import cmk.gui.watolib.changes as _changes
+import cmk.ec.export as ec  # astrein: disable=module-layers
 import cmk.mkp_tool
-import cmk.utils.log
 import cmk.utils.paths
 import cmk.utils.render
-import cmk.utils.translations
 from cmk.ccc import store
-from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.exceptions import MKGeneralException, MKTimeout
 from cmk.ccc.hostaddress import HostName
+from cmk.ccc.regex import RegexFutureWarning
 from cmk.ccc.site import omd_site, SiteId
-from cmk.ccc.version import Edition, edition
+from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.gui import forms, hooks, log, sites, watolib
 from cmk.gui.breadcrumb import Breadcrumb, BreadcrumbItem
 from cmk.gui.config import active_config, Config
 from cmk.gui.customer import customer_api, SCOPE_GLOBAL
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.form_specs.generators.host_address import HostAddressValidator
-from cmk.gui.form_specs.private import (
-    DictionaryExtended,
-    SingleChoiceElementExtended,
-    SingleChoiceExtended,
+from cmk.gui.form_specs.generators.log_level import LogLevelChoice as FSLogLevelChoice
+from cmk.gui.form_specs.generators.snmp_credentials import create_snmp_credentials
+from cmk.gui.form_specs.unstable import OptionalChoice
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
 )
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.form_specs.unstable.legacy_converter import Tuple as FSTuple
+from cmk.gui.form_specs.unstable.validators import id_validators, validate_ip_network
+from cmk.gui.hooks import request_memoize
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter, TSFunctionCall
 from cmk.gui.htmllib.html import html
 from cmk.gui.htmllib.type_defs import RequireConfirmation
 from cmk.gui.http import request
-from cmk.gui.i18n import _, _l
+from cmk.gui.i18n import _, _l, ungettext
 from cmk.gui.logged_in import user
 from cmk.gui.page_menu import (
     get_search_expression,
@@ -65,28 +71,23 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.permissions import Permission, PermissionRegistry
-from cmk.gui.search import (
+from cmk.gui.rule_specs.legacy_converter import convert_dictionary_formspec_to_valuespec
+from cmk.gui.search.matchers import (
     ABCMatchItemGenerator,
     MatchItem,
+    MatchItemConfig,
     MatchItemGeneratorRegistry,
     MatchItems,
 )
 from cmk.gui.site_config import enabled_sites
-from cmk.gui.table import table_element
-from cmk.gui.type_defs import ActionResult, Choices, Icon, PermissionName
-from cmk.gui.user_sites import get_event_console_site_choices
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.rule_specs.legacy_converter import convert_dictionary_formspec_to_valuespec
+from cmk.gui.table import table_element, table_search_term
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.user_sites import activation_sites, get_event_console_site_choices
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeuri_contextless,
-    makeuri_contextless_rulespec_group,
-)
 from cmk.gui.valuespec import (
     Age,
     Alternative,
@@ -98,50 +99,37 @@ from cmk.gui.valuespec import (
     DictionaryModel,
     DropdownChoice,
     DualListChoice,
-    Filesize,
     FixedValue,
-    Foldable,
     ID,
     Integer,
     IPAddress,
     IPNetwork,
     ListChoice,
     ListOf,
-    ListOfStrings,
-    LogLevelChoice,
     Migrate,
     MigrateNotUpdated,
     Optional,
     RegExp,
     rule_option_elements,
-    TextAreaUnicode,
     TextInput,
     Transform,
     Tuple,
-    ValueSpec,
 )
 from cmk.gui.wato import (
     ContactGroupSelection,
     MainModuleTopicEvents,
+    sorted_contact_group_choices,
 )
-from cmk.gui.wato.pages.global_settings import (
-    ABCEditGlobalSettingMode,
-    ABCGlobalSettingsMode,
-    MatchItemGeneratorSettings,
-)
-from cmk.gui.watolib.attributes import SNMPCredentials
 from cmk.gui.watolib.audit_log import log_audit
 from cmk.gui.watolib.config_domain_name import (
+    ABCConfigDomain,
     config_domain_registry,
-    config_variable_group_registry,
-    config_variable_registry,
     ConfigDomainRegistry,
     ConfigVariable,
     ConfigVariableGroup,
     ConfigVariableGroupRegistry,
     ConfigVariableRegistry,
-    SampleConfigGenerator,
-    SampleConfigGeneratorRegistry,
+    EVENT_CONSOLE,
 )
 from cmk.gui.watolib.config_domains import ConfigDomainGUI, ConfigDomainOMD
 from cmk.gui.watolib.config_sync import (
@@ -155,17 +143,18 @@ from cmk.gui.watolib.config_variable_groups import (
     ConfigVariableGroupUserInterface,
     ConfigVariableGroupWATO,
 )
-from cmk.gui.watolib.global_settings import load_configuration_settings, save_global_settings
-from cmk.gui.watolib.host_attributes import CollectedHostAttributes
-from cmk.gui.watolib.hosts_and_folders import (
-    make_action_link,
+from cmk.gui.watolib.global_settings import (
+    make_pending_changes,
 )
+from cmk.gui.watolib.host_attributes import CollectedHostAttributes
+from cmk.gui.watolib.hosts_and_folders import FolderTree
 from cmk.gui.watolib.main_menu import ABCMainModule, MainModuleRegistry, MainModuleTopic
 from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
 from cmk.gui.watolib.notification_parameter import (
     NotificationParameter,
     NotificationParameterRegistry,
 )
+from cmk.gui.watolib.pending_changes import Change, ChangeScope, PendingChanges
 from cmk.gui.watolib.rulespec_groups import (
     RulespecGroupHostsMonitoringRulesVarious,
     RulespecGroupMonitoringConfigurationVarious,
@@ -177,20 +166,81 @@ from cmk.gui.watolib.rulespecs import (
     RulespecRegistry,
     ServiceRulespec,
 )
-from cmk.gui.watolib.translation import HostnameTranslation
-from cmk.gui.watolib.utils import site_neutral_path
-from cmk.rulesets.v1 import Help, Title
-from cmk.rulesets.v1.form_specs import (
-    DictElement,
-    String,
+from cmk.gui.watolib.sample_config import (
+    SampleConfigGenerator,
+    SampleConfigGeneratorRegistry,
 )
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.sites import load_site_globals
+from cmk.gui.watolib.translation import translation_form_spec_elements
+from cmk.livestatus_client import (
+    ECCreate,
+    ECResetCounters,
+    ECSwitchMode,
+    LivestatusClient,
+    LocalConnection,
+    MKLivestatusConfigError,
+    MKLivestatusSocketError,
+    SiteConfigurations,
+)
+from cmk.ruleset_matcher.definition import RuleGroup
+from cmk.rulesets.internal.form_specs import (
+    DictionaryExtended,
+    MultipleChoiceElementExtended,
+    MultipleChoiceExtended,
+    SingleChoiceElementExtended,
+    SingleChoiceExtended,
+)
+from cmk.rulesets.v1 import form_specs as fs
+from cmk.rulesets.v1 import Help, Label, Message, Title
+from cmk.rulesets.v1.form_specs import (
+    BooleanChoice,
+    DefaultValue,
+    DictElement,
+    InvalidElementMode,
+    InvalidElementValidator,
+    String,
+    validators,
+)
+from cmk.rulesets.v1.form_specs import (
+    Integer as FSInteger,
+)
+from cmk.rulesets.v1.form_specs import (
+    List as FSList,
+)
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import (
+    HTTPVariable,
+    makeactionuri_contextless,
+    makeuri_contextless,
+    makeuri_contextless_rulespec_group,
+)
+
+# The import is lazy: the MIB compiler adds about 4 MB to every process importing it, and
+# every process loading the GUI imports this module. This way it is only loaded when an
+# uploaded MIB gets compiled.
+lazy from cmk.ec.mib_compiler import MibCompiler  # astrein: disable=module-layers
 
 from ._rulespecs import RulespecLogwatchEC
-from .config_domain import ConfigDomainEventConsole, EVENT_CONSOLE
+from .config_domain import ConfigDomainEventConsole
 from .defines import syslog_facilities, syslog_priorities
-from .helpers import action_choices, eventd_configuration, service_levels
-from .livestatus import execute_command
+from .helpers import (
+    action_choices,
+    dissolve_mkp_proxies,
+    rule_editor_vars,
+    rule_pack_editor_vars,
+    RulePackRef,
+    RuleRef,
+    rules_with_editor_vars,
+    service_levels,
+)
+from .mib_upload import CompileMib, defined_module_name, upload_mibs
 from .permission_section import PERMISSION_SECTION_EVENT_CONSOLE
 
 
@@ -216,8 +266,6 @@ def register(
     mode_registry.register(ModeEventConsoleEditRulePack)
     mode_registry.register(ModeEventConsoleEditRule)
     mode_registry.register(ModeEventConsoleStatus)
-    mode_registry.register(ModeEventConsoleSettings)
-    mode_registry.register(ModeEventConsoleEditGlobalSetting)
     mode_registry.register(ModeEventConsoleMIBs)
     mode_registry.register(ModeEventConsoleUploadMIBs)
 
@@ -267,13 +315,9 @@ def register(
     rulespec_registry.register(ExtraServiceConfECContact)
     rulespec_registry.register(RulespecLogwatchEC)
 
-    permission_registry.register(ConfigureECPermission)
-    permission_registry.register(ConfigureECRulesPermission)
-    permission_registry.register(ActivateECPermission)
-    permission_registry.register(SwitchSlaveReplicationPermission)
+    register_permissions(permission_registry)
 
     match_item_generator_registry.register(MatchItemEventConsole)
-    match_item_generator_registry.register(MatchItemEventConsoleSettings)
 
     notification_parameter_registry.register(
         NotificationParameter(
@@ -303,27 +347,248 @@ def register(
     )
 
 
-def match_event_rule(
-    rule_pack: ec.ECRulePack, rule: ec.Rule, event: ec.Event, site_config: SiteConfiguration
-) -> ec.MatchResult:
-    if edition(cmk.utils.paths.omd_root) is Edition.CME:
-        rule_customer_id = (
-            rule_pack["customer"] if "customer" in rule_pack else rule.get("customer", SCOPE_GLOBAL)
-        )
-        site_customer_id = customer_api().get_customer_id(site_config)
-        if rule_customer_id not in (SCOPE_GLOBAL, site_customer_id):
-            return ec.MatchFailure(reason=_("Wrong customer"))
+def register_permissions(permission_registry: PermissionRegistry) -> None:
+    permission_registry.register(ConfigureECPermission)
+    permission_registry.register(ConfigureECRulesPermission)
+    permission_registry.register(ActivateECPermission)
+    permission_registry.register(SwitchSlaveReplicationPermission)
 
-    time_period = ec.TimePeriods(log.logger)
-    rule_matcher = ec.RuleMatcher(
-        logger=None,
-        omd_site_id=omd_site(),
-        is_active_time_period=time_period.active,
+
+def _no_livestatus_connection_message(site_id: SiteId) -> str:
+    """Explains why the GUI has no Livestatus connection to a site, as far as the GUI knows it"""
+    if user.is_site_disabled(site_id):
+        return _(
+            "The GUI has no Livestatus connection to site %(site)s, because the site is disabled "
+            'in the "Site status" snap-in.'
+        ) % {"site": site_id}
+    if dead_site := sites.live().dead_sites().get(site_id):
+        return _("The GUI has no Livestatus connection to site %(site)s: %(error)s") % {
+            "site": site_id,
+            "error": dead_site["exception"],
+        }
+    return _("The GUI has no Livestatus connection to site %(site)s.") % {"site": site_id}
+
+
+class _SiteLivestatus:
+    """Sends Livestatus queries to a single site"""
+
+    def __init__(self, site_id: SiteId) -> None:
+        self._site_id = site_id
+
+    def query(self, query: str) -> Sequence[Sequence[Any]]:
+        # The GUI has no connection to its own site if the user disabled it in the site status
+        # snap-in, so query the local site directly.
+        if self._site_id == omd_site():
+            return LocalConnection().query(query)
+        # Restricting a query via sites.only_sites() silently returns no rows if the GUI has no
+        # connection to the site, e.g. because it is down or disabled, so fail loudly instead.
+        try:
+            connection = sites.live().get_connection(self._site_id)
+        except KeyError:
+            raise MKGeneralException(_no_livestatus_connection_message(self._site_id)) from None
+        return connection.query(query)
+
+
+class _TimePeriodsUnavailable(MKGeneralException):
+    pass
+
+
+def _timeout_causing(exception: BaseException) -> MKTimeout | None:
+    """Returns the timeout which caused an exception, e.g. one the Livestatus client turned into an
+    error of its own"""
+    seen: set[int] = set()
+    cause: BaseException | None = exception
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, MKTimeout):
+            return cause
+        seen.add(id(cause))
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
+class _SiteTimePeriods:
+    """Tells whether time periods of a site are active, giving up after the first failed query"""
+
+    def __init__(self, site_id: SiteId) -> None:
+        self._time_periods = ec.TimePeriods(log.logger, _SiteLivestatus(site_id))
+        self._error: str | None = None
+
+    def active(self, name: ec.TimeperiodName) -> bool:
+        # Querying again for every rule could mean waiting for a timeout every time.
+        if self._error is not None:
+            raise _TimePeriodsUnavailable(self._error)
+        try:
+            return self._time_periods.active(name)
+        except MKTimeout:
+            raise
+        except Exception as e:
+            # The Livestatus client turns e.g. a request timeout into an error of its own.
+            if (timeout := _timeout_causing(e)) is not None:
+                raise timeout from None
+            self._error = str(e)
+            raise _TimePeriodsUnavailable(self._error) from e
+
+
+@dataclass(frozen=True)
+class RuleMatch:
+    result: ec.MatchSuccess
+    outcome: ec.MatchOutcome
+
+
+@dataclass(frozen=True)
+class UnknownMatch(ec.MatchFailure):
+    """The simulator can't tell whether a rule matches, unlike the Event Console of the site"""
+
+
+@dataclass(frozen=True)
+class RulePackMatch:
+    matching_rules: int
+    # Like in the Event Console, the first matching rule decides what happens.
+    first_match: RuleMatch | None
+    # One of these rules before the first match might match and decide instead.
+    unknown_matches: Sequence[UnknownMatch]
+
+
+class EventSimulator:
+    """Matches a simulated event against rules like the Event Console of the simulated site"""
+
+    def __init__(
+        self,
+        event: ec.Event,
+        site_configs: SiteConfigurations,
+        hostname_translation: cmk.ccc.translations.TranslationOptions,
+        edition: Edition,
+    ) -> None:
+        # Like the Event Console, match against the translated host name.
+        self._event = event.copy()
+        self._event["host"] = ec.translate_event_host(hostname_translation, event["host"])
+        self._site_config = site_configs[event["site"]]
+        self._rule_matcher = ec.RuleMatcher(
+            logger=None,
+            # Match against the site the event is simulated for, not the one running the GUI.
+            omd_site_id=event["site"],
+            is_active_time_period=_SiteTimePeriods(event["site"]).active,
+        )
+        self._edition = edition
+
+    @classmethod
+    def for_event(cls, event: ec.Event, site_configs: SiteConfigurations, edition: Edition) -> Self:
+        """Creates a simulator with the host name translation of the simulated site"""
+        return cls(
+            event, site_configs, hostname_translation_of_site(event["site"], site_configs), edition
+        )
+
+    def match_rule(self, rule_pack: ec.ECRulePack, rule: ec.Rule) -> ec.MatchResult:
+        if self._edition is Edition.ULTIMATEMT:
+            rule_customer_id = (
+                rule_pack["customer"]
+                if "customer" in rule_pack
+                else rule.get("customer", SCOPE_GLOBAL)
+            )
+            site_customer_id = customer_api().get_customer_id(self._site_config)
+            if rule_customer_id not in (SCOPE_GLOBAL, site_customer_id):
+                return ec.MatchFailure(reason=_("Wrong customer"))
+
+        # The Event Console ignores rules it can't compile, and errors while matching mean no match.
+        # A request timeout must still abort the page, though.
+        try:
+            active_rule = ec.compile_active_rule(rule_pack, rule)
+        except MKTimeout:
+            raise
+        except Exception as e:
+            return ec.MatchFailure(reason=_("Cannot compile the rule: %(error)s") % {"error": e})
+        if isinstance(active_rule, str):
+            return ec.MatchFailure(reason=active_rule)
+        try:
+            return self._match_compiled_rule(active_rule)
+        except MKTimeout:
+            raise
+        except Exception as e:
+            log.logger.exception(
+                "Cannot match rule %(pack)s/%(rule_id)s against the simulated event",
+                {"pack": active_rule["pack"], "rule_id": active_rule["id"]},
+            )
+            return ec.MatchFailure(reason=_("Cannot match the rule: %(error)s") % {"error": e})
+
+    def _match_compiled_rule(self, rule: ec.Rule) -> ec.MatchResult:
+        try:
+            return self._rule_matcher.event_rule_matches(rule, self._event)
+        except _TimePeriodsUnavailable as e:
+            # The Event Console of the site knows its time periods, though, so the simulator can
+            # only tell whether the rule matches if that doesn't depend on them. The failed query is
+            # logged already.
+            if_active = self._match_assuming_time_periods(rule, active=True)
+            if_inactive = self._match_assuming_time_periods(rule, active=False)
+            if isinstance(if_active, ec.MatchSuccess) is isinstance(if_inactive, ec.MatchSuccess):
+                return if_active
+            return UnknownMatch(
+                reason=_("Cannot look up the time periods: %(error)s") % {"error": e}
+            )
+
+    def _match_assuming_time_periods(self, rule: ec.Rule, *, active: bool) -> ec.MatchResult:
+        """Matches the rule as if all time periods were active or all were inactive"""
+        return ec.RuleMatcher(
+            logger=None,
+            omd_site_id=self._event["site"],
+            is_active_time_period=lambda _name: active,
+        ).event_rule_matches(rule, self._event)
+
+    def match_rule_pack(self, rule_pack: ec.ECRulePack) -> RulePackMatch:
+        matching_rules = 0
+        first_match: RuleMatch | None = None
+        unknown_matches: list[UnknownMatch] = []
+        for rule in rule_pack["rules"]:
+            result = self.match_rule(rule_pack, rule)
+            if isinstance(result, ec.MatchSuccess):
+                matching_rules += 1
+                if first_match is None:
+                    first_match = RuleMatch(result, ec.match_outcome(rule, result))
+            elif isinstance(result, UnknownMatch) and first_match is None:
+                unknown_matches.append(result)
+        return RulePackMatch(matching_rules, first_match, tuple(unknown_matches))
+
+    def has_decisive_match(self, rule_packs: Iterable[ec.ECRulePack]) -> bool:
+        """Tells whether a rule of the rule packs decides what happens, like in the Event Console"""
+        return any(
+            (first_match := self.match_rule_pack(rule_pack).first_match) is not None
+            and first_match.outcome is not ec.MatchOutcome.SKIP_PACK
+            for rule_pack in rule_packs
+        )
+
+
+def hostname_translation_of_site(
+    site_id: SiteId, site_configs: SiteConfigurations
+) -> cmk.ccc.translations.TranslationOptions:
+    """Returns the host name translation the Event Console of the given site uses"""
+    # Only the configuration of the local Event Console is available with all its files, including
+    # the ones written by hand, which override the ones of Setup.
+    if site_id == omd_site():
+        return ec.load_config_to_activate(ec.create_paths(cmk.utils.paths.omd_root))[
+            "hostname_translation"
+        ]
+    site_globals = load_site_globals(site_configs, site_id)
+    if "hostname_translation" in site_globals:
+        return cast(cmk.ccc.translations.TranslationOptions, site_globals["hostname_translation"])
+    # Without a site-specific setting, the site inherits the global one, which in turn falls back to
+    # the built-in default. The host name translation is a global setting of the Event Console only,
+    # so don't determine the defaults of all configuration domains, which would e.g. run an
+    # automation of the core.
+    ec_domain = config_domain_registry[EVENT_CONSOLE]
+    return cast(
+        cmk.ccc.translations.TranslationOptions,
+        {**ec_domain.default_globals(), **ec_domain.load()}["hostname_translation"],
     )
-    rule = rule.copy()
-    rule["pack"] = rule_pack["id"]
-    ec.compile_rule(rule)
-    return rule_matcher.event_rule_matches(rule, event)
+
+
+def message_match_groups_text(result: ec.MatchSuccess) -> str:
+    """Returns the groups of the message text pattern which decided the match as text"""
+    # Like the Event Console, treat groups which didn't take part in the match as empty.
+    groups = (
+        result.match_groups.get("match_groups_message_ok", ())
+        if result.cancelling
+        else result.match_groups.get("match_groups_message", ())
+    )
+    return ",".join(g or _("(empty)") for g in groups) if groups is not False else ""
 
 
 # .
@@ -342,7 +607,7 @@ MACROS_AND_VARS = [
     ("ID", _l("Event ID")),
     ("COUNT", _l("Number of occurrences")),
     ("TEXT", _l("Message text")),
-    ("FIRST", _l("Time of the first occurrence (time stamp)")),
+    ("FIRST", _l("Time of the first occurrence (timestamp)")),
     ("LAST", _l("Time of the most recent occurrence")),
     ("COMMENT", _l("Event comment")),
     ("SL", _l("Service level")),
@@ -367,65 +632,81 @@ MACROS_AND_VARS = [
 ]
 
 
-def _macros_help() -> HTML:
-    _help_list = [(f"${macro_name}$", description) for macro_name, description in MACROS_AND_VARS]
-
-    _help_rows = [
-        HTMLWriter.render_tr(HTMLWriter.render_td(key) + HTMLWriter.render_td(str(value)))
-        for key, value in _help_list
-    ]
-
-    return (
-        _("Text-body of the email to send. ")
-        + _("The following macros will be substituted by value from the actual event:")
-        + HTMLWriter.render_br()
-        + HTMLWriter.render_br()
-        + HTMLWriter.render_table(HTML.empty().join(_help_rows), class_="help")
+def _macros_and_vars_list(key_format: Callable[[str], str]) -> str:
+    return str(
+        HTMLWriter.render_ul(
+            HTML.empty().join(
+                HTMLWriter.render_li(HTMLWriter.render_tt(key_format(name)) + ": " + str(desc))
+                for name, desc in MACROS_AND_VARS
+            )
+        )
     )
 
 
-def _vars_help() -> HTML:
-    _help_list = [(f"CMK_{macro_name}", description) for macro_name, description in MACROS_AND_VARS]
-
-    _help_rows = [
-        HTMLWriter.render_tr(HTMLWriter.render_td(key) + HTMLWriter.render_td(str(value)))
-        for key, value in _help_list
-    ]
-
-    return (
-        _("This script will be executed using the BASH shell. ")
-        + _("This information is available as environment variables")
-        + HTMLWriter.render_br()
-        + HTMLWriter.render_br()
-        + HTMLWriter.render_table(HTML.empty().join(_help_rows), class_="help")
-    )
+def _macros_help() -> Help:
+    return Help(
+        "Text-body of the email to send. The following macros will be substituted by value "
+        "from the actual event:%(macros)s"
+    ) % {"macros": _macros_and_vars_list(lambda name: f"${name}$")}
 
 
-def ActionList(vs: ValueSpec, **kwargs: Any) -> ListOf:
-    def validate_action_list(value: Any, varprefix: str) -> None:
-        action_ids = [v["id"] for v in value]
-        rule_packs = ec.load_rule_packs(ec.create_paths(cmk.utils.paths.omd_root))
-        for rule_pack in rule_packs:
-            for rule in rule_pack["rules"]:
-                for action_id in rule.get("actions", []):
-                    if action_id not in action_ids + ["@NOTIFY"]:
-                        raise MKUserError(
-                            varprefix,
-                            _(
-                                "You are missing the action with the ID <b>%s</b>, "
-                                "which is still used in some rules."
-                            )
-                            % action_id,
+def _vars_help() -> Help:
+    return Help(
+        "This script will be executed using the BASH shell. If it still runs after a minute, "
+        "the Event Console kills it, together with the processes it started, unless they run in "
+        "a process group of their own, e.g. started with <tt>setsid</tt>. As the Event Console "
+        "waits for the output of the script, too, start a lengthy task in the background, with "
+        "its output redirected, e.g. <tt>command >/dev/null 2>&1 &</tt>. This information is "
+        "available as environment variables:%(variables)s"
+    ) % {"variables": _macros_and_vars_list(lambda name: f"CMK_{name}")}
+
+
+def _validate_referenced_action_ids(actions: Sequence[Mapping[str, object]]) -> None:
+    action_ids = [action["id"] for action in actions]
+    for rule_pack in ec.load_rule_packs(ec.create_paths(cmk.utils.paths.omd_root)):
+        for rule in rule_pack["rules"]:
+            for action_id in rule.get("actions", []):
+                if action_id not in action_ids + ["@NOTIFY"]:
+                    raise validators.ValidationError(
+                        Message(
+                            "You are missing the action with the ID %(action_id)s, "
+                            "which is still used in some rules."
                         )
+                        % {"action_id": action_id}
+                    )
 
-    return ListOf(valuespec=vs, validate=validate_action_list, **kwargs)
+
+def _fs_fixed_true(
+    title: Title, label: Label, help_text: Help | None = None
+) -> TransformDataForLegacyFormatOrRecomposeFunction:
+    def from_disk(value: object) -> bool:
+        if value is not True:
+            raise ValueError(f"Expected True, got {value!r}")
+        return value
+
+    return TransformDataForLegacyFormatOrRecomposeFunction(
+        wrapped_form_spec=fs.FixedValue(value=True, title=title, label=label, help_text=help_text),
+        from_disk=from_disk,
+        to_disk=lambda value: value,
+    )
+
+
+_SNMPV3_TAG_BY_TUPLE_LENGTH = {2: "noAuthNoPriv", 4: "authNoPriv", 6: "authPriv"}
+
+
+def _reject_mismatching_snmpv3_tag(value: object) -> object:
+    if isinstance(value, tuple) and (
+        not value or _SNMPV3_TAG_BY_TUPLE_LENGTH.get(len(value)) != value[0]
+    ):
+        raise ValueError(f"SNMPv3 credentials {value!r} carry the wrong security level tag")
+    return value
 
 
 class RuleState(CascadingDropdown):
     def __init__(
         self,
         title: str,
-        help: str,
+        help: str,  # noqa: A002
         default_value: int,
     ) -> None:
         choices: list[CascadingDropdownChoice] = [
@@ -442,7 +723,7 @@ class RuleState(CascadingDropdown):
                         (
                             "2",
                             RegExp(
-                                title=_("CRIT Pattern"),
+                                title=_("CRIT pattern"),
                                 help=_(
                                     "When the given regular expression (infix search) matches "
                                     "the events state is set to CRITICAL."
@@ -491,9 +772,19 @@ class RuleState(CascadingDropdown):
         )
 
 
-def vs_mkeventd_rule_pack(
-    fixed_id: str | None = None, fixed_title: str | None = None
-) -> Dictionary:
+def vs_mkeventd_rule_pack(elements: list[DictionaryEntry]) -> Dictionary:
+    """The form of the properties of a rule pack, with the elements of _rule_pack_elements()"""
+    return Dictionary(
+        title=_("Rule pack properties"),
+        render="form",
+        elements=elements,
+        optional_keys=["customer"],
+    )
+
+
+def _rule_pack_elements(
+    edition: Edition, fixed_id: str | None = None, fixed_title: str | None = None
+) -> list[DictionaryEntry]:
     elements: list[DictionaryEntry] = []
     if fixed_id:
         elements.append(
@@ -553,18 +844,15 @@ def vs_mkeventd_rule_pack(
         ),
     )
 
-    if edition(cmk.utils.paths.omd_root) is Edition.CME:
+    if edition is Edition.ULTIMATEMT:
         elements += customer_api().customer_choice_element(deflt=SCOPE_GLOBAL)
 
-    return Dictionary(
-        title=_("Rule pack properties"),
-        render="form",
-        elements=elements,
-        optional_keys=["customer"],
-    )
+    return elements
 
 
-def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = None) -> Dictionary:
+def _vs_mkeventd_rule(
+    site_configs: SiteConfigurations, edition: Edition, customer: str | None = None
+) -> Dictionary:
     elements = [
         (
             "id",
@@ -580,7 +868,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
         ),
     ] + rule_option_elements()
 
-    if edition(cmk.utils.paths.omd_root) is Edition.CME:
+    if edition is Edition.ULTIMATEMT:
         if customer:
             # Enforced by rule pack
             elements += [
@@ -651,7 +939,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                                 ("rule", _("Always use service level from rule")),
                             ],
                             help=_(
-                                "Here you can specify which service level will be used when "
+                                "Here, you can specify which service level will be used when "
                                 "the incoming message already carries a service level."
                             ),
                             default_value="message",
@@ -696,7 +984,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                                 ("rule", _("Contact groups in rule have precedence")),
                             ],
                             help=_(
-                                "Here you can specify which contact groups shall have "
+                                "Here, you can specify which contact groups shall have "
                                 "precedence when both, the host of an event can be found in the "
                                 "monitoring and the event rule has defined contact groups for the event."
                             ),
@@ -767,8 +1055,8 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
         (
             "autodelete",
             Checkbox(
-                title=_("Automatic Deletion"),
-                label=_("Delete event immediately after the actions"),
+                title=_("Automatic deletion"),
+                label=_("Delete event right after triggering its actions"),
                 help=_(
                     "Incoming messages might trigger actions (when configured above), "
                     "afterwards only an entry in the event history will be left. There "
@@ -782,7 +1070,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                 title=_("Custom event limit"),
                 help=_(
                     "Use this option to override the "
-                    '<a href="wato.py?mode=mkeventd_edit_configvar&site=&varname=event_limit">'
+                    '<a href="event_console_settings.py?varname=event_limit">'
                     "global rule event limit</a>"
                 ),
                 elements=[
@@ -800,10 +1088,10 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
             Dictionary(
                 title=_("Count messages in interval"),
                 help=_(
-                    "With this option you can make the rule being executed not before "
-                    "the matching message is seen a couple of times in a defined "
-                    "time interval. Also counting activates the aggregation of messages "
-                    "that result from the same rule into one event, even if <i>count</i> is "
+                    "With this option, rules are not executed until "
+                    "the matching message has been received for the count specified. "
+                    "Counting activates the aggregation of messages matching this rule, "
+                    "combining them into one event, even if <i>count</i> is "
                     "set to 1."
                 ),
                 optional_keys=False,
@@ -814,7 +1102,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                         Integer(
                             title=_("Count until triggered"),
                             help=_(
-                                "That many times the message must occur until an event is created"
+                                "That many times the message must occur until an event moves out of the <i>counting</i> state"
                             ),
                             minvalue=1,
                         ),
@@ -824,9 +1112,8 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                         Age(
                             title=_("Time period for counting"),
                             help=_(
-                                "If in this time range the configured number of time the rule is "
-                                "triggered, an event is being created. If the required count is not reached "
-                                "then the count is reset to zero."
+                                "If an event is still in the <i>counting</i> state after the time period has passed, it will be removed from the Event Console. "
+                                "Only events which reach or exceed their expected count within the time period are kept."
                             ),
                             default_value=86400,
                         ),
@@ -844,8 +1131,8 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                             ),
                             choices=[
                                 ("interval", _("Interval")),
-                                ("tokenbucket", _("Token Bucket")),
-                                ("dynabucket", _("Dynamic Token Bucket")),
+                                ("tokenbucket", _("Token bucket")),
+                                ("dynabucket", _("Dynamic token bucket")),
                             ],
                             default_value="interval",
                         ),
@@ -1002,7 +1289,6 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                                 (900, _("15 minutes")),
                                 (300, _("5 minutes")),
                                 (60, _("minute")),
-                                (10, _("10 seconds")),
                             ],
                             default_value=3600,
                         ),
@@ -1117,7 +1403,9 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                     enabled_sites(site_configs).keys()
                     - dict(get_event_console_site_choices()).keys()
                 ),
+                # astrein: disable=localization-named-placeholder
                 locked_choices_text_singular=_("%d locked site"),
+                # astrein: disable=localization-named-placeholder
                 locked_choices_text_plural=_("%d locked sites"),
             ),
         ),
@@ -1289,10 +1577,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                     "Negate match: Execute this rule if the upper conditions are <b>not</b> fulfilled."
                 ),
                 help=_(
-                    "By activating this checkbox the complete combined rule conditions will be inverted. That "
-                    "means that this rule with be executed, if at least on of the conditions does <b>not</b> match. "
-                    "This can e.g. be used for skipping a rule pack if the message text does not contain <tt>ORA-</tt>. "
-                    "Please note: When an inverted rule matches there can never be match groups."
+                    "By activating this checkbox, the complete combined rule conditions will be inverted. That means that this rule will be executed, if at least one of the conditions does <b>not</b> match. This can e.g. be used for skipping a rule pack if the message text does not contain <tt>ORA-</tt>. Please note: When an inverted rule matches there can never be match groups."
                 ),
             ),
         ),
@@ -1329,9 +1614,9 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                     "etc matching group."
                 )
                 + _(
-                    "The placeholder <tt>\\0</tt> will be replaced by the original text of this field "
+                    "The placeholder <tt>\0</tt> will be replaced by the original text of this field "
                     "to match. Note that as an alternative, you may also use the rule "
-                    "Host name translation for Incoming Messages in the Global Settings "
+                    "<tt>Host name translation</tt> for incoming messages in the global settings "
                     "of the EC to accomplish your task."
                 )
                 + _(
@@ -1465,7 +1750,7 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
                     "event_limit",
                 ],
             ),
-            (_("Counting & Timing"), ["count", "expect", "delay", "livetime"]),
+            (_("Counting & timing"), ["count", "expect", "delay", "livetime"]),
             (
                 _("Rewriting"),
                 ["set_text", "set_host", "set_application", "set_comment", "set_contact"],
@@ -1478,14 +1763,17 @@ def _vs_mkeventd_rule(site_configs: SiteConfigurations, customer: str | None = N
 
 class SampleConfigGeneratorECSampleRulepack(SampleConfigGenerator):
     @classmethod
+    @override
     def ident(cls) -> str:
         return "ec_sample_rule_pack"
 
     @classmethod
+    @override
     def sort_index(cls) -> int:
         return 50
 
-    def generate(self) -> None:
+    @override
+    def generate(self, tree: FolderTree) -> None:
         ec.save_rule_packs(
             [ec.default_rule_pack([])],
             pretty_print=True,
@@ -1507,13 +1795,19 @@ class SampleConfigGeneratorECSampleRulepack(SampleConfigGenerator):
 
 
 class ABCEventConsoleMode(WatoMode, abc.ABC):
-    def __init__(self) -> None:
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
         config_domain = config_domain_registry[EVENT_CONSOLE]
         assert isinstance(config_domain, ConfigDomainEventConsole)
         self._config_domain = config_domain
         self._paths = ec.create_paths(cmk.utils.paths.omd_root)
-        self._rule_packs = list(ec.load_rule_packs(self._paths))
-        super().__init__()
+        super().__init__(edition, ctx)
+
+    @functools.cached_property
+    def _rule_packs(self) -> list[ec.ECRulePack]:
+        """The rule packs, loaded only by the modes using them, e.g. not by the MIB pages
+
+        The modes of a request share them, see _load_rule_packs()."""
+        return _load_rule_packs(self._paths, self._edition)
 
     def _mib_dirs(self) -> Sequence[tuple[Path, str, bool]]:
         # ASN1 MIB source directory candidates. Non existing dirs are ok.
@@ -1544,11 +1838,28 @@ class ABCEventConsoleMode(WatoMode, abc.ABC):
     def _search_expression(self) -> str | None:
         return get_search_expression()
 
-    def _rule_pack_with_id(self, rule_pack_id: str | None) -> tuple[int, ec.ECRulePack]:
-        for nr, entry in enumerate(self._rule_packs):
-            if entry["id"] == rule_pack_id:
-                return nr, entry
-        raise MKUserError(None, _("The requested rule pack does not exist."))
+    def _rule_pack_ids(self) -> list[str]:
+        return [rule_pack["id"] for rule_pack in self._rule_packs]
+
+    def _requested_rule_pack(self) -> tuple[int, ec.ECRulePack, RulePackRef]:
+        """Returns the position, the rule pack and the reference to it the request tells"""
+        nr = self._requested_rule_pack_position("rule_pack")
+        return nr, self._rule_packs[nr], RulePackRef.of(self._rule_packs)[nr]
+
+    def _requested_rule_pack_position(self, varname: str) -> int:
+        """The position of the rule pack the variables of RulePackRef.to_vars() tell"""
+        return RulePackRef.existing_position(
+            self._rule_pack_ids(), varname, _("The requested rule pack does not exist.")
+        )
+
+    def _writable_rule_pack(self, nr: int, type_: ec.RulePackType) -> ec.ECRulePack:
+        """The rule pack at the position, for changing it
+
+        An unmodified rule pack of an MKP is replaced by a copy, so the changes go into a modified
+        rule pack instead of the MKP."""
+        if type_ == ec.RulePackType.unmodified_mkp:
+            ec.override_rule_pack_proxy(nr, self._rule_packs)
+        return self._rule_packs[nr]
 
     def _event_from_html_vars(self, varprefix: str) -> ec.Event:
         vs = self._vs_mkeventd_event()
@@ -1595,31 +1906,27 @@ class ABCEventConsoleMode(WatoMode, abc.ABC):
         )
         return True
 
-    def _add_change(self, action_name: str, text: str, *, use_git: bool) -> None:
-        _changes.add_change(
-            action_name=action_name,
-            text=text,
-            user_id=user.id,
-            domains=[self._config_domain],
-            sites=_get_event_console_sync_sites(),
-            use_git=use_git,
-        )
-
-    def _get_rule_pack_to_mkp_map(self) -> dict[str, Any]:
-        return (
-            {}
-            if edition(cmk.utils.paths.omd_root) is Edition.CRE
-            else cmk.mkp_tool.id_to_mkp(
-                cmk.mkp_tool.Installer(cmk.utils.paths.installed_packages_dir),
-                cmk.mkp_tool.all_rule_pack_files(self._paths.mkp_rule_pack_dir.value),
-                cmk.mkp_tool.PackagePart.EC_RULE_PACKS,
-            )
+    def _add_change(
+        self,
+        action_name: str,
+        text: str,
+        *,
+        domains: Iterable[ABCConfigDomain] | None = None,
+        pending_changes: PendingChanges,
+    ) -> None:
+        pending_changes.add(
+            Change(
+                action_name=action_name,
+                text=text,
+                domains=[d.ident() for d in (domains or [self._config_domain])],
+            ),
+            ChangeScope.sites(_get_event_console_sync_sites()),
         )
 
     def _vs_mkeventd_event(self) -> Dictionary:
         """Valuespec for simulating an event"""
         return Dictionary(
-            title=_("Event Simulator"),
+            title=_("Event simulator"),
             help=_("You can simulate an event here and check out which rules are matching."),
             render="form",
             form_narrow=True,
@@ -1714,16 +2021,20 @@ def _get_rule_stats_from_ec() -> Mapping[str, int]:
 
 class ModeEventConsoleRulePacks(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_rule_packs"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.edit"]
 
+    @override
     def title(self) -> str:
         return _("Event Console rule packs")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
@@ -1754,7 +2065,7 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
             entries=[
                 PageMenuEntry(
                     title=_("Add rule pack"),
-                    icon_name="new",
+                    icon_name=StaticIcon(IconNames.new),
                     item=make_simple_link(
                         makeuri_contextless(
                             request,
@@ -1778,11 +2089,15 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
             entries=[
                 PageMenuEntry(
                     title=_("Reset counters"),
-                    icon_name="reload_cmk",
+                    icon_name=StaticIcon(IconNames.reload_cmk),
                     item=make_simple_link(
                         make_confirm_delete_link(
-                            url=make_action_link(
-                                [("mode", "mkeventd_rule_packs"), ("_reset_counters", "1")]
+                            i18n=_,
+                            url=makeactionuri_contextless(
+                                request,
+                                transactions.get(),
+                                [("mode", "mkeventd_rule_packs"), ("_reset_counters", "1")],
+                                filename="wato.py",
                             ),
                             title=_("Reset all rule hit counters to zero"),
                             message=_("This affects all rule packs."),
@@ -1803,34 +2118,35 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
             ],
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url())
 
         if self._event_simulation_action():
             return None
 
+        pending_changes = _pending_changes_for_ec(config=config, acting_user=user.id)
+
         # Deletion of rule packs
         if request.has_var("_delete"):
-            nr = request.get_integer_input_mandatory("_delete")
-            rule_pack = self._rule_packs[nr]
+            nr, rule_pack = self._rule_pack_to_change("_delete")
             self._add_change(
                 action_name="delete-rule-pack",
-                text=_("Deleted rule pack %s") % rule_pack["id"],
-                use_git=config.wato_use_git,
+                text=_("Deleted rule pack %(rule_pack_id)s") % {"rule_pack_id": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
             del self._rule_packs[nr]
             self._save_rules(config)
 
         # Reset all rule hit counters
         elif request.has_var("_reset_counters"):
-            for site in _get_event_console_sync_sites():
-                execute_command("RESETCOUNTERS", site=site)
-            self._add_change(
-                action_name="counter-reset",
-                text=_("Reset all rule hit counters to zero"),
-                use_git=config.wato_use_git,
-            )
+            if _reset_rule_hit_counters():
+                self._add_change(
+                    action_name="counter-reset",
+                    text=_("Reset all rule hit counters to zero"),
+                    pending_changes=pending_changes,
+                )
 
         # Copy rules from master
         elif request.has_var("_copy_rules"):
@@ -1841,94 +2157,129 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
             self._add_change(
                 action_name="copy-rules-from-master",
                 text=_("Copied the event rules from the central site into the local configuration"),
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
             )
             flash(_("Copied rules from central site"))
-            return redirect(self.mode_url())
 
-        # Move rule packs
+        # Move rule packs, which the list offers for every one unless searching
         elif request.has_var("_move"):
-            from_pos = request.get_integer_input_mandatory("_move")
-            to_pos = request.get_integer_input_mandatory("_index")
+            from_pos = self._requested_rule_pack_position("_move")
+            _verify_order(
+                self._rule_pack_ids(),
+                _("The rule packs changed meanwhile, so please move the rule pack again."),
+            )
             rule_pack = self._rule_packs[from_pos]
+            to_pos = request.get_integer_input_mandatory("_index")
+            if not 0 <= to_pos < len(self._rule_packs):
+                raise MKUserError(
+                    "_index",
+                    _("There is no position %(nr)d to move the rule pack to.") % {"nr": to_pos},
+                )
             del self._rule_packs[from_pos]  # make to_pos now match!
             self._rule_packs[to_pos:to_pos] = [rule_pack]
             self._save_rules(config)
             self._add_change(
                 action_name="move-rule-pack",
-                text=_("Changed position of rule pack %s") % rule_pack["id"],
-                use_git=config.wato_use_git,
+                text=_("Changed position of rule pack %(rule_pack_id)s")
+                % {"rule_pack_id": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
 
         # Export rule pack
         elif request.has_var("_export"):
-            nr = request.get_integer_input_mandatory("_export")
-            try:
-                rule_pack = self._rule_packs[nr]
-            except KeyError:
-                raise MKUserError("_export", _("The requested rule pack does not exist"))
-
+            nr, rule_pack = self._rule_pack_to_change("_export")
             self._export_mkp_rule_pack(rule_pack, config)
             self._rule_packs[nr] = ec.MkpRulePackProxy(rule_pack["id"])
             self._save_rules(config)
             self._add_change(
                 action_name="export-rule-pack",
-                text=_("Made rule pack %s available for MKP export") % rule_pack["id"],
-                use_git=config.wato_use_git,
+                text=_("Made rule pack %(rule_pack_id)s available for MKP export")
+                % {"rule_pack_id": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
 
         # Make rule pack non-exportable
         elif request.has_var("_dissolve"):
-            nr = request.get_integer_input_mandatory("_dissolve")
-            try:
-                rp = self._rule_packs[nr]
-            except KeyError:
-                raise MKUserError("_dissolve", _("The requested rule pack does not exist"))
-            if not isinstance(rp, ec.MkpRulePackProxy):
-                raise MKUserError("_dissolve", _("rule pack was not exported"))
-            self._rule_packs[nr] = rp.get_rule_pack_spec()
+            nr, rule_pack = self._rule_pack_to_change("_dissolve")
+            assert isinstance(rule_pack, ec.MkpRulePackProxy)
+            self._rule_packs[nr] = rule_pack.get_rule_pack_spec()
             self._save_rules(config)
             ec.remove_exported_rule_pack(self._rule_packs[nr], self._paths.mkp_rule_pack_dir.value)
             self._add_change(
                 action_name="dissolve-rule-pack",
-                text=_("Removed rule_pack %s from MKP export") % self._rule_packs[nr]["id"],
-                use_git=config.wato_use_git,
+                text=_("Removed rule_pack %(rule_pack_id)s from MKP export")
+                % {"rule_pack_id": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
 
         # Reset to rule pack provided via MKP
         elif request.has_var("_reset"):
-            nr = request.get_integer_input_mandatory("_reset")
-            try:
-                rp = ec.MkpRulePackProxy(self._rule_packs[nr]["id"])
-                self._rule_packs[nr] = rp
-            except KeyError:
-                raise MKUserError("_reset", _("The requested rule pack does not exist"))
+            nr, rule_pack = self._rule_pack_to_change("_reset")
+            self._rule_packs[nr] = ec.MkpRulePackProxy(rule_pack["id"])
             self._save_rules(config)
             self._add_change(
                 action_name="reset-rule-pack",
-                text=_("Reset the rules of rule pack %s to the ones provided via MKP") % rp.id_,
-                use_git=config.wato_use_git,
+                text=_("Reset the rules of rule pack %(id_)s to the ones provided via MKP")
+                % {"id_": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
 
         # Synchronize modified rule pack with MKP
         elif request.has_var("_synchronize"):
-            nr = request.get_integer_input_mandatory("_synchronize")
-            self._export_mkp_rule_pack(self._rule_packs[nr], config)
-            try:
-                rp = ec.MkpRulePackProxy(self._rule_packs[nr]["id"])
-                self._rule_packs[nr] = rp
-            except KeyError:
-                raise MKUserError("_synchronize", _("The requested rule pack does not exist"))
+            nr, rule_pack = self._rule_pack_to_change("_synchronize")
+            self._export_mkp_rule_pack(rule_pack, config)
+            self._rule_packs[nr] = ec.MkpRulePackProxy(rule_pack["id"])
             self._save_rules(config)
             self._add_change(
                 action_name="synchronize-rule-pack",
-                text=_("Synchronized MKP with the modified rule pack %s") % rp.id_,
-                use_git=config.wato_use_git,
+                text=_("Synchronized MKP with the modified rule pack %(id_)s")
+                % {"id_": rule_pack["id"]},
+                pending_changes=pending_changes,
             )
 
-        # Update data structure after actions
-        self._rule_packs = list(ec.load_rule_packs(self._paths))
         return redirect(self.mode_url())
+
+    def _offers(self, action: str, rule_pack_type: ec.RulePackType, *, unique_id: bool) -> bool:
+        """Whether the list offers the action for a rule pack of the type
+
+        The list offers moving every rule pack, so this doesn't tell it. The export of a rule pack is
+        the file named after its ID, which the export of another rule pack with the ID would replace,
+        so the list offers exporting only one whose ID is unique."""
+        # Only the commercial editions have MKPs.
+        mkps = self._edition is not Edition.COMMUNITY
+        match action:
+            case "_delete":
+                return rule_pack_type is ec.RulePackType.internal
+            case "_export":
+                return mkps and rule_pack_type is ec.RulePackType.internal and unique_id
+            case "_dissolve":
+                return mkps and rule_pack_type is ec.RulePackType.exported
+            case "_reset" | "_synchronize":
+                return mkps and rule_pack_type is ec.RulePackType.modified_mkp
+            case _:
+                raise ValueError(action)
+
+    def _unique_ids(self) -> set[str]:
+        """The IDs only one rule pack has"""
+        return {id_ for id_, count in Counter(self._rule_pack_ids()).items() if count == 1}
+
+    def _rule_pack_to_change(self, varname: str) -> tuple[int, ec.ECRulePack]:
+        """Returns the position and the rule pack with the ID of the variable
+
+        The list must still offer the action for the rule pack."""
+        nr = self._requested_rule_pack_position(varname)
+        rule_pack = self._rule_packs[nr]
+        if not self._offers(
+            varname,
+            ec.RulePackType.type_of(rule_pack, _rule_pack_to_mkp_map(self._paths, self._edition)),
+            unique_id=rule_pack["id"] in self._unique_ids(),
+        ):
+            raise MKUserError(
+                varname,
+                _("This is not possible for the rule pack %(rule_pack_id)s in its current state.")
+                % {"rule_pack_id": rule_pack["id"]},
+            )
+        return nr, rule_pack
 
     def _copy_rules_from_master(self, *, connect_timeout: int, pretty_print: bool) -> None:
         answer = query_ec_directly(b"REPLICATE 0", connect_timeout)
@@ -1938,19 +2289,26 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
             answer["rules"], pretty_print=pretty_print, path=self._paths.rule_pack_dir.value
         )
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         rep_mode = replication_mode()
         if rep_mode in ["sync", "takeover"]:
             copy_url = make_confirm_delete_link(
-                url=make_action_link([("mode", "mkeventd_rule_packs"), ("_copy_rules", "1")]),
+                i18n=_,
+                url=makeactionuri_contextless(
+                    request,
+                    transactions.get(),
+                    [("mode", "mkeventd_rule_packs"), ("_copy_rules", "1")],
+                    filename="wato.py",
+                ),
                 title=_("Copy all event rules from the central site"),
                 message=_("This will replace your local configuration"),
                 confirm_button=_("Copy"),
             )
             html.show_warning(
                 _(
-                    "WARNING: This Event Console is currently running as a remote replication"
+                    "Warning: This Event Console is currently running as a remote replication"
                     ". The rules edited here will not be used. Instead a copy of the rules of the "
                     "central site are being used in the case of a takeover. The same holds for the event "
                     "actions in the global settings."
@@ -1958,10 +2316,11 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
                 + html.render_br()
                 + html.render_br()
                 + _(
-                    "If you want you can copy the ruleset of "
-                    "the central site into your local configuration: "
+                    "If you want, you can copy the rule set of the central site into your local configuration: "
                 )
-                + html.render_icon_button(copy_url, _("Copy rules from central site"), "clone")
+                + html.render_icon_button(
+                    copy_url, _("Copy rules from central site"), StaticIcon(IconNames.clone)
+                )
             )
 
         elif rep_mode == "stopped":
@@ -1984,219 +2343,204 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
                     "you have activated <i>Force message archiving</i> in the global settings."
                 )
             )
-        elif search_expression and not found_packs:
-            html.show_message(_("Found no rule packs."))
-            return
 
-        id_to_mkp = self._get_rule_pack_to_mkp_map()
+        id_to_mkp = _rule_pack_to_mkp_map(self._paths, self._edition)
 
+        simulator = EventSimulator.for_event(event, config.sites, self._edition) if event else None
         have_match = False
 
         rule_stats = _get_rule_stats_from_ec()
-        rule_pack_hits: dict[str, int] = {}
-        for rp in ec.load_rule_packs(self._paths):
-            pack_hits = 0
-            for rule in rp["rules"]:
-                pack_hits += rule_stats.get(rule["id"], 0)
-            rule_pack_hits[rp["id"]] = pack_hits
+        rule_pack_hits = [
+            sum(rule_stats.get(rule["id"], 0) for rule in rule_pack["rules"])
+            for rule_pack in self._rule_packs
+        ]
 
-        with table_element(css="ruleset", limit=None, sortable=False, title=title) as table:
-            for nr, rule_pack in enumerate(self._rule_packs):
+        unique_ids = self._unique_ids()
+        order = _order_digest(self._rule_pack_ids())
+        with table_element(css="ruleset", limit=0, title=title) as table:
+            for nr, (rule_pack, pack_ref) in enumerate(
+                zip(self._rule_packs, RulePackRef.of(self._rule_packs), strict=True)
+            ):
                 id_ = rule_pack["id"]
                 type_ = ec.RulePackType.type_of(rule_pack, id_to_mkp)
+                unique_id = id_ in unique_ids
 
-                table.row(css=["matches_search"] if id_ in found_packs else [])
+                # The table searching the HTML of the cells might miss found ones, e.g. ones found by
+                # one of their rules, or with text the page escapes, so they stay fixed.
+                found = nr in found_packs
+                table.row(css=["matches_search"] if found else [], fixed=found)
                 table.cell("#", css=["narrow nowrap"])
                 html.write_text_permissive(nr)
                 table.cell(_("Actions"), css=["buttons"])
 
-                edit_url = makeuri_contextless(
-                    request,
-                    [("mode", "mkeventd_edit_rule_pack"), ("edit", nr)],
+                edit_url = makeuri_contextless(request, rule_pack_editor_vars(pack_ref))
+                html.icon_button(
+                    edit_url, _("Edit properties of this rule pack"), StaticIcon(IconNames.edit)
                 )
-                html.icon_button(edit_url, _("Edit properties of this rule pack"), "edit")
 
                 # Cloning does not work until we have unique IDs
                 # clone_url  = makeuri_contextless(request, [("mode", "mkeventd_edit_rule_pack"), ("clone", nr)])
                 # html.icon_button(clone_url, _("Create a copy of this rule pack"), "clone")
 
-                drag_url = make_action_link([("mode", "mkeventd_rule_packs"), ("_move", nr)])
-                html.element_dragger_url("tr", base_url=drag_url)
+                table.element_dragger_url(
+                    "tr", base_url=_rule_pack_action_url("_move", pack_ref, ("_order", order))
+                )
 
-                if type_ == ec.RulePackType.internal:
+                if self._offers("_delete", type_, unique_id=unique_id):
                     delete_url = make_confirm_delete_link(
-                        url=make_action_link([("mode", "mkeventd_rule_packs"), ("_delete", nr)]),
-                        title=_("Delete rule pack #%d") % nr,
+                        i18n=_,
+                        url=_rule_pack_action_url("_delete", pack_ref),
+                        title=_("Delete rule pack #%(nr)d") % {"nr": nr},
                         suffix=rule_pack["title"],
-                        message=_("ID: %s") % id_
+                        message=_("ID: %(id_)s") % {"id_": id_}
                         + "<br>"
-                        + _("Used rules: %d") % len(rule_pack["rules"]),
+                        + _("Used rules: %(count)d") % {"count": len(rule_pack["rules"])},
                     )
-                    html.icon_button(delete_url, _("Delete this rule pack"), "delete")
+                    html.icon_button(
+                        delete_url, _("Delete this rule pack"), StaticIcon(IconNames.delete)
+                    )
                 else:
-                    html.disabled_icon_button("trans")  # Invisible dummy button for icon spacing
+                    html.disabled_icon_button(
+                        StaticIcon(IconNames.trans)
+                    )  # Invisible dummy button for icon spacing
 
-                rules_url_vars = [("mode", "mkeventd_rules"), ("rule_pack", id_)]
-                if found_packs.get(id_):
-                    rules_url_vars.append(("search", search_expression))
-                rules_url = makeuri_contextless(request, rules_url_vars)
-                html.icon_button(rules_url, _("Edit the rules in this pack"), "rules")
+                rules_url = _rules_url(pack_ref, search_expression if found_packs.get(nr) else None)
+                html.icon_button(
+                    rules_url, _("Edit the rules in this pack"), StaticIcon(IconNames.rules)
+                )
 
-                if edition(cmk.utils.paths.omd_root) is not Edition.CRE:
-                    # Icons for mkp export (CEE/CME only)
-                    if type_ == ec.RulePackType.internal:
-                        export_url = make_action_link(
-                            [("mode", "mkeventd_rule_packs"), ("_export", nr)]
-                        )
+                for action, action_title, emblem in (
+                    (
+                        "_export",
+                        _("Make this rule pack available in the Extension Packages module"),
+                        "add",
+                    ),
+                    (
+                        "_dissolve",
+                        _("Remove this rule pack from the Extension Packages module"),
+                        "disable",
+                    ),
+                    ("_reset", _("Reset rule pack to the MKP version"), "disable"),
+                    ("_synchronize", _("Synchronize MKP with modified version"), "refresh"),
+                ):
+                    if self._offers(action, type_, unique_id=unique_id):
                         html.icon_button(
-                            export_url,
-                            _("Make this rule pack available in the Extension Packages module"),
-                            {
-                                "icon": "mkps",
-                                "emblem": "add",
-                            },
-                        )
-                    elif type_ == ec.RulePackType.exported:
-                        dissolve_url = make_action_link(
-                            [("mode", "mkeventd_rule_packs"), ("_dissolve", nr)]
-                        )
-                        html.icon_button(
-                            dissolve_url,
-                            _("Remove this rule pack from the Extension Packages module"),
-                            {
-                                "icon": "mkps",
-                                "emblem": "disable",
-                            },
-                        )
-                    elif type_ == ec.RulePackType.modified_mkp:
-                        reset_url = make_action_link(
-                            [("mode", "mkeventd_rule_packs"), ("_reset", nr)]
-                        )
-                        html.icon_button(
-                            reset_url,
-                            _("Reset rule pack to the MKP version"),
-                            {
-                                "icon": "mkps",
-                                "emblem": "disable",
-                            },
-                        )
-                        sync_url = make_action_link(
-                            [("mode", "mkeventd_rule_packs"), ("_synchronize", nr)]
-                        )
-                        html.icon_button(
-                            sync_url,
-                            _("Synchronize MKP with modified version"),
-                            {
-                                "icon": "mkps",
-                                "emblem": "refresh",
-                            },
+                            _rule_pack_action_url(action, pack_ref),
+                            action_title,
+                            StaticIcon(IconNames.mkps, emblem=emblem),
                         )
 
+                if self._edition is not Edition.COMMUNITY:
                     table.cell(_("State"), css=["buttons"])
                     if type_ == ec.RulePackType.exported:
-                        html.icon(
-                            "mkps",
-                            _("This rule pack can be packaged with the Extension Packages module."),
+                        html.static_icon(
+                            StaticIcon(IconNames.mkps),
+                            title=_(
+                                "This rule pack can be packaged with the Extension Packages module."
+                            ),
                         )
                     elif type_ == ec.RulePackType.unmodified_mkp:
-                        html.icon(
-                            "mkps", _("This rule pack is provided via the MKP %s.") % id_to_mkp[id_]
+                        html.static_icon(
+                            StaticIcon(IconNames.mkps),
+                            title=_("This rule pack is provided via the MKP %(mkp)s.")
+                            % {"mkp": id_to_mkp[id_]},
                         )
                     elif type_ == ec.RulePackType.modified_mkp:
-                        html.icon(
-                            {
-                                "icon": "mkps",
-                                "emblem": "warning",
-                            },
-                            _(
-                                "This rule pack is modified. Originally it was provided via the MKP %s."
+                        html.static_icon(
+                            StaticIcon(
+                                IconNames.mkps,
+                                emblem="warning",
+                            ),
+                            title=_(
+                                "This rule pack is modified. Originally it was provided via the MKP %(mkp)s."
                             )
-                            % id_to_mkp[id_],
+                            % {"mkp": id_to_mkp[id_]},
                         )
 
-                if rule_pack["disabled"]:
-                    html.icon(
-                        "disabled",
-                        _(
+                if ec.rule_pack_disabled(rule_pack):
+                    html.static_icon(
+                        StaticIcon(IconNames.disabled),
+                        title=_(
                             "This rule pack is currently disabled. None of its rules will be applied."
                         ),
                     )
 
                 # Simulation of all rules in this pack
-                elif event:
-                    matches = 0
-                    cancelling_matches = 0
-                    skips = 0
-
-                    for rule in rule_pack["rules"]:
-                        result = match_event_rule(
-                            rule_pack, rule, event, config.sites[event["site"]]
-                        )
-                        if isinstance(result, ec.MatchSuccess):
-                            cancelling, groups = result.cancelling, result.match_groups
-
-                            if not cancelling and rule.get("drop") == "skip_pack":
-                                matches += 1
-                                skips = 1
-                                break
-
-                            if cancelling and matches == 0:
-                                cancelling_matches += 1
-
-                            matches += 1
-
-                    if matches == 0:
+                elif simulator:
+                    pack_match = simulator.match_rule_pack(rule_pack)
+                    if (first_match := pack_match.first_match) is None:
                         msg = _("None of the rules in this pack matches")
-                        icon = "hyphen"
+                        icon = StaticIcon(IconNames.hyphen)
                     else:
-                        msg = _("Number of matching rules in this pack: %d") % matches
-                        if skips:
+                        msg = _("Number of matching rules in this pack: %(matches)d") % {
+                            "matches": pack_match.matching_rules
+                        }
+                        if first_match.outcome is ec.MatchOutcome.SKIP_PACK:
                             msg += _(", the first match skips this rule pack")
-                            icon = "hyphen"
+                            icon = StaticIcon(IconNames.hyphen)
                         else:
-                            if cancelling:
+                            if first_match.outcome is ec.MatchOutcome.CANCEL_EVENTS:
                                 msg += _(", first match is a cancelling match")
-                            if groups:
-                                msg += _(", match groups of decisive match: %s") % ",".join(
-                                    [g or _("&lt;None&gt;") for g in groups]
-                                )
+                            elif first_match.outcome is ec.MatchOutcome.DROP_MESSAGE:
+                                msg += _(", first match drops the message")
+                            if groups := message_match_groups_text(first_match.result):
+                                msg += _(", match groups of decisive match: %(groups)s") % {
+                                    "groups": groups
+                                }
                             if have_match:
                                 msg += _(
                                     ", but it is overruled by a match in a previous rule pack."
                                 )
-                                icon = "checkmark_plus"
+                                icon = StaticIcon(IconNames.checkmark_plus)
                             else:
-                                icon = "checkmark"
+                                icon = StaticIcon(IconNames.checkmark)
                                 have_match = True
-                    html.icon(icon, msg)
+                    html.static_icon(icon, title=msg)
+                    if unknown_matches := pack_match.unknown_matches:
+                        html.static_icon(
+                            StaticIcon(IconNames.warning),
+                            title=ungettext(
+                                "This might be wrong, because the simulator cannot tell whether "
+                                "%(count)d rule of this pack matches: %(reason)s",
+                                "This might be wrong, because the simulator cannot tell whether "
+                                "%(count)d rules of this pack match: %(reason)s",
+                                len(unknown_matches),
+                            )
+                            % {"count": len(unknown_matches), "reason": unknown_matches[0].reason},
+                        )
 
                 table.cell(_("ID"), id_)
-                table.cell(_("Title"), rule_pack["title"])
+                # The page escapes the title, e.g. "&" as "&amp;".
+                table.cell(_("Title"), rule_pack["title"], search_text=rule_pack["title"])
 
-                if edition(cmk.utils.paths.omd_root) is Edition.CME:
+                if self._edition is Edition.ULTIMATEMT:
                     table.cell(_("Customer"))
                     if "customer" in rule_pack:
                         html.write_text_permissive(customer_api().get_customer_name(rule_pack))
 
+                rule_count = "%d" % len(rule_pack["rules"])
+                # The URL of the link tells the rule list, which would match every row.
                 table.cell(
                     _("Rules"),
-                    HTMLWriter.render_a("%d" % len(rule_pack["rules"]), href=rules_url),
+                    HTMLWriter.render_a(rule_count, href=rules_url),
                     css=["number"],
+                    search_text=rule_count,
                 )
 
-                table.cell(_("Hits"), str(rule_pack_hits[rule_pack["id"]]), css=["number"])
+                table.cell(_("Hits"), str(rule_pack_hits[nr]), css=["number"])
 
     def _filter_mkeventd_rule_packs(
         self, search_expression: str, rule_packs: Iterable[ec.ECRulePack]
-    ) -> dict[str, list[ec.Rule]]:
-        found_packs: dict[str, list[ec.Rule]] = {}
-        for rule_pack_ in rule_packs:
+    ) -> dict[int, list[ec.Rule]]:
+        """The positions of the rule packs the search finds, with the rules it finds in them"""
+        found_packs: dict[int, list[ec.Rule]] = {}
+        for nr, rule_pack_ in enumerate(rule_packs):
             rule_pack = cast(ec.ECRulePackSpec, rule_pack_)
             if (
                 search_expression in rule_pack["id"].lower()
                 or search_expression in rule_pack["title"].lower()
             ):
-                found_packs.setdefault(rule_pack["id"], [])
+                found_packs.setdefault(nr, [])
             for rule in rule_pack.get("rules", []):
                 match = rule.get("match", "")
                 if not isinstance(match, str):  # TODO: Remove when we have CompiledRule
@@ -2205,56 +2549,55 @@ class ModeEventConsoleRulePacks(ABCEventConsoleMode):
                     search_expression in searchable_rule_item.lower()
                     for searchable_rule_item in (rule["id"], rule.get("description", ""), match)
                 ):
-                    found_rules = found_packs.setdefault(rule_pack["id"], [])
+                    found_rules = found_packs.setdefault(nr, [])
                     found_rules.append(rule)
         return found_packs
 
 
-T = TypeVar("T")
-
-
-def _deref(x: T | Callable[[], T]) -> T:
-    return x() if callable(x) else x
+def _rule_match_text(outcome: ec.MatchOutcome) -> str:
+    match outcome:
+        case ec.MatchOutcome.NEW_EVENT:
+            return _("This rule matches.")
+        case ec.MatchOutcome.CANCEL_EVENTS:
+            return _("This rule does a cancelling match.")
+        case ec.MatchOutcome.DROP_MESSAGE:
+            return _("This rule matches and drops the message.")
+        case ec.MatchOutcome.SKIP_PACK:
+            return _("This rule matches and skips the rest of this rule pack.")
 
 
 class ModeEventConsoleRules(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_rules"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.edit"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleRulePacks
 
-    # pylint does not understand this overloading
-    @overload
-    @classmethod
-    def mode_url(cls, *, rule_pack: str) -> str: ...
-
-    @overload
-    @classmethod
-    def mode_url(cls, **kwargs: str) -> str: ...
-
-    @classmethod
-    def mode_url(cls, **kwargs: str) -> str:
-        return super().mode_url(**kwargs)
-
+    @override
     def _breadcrumb_url(self) -> str:
-        return self.mode_url(rule_pack=self._rule_pack_id)
+        # The rule editor passes the search on to the rule list it returns to.
+        return _rules_url(self._rule_pack_ref, self._search_expression())
 
+    @override
     def _from_vars(self) -> None:
-        self._rule_pack_id = request.get_ascii_input_mandatory("rule_pack")
-        self._rule_pack_nr, self._rule_pack = self._rule_pack_with_id(self._rule_pack_id)
+        self._rule_pack_nr, self._rule_pack, self._rule_pack_ref = self._requested_rule_pack()
 
+    @override
     def title(self) -> str:
-        return _("Rule pack %s") % self._rule_pack["title"]
+        return _("Rule pack %(title)s") % {"title": self._rule_pack["title"]}
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = PageMenu(
+        return PageMenu(
             dropdowns=[
                 PageMenuDropdown(
                     name="rules",
@@ -2276,8 +2619,6 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
             inpage_search=PageMenuSearch(),
         )
 
-        return menu
-
     def _page_menu_topics_rules(self) -> Iterator[PageMenuTopic]:
         if not user.may("mkeventd.edit"):
             return
@@ -2287,11 +2628,14 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
             entries=[
                 PageMenuEntry(
                     title=_("Add rule"),
-                    icon_name="new",
+                    icon_name=StaticIcon(IconNames.new),
                     item=make_simple_link(
                         makeuri_contextless(
                             request,
-                            [("mode", "mkeventd_edit_rule"), ("rule_pack", self._rule_pack_id)],
+                            [
+                                *rule_editor_vars(self._rule_pack_ref),
+                                *_search_vars(self._search_expression()),
+                            ],
                         )
                     ),
                     is_shortcut=True,
@@ -2305,46 +2649,49 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
             entries=[
                 PageMenuEntry(
                     title=_("Edit properties"),
-                    icon_name="edit",
+                    icon_name=StaticIcon(IconNames.edit),
                     item=make_simple_link(
-                        makeuri_contextless(
-                            request,
-                            [("mode", "mkeventd_edit_rule_pack"), ("edit", self._rule_pack_nr)],
-                        )
+                        makeuri_contextless(request, rule_pack_editor_vars(self._rule_pack_ref))
                     ),
                 ),
             ],
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
+        rules_url = _rules_url(self._rule_pack_ref, self._search_expression())
 
-        if not transactions.check_transaction():
-            return redirect(self.mode_url(rule_pack=self._rule_pack_id))
+        if not transactions.check_transaction(request):
+            return redirect(rules_url)
 
-        id_to_mkp = self._get_rule_pack_to_mkp_map()
+        id_to_mkp = _rule_pack_to_mkp_map(self._paths, self._edition)
         type_ = ec.RulePackType.type_of(self._rule_pack, id_to_mkp)
+        pending_changes = _pending_changes_for_ec(config=config, acting_user=user.id)
 
         if request.var("_move_to"):
-            for move_nr, rule in enumerate(self._rule_pack["rules"]):
-                move_var = "_move_to_%s" % rule["id"]
+            rules = self._rule_pack["rules"]
+            for move_nr, (rule, rule_ref) in enumerate(zip(rules, RuleRef.of(rules), strict=True)):
+                move_var = "_move_to_" + rule_ref.form_value()
                 if request.var(move_var):
-                    other_pack_nr, other_pack = self._rule_pack_with_id(request.var(move_var))
+                    other_pack_nr = RulePackRef.existing_position_in_form(
+                        self._rule_pack_ids(),
+                        move_var,
+                        _("The requested rule pack does not exist."),
+                    )
+                    other_pack = self._rule_packs[other_pack_nr]
+                    if _shares_rules(other_pack, self._rule_pack):
+                        raise MKUserError(None, _("The rule is in this rule pack already."))
 
                     other_type_ = ec.RulePackType.type_of(other_pack, id_to_mkp)
-                    if other_type_ == ec.RulePackType.unmodified_mkp:
-                        ec.override_rule_pack_proxy(other_pack_nr, self._rule_packs)
+                    other_pack = self._writable_rule_pack(other_pack_nr, other_type_)
+                    self._rule_pack = self._writable_rule_pack(self._rule_pack_nr, type_)
 
-                    if type_ == ec.RulePackType.unmodified_mkp:
-                        ec.override_rule_pack_proxy(self._rule_pack_nr, self._rule_packs)
+                    other_pack["rules"] = [rule] + list(other_pack["rules"])
 
-                    self._rule_packs[other_pack_nr]["rules"] = [rule] + list(
-                        self._rule_packs[other_pack_nr]["rules"]
-                    )
-
-                    rules = list(self._rule_packs[self._rule_pack_nr]["rules"])
+                    rules = list(self._rule_pack["rules"])
                     del rules[move_nr]
-                    self._rule_packs[self._rule_pack_nr]["rules"] = rules
+                    self._rule_pack["rules"] = rules
 
                     if other_type_ == ec.RulePackType.exported:
                         self._export_mkp_rule_pack(other_pack, config)
@@ -2354,27 +2701,34 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
 
                     self._add_change(
                         action_name="move-rule-to-pack",
-                        text=_("Moved rule %s to pack %s") % (rule["id"], other_pack["id"]),
-                        use_git=config.wato_use_git,
+                        text=_("Moved rule %(rule)s to pack %(pack)s")
+                        % {"rule": rule["id"], "pack": other_pack["id"]},
+                        pending_changes=pending_changes,
                     )
-                    flash(_("Moved rule %s to pack %s") % (rule["id"], other_pack["title"]))
-                    return None
+                    flash(
+                        _("Moved rule %(rule)s to pack %(pack)s")
+                        % {"rule": rule["id"], "pack": other_pack["title"]}
+                    )
+                    # Rendered for this request, the rule list would choose the same rule pack for
+                    # the next rule with the ID of the moved one.
+                    return redirect(rules_url)
+            # The rule a rule pack was chosen for is gone, e.g. deleted meanwhile. Choosing the empty
+            # entry of a dropdown moves nothing, though.
+            if any(value for _varname, value in request.itervars("_move_to_")):
+                raise MKUserError(None, _("The requested rule does not exist."))
 
         if self._event_simulation_action():
             return None
 
         if request.has_var("_delete"):
-            nr = request.get_integer_input_mandatory("_delete")
-            if type_ == ec.RulePackType.unmodified_mkp:
-                ec.override_rule_pack_proxy(self._rule_pack_nr, self._rule_packs)
-                rules = list(self._rule_packs[self._rule_pack_nr]["rules"])
-            else:
-                rules = list(self._rule_pack["rules"])
+            nr = self._rule_to_change("_delete")
+            self._rule_pack = self._writable_rule_pack(self._rule_pack_nr, type_)
+            rules = list(self._rule_pack["rules"])
 
             self._add_change(
                 action_name="delete-rule",
-                text=_("Deleted rule %s") % rules[nr]["id"],
-                use_git=config.wato_use_git,
+                text=_("Deleted rule %(rule_id)s") % {"rule_id": rules[nr]["id"]},
+                pending_changes=pending_changes,
             )
             del rules[nr]
 
@@ -2383,17 +2737,24 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
             if type_ == ec.RulePackType.exported:
                 self._export_mkp_rule_pack(self._rule_pack, config)
             self._save_rules(config)
-            return redirect(self.mode_url(rule_pack=self._rule_pack_id))
+            return redirect(rules_url)
 
         if request.has_var("_move"):
-            from_pos = request.get_integer_input_mandatory("_move")
+            _verify_not_searching()
+            from_pos = self._rule_to_change("_move")
+            _verify_order(
+                _rule_ids(self._rule_pack["rules"]),
+                _("The rules of this rule pack changed meanwhile, so please move the rule again."),
+            )
             to_pos = request.get_integer_input_mandatory("_index")
+            if not 0 <= to_pos < len(self._rule_pack["rules"]):
+                raise MKUserError(
+                    "_index",
+                    _("There is no position %(nr)d to move the rule to.") % {"nr": to_pos},
+                )
 
-            if type_ == ec.RulePackType.unmodified_mkp:
-                ec.override_rule_pack_proxy(self._rule_pack_nr, self._rule_packs)
-                rules = list(self._rule_packs[self._rule_pack_nr]["rules"])
-            else:
-                rules = list(self._rule_pack["rules"])
+            self._rule_pack = self._writable_rule_pack(self._rule_pack_nr, type_)
+            rules = list(self._rule_pack["rules"])
 
             rule = rules[from_pos]
             del rules[from_pos]  # make to_pos now match!
@@ -2407,11 +2768,35 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
 
             self._add_change(
                 action_name="move-rule",
-                text=_("Changed position of rule %s") % rule["id"],
-                use_git=config.wato_use_git,
+                text=_("Changed position of rule %(rule_id)s") % {"rule_id": rule["id"]},
+                pending_changes=pending_changes,
             )
-        return redirect(self.mode_url(rule_pack=self._rule_pack_id))
+        return redirect(rules_url)
 
+    def _rule_to_change(self, varname: str) -> int:
+        """Returns the position of the rule with the ID of the variable"""
+        return RuleRef.existing_position(
+            _rule_ids(self._rule_pack["rules"]),
+            varname,
+            _("The requested rule does not exist."),
+        )
+
+    def _rule_action_url(self, action: str, rule: RuleRef, *more_vars: HTTPVariable) -> str:
+        """The URL of the action of the rule list for the rule, which keeps the search of the list"""
+        return makeactionuri_contextless(
+            request,
+            transactions.get(),
+            [
+                ("mode", "mkeventd_rules"),
+                *self._rule_pack_ref.to_vars("rule_pack"),
+                *rule.to_vars(action),
+                *_search_vars(self._search_expression()),
+                *more_vars,
+            ],
+            filename="wato.py",
+        )
+
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         search_expression = self._search_expression()
@@ -2429,17 +2814,25 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
         if not rules:
             html.show_message(_("This package does not yet contain any rules."))
             return
-        if search_expression and not found_rules:
-            html.show_message(_("No rules found."))
-            return
 
-        if len(self._rule_packs) > 1:
+        move_choices = self._move_choices()
+        if move_choices:
             with html.form_context("move_to", method="POST"):
-                self._show_table(event, found_rules, rules, config.sites)
+                self._show_table(event, found_rules, rules, config.sites, move_choices)
                 html.hidden_field("_move_to", "yes")
                 html.hidden_fields()
         else:
-            self._show_table(event, found_rules, rules, config.sites)
+            self._show_table(event, found_rules, rules, config.sites, move_choices)
+
+    def _move_choices(self) -> list[Choice]:
+        """The rule packs to offer moving the rules to, leaving out the ones sharing their rules"""
+        return [
+            (pack_ref.form_value(), pack["title"])
+            for pack, pack_ref in zip(
+                self._rule_packs, RulePackRef.of(self._rule_packs), strict=True
+            )
+            if not _shares_rules(pack, self._rule_pack)
+        ]
 
     def _show_table(
         self,
@@ -2447,95 +2840,107 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
         found_rules: list[ec.Rule],
         rules: Collection[ec.Rule],
         site_configs: SiteConfigurations,
+        move_choices: Sequence[Choice],
     ) -> None:
-        # TODO: Rethink the typing of syslog_facilites/syslog_priorities.
-        priorities = _deref(syslog_priorities)
-        facilities = dict(_deref(syslog_facilities))
+        facilities = dict(syslog_facilities)
 
         # Show content of the rule pack
-        with table_element(title=_("Rules"), css="ruleset", limit=None, sortable=False) as table:
-            have_match = False
+        with table_element(title=_("Rules"), css="ruleset", limit=0) as table:
             hits = _get_rule_stats_from_ec()
-            for nr, rule in enumerate(rules):
-                table.row(css=["matches_search"] if rule in found_rules else [])
+            simulator = (
+                EventSimulator.for_event(event, site_configs, self._edition) if event else None
+            )
+            # A match in a previous rule pack overrules the matches in this one.
+            have_match = simulator is not None and simulator.has_decisive_match(
+                self._rule_packs[: self._rule_pack_nr]
+            )
+            order = _order_digest(_rule_ids(rules))
+            search_vars = _search_vars(self._search_expression())
+            for nr, (rule, rule_ref) in enumerate(zip(rules, RuleRef.of(rules), strict=True)):
+                # Besides the found rules, the table shows the ones matching the search in other
+                # columns. It might miss found ones, as it searches the HTML of the cells, e.g.
+                # escaped text, and leaves out their ID, so they stay fixed.
+                found = rule in found_rules
+                table.row(css=["matches_search"] if found else [], fixed=found)
                 delete_url = make_confirm_delete_link(
-                    url=make_action_link(
-                        [
-                            ("mode", "mkeventd_rules"),
-                            ("rule_pack", self._rule_pack_id),
-                            ("_delete", nr),
-                        ]
-                    ),
-                    title=_("Delete rule #%d") % nr,
-                    message=_("ID: %s") % rule["id"],
+                    i18n=_,
+                    url=self._rule_action_url("_delete", rule_ref),
+                    title=_("Delete rule #%(nr)d") % {"nr": nr},
+                    message=_("ID: %(id_)s") % {"id_": rule["id"]},
                     suffix=rule.get("description", ""),
                 )
-                drag_url = make_action_link(
-                    [("mode", "mkeventd_rules"), ("rule_pack", self._rule_pack_id), ("_move", nr)]
+                # The rule editor passes the search on to the rule list it returns to.
+                edit_url = makeuri_contextless(
+                    request,
+                    [*rule_editor_vars(self._rule_pack_ref, rule_ref), *search_vars],
+                    filename="wato.py",
                 )
-                edit_url = _rule_edit_url(self._rule_pack_id, nr)
                 clone_url = makeuri_contextless(
                     request,
-                    [
-                        ("mode", "mkeventd_edit_rule"),
-                        ("rule_pack", self._rule_pack_id),
-                        ("clone", nr),
-                    ],
+                    [*rule_editor_vars(self._rule_pack_ref, rule_ref, "clone_rule"), *search_vars],
                 )
 
                 table.cell("#", css=["narrow nowrap"])
                 html.write_text_permissive(nr)
                 table.cell(_("Actions"), css=["buttons"])
-                html.icon_button(edit_url, _("Edit this rule"), "edit")
-                html.icon_button(clone_url, _("Create a copy of this rule"), "clone")
-                html.element_dragger_url("tr", base_url=drag_url)
-                html.icon_button(delete_url, _("Delete this rule"), "delete")
+                html.icon_button(edit_url, _("Edit this rule"), StaticIcon(IconNames.edit))
+                html.icon_button(
+                    clone_url, _("Create a copy of this rule"), StaticIcon(IconNames.clone)
+                )
+                table.element_dragger_url(
+                    "tr", base_url=self._rule_action_url("_move", rule_ref, ("_order", order))
+                )
+                html.icon_button(delete_url, _("Delete this rule"), StaticIcon(IconNames.delete))
 
                 table.cell("", css=["buttons"])
                 if rule.get("disabled"):
-                    html.icon(
-                        "disabled", _("This rule is currently disabled and will not be applied")
+                    html.static_icon(
+                        StaticIcon(IconNames.disabled),
+                        title=_("This rule is currently disabled and will not be applied"),
                     )
-                elif event:
-                    event["host"] = cmk.utils.translations.translate_hostname(
-                        eventd_configuration()["hostname_translation"], event["host"]
-                    )
-                    result = match_event_rule(
-                        self._rule_pack, rule, event, site_configs[event["site"]]
-                    )
-                    if not isinstance(result, ec.MatchSuccess):
-                        html.icon("hyphen", _("Rule does not match: %s") % result.reason)
+                elif simulator:
+                    result = simulator.match_rule(self._rule_pack, rule)
+                    if isinstance(result, UnknownMatch):
+                        html.static_icon(
+                            StaticIcon(IconNames.warning),
+                            title=_(
+                                "The simulator cannot tell whether this rule matches: %(reason)s"
+                            )
+                            % {"reason": result.reason},
+                        )
+                    elif not isinstance(result, ec.MatchSuccess):
+                        html.static_icon(
+                            StaticIcon(IconNames.hyphen),
+                            title=_("Rule does not match: %(reason)s") % {"reason": result.reason},
+                        )
                     else:
-                        cancelling, groups = result.cancelling, result.match_groups
                         if have_match:
                             msg = _("This rule matches, but is overruled by a previous match.")
-                            icon = "checkmark_plus"
+                            icon = StaticIcon(IconNames.checkmark_plus)
                         else:
-                            if cancelling:
-                                msg = _("This rule does a cancelling match.")
-                            else:
-                                msg = _("This rule matches.")
-                            icon = "checkmark"
+                            msg = _rule_match_text(ec.match_outcome(rule, result))
+                            icon = StaticIcon(IconNames.checkmark)
                             have_match = True
-                        if groups:
-                            msg += _(" Match groups: %s") % ",".join(
-                                [g or _("&lt;None&gt;") for g in groups]
-                            )
-                        html.icon(icon, msg)
+                        if groups := message_match_groups_text(result):
+                            msg += _(" Match groups: %(groups)s") % {"groups": groups}
+                        html.static_icon(icon, title=msg)
 
                 if rule.get("invert_matching"):
-                    html.icon("inverted", _("Matching is inverted in this rule"))
-
-                if rule.get("contact_groups") is not None:
-                    html.icon(
-                        "contactgroups",
-                        _("This rule attaches contact group(s) to the events: %s")
-                        % (", ".join(rule["contact_groups"]["groups"]) or _("(none)")),
+                    html.static_icon(
+                        StaticIcon(IconNames.inverted), title=_("Matching is inverted in this rule")
                     )
 
-                table.cell(_("ID"), HTMLWriter.render_a(rule["id"], edit_url))
+                if rule.get("contact_groups") is not None:
+                    html.static_icon(
+                        StaticIcon(IconNames.contactgroups),
+                        title=_("This rule attaches contact group(s) to the events: %(groups)s")
+                        % {"groups": ", ".join(rule["contact_groups"]["groups"]) or _("(none)")},
+                    )
 
-                if edition(cmk.utils.paths.omd_root) is Edition.CME:
+                # The URL of the link tells the rule pack, which would match every row.
+                table.cell(_("ID"), HTMLWriter.render_a(rule["id"], edit_url), search_text="")
+
+                if self._edition is Edition.ULTIMATEMT:
                     table.cell(_("Customer"))
                     if "customer" in self._rule_pack:
                         html.write_text_permissive(
@@ -2547,17 +2952,21 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
                     else:
                         html.write_text_permissive(customer_api().get_customer_name(rule))
 
+                # With the defaults for options a rule written by hand may lack, like the Event
+                # Console applies it
+                shown_rule = rule.copy()
+                ec.add_gui_defaults(shown_rule)
                 if rule.get("drop"):
                     table.cell(_("State"), css=["state statep nowrap"])
                     if rule["drop"] == "skip_pack":
-                        html.write_text_permissive(_("SKIP PACK"))
+                        html.write_text_permissive(_("Skip pack"))
                     else:
                         html.write_text_permissive(_("DROP"))
                 else:
-                    if isinstance(rule["state"], tuple):
-                        stateval: Literal["text_pattern", 0, 1, 2, 3, -1] = rule["state"][0]
+                    if isinstance(shown_rule["state"], tuple):
+                        stateval: Literal["text_pattern", 0, 1, 2, 3, -1] = shown_rule["state"][0]
                     else:
-                        stateval = rule["state"]
+                        stateval = shown_rule["state"]
                     txt = {
                         0: _("OK"),
                         1: _("WARN"),
@@ -2570,15 +2979,20 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
                         _("State"),
                         HTMLWriter.render_span(txt, class_="state_rounded_fill"),
                         css=["state state%s" % stateval],
+                        search_text=txt,
                     )
 
                 # Syslog priority
                 if "match_priority" in rule:
                     prio_from, prio_to = rule["match_priority"]
                     if prio_from == prio_to:
-                        prio_text = priorities[prio_from][1]
+                        prio_text = syslog_priorities[prio_from][1]
                     else:
-                        prio_text = priorities[prio_from][1][:2] + ".." + priorities[prio_to][1][:2]
+                        prio_text = (
+                            syslog_priorities[prio_from][1][:2]
+                            + ".."
+                            + syslog_priorities[prio_to][1][:2]
+                        )
                 else:
                     prio_text = ""
                 table.cell(_("Priority"), prio_text)
@@ -2589,10 +3003,8 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
                     facnr = rule["match_facility"]
                     html.write_text_permissive(facilities[facnr])
 
-                table.cell(
-                    _("Service level"),
-                    dict(service_levels()).get(rule["sl"]["value"], rule["sl"]["value"]),
-                )
+                sl = shown_rule["sl"]["value"]
+                table.cell(_("Service level"), dict(service_levels()).get(sl, sl))
 
                 rh = hits.get(rule["id"], 0)
                 table.cell(_("Hits"), str(rh) if hits else "", css=["number"])
@@ -2602,28 +3014,31 @@ class ModeEventConsoleRules(ABCEventConsoleMode):
                 # ECRuleSpec the match type is wrong for the UI. In the config we only have str.
                 # during EC runtime we may have a pattern in that field.
                 assert not isinstance(match, re.Pattern)
-                table.cell(_("Text to match"), match)
+                table.cell(_("Text to match"), match, search_text=match)
 
                 # Description
-                table.cell(_("Description"))
+                # The link to the context information has its title, e.g. "Context information".
+                table.cell(_("Description"), search_text=rule.get("description", ""))
                 url = rule.get("docu_url")
                 if url:
                     html.icon_button(
-                        url, _("Context information about this rule"), "url", target="_blank"
+                        url,
+                        _("Context information about this rule"),
+                        StaticIcon(IconNames.url),
+                        target="_blank",
                     )
                     html.nbsp()
                 html.write_text_permissive(rule.get("description", ""))
 
                 # Move rule to other pack
-                if len(self._rule_packs) > 1:
-                    table.cell(_("Move to pack..."))
-                    choices: Choices = [("", "")]
-                    choices += [
-                        (pack["id"], pack["title"])
-                        for pack in self._rule_packs
-                        if pack is not self._rule_pack
-                    ]
-                    html.dropdown("_move_to_%s" % rule["id"], choices, onchange="move_to.submit();")
+                if move_choices:
+                    # The rule packs to move the rule to would match every row.
+                    table.cell(_("Move to pack..."), search_text="")
+                    html.dropdown(
+                        "_move_to_" + rule_ref.form_value(),
+                        [("", ""), *move_choices],
+                        ts_function=TSFunctionCall(function_name="submit_form_on_change"),
+                    )
 
     def _filter_mkeventd_rules(
         self, search_expression: str, rule_pack: ec.ECRulePack
@@ -2653,58 +3068,70 @@ def _add_change_for_sites(
     text: str,
     rule_or_rulepack: DictionaryModel | ec.ECRulePackSpec,
     config_domain: ConfigDomainEventConsole,
-    use_git: bool,
+    pending_changes: PendingChanges,
+    edition: Edition,
 ) -> None:
-    """If CME, add the changes only for the customer's sites if customer is configured"""
+    """In case of Ultimate with multi-tenancy, add the changes only for the customer's sites if customer is configured"""
     customer_id: str | None = rule_or_rulepack.get("customer")
-    if edition(cmk.utils.paths.omd_root) is Edition.CME and customer_id is not None:
+    if edition is Edition.ULTIMATEMT and customer_id is not None:
         sites_ = list(customer_api().get_sites_of_customer(customer_id).keys())
     else:
         sites_ = _get_event_console_sync_sites()
 
-    _changes.add_change(
-        action_name=action_name,
-        text=text,
-        user_id=user.id,
-        domains=[config_domain],
-        sites=sites_,
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name=action_name,
+            text=text,
+            domains=[config_domain.ident()],
+        ),
+        ChangeScope.sites(sites_),
     )
 
 
 class ModeEventConsoleEditRulePack(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_edit_rule_pack"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.edit"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleRulePacks
 
+    @override
     def _from_vars(self) -> None:
-        self._edit_nr = request.get_integer_input_mandatory("edit", -1)  # missing -> new rule pack
-        self._new = self._edit_nr < 0
-
-        if self._new:
-            self._rule_pack: ec.ECRulePack = ec.default_rule_pack(rules=[])
+        if request.has_var("edit"):
+            # Links from before rule packs were addressed by their ID, e.g. bookmarks, would add one.
+            raise MKUserError("edit", _("The link to this rule pack is outdated."))
+        self._edit_nr: int | None  # missing -> new rule pack
+        self._rule_pack: ec.ECRulePack
+        if request.has_var("rule_pack"):
+            self._edit_nr = self._requested_rule_pack_position("rule_pack")
+            self._rule_pack = self._rule_packs[self._edit_nr]
+            id_to_mkp = _rule_pack_to_mkp_map(self._paths, self._edition)
+            self._type = ec.RulePackType.type_of(self._rule_pack, id_to_mkp)
         else:
-            try:
-                self._rule_pack = self._rule_packs[self._edit_nr]
-            except IndexError:
-                raise MKUserError("edit", _("The rule pack you are trying to edit does not exist."))
+            self._edit_nr = None
+            self._rule_pack = ec.default_rule_pack(rules=[])
+            # Not the type of the rule pack of an MKP with the same ID, which would fix the ID and
+            # title.
+            self._type = ec.RulePackType.internal
 
-        id_to_mkp = self._get_rule_pack_to_mkp_map()
-        self._type = ec.RulePackType.type_of(self._rule_pack, id_to_mkp)
-
+    @override
     def title(self) -> str:
-        if self._new:
+        if self._edit_nr is None:
             return _("Add rule pack")
-        return _("Edit rule pack %s") % self._rule_packs[self._edit_nr]["id"]
+        return _("Edit rule pack %(rule_pack_id)s") % {
+            "rule_pack_id": self._rule_packs[self._edit_nr]["id"]
+        }
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = make_simple_form_page_menu(
             _("Rule pack"), breadcrumb, form_name="rule_pack", button_name="_save"
@@ -2724,16 +3151,18 @@ class ModeEventConsoleEditRulePack(ABCEventConsoleMode):
         )
         return menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("mkeventd_rule_packs"))
 
-        existing_rules = [] if self._new else self._rule_pack["rules"]
+        existing_rules = self._rule_pack["rules"]
 
-        vs = self._valuespec()
+        elements = self._form_elements()
+        vs = vs_mkeventd_rule_pack(elements)
         rule_pack_dict = vs.from_html_vars("rule_pack")
         vs.validate_value(rule_pack_dict, "rule_pack")
-        if edition(cmk.utils.paths.omd_root) is Edition.CME and "customer" in rule_pack_dict:
+        if self._edition is Edition.ULTIMATEMT and "customer" in rule_pack_dict:
             self._rule_pack = ec.ECRulePackSpec(
                 id=rule_pack_dict["id"],
                 title=rule_pack_dict["title"],
@@ -2749,118 +3178,157 @@ class ModeEventConsoleEditRulePack(ABCEventConsoleMode):
                 rules=existing_rules,
             )
 
+        if self._edit_nr is not None and self._type is ec.RulePackType.unmodified_mkp:
+            rp = self._rule_packs[self._edit_nr]
+            assert isinstance(rp, ec.MkpRulePackProxy)
+            # Only the fields of the form count, e.g. not the customer of an MKP made with another
+            # edition, and a missing option counts with the editor's default.
+            form_keys = [key for key, _vs in elements]
+            stored = {key: rp.get(key) for key in form_keys}
+            stored["disabled"] = ec.rule_pack_disabled(rp)
+            if all(rule_pack_dict.get(key) == stored[key] for key in form_keys):
+                # Unchanged, it stays the rule pack of the MKP instead of becoming a modified copy.
+                return redirect(mode_url("mkeventd_rule_packs"))
+
         new_id = self._rule_pack["id"]
 
-        # Make sure that ID is unique
-        for nr, other_rule_pack in enumerate(self._rule_packs):
-            if self._new or nr != self._edit_nr:
-                if other_rule_pack["id"] == new_id:
-                    raise MKUserError(
-                        "rule_pack_p_id", _("A rule pack with this ID already exists.")
-                    )
+        # Make sure that ID is unique. Several rule packs may have the same ID already, and the ID
+        # of one of an MKP is fixed, so only a new ID needs to be unique.
+        if (self._edit_nr is None or new_id != self._rule_packs[self._edit_nr]["id"]) and any(
+            other_rule_pack["id"] == new_id for other_rule_pack in self._rule_packs
+        ):
+            raise MKUserError("rule_pack_p_id", _("A rule pack with this ID already exists."))
 
-        if self._new:
+        if self._edit_nr is None:
             self._rule_packs.insert(0, self._rule_pack)
-        elif isinstance(rp := self._rule_packs[self._edit_nr], ec.MkpRulePackProxy):
+        elif self._type is ec.RulePackType.exported:
+            rp = self._rule_packs[self._edit_nr]
+            assert isinstance(rp, ec.MkpRulePackProxy)
             rp.rule_pack = self._rule_pack
             self._export_mkp_rule_pack(self._rule_pack, config)
-        elif self._type in (ec.RulePackType.internal, ec.RulePackType.modified_mkp):
-            self._rule_packs[self._edit_nr] = self._rule_pack
         else:
+            # Like changing its rules, this replaces an unmodified rule pack of an MKP by a modified
+            # copy, leaving the files of the MKP alone.
             self._rule_packs[self._edit_nr] = self._rule_pack
 
         self._save_rules(config)
 
-        if self._new:
+        pending_changes = _pending_changes_for_ec(config=config, acting_user=user.id)
+        if self._edit_nr is None:
             _add_change_for_sites(
                 action_name="new-rule-pack",
-                text=_("Created new rule pack with id %s") % self._rule_pack["id"],
+                text=_("Created new rule pack with ID %(rule_pack_id)s")
+                % {"rule_pack_id": self._rule_pack["id"]},
                 rule_or_rulepack=self._rule_pack,
                 config_domain=self._config_domain,
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
+                edition=self._edition,
             )
         else:
             _add_change_for_sites(
                 action_name="edit-rule-pack",
-                text=_("Modified rule pack %s") % self._rule_pack["id"],
+                text=_("Modified rule pack %(rule_pack_id)s")
+                % {"rule_pack_id": self._rule_pack["id"]},
                 rule_or_rulepack=self._rule_pack,
                 config_domain=self._config_domain,
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
+                edition=self._edition,
             )
         return redirect(mode_url("mkeventd_rule_packs"))
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         with html.form_context("rule_pack"):
-            vs = self._valuespec()
+            vs = vs_mkeventd_rule_pack(self._form_elements())
             vs.render_input("rule_pack", dict(self._rule_pack))
             vs.set_focus("rule_pack")
             html.hidden_fields()
 
-    def _valuespec(self) -> Dictionary:
+    def _form_elements(self) -> list[DictionaryEntry]:
         if self._type == ec.RulePackType.internal:
-            return vs_mkeventd_rule_pack()
-        return vs_mkeventd_rule_pack(
-            fixed_id=self._rule_pack["id"], fixed_title=self._rule_pack["title"]
+            return _rule_pack_elements(self._edition)
+        return _rule_pack_elements(
+            self._edition, fixed_id=self._rule_pack["id"], fixed_title=self._rule_pack["title"]
         )
 
 
 class ModeEventConsoleEditRule(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_edit_rule"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.edit"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleRules
 
+    @override
     def _from_vars(self) -> None:
-        if request.has_var("rule_pack"):
-            self._rule_pack_nr, self._rule_pack = self._rule_pack_with_id(request.var("rule_pack"))
-
-        else:
+        for varname in ("edit", "clone"):
+            if request.has_var(varname):
+                # Links from before rules were addressed by their ID, e.g. bookmarks, would add one.
+                raise MKUserError(varname, _("The link to this rule is outdated."))
+        if not request.has_var("rule_pack"):
             # In links from multisite views the rule pack is not known.
             # We just know the rule id and need to find the pack ourselves.
-            rule_id = request.get_ascii_input_mandatory("rule_id")
-
-            rule_pack = None
-            for nr, pack in enumerate(self._rule_packs):
-                for rnr, rule in enumerate(pack["rules"]):
-                    if rule_id == rule["id"]:
-                        self._rule_pack_nr, rule_pack = nr, pack
-                        request.set_var("edit", str(rnr))
-                        request.set_var("rule_pack", pack["id"])
-                        break
-
-            if not rule_pack:
+            rule_id = request.get_str_input_mandatory("rule_id")
+            editor_vars = next(
+                (
+                    vars_
+                    for rule, vars_ in rules_with_editor_vars(self._rule_packs)
+                    if rule["id"] == rule_id
+                ),
+                None,
+            )
+            if editor_vars is None:
                 raise MKUserError("rule_id", _("The rule you are trying to edit does not exist."))
-            self._rule_pack = rule_pack
+            # The form passes them on to saving the rule.
+            for varname, value in editor_vars:
+                request.set_var(varname, str(value))
 
-        self._edit_nr = request.get_integer_input_mandatory("edit", -1)  # missing -> new rule
-        self._clone_nr = request.get_integer_input_mandatory(
-            "clone", -1
-        )  # Only needed in 'new' mode
-        self._new = self._edit_nr < 0
+        self._rule_pack_nr, self._rule_pack, self._rule_pack_ref = self._requested_rule_pack()
 
-        if self._new:
+        rule_ids = _rule_ids(self._rule_pack["rules"])
+        self._edit_nr = (  # missing -> new rule
+            RuleRef.existing_position(
+                rule_ids, "edit_rule", _("The rule you are trying to edit does not exist.")
+            )
+            if request.has_var("edit_rule")
+            else None
+        )
+        self._clone_nr: int | None  # Only needed in 'new' mode
+        if not request.has_var("clone_rule"):
+            self._clone_nr = None
+        elif request.has_var("_transid"):
+            # Saving the copy needs the original only for the position of the copy, and another
+            # user may have deleted it meanwhile. The copy comes first then, like a new rule.
+            self._clone_nr = RuleRef.from_request("clone_rule").position_in(rule_ids)
+        else:
+            self._clone_nr = RuleRef.existing_position(
+                rule_ids, "clone_rule", _("The rule you are trying to copy does not exist.")
+            )
+
+        if self._edit_nr is None:
             self._rule = ec.Rule({})
-            if self._clone_nr >= 0:
+            if self._clone_nr is not None:
                 self._rule.update(list(self._rule_pack["rules"])[self._clone_nr])
         else:
-            try:
-                self._rule = list(self._rule_pack["rules"])[self._edit_nr]
-            except IndexError:
-                raise MKUserError("edit", _("The rule you are trying to edit does not exist."))
+            self._rule = list(self._rule_pack["rules"])[self._edit_nr]
 
+    @override
     def title(self) -> str:
-        if self._new:
+        if self._edit_nr is None:
             return _("Add rule")
-        return _("Edit rule %s") % list(self._rule_pack["rules"])[self._edit_nr]["id"]
+        return _("Edit rule %(rule_id)s") % {"rule_id": self._rule["id"]}
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = make_simple_form_page_menu(
             _("Rule"), breadcrumb, form_name="rule", button_name="_save"
@@ -2880,31 +3348,38 @@ class ModeEventConsoleEditRule(ABCEventConsoleMode):
         )
         return menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
-            return redirect(mode_url("mkeventd_rules", rule_pack=self._rule_pack["id"]))
+        rules_url = _rules_url(self._rule_pack_ref, self._search_expression())
+        if not transactions.check_transaction(request):
+            return redirect(rules_url)
 
-        if not self._new:
-            old_id = self._rule["id"]
         vs = self._valuespec(config.sites)
         rule = vs.from_html_vars("rule")
         vs.validate_value(dict(rule), "rule")
-        if not self._new and old_id != rule["id"]:
+        if self._edit_nr is not None and self._rule["id"] != rule["id"]:
             raise MKUserError(
                 "rule_p_id", _("It is not allowed to change the ID of an existing rule.")
             )
-        if self._new:
+        if self._edit_nr is None:
             for pack in self._rule_packs:
                 for r in pack["rules"]:
                     if r["id"] == rule["id"]:
                         raise MKUserError(
                             "rule_p_id",
-                            _("A rule with this ID already exists in rule pack <b>%s</b>.")
-                            % pack["title"],
+                            _(
+                                "A rule with this ID already exists in rule pack <b>%(pack_title)s</b>."
+                            )
+                            % {"pack_title": pack["title"]},
                         )
-
         try:
+            with warnings.catch_warnings(action="error", category=FutureWarning):
+                num_groups = re.compile(rule["match"]).groups
+
+        except FutureWarning as e:
+            warnings.warn(f"{e} in {rule['match']}", RegexFutureWarning)
             num_groups = re.compile(rule["match"]).groups
+
         except Exception:
             raise MKUserError("rule_p_match", _("Invalid regular expression"))
         if num_groups > 9:
@@ -2934,38 +3409,32 @@ class ModeEventConsoleEditRule(ABCEventConsoleMode):
         while num_repl > num_groups:
             repl = "\\%d" % num_repl
             for name, value in rule.items():
-                if name.startswith("set_") and isinstance(value, str):
-                    if repl in value:
-                        raise MKUserError(
-                            "rule_p_" + name,
-                            _(
-                                "You are using the replacement reference <tt>\\%d</tt>, "
-                                "but your match text has only %d subgroups."
-                            )
-                            % (num_repl, num_groups),
+                if name.startswith("set_") and isinstance(value, str) and repl in value:
+                    raise MKUserError(
+                        "rule_p_" + name,
+                        _(
+                            "You are using the replacement reference <tt>\\%(num_repl)d</tt>, "
+                            "but your match text has only %(num_groups)d subgroups."
                         )
+                        % {"num_repl": num_repl, "num_groups": num_groups},
+                    )
             num_repl -= 1
 
-        if edition(cmk.utils.paths.omd_root) is Edition.CME and "customer" in self._rule_pack:
-            try:
+        if self._edition is Edition.ULTIMATEMT and "customer" in self._rule_pack:
+            with contextlib.suppress(KeyError):
                 del rule["customer"]
-            except KeyError:
-                pass
 
-        id_to_mkp = self._get_rule_pack_to_mkp_map()
+        id_to_mkp = _rule_pack_to_mkp_map(self._paths, self._edition)
         type_ = ec.RulePackType.type_of(self._rule_pack, id_to_mkp)
-        if type_ == ec.RulePackType.unmodified_mkp:
-            ec.override_rule_pack_proxy(self._rule_pack_nr, self._rule_packs)
-            rules = list(self._rule_packs[self._rule_pack_nr]["rules"])
-        else:
-            rules = list(self._rule_pack["rules"])
+        self._rule_pack = self._writable_rule_pack(self._rule_pack_nr, type_)
+        rules = list(self._rule_pack["rules"])
 
-        if self._new and self._clone_nr >= 0:
-            rules[self._clone_nr : self._clone_nr] = [rule]
-        elif self._new:
-            rules[0:0] = [rule]
-        else:
+        if self._edit_nr is not None:
             rules[self._edit_nr] = rule
+        elif self._clone_nr is not None:
+            rules[self._clone_nr : self._clone_nr] = [rule]
+        else:
+            rules[0:0] = [rule]
 
         self._rule_pack["rules"] = rules
 
@@ -2973,13 +3442,15 @@ class ModeEventConsoleEditRule(ABCEventConsoleMode):
             self._export_mkp_rule_pack(self._rule_pack, config)
         self._save_rules(config)
 
-        if self._new:
+        pending_changes = _pending_changes_for_ec(config=config, acting_user=user.id)
+        if self._edit_nr is None:
             _add_change_for_sites(
                 action_name="new-rule",
                 text=("Created new event correlation rule with id %s") % rule["id"],
                 rule_or_rulepack=rule,
                 config_domain=self._config_domain,
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
+                edition=self._edition,
             )
         else:
             _add_change_for_sites(
@@ -2987,12 +3458,12 @@ class ModeEventConsoleEditRule(ABCEventConsoleMode):
                 text=("Modified event correlation rule %s") % rule["id"],
                 rule_or_rulepack=rule,
                 config_domain=self._config_domain,
-                use_git=config.wato_use_git,
+                pending_changes=pending_changes,
+                edition=self._edition,
             )
-            # Reset hit counters of this rule
-            execute_command("RESETCOUNTERS", [rule["id"]], omd_site())
-        return redirect(mode_url("mkeventd_rules", rule_pack=self._rule_pack["id"]))
+        return redirect(rules_url)
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         with html.form_context("rule"):
@@ -3002,25 +3473,30 @@ class ModeEventConsoleEditRule(ABCEventConsoleMode):
             html.hidden_fields()
 
     def _valuespec(self, site_configs: SiteConfigurations) -> Dictionary:
-        return _vs_mkeventd_rule(site_configs, self._rule_pack.get("customer"))
+        return _vs_mkeventd_rule(site_configs, self._edition, self._rule_pack.get("customer"))
 
 
 class ModeEventConsoleStatus(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_status"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return []
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleRulePacks
 
+    @override
     def title(self) -> str:
         return _("Local server status")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -3038,31 +3514,33 @@ class ModeEventConsoleStatus(ABCEventConsoleMode):
             breadcrumb=breadcrumb,
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
         if not user.may("mkeventd.switchmode"):
             return None
 
+        new_mode: Literal["sync", "takeover"] = "takeover"
+
         if request.has_var("_switch_sync"):
             new_mode = "sync"
-        else:
-            new_mode = "takeover"
-        execute_command("SWITCHMODE", [new_mode], omd_site())
+
+        LivestatusClient(sites.live()).command(ECSwitchMode(mode=new_mode), omd_site())
         log_audit(
             action="mkeventd-switchmode",
             message="Switched replication slave mode to %s" % new_mode,
             user_id=user.id,
             use_git=config.wato_use_git,
         )
-        flash(_("Switched to %s mode") % new_mode)
+        flash(_("Switched to %(new_mode)s mode") % {"new_mode": new_mode})
         return None
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
 
-        warning = _("The Event Console Daemon is currently not running. ")
+        warning = _("The Event Console daemon is currently not running. ")
         warning += _(
-            "Please make sure that you have activated it with <tt>omd config set MKEVENTD on</tt> "
-            "before starting this site."
+            "Please make sure that you have activated it with <tt>omd config set MKEVENTD on</tt> before starting this site."
         )
 
         if not daemon_running():
@@ -3077,7 +3555,7 @@ class ModeEventConsoleStatus(ABCEventConsoleMode):
         repl_mode = status["status_replication_slavemode"]
         html.h3(_("Current status of local Event Console"))
         html.open_ul()
-        html.li(_("Event Daemon is running."))
+        html.li(_("Event daemon is running."))
         html.open_li()
         html.write_text_permissive("%s: " % _("Current replication mode"))
         html.open_b()
@@ -3085,20 +3563,23 @@ class ModeEventConsoleStatus(ABCEventConsoleMode):
             {
                 "sync": _("synchronize"),
                 "takeover": _("Takeover!"),
-            }.get(repl_mode, _("master / standalone"))
+            }.get(repl_mode, _("central / standalone"))
         )
         html.close_b()
         html.close_li()
         if repl_mode in ["sync", "takeover"]:
             html.open_li()
             html.write_text_permissive(
-                _("Status of last synchronization: <b>%s</b>")
-                % (status["status_replication_success"] and _("Success") or _("Failed!"))
+                _("Status of last synchronization: <b>%(status)s</b>")
+                % {"status": status["status_replication_success"] and _("Success") or _("Failed!")}
             )
             html.close_li()
             last_sync = status["status_replication_last_sync"]
             if last_sync:
-                html.li(_("Last successful sync %d seconds ago.") % (time.time() - last_sync))
+                html.li(
+                    _("Last successful sync %(seconds)d seconds ago.")
+                    % {"seconds": time.time() - last_sync}
+                )
             else:
                 html.li(_("No successful synchronization so far."))
 
@@ -3118,155 +3599,28 @@ class ModeEventConsoleStatus(ABCEventConsoleMode):
                 html.hidden_fields()
 
 
-class ModeEventConsoleSettings(ABCEventConsoleMode, ABCGlobalSettingsMode):
-    @classmethod
-    def name(cls) -> str:
-        return "mkeventd_config"
-
-    @staticmethod
-    def static_permissions() -> Collection[PermissionName]:
-        return ["mkeventd.config"]
-
-    @classmethod
-    def parent_mode(cls) -> type[WatoMode] | None:
-        return ModeEventConsoleRulePacks
-
-    def __init__(self) -> None:
-        super().__init__()
-
-        self._default_values = self._config_domain.default_globals()
-        self._current_settings = dict(load_configuration_settings())
-
-    @staticmethod
-    def _get_groups(show_all: bool) -> Iterable[ConfigVariableGroup]:
-        return [
-            g
-            for g in sorted(
-                config_variable_group_registry.values(), key=lambda grp: grp.sort_index()
-            )
-            if g
-            in (
-                ConfigVariableGroupEventConsoleGeneric,
-                ConfigVariableGroupEventConsoleLogging,
-                ConfigVariableGroupEventConsoleSNMP,
-            )
-        ]
-
-    def title(self) -> str:
-        if self._search:
-            return html_escape(_("Event Console configuration matching '%s'") % self._search)
-        return _("Event Console configuration")
-
-    def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = PageMenu(
-            dropdowns=[
-                PageMenuDropdown(
-                    name="related",
-                    title=_("Related"),
-                    topics=[
-                        PageMenuTopic(
-                            title=_("Setup"),
-                            entries=list(_page_menu_entries_related_ec(self.name())),
-                        ),
-                    ],
-                ),
-            ],
-            breadcrumb=breadcrumb,
-            inpage_search=PageMenuSearch(),
-        )
-
-        return menu
-
-    # TODO: Consolidate with ModeEditGlobals.action()
-    def action(self, config: Config) -> ActionResult:
-        varname = request.var("_varname")
-        action = request.var("_action")
-        if not varname:
-            return None
-
-        try:
-            config_variable = config_variable_registry[varname]
-        except KeyError:
-            raise MKUserError("_varname", _("The requested global setting does not exist."))
-
-        def_value = config_variable.valuespec().default_value()
-
-        if not transactions.check_transaction():
-            return None
-
-        if varname in self._current_settings:
-            self._current_settings[varname] = not self._current_settings[varname]
-        else:
-            self._current_settings[varname] = not def_value
-        msg = _("Changed Configuration variable %s to %s.") % (
-            varname,
-            self._current_settings[varname] and _("on") or _("off"),
-        )
-
-        save_global_settings(self._current_settings)
-
-        self._add_change(
-            action_name="edit-configvar",
-            text=msg,
-            use_git=config.wato_use_git,
-        )
-
-        if action == "_reset":
-            flash(msg)
-        return redirect(mode_url("mkeventd_config"))
-
-    @property
-    def edit_mode_name(self) -> str:
-        return "mkeventd_edit_configvar"
-
-    def page(self, config: Config) -> None:
-        self._verify_ec_enabled(enabled=config.mkeventd_enabled)
-        self._show_configuration_variables(debug=config.debug)
-
-
 ConfigVariableGroupEventConsoleGeneric = ConfigVariableGroup(
-    title=_l("Event Console: Generic"),
+    title=_l("Event Console: generic"),
     sort_index=18,
+    icon=IconNames.event_console,
+    description=_l("Configures general Event Console settings"),
 )
 
 
 ConfigVariableGroupEventConsoleLogging = ConfigVariableGroup(
-    title=_l("Event Console: Logging & diagnose"),
+    title=_l("Event Console: logging & diagnose"),
     sort_index=19,
+    icon=IconNames.event_console,
+    description=_l("Configures Event Console logging and diagnostic settings"),
 )
 
 
 ConfigVariableGroupEventConsoleSNMP = ConfigVariableGroup(
     title=_l("Event Console: SNMP traps"),
     sort_index=20,
+    icon=IconNames.event_console,
+    description=_l("Configures how the Event Console receives SNMP traps"),
 )
-
-
-class ModeEventConsoleEditGlobalSetting(ABCEditGlobalSettingMode):
-    @classmethod
-    def name(cls) -> str:
-        return "mkeventd_edit_configvar"
-
-    @staticmethod
-    def static_permissions() -> Collection[PermissionName]:
-        return ["mkeventd.config"]
-
-    @classmethod
-    def parent_mode(cls) -> type[WatoMode] | None:
-        return ModeEventConsoleSettings
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._need_restart = None
-
-    def title(self) -> str:
-        return _("Event Console configuration")
-
-    def _affected_sites(self) -> list[SiteId]:
-        return _get_event_console_sync_sites()
-
-    def _back_url(self) -> str:
-        return ModeEventConsoleSettings.mode_url()
 
 
 def _get_event_console_sync_sites() -> list[SiteId]:
@@ -3274,29 +3628,71 @@ def _get_event_console_sync_sites() -> list[SiteId]:
     return [s[0] for s in get_event_console_site_choices()]
 
 
+def _reset_rule_hit_counters() -> bool:
+    """Resets the hit counters of all rules on the sites running the rules, telling whether any
+    site reset them
+
+    The rule lists add up the hits of all sites. Sites without a connection, e.g. ones disabled in
+    the "Site status" snap-in, keep their counters, and so do sites being down or failing to take
+    the command, e.g. ones gone down meanwhile. Their hits count again once the rule lists reach
+    them, so a warning names them, instead of an error, as the others reset theirs already. The
+    Event Console resets the counters of a changed rule itself, once it is in effect."""
+    client = LivestatusClient(sites.live())
+    sync_sites = _get_event_console_sync_sites()
+    failed_sites: list[SiteId] = []
+    for site in sync_sites:
+        try:
+            client.command(ECResetCounters(), site)
+        # The former for a site without a connection, the latter also for a site known to be down
+        except MKLivestatusConfigError, MKLivestatusSocketError:
+            failed_sites.append(site)
+    if failed_sites:
+        flash(
+            _("Could not reset the rule hit counters on these sites: %(sites)s")
+            % {"sites": ", ".join(failed_sites)},
+            msg_type="warning",
+        )
+    return len(failed_sites) < len(sync_sites)
+
+
+def _pending_changes_for_ec(*, config: Config, acting_user: UserId | None) -> PendingChanges:
+    return make_pending_changes(
+        activation_sites=activation_sites(config.sites),
+        local_site=omd_site(),
+        acting_user=acting_user,
+        use_git=config.wato_use_git,
+    )
+
+
 @dataclass
 class MIBInfo:
     size: int
-    name: str
+    name: ec.MibName | None
+    """The name of the MIB the file defines, unless its header tells none"""
     organization: str
 
 
 class ModeEventConsoleMIBs(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_mibs"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.config"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleRulePacks
 
+    @override
     def title(self) -> str:
         return _("SNMP MIBs for trap translation")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -3309,7 +3705,7 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add one or multiple MIBs"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
                                         makeuri_contextless(
                                             request,
@@ -3327,7 +3723,7 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                                 PageMenuEntry(
                                     title=_("Delete MIBs"),
                                     shortcut_title=_("Delete selected MIBs"),
-                                    icon_name="delete",
+                                    icon_name=StaticIcon(IconNames.delete),
                                     item=make_confirmed_form_submit_link(
                                         form_name="bulk_delete_form",
                                         button_name="_bulk_delete_custom_mibs",
@@ -3354,21 +3750,23 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
             breadcrumb=breadcrumb,
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url())
 
+        pending_changes = _pending_changes_for_ec(config=config, acting_user=user.id)
         if filename := request.var("_delete"):
             if info := self._load_snmp_mibs(self._paths.local_mibs_dir.value).get(filename):
-                self._delete_mib(filename, info.name, use_git=config.wato_use_git)
+                self._delete_mib(filename, info.name, pending_changes=pending_changes)
         elif request.var("_bulk_delete_custom_mibs"):
-            self._bulk_delete_custom_mibs_after_confirm(use_git=config.wato_use_git)
+            self._bulk_delete_custom_mibs_after_confirm(pending_changes=pending_changes)
 
         return redirect(self.mode_url())
 
-    def _bulk_delete_custom_mibs_after_confirm(self, *, use_git: bool) -> None:
+    def _bulk_delete_custom_mibs_after_confirm(self, *, pending_changes: PendingChanges) -> None:
         custom_mibs = self._load_snmp_mibs(self._paths.local_mibs_dir.value)
         selected_custom_mibs: list[str] = []
         for varname, _value in request.itervars(prefix="_c_mib_"):
@@ -3378,19 +3776,24 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                     selected_custom_mibs.append(filename)
 
         for filename in selected_custom_mibs:
-            self._delete_mib(filename, custom_mibs[filename].name, use_git=use_git)
+            self._delete_mib(filename, custom_mibs[filename].name, pending_changes=pending_changes)
 
-    def _delete_mib(self, filename: str, mib_name: str, *, use_git: bool) -> None:
+    def _delete_mib(
+        self, filename: str, mib_name: ec.MibName | None, *, pending_changes: PendingChanges
+    ) -> None:
         self._add_change(
             action_name="delete-mib",
-            text=_("Deleted MIB %s") % filename,
-            use_git=use_git,
+            text=_("Deleted MIB %(filename)s") % {"filename": filename},
+            pending_changes=pending_changes,
         )
         pyc_suffix = f".cpython-{sys.version_info.major}{sys.version_info.minor}.pyc"
         compiled_mibs_dir = self._paths.compiled_mibs_dir.value
+        # The compiler names the compiled module like the definition, not like the file, which may
+        # be named like the compiled module of another MIB.
+        names = [] if mib_name is None else [Path(mib_name)]
         for path in {
             compiled_mibs_dir / p
-            for f in (Path(filename), Path(mib_name))
+            for f in names
             for p in (
                 f.with_suffix(".py"),
                 ("__pycache__" / f).with_suffix(pyc_suffix),
@@ -3398,19 +3801,28 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
         } | {self._paths.local_mibs_dir.value / filename}:
             path.unlink(missing_ok=True)
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         for mib_path, title, deletable in self._mib_dirs():
             if deletable:
                 with html.form_context("bulk_delete_form", method="POST"):
-                    self._show_mib_table(mib_path, title, deletable)
+                    self._show_mib_table(
+                        mib_path, title, deletable, table_row_limit=config.table_row_limit
+                    )
                     html.hidden_fields()
                     html.end_form()
             else:
-                self._show_mib_table(mib_path, title, deletable)
+                self._show_mib_table(
+                    mib_path, title, deletable, table_row_limit=config.table_row_limit
+                )
 
-    def _show_mib_table(self, path: Path, title: str, deletable: bool) -> None:
-        with table_element("mibs_%s" % path, title, searchable=False) as table:
+    def _show_mib_table(
+        self, path: Path, title: str, deletable: bool, *, table_row_limit: int
+    ) -> None:
+        with table_element(
+            "mibs_%s" % path, title, searchable=False, limit=table_row_limit
+        ) as table:
             for filename, mib in sorted(self._load_snmp_mibs(path).items()):
                 table.row()
 
@@ -3420,7 +3832,7 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                             "_toggle_group",
                             type_="button",
                             class_="checkgroup",
-                            onclick="cmk.selection.toggle_all_rows();",
+                            **ClickAction(action="selection_toggle_all_rows").data_attributes(),
                             value="X",
                         )
                     )
@@ -3429,15 +3841,21 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                 table.cell(_("Actions"), css=["buttons"])
                 if deletable:
                     delete_url = make_confirm_delete_link(
-                        url=make_action_link([("mode", "mkeventd_mibs"), ("_delete", filename)]),
+                        i18n=_,
+                        url=makeactionuri_contextless(
+                            request,
+                            transactions.get(),
+                            [("mode", "mkeventd_mibs"), ("_delete", filename)],
+                            filename="wato.py",
+                        ),
                         title=_("Delete MIB file"),
-                        message=_("Filename: %s") % str(filename),
+                        message=_("File name: %(filename)s") % {"filename": str(filename)},
                         suffix=mib.name,
                     )
-                    html.icon_button(delete_url, _("Delete this MIB"), "delete")
+                    html.icon_button(delete_url, _("Delete this MIB"), StaticIcon(IconNames.delete))
 
-                table.cell(_("Filename"), filename)
-                table.cell(_("MIB"), mib.name)
+                table.cell(_("File name"), filename)
+                table.cell(_("MIB"), mib.name or "")
                 table.cell(_("Organization"), mib.organization)
                 table.cell(_("Size"), cmk.utils.render.fmt_bytes(mib.size), css=["number"])
 
@@ -3449,15 +3867,15 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
         }
 
     def _parse_snmp_mib_header(self, path: Path) -> MIBInfo:
-        # read up to first "OBJECT IDENTIFIER" declaration
-        head = ""
-        with path.open() as f:
+        # Read up to the first "OBJECT IDENTIFIER" declaration, which comes after the definition.
+        # Comments may mention "OBJECT IDENTIFIER", too.
+        header: list[str] = []
+        with path.open(encoding="utf-8", errors="replace") as f:
             for line in f:
-                if line.startswith("--"):
-                    continue
-                if "OBJECT IDENTIFIER" in line:
+                header.append(line)
+                if not line.lstrip().startswith("--") and "OBJECT IDENTIFIER" in line:
                     break  # seems the header is finished
-                head += line
+        head = "".join(line for line in header if not line.lstrip().startswith("--"))
         # now try to extract some relevant information from the header
         return MIBInfo(
             size=path.stat().st_size,
@@ -3466,30 +3884,32 @@ class ModeEventConsoleMIBs(ABCEventConsoleMode):
                 if (matches := re.search('ORGANIZATION[^"]+"([^"]+)"', head, re.M))
                 else ""
             ),
-            name=(
-                matches.group(1)
-                if (matches := re.search(r"^\s*([A-Z0-9][A-Z0-9-]+)\s", head, re.I | re.M))
-                else ""
-            ),
+            # Like the upload, which names the compiled module like that, e.g. for deleting it.
+            name=defined_module_name(header),
         )
 
 
 class ModeEventConsoleUploadMIBs(ABCEventConsoleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "mkeventd_upload_mibs"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["mkeventd.config"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEventConsoleMIBs
 
+    @override
     def title(self) -> str:
         return _("Upload SNMP MIBs")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = make_simple_form_page_menu(
             _("MIBs"),
@@ -3513,17 +3933,21 @@ class ModeEventConsoleUploadMIBs(ABCEventConsoleMode):
         )
         return menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         if not request.uploaded_file("_upload_mib"):
-            return None
+            return None  # type: ignore[unreachable]
         filename, mimetype, content = request.uploaded_file("_upload_mib")
         if filename:
             try:
                 flash(
                     self._upload_mib(
-                        filename, mimetype, content, use_git=config.wato_use_git, debug=config.debug
+                        filename,
+                        mimetype,
+                        content,
+                        pending_changes=_pending_changes_for_ec(config=config, acting_user=user.id),
                     )
                 )
                 return None
@@ -3534,117 +3958,33 @@ class ModeEventConsoleUploadMIBs(ABCEventConsoleMode):
         return None
 
     def _upload_mib(
-        self, filename: str, mimetype: str, content: bytes, *, use_git: bool, debug: bool
+        self,
+        filename: str,
+        mimetype: str,
+        content: bytes,
+        *,
+        pending_changes: PendingChanges,
     ) -> str:
-        self._validate_mib_file_name(filename)
+        def add_change(stored_filename: str, msg: str) -> None:
+            self._add_change(
+                action_name="uploaded-mib",
+                text=_("MIB %(filename)s: %(msg)s") % {"filename": stored_filename, "msg": msg},
+                pending_changes=pending_changes,
+            )
 
-        if self._is_zipfile(io.BytesIO(content)):
-            msg = self._process_uploaded_zip_file(filename, content, use_git=use_git, debug=debug)
-        else:
-            if (
-                mimetype == "application/tar"
-                or filename.lower().endswith(".gz")
-                or filename.lower().endswith(".tgz")
-            ):
-                raise Exception(_("Sorry, uploading TAR/GZ files is not yet implemented."))
-
-            msg = self._process_uploaded_mib_file(filename, content, use_git=use_git, debug=debug)
-
-        return msg
-
-    # Used zipfile.is_zipfile(io.BytesIO(content)) before, but this only
-    # possible with python 2.7. zipfile is only supporting checking of files by
-    # their path.
-    def _is_zipfile(self, fo: io.BytesIO) -> bool:
-        try:
-            with zipfile.ZipFile(fo) as _opened_file:
-                pass
-            return True
-        except zipfile.BadZipfile:
-            return False
-
-    def _process_uploaded_zip_file(
-        self, filename: str, content: bytes, *, use_git: bool, debug: bool
-    ) -> str:
-        with zipfile.ZipFile(io.BytesIO(content)) as zip_obj:
-            messages = []
-            success, fail = 0, 0
-            for entry in zip_obj.infolist():
-                mib_file_name = entry.filename
-                try:
-                    if mib_file_name[-1] == "/":
-                        continue  # silently skip directories
-                    self._validate_mib_file_name(mib_file_name)
-                    with zip_obj.open(mib_file_name) as mib_obj:
-                        messages.append(
-                            self._process_uploaded_mib_file(
-                                mib_file_name, mib_obj.read(), use_git=use_git, debug=debug
-                            )
-                        )
-                    success += 1
-                except Exception as e:
-                    messages.append(_("Skipped %s: %s") % (mib_file_name, e))
-                    fail += 1
-
-        return "<br>\n".join(
-            messages
-        ) + "<br><br>\nProcessed %d MIB files, skipped %d MIB files" % (success, fail)
-
-    def _process_uploaded_mib_file(
-        self, filename: str, content_bytes: bytes, *, use_git: bool, debug: bool
-    ) -> str:
-        mibname = filename.split(".")[0] if "." in filename else filename
-
-        # FIXME: This is a temporary local fix that should be removed once
-        # handling of file contents uses a uniformly encoded representation
-        try:
-            content = content_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            content = content_bytes.decode("latin-1")
-
-        msg = self._validate_and_compile_mib(mibname=mibname.upper(), content=content, debug=debug)
-        self._paths.local_mibs_dir.value.mkdir(parents=True, exist_ok=True)
-        with (self._paths.local_mibs_dir.value / filename).open("wb") as f:
-            f.write(content_bytes)
-        self._add_change(
-            action_name="uploaded-mib",
-            text=_("MIB %s: %s") % (filename, msg),
-            use_git=use_git,
-        )
-        return msg
-
-    def _validate_mib_file_name(self, filename: str) -> None:
-        if filename.startswith(".") or "/" in filename:
-            raise Exception(_("Invalid filename"))
-
-    def _validate_and_compile_mib(self, *, mibname: str, content: str, debug: bool) -> str:
-        if not content or content.isspace():
-            raise Exception(_("The file is empty"))
-        results = ec.compile_mib(
-            mibname=mibname,
-            content=content,
+        return upload_mibs(
+            filename,
+            mimetype,
+            content,
+            make_compile_mib=_make_compile_mib,
+            paths=self._paths,
             source_dirs=[path for path, _title, _deletable in self._mib_dirs()],
-            search_dirs=[self._paths.compiled_mibs_dir.value],
-            destination_dir=self._paths.compiled_mibs_dir.value,
+            # Saving every change right away gets the stored MIB files activated even if the
+            # request dies before the rest of a zip file is uploaded.
+            on_stored=add_change,
         )
-        errors = []
-        for name, mib_status in sorted(results.items()):
-            if mibname == name and mib_status == "failed":
-                raise Exception(
-                    _("Failed to compile your module: %s") % getattr(mib_status, "error")
-                )
-            if mib_status == "missing":
-                errors.append(_("%s - Dependency missing") % name)
-            elif mib_status == "failed":
-                errors.append(
-                    _("%s - Failed to compile (%s)") % (name, getattr(mib_status, "error"))
-                )
-        msg = _("MIB file %s uploaded.") % mibname
-        if errors:
-            msg += "<br>" + _("But there were errors:") + "<br>"
-            msg += "<br>\n".join(errors)
-        return msg
 
+    @override
     def page(self, config: Config) -> None:
         self._verify_ec_enabled(enabled=config.mkeventd_enabled)
         html.h3(_("Upload MIB file"))
@@ -3668,11 +4008,16 @@ class ModeEventConsoleUploadMIBs(ABCEventConsoleMode):
             html.hidden_fields()
 
 
+def _make_compile_mib() -> CompileMib:
+    # upload_mibs() compiles all MIBs of a zip file with it, so the parser is built only once.
+    return MibCompiler().compile
+
+
 def _page_menu_entries_related_ec(mode_name: str) -> Iterator[PageMenuEntry]:
     if mode_name != "mkeventd_rule_packs":
         yield PageMenuEntry(
             title=_("Rule packs"),
-            icon_name="event_console",
+            icon_name=StaticIcon(IconNames.event_console),
             item=make_simple_link(
                 makeuri_contextless(
                     request,
@@ -3687,17 +4032,156 @@ def _page_menu_entries_related_ec(mode_name: str) -> Iterator[PageMenuEntry]:
     if mode_name != "mkeventd_status":
         yield _page_menu_entry_status()
 
-    if mode_name != "mkeventd_config" and user.may("mkeventd.config"):
+    if user.may("mkeventd.config"):
         yield _page_menu_entry_settings(is_suggested=False)
 
     if mode_name != "mkeventd_mibs":
         yield _page_menu_entry_snmp_mibs()
 
 
+def _rules_url(pack: RulePackRef, search_expression: str | None = None) -> str:
+    """The URL of the rule list of the rule pack
+
+    The rule list shows the rules the search finds, if any."""
+    return makeuri_contextless(
+        request,
+        [("mode", "mkeventd_rules"), *pack.to_vars("rule_pack"), *_search_vars(search_expression)],
+        filename="wato.py",
+    )
+
+
+def _search_vars(search_expression: str | None) -> list[HTTPVariable]:
+    """The variable of the search of a list, if any"""
+    return [("search", search_expression)] if search_expression else []
+
+
+def _rule_pack_action_url(action: str, pack: RulePackRef, *more_vars: HTTPVariable) -> str:
+    """The URL of the action of the rule pack list for the rule pack"""
+    return makeactionuri_contextless(
+        request,
+        transactions.get(),
+        [("mode", "mkeventd_rule_packs"), *pack.to_vars(action), *more_vars],
+        filename="wato.py",
+    )
+
+
+def _rule_ids(rules: Iterable[ec.Rule]) -> list[str]:
+    """The IDs of the rules, which their references and the digest of their order go by
+
+    Like for RuleRef.of(), a rule without an ID has the empty one."""
+    return [rule.get("id", "") for rule in rules]
+
+
+def _order_digest(ids: Iterable[str]) -> str:
+    """Tells the order of the rule packs or rules of a page with the variable "_order" of its moves
+
+    Dropping a dragged one tells the position to move it to, which means another one once the order
+    changed meanwhile, e.g. by another user. Like the references, it misses several with the same ID
+    swapping places, as nothing else tells them apart."""
+    return hashlib.sha256(repr(list(ids)).encode("utf-8")).hexdigest()
+
+
+def _verify_order(ids: Iterable[str], outdated: str) -> None:
+    """Refuses moving to a position of a page which showed another order, see _order_digest()"""
+    if request.get_str_input_mandatory("_order") != _order_digest(ids):
+        raise MKUserError(None, outdated)
+
+
+def _verify_not_searching() -> None:
+    """Refuses moving a rule on a page with a search, which the rule list doesn't offer
+
+    With a search, the rule list shows only the rules it finds, so the position of a dragged one
+    among them tells nothing about the others. Unlike the ones of the rule pack list, its action
+    URLs carry the search."""
+    if table_search_term():
+        raise MKUserError(
+            None,
+            _(
+                "The list shows only the rules the search finds, so please clear the search to "
+                "move a rule."
+            ),
+        )
+
+
+@request_memoize()
+def _rule_pack_to_mkp_map(
+    paths: ec.Paths, edition: Edition
+) -> Mapping[str, cmk.mkp_tool.PackageName | None]:
+    """The MKPs of the rule packs of installed MKPs, by the ID of the rule pack
+
+    It reads all MKP manifests, which several parts of a request need. No action of the Setup pages
+    of the EC installs or removes an MKP, so it stays the same for a request, and the callers share
+    it read-only."""
+    return (
+        {}
+        if edition is Edition.COMMUNITY
+        else cmk.mkp_tool.id_to_mkp(
+            cmk.mkp_tool.Installer(cmk.utils.paths.installed_packages_dir),
+            cmk.mkp_tool.all_rule_pack_files(paths.mkp_rule_pack_dir.value),
+            cmk.mkp_tool.PackagePart.EC_RULE_PACKS,
+        )
+    )
+
+
+@request_memoize()
+def _load_rule_packs(paths: ec.Paths, edition: Edition) -> list[ec.ECRulePack]:
+    """Loads the rule packs, keeping only the first one referring to an export as such
+
+    Hand-written rule packs may refer to an export several times, so may ones exported before
+    exporting a rule pack with the ID of another one was refused. They share the rules of the
+    export, so each further one becomes a rule pack with a copy of them, which the next change
+    saves. The Event Console runs the same rules either way.
+
+    Rule packs of MKPs listed several times, e.g. after resetting a modified one whose MKP was
+    installed again, stay as they are, as changes to them go into modified copies anyway.
+
+    Only the Setup pages tell exports from other rule packs and change their rules, so the other
+    users of ec.load_rule_packs() need no copies: they only read the rule packs, or dissolve the
+    proxies first. Telling exports apart needs the MKPs, which the Event Console doesn't read.
+    So binding the proxies in ec.load_rule_packs(), which it reloads with, can't make the copies:
+    Copying further proxies of MKPs would make their rule packs modified ones, and leaving out
+    further proxies would change the rules it runs. Rule packs of MKPs still share their rules,
+    see _shares_rules().
+
+    The modes of a request share the rule packs, e.g. the ones of the breadcrumb, which loads them
+    only once. An action changing them changes them for all of them."""
+    rule_packs = list(ec.load_rule_packs(paths))
+    proxy_ids = Counter(
+        rule_pack.id_ for rule_pack in rule_packs if isinstance(rule_pack, ec.MkpRulePackProxy)
+    )
+    if all(count == 1 for count in proxy_ids.values()):
+        # No two rule packs share an export, so there is no need to read all MKPs.
+        return rule_packs
+    id_to_mkp = _rule_pack_to_mkp_map(paths, edition)
+    exported_ids: set[str] = set()
+    for nr, rule_pack in enumerate(rule_packs):
+        if (
+            isinstance(rule_pack, ec.MkpRulePackProxy)
+            and ec.RulePackType.type_of(rule_pack, id_to_mkp) is ec.RulePackType.exported
+        ):
+            if rule_pack.id_ in exported_ids:
+                rule_packs[nr] = copy.deepcopy(rule_pack.get_rule_pack_spec())
+            exported_ids.add(rule_pack.id_)
+    return rule_packs
+
+
+def _shares_rules(rule_pack: ec.ECRulePack, other: ec.ECRulePack) -> bool:
+    """Whether the rule packs are the same one or share their rules
+
+    Rule packs referring to the same rule pack of an MKP share its rules, also once saved, e.g. the
+    ones of an MKP listed several times. For an export, _load_rule_packs() leaves only one rule pack
+    referring to it, though."""
+    return rule_pack is other or (
+        isinstance(rule_pack, ec.MkpRulePackProxy)
+        and isinstance(other, ec.MkpRulePackProxy)
+        and rule_pack.id_ == other.id_
+    )
+
+
 def _page_menu_entry_rulesets() -> PageMenuEntry:
     return PageMenuEntry(
         title=_("Rules"),
-        icon_name="rulesets",
+        icon_name=StaticIcon(IconNames.rulesets),
         item=make_simple_link(
             makeuri_contextless(request, [("mode", "rulesets"), ("group", "eventconsole")])
         ),
@@ -3707,7 +4191,7 @@ def _page_menu_entry_rulesets() -> PageMenuEntry:
 def _page_menu_entry_status() -> PageMenuEntry:
     return PageMenuEntry(
         title=_("Status"),
-        icon_name="event console_status",
+        icon_name=StaticIcon(IconNames.event_console_status),
         item=make_simple_link(makeuri_contextless(request, [("mode", "mkeventd_status")])),
     )
 
@@ -3715,30 +4199,20 @@ def _page_menu_entry_status() -> PageMenuEntry:
 def _page_menu_entry_settings(is_suggested: bool) -> PageMenuEntry:
     return PageMenuEntry(
         title=_("Settings"),
-        icon_name="configuration",
+        icon_name=StaticIcon(IconNames.configuration),
         is_shortcut=is_suggested,
         is_suggested=is_suggested,
-        item=make_simple_link(makeuri_contextless(request, [("mode", "mkeventd_config")])),
+        item=make_simple_link(
+            makeuri_contextless(request, [], filename="event_console_settings.py")
+        ),
     )
 
 
 def _page_menu_entry_snmp_mibs() -> PageMenuEntry:
     return PageMenuEntry(
         title=_("SNMP MIBs"),
-        icon_name="snmpmib",
+        icon_name=StaticIcon(IconNames.snmpmib),
         item=make_simple_link(makeuri_contextless(request, [("mode", "mkeventd_mibs")])),
-    )
-
-
-def _rule_edit_url(rule_pack_id: str, rule_nr: int) -> str:
-    return makeuri_contextless(
-        request,
-        [
-            ("mode", "mkeventd_edit_rule"),
-            ("rule_pack", rule_pack_id),
-            ("edit", rule_nr),
-        ],
-        filename="wato.py",
     )
 
 
@@ -3758,7 +4232,7 @@ ConfigureECPermission = Permission(
     section=PERMISSION_SECTION_EVENT_CONSOLE,
     name="config",
     title=_l("Configuration of Event Console"),
-    description=_l("This permission allows to configure the global settings of the event console."),
+    description=_l("This permission allows to configure the global settings of the Event Console."),
     defaults=["admin"],
 )
 
@@ -3777,9 +4251,9 @@ ConfigureECRulesPermission = Permission(
 ActivateECPermission = Permission(
     section=PERMISSION_SECTION_EVENT_CONSOLE,
     name="activate",
-    title=_l("Activate changes for event console"),
+    title=_l("Activate changes for Event Console"),
     description=_l(
-        "Activation of changes for the event console (rule modification, "
+        "Activation of changes for the Event Console (rule modification, "
         "global settings) is done separately from the monitoring configuration "
         "and needs this permission."
     ),
@@ -3789,11 +4263,11 @@ ActivateECPermission = Permission(
 SwitchSlaveReplicationPermission = Permission(
     section=PERMISSION_SECTION_EVENT_CONSOLE,
     name="switchmode",
-    title=_l("Switch slave replication mode"),
+    title=_l("Switch remote site replication mode"),
     description=_l(
-        "This permission is only useful if the Event Console is "
-        "setup as a replication slave. It allows a manual switch "
-        "between sync and takeover mode."
+        "This permission is only useful if the Event Console is set up "
+        "as a replication unit. It allows a manual switch between sync "
+        "and takeover mode."
     ),
     defaults=["admin"],
 )
@@ -3801,38 +4275,47 @@ SwitchSlaveReplicationPermission = Permission(
 
 class MainModuleEventConsole(ABCMainModule):
     @property
+    @override
     def mode_or_url(self) -> str:
         return "mkeventd_rule_packs"
 
     @property
+    @override
     def topic(self) -> MainModuleTopic:
         return MainModuleTopicEvents
 
     @property
+    @override
     def title(self) -> str:
         return _("Event Console")
 
     @property
-    def icon(self) -> Icon:
-        return "event_console"
+    @override
+    def icon(self) -> StaticIcon | DynamicIcon:
+        return StaticIcon(IconNames.event_console)
 
     @property
+    @override
     def permission(self) -> None | str:
         return "mkeventd.edit"
 
     @property
+    @override
     def description(self) -> str:
         return _("Manage event classification and correlation rules for the Event Console")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 20
 
     @property
+    @override
     def enabled(self) -> bool:
         return active_config.mkeventd_enabled
 
     @property
+    @override
     def is_show_more(self) -> bool:
         return True
 
@@ -3853,431 +4336,446 @@ class MainModuleEventConsole(ABCMainModule):
 
 ConfigVariableEventConsole = ConfigVariable(
     group=ConfigVariableGroupSiteManagement,
-    domain=ConfigDomainOMD,
+    primary_domain=ConfigDomainOMD,
     ident="site_mkeventd",
-    valuespec=lambda: Optional(
-        valuespec=ListChoice(
-            choices=[
-                ("SNMPTRAP", _("Receive SNMP traps (UDP/162)")),
-                ("SYSLOG", _("Receive Syslog messages (UDP/514)")),
-                ("SYSLOG_TCP", _("Receive Syslog messages (TCP/514)")),
+    form_spec=lambda context: OptionalChoice(  # noqa: ARG005
+        parameter_form=MultipleChoiceExtended(
+            elements=[
+                MultipleChoiceElementExtended(
+                    name="SNMPTRAP", title=Title("Receive SNMP traps (UDP/162)")
+                ),
+                MultipleChoiceElementExtended(
+                    name="SYSLOG", title=Title("Receive Syslog messages (UDP/514)")
+                ),
+                MultipleChoiceElementExtended(
+                    name="SYSLOG_TCP", title=Title("Receive Syslog messages (TCP/514)")
+                ),
             ],
-            title=_("Listen for incoming messages via"),
-            empty_text=_("Locally enabled"),
+            title=Title("Listen for incoming messages via"),
+            prefill=DefaultValue([]),
+            no_element_label=Label("Enabled, no listening ports defined"),
         ),
-        title=_("Event Console"),
-        help=_(
+        title=Title("Event Console"),
+        help_text=Help(
             "This option enables the Event Console - The event processing and "
             "classification daemon of Checkmk. You can also configure whether "
             "or not the Event Console shal listen for incoming SNMP traps or "
             "syslog messages. Please note that only a single Checkmk site per "
             "Checkmk server can listen for such messages."
         ),
-        label=_("Event Console enabled"),
-        none_label=_("Event Console disabled"),
-        indent=False,
+        label=Label("Event Console enabled"),
+        none_label=Label("Event Console disabled"),
     ),
 )
 
 ConfigVariableEventConsoleRemoteStatus = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="remote_status",
-    valuespec=lambda: Optional(
-        valuespec=Tuple(
+    form_spec=lambda context: OptionalChoice(  # noqa: ARG005
+        parameter_form=FSTuple(
             elements=[
-                Integer(
-                    title=_("Port number:"),
-                    help=_(
+                FSInteger(
+                    title=Title("Port number:"),
+                    help_text=Help(
                         "If you are running the Event Console as a non-root (such as in an OMD site) "
                         "please choose port number greater than 1024."
                     ),
-                    minvalue=1,
-                    maxvalue=65535,
-                    default_value=6558,
+                    custom_validate=[validators.NumberInRange(min_value=1, max_value=65535)],
+                    prefill=DefaultValue(6558),
                 ),
-                Checkbox(
-                    title=_("Security"),
-                    label=_("allow execution of commands and actions via TCP"),
-                    help=_(
+                BooleanChoice(
+                    title=Title("Security"),
+                    label=Label("allow execution of commands and actions via TCP"),
+                    help_text=Help(
                         "Without this option the access is limited to querying the current "
                         "and historic event status."
                     ),
-                    default_value=False,
-                    true_label=_("allow commands"),
-                    false_label=_("no commands"),
+                    prefill=DefaultValue(False),
                 ),
-                Optional(
-                    valuespec=ListOfStrings(
-                        help=_(
+                OptionalChoice(
+                    parameter_form=FSList(
+                        help_text=Help(
                             "The access to the event status via TCP will only be allowed from "
                             "this source IP addresses or an IPv4/IPv6 network "
                             "in the notation X.X.X.X/Bits or X:X:.../Bits for IPv6"
                         ),
-                        valuespec=IPNetwork(ip_class=None, size="max"),
-                        orientation="horizontal",
-                        allow_empty=False,
+                        element_template=String(custom_validate=[validate_ip_network]),
+                        custom_validate=[validators.LengthInRange(min_value=1)],
                     ),
-                    label=_("Restrict access to the following source IPv4/IPv6 addresses/networks"),
-                    none_label=_("access unrestricted"),
+                    label=Label(
+                        "Restrict access to the following source IPv4/IPv6 addresses/networks"
+                    ),
+                    none_label=Label("access unrestricted"),
                 ),
             ],
         ),
-        title=_("Access to event status via TCP"),
-        help=_(
-            'In Multisite setups if you want <a href="%s">event status checks</a> for hosts that '
-            "live on a remote site you need to activate remote access to the event status socket "
-            "via TCP. This allows to query the current event status via TCP. If you do not restrict "
-            "this to queries also event actions are possible from remote. This feature is not used "
-            "by the event status checks nor by Multisite so we propose not allowing commands via TCP."
+        title=Title("Access to event status via TCP"),
+        help_text=Help(
+            "In graphical user interface (GUI) setups, if you want "
+            '<a href="%(url)s">event status checks</a> for hosts that live on a '
+            "remote site you need to activate remote access to the event "
+            "status socket via TCP. This allows to query the current event "
+            "status via TCP. If you do not restrict this to queries also "
+            "event actions are possible from remote. This feature is not "
+            "used by the event status checks nor by GUI, so we propose "
+            "not allowing commands via TCP."
         )
-        % "wato.py?mode=edit_ruleset&varname=active_checks%3Amkevents",
-        none_label=_("no access via TCP"),
+        % {"url": "wato.py?mode=edit_ruleset&varname=active_checks%3Amkevents"},
+        none_label=Label("no access via TCP"),
     ),
 )
 
 ConfigVariableEventConsoleReplication = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="replication",
-    valuespec=lambda: Optional(
-        valuespec=Dictionary(
-            optional_keys=["takeover", "fallback", "disabled", "logging"],
-            elements=[
-                (
-                    "master",
-                    Tuple(
-                        title=_("Master Event Console"),
-                        help=_(
-                            "Specify the host name or IP address of the master Event Console that "
-                            "you want to replicate from. The port number must be the same as set "
-                            "in the master in <i>Access to event status via TCP</i>."
+    form_spec=lambda context: OptionalChoice(  # noqa: ARG005
+        parameter_form=fs.Dictionary(
+            elements={
+                "master": DictElement(
+                    required=True,
+                    parameter_form=FSTuple(
+                        title=Title("Central Event Console"),
+                        help_text=Help(
+                            "Specify the host name or IP address of the central Event Console that you want to replicate from. The port number must be the same as set in the central site in <i>Access to event status via TCP</i>."
                         ),
                         elements=[
-                            TextInput(
-                                title=_("Host name/IP address of Master Event Console:"),
-                                allow_empty=False,
+                            String(
+                                title=Title("Host name/IP address of central Event Console:"),
+                                custom_validate=[validators.LengthInRange(min_value=1)],
                             ),
-                            Integer(
-                                title=_("TCP Port number of status socket:"),
-                                minvalue=1,
-                                maxvalue=65535,
-                                default_value=6558,
+                            FSInteger(
+                                title=Title("TCP Port number of status socket:"),
+                                custom_validate=[
+                                    validators.NumberInRange(min_value=1, max_value=65535)
+                                ],
+                                prefill=DefaultValue(6558),
                             ),
                         ],
                     ),
                 ),
-                (
-                    "interval",
-                    Integer(
-                        title=_("Replication interval"),
-                        help=_("The replication will be triggered each this number of seconds"),
-                        label=_("Do a replication every"),
-                        unit=_("sec"),
-                        minvalue=1,
-                        default_value=10,
-                    ),
-                ),
-                (
-                    "connect_timeout",
-                    Integer(
-                        title=_("Connect timeout"),
-                        help=_("TCP connect timeout for connecting to the master"),
-                        label=_("Try bringing up TCP connection for"),
-                        unit=_("sec"),
-                        minvalue=1,
-                        default_value=10,
-                    ),
-                ),
-                (
-                    "takeover",
-                    Integer(
-                        title=_("Automatic takeover"),
-                        help=_(
-                            "If you enable this option then the remote site will automatically "
-                            "takeover and enable event processing if the central site is for "
-                            "the configured number of seconds unreachable."
+                "interval": DictElement(
+                    required=True,
+                    parameter_form=FSInteger(
+                        title=Title("Replication interval"),
+                        help_text=Help(
+                            "The replication will be triggered each this number of seconds"
                         ),
-                        label=_("Takeover after a master downtime of"),
-                        unit=_("sec"),
-                        minvalue=1,
-                        default_value=30,
+                        label=Label("Do a replication every"),
+                        unit_symbol="sec",
+                        custom_validate=[validators.NumberInRange(min_value=1)],
+                        prefill=DefaultValue(10),
                     ),
                 ),
-                (
-                    "fallback",
-                    Integer(
-                        title=_("Automatic fallback"),
-                        help=_(
-                            "If you enable this option then the slave will automatically "
-                            "fallback from takeover mode to slavemode if the master is "
-                            "reachable again within the selected number of seconds since "
-                            "the previous unreachability (not since the takeover)"
+                "connect_timeout": DictElement(
+                    required=True,
+                    parameter_form=FSInteger(
+                        title=Title("Connect timeout"),
+                        help_text=Help("TCP connect timeout for connecting to the central site"),
+                        label=Label("Try bringing up TCP connection for"),
+                        unit_symbol="sec",
+                        custom_validate=[validators.NumberInRange(min_value=1)],
+                        prefill=DefaultValue(10),
+                    ),
+                ),
+                "takeover": DictElement(
+                    parameter_form=FSInteger(
+                        title=Title("Automatic takeover"),
+                        help_text=Help(
+                            "If you enable this option, the remote site will automatically take over and enable event processing if the central site is unreachable for the configured number of seconds."
                         ),
-                        label=_("Fallback if central comes back within"),
-                        unit=_("sec"),
-                        minvalue=1,
-                        default_value=60,
+                        label=Label("Takeover after a central site downtime of"),
+                        unit_symbol="sec",
+                        custom_validate=[validators.NumberInRange(min_value=1)],
+                        prefill=DefaultValue(30),
                     ),
                 ),
-                (
-                    "disabled",
-                    FixedValue(
-                        value=True,
-                        totext=_("Replication is disabled"),
-                        title=_("Currently disable replication"),
-                        help=_(
+                "fallback": DictElement(
+                    parameter_form=FSInteger(
+                        title=Title("Automatic fallback"),
+                        help_text=Help(
+                            "If you enable this option, the remote site will automatically fallback from takeover mode to remote mode if the central site is reachable again within the selected number of seconds since the previous unreachability (not since the takeover)"
+                        ),
+                        label=Label("Fallback if central comes back within"),
+                        unit_symbol="sec",
+                        custom_validate=[validators.NumberInRange(min_value=1)],
+                        prefill=DefaultValue(60),
+                    ),
+                ),
+                "disabled": DictElement(
+                    parameter_form=_fs_fixed_true(
+                        title=Title("Currently disable replication"),
+                        label=Label("Replication is disabled"),
+                        help_text=Help(
                             "This allows you to disable the replication without losing "
                             "your settings. If you check this box, then no replication "
-                            "will be done and the Event Console will act as its own master."
+                            "will be done and the Event Console will act as its own central site."
                         ),
                     ),
                 ),
-                (
-                    "logging",
-                    FixedValue(
-                        value=True,
-                        title=_("Log replication events"),
-                        totext=_("logging is enabled"),
-                        help=_(
+                "logging": DictElement(
+                    parameter_form=_fs_fixed_true(
+                        title=Title("Log replication events"),
+                        label=Label("logging is enabled"),
+                        help_text=Help(
                             "Enabling this option will create detailed log entries for all "
                             "replication activities of the remote site. If disabled only problems "
                             "will be logged."
                         ),
                     ),
                 ),
-            ],
+            },
         ),
-        title=_("Enable replication from a master"),
+        title=Title("Enable replication from a central"),
     ),
 )
 
+
+_TIME_SPAN_MAGNITUDES = [
+    fs.TimeMagnitude.DAY,
+    fs.TimeMagnitude.HOUR,
+    fs.TimeMagnitude.MINUTE,
+    fs.TimeMagnitude.SECOND,
+]
+
 ConfigVariableEventConsoleRetentionInterval = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="retention_interval",
-    valuespec=lambda: Age(
-        title=_("State retention interval"),
-        help=_(
-            "In this interval the event daemon will save its state "
-            "to disk, so that you won't lose your current event "
+    form_spec=lambda context: fs.TimeSpan(  # noqa: ARG005
+        title=Title("State retention interval"),
+        help_text=Help(
+            "In this interval the event daemon will save its state to disk, so that you won't lose your current event "
             "state in case of a crash."
         ),
+        displayed_magnitudes=_TIME_SPAN_MAGNITUDES,
     ),
 )
 
 ConfigVariableEventConsoleHousekeepingInterval = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="housekeeping_interval",
-    valuespec=lambda: Age(
-        title=_("Housekeeping interval"),
-        help=_(
+    form_spec=lambda context: fs.TimeSpan(  # noqa: ARG005
+        title=Title("Housekeeping interval"),
+        help_text=Help(
             "From time to time the eventd checks for messages that are expected to "
             "be seen on a regular base, for events that time out and yet for "
             "count periods that elapse. Here you can specify the regular interval "
             "for that job."
         ),
+        displayed_magnitudes=_TIME_SPAN_MAGNITUDES,
     ),
 )
 
 ConfigVariableEventConsoleSqliteHousekeepingInterval = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="sqlite_housekeeping_interval",
-    valuespec=lambda: Age(
-        title=_("Event Console housekeeping interval"),
-        help=_(
+    form_spec=lambda context: fs.TimeSpan(  # noqa: ARG005
+        title=Title("Event Console housekeeping interval"),
+        help_text=Help(
             "From time to time the Event Console history requires maintenance. "
             "For example, it needs to clean up old data, optimize the storage and "
             "defragment the data. Here you can specify the regular interval "
             "for that job."
         ),
+        displayed_magnitudes=_TIME_SPAN_MAGNITUDES,
     ),
 )
 
 ConfigVariableEventConsoleSqliteFreelistSize = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="sqlite_freelist_size",
-    valuespec=lambda: Filesize(
-        title=_("Event Console history fragmentation limit size"),
-        help=_(
-            "Event Console History can become fragmented over time. So if the total "
-            "size of deleted entries reaches this number the Event Console history will be cleaned up."
+    form_spec=lambda context: fs.DataSize(  # noqa: ARG005
+        title=Title("Event Console history fragmentation limit size"),
+        help_text=Help(
+            "Event Console history can become fragmented over time. "
+            "So if the total size of deleted entries reaches this number "
+            "the Event Console history will be cleaned up."
         ),
-        minvalue=1 * 1024 * 1024,
-        maxvalue=100 * 1024 * 1024,
+        custom_validate=[
+            validators.NumberInRange(
+                min_value=1 * 1024 * 1024,
+                max_value=100 * 1024 * 1024 * 1024,
+            )
+        ],
+        displayed_magnitudes=(
+            fs.IECMagnitude.BYTE,
+            fs.IECMagnitude.KIBI,
+            fs.IECMagnitude.MEBI,
+            fs.IECMagnitude.GIBI,
+        ),
     ),
 )
 
 ConfigVariableEventConsoleStatisticsInterval = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="statistics_interval",
-    valuespec=lambda: Age(
-        title=_("Statistics interval"),
-        help=_(
+    form_spec=lambda context: fs.TimeSpan(  # noqa: ARG005
+        title=Title("Statistics interval"),
+        help_text=Help(
             "The event daemon keeps statistics about the rate of messages, events "
             "rule hits, and other stuff. These values are updated in the interval "
             "configured here and are available in the sidebar snap-in <i>Event Console "
-            "performance</i>"
+            "performance</i>."
         ),
+        displayed_magnitudes=_TIME_SPAN_MAGNITUDES,
     ),
 )
 
 ConfigVariableEventConsoleLogMessages = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="log_messages",
-    valuespec=lambda: Checkbox(
-        title=_("Syslog-like message logging"),
-        label=_("Log all messages into syslog-like logfiles"),
-        help=_(
-            "When this option is enabled, then <b>every</b> incoming message is being "
-            "logged into the directory <tt>messages</tt> in the Event Consoles state "
-            "directory. The logfile rotation is analog to that of the history logfiles. "
-            "Please note that if you have lots of incoming messages then these "
-            "files can get very large."
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Syslog-like message logging"),
+        label=Label("Log all messages into Syslog-like log files"),
+        help_text=Help(
+            "When this option is enabled, then <b>every</b> incoming message is being logged into the directory <tt>messages</tt> in the Event Consoles state directory. The log file rotation is analog to that of the history log files. Please note that if you have lots of incoming messages then these files can get very large."
         ),
     ),
 )
 
 ConfigVariableEventConsoleRuleOptimizer = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="rule_optimizer",
-    valuespec=lambda: Checkbox(
-        title=_("Optimize rule execution"),
-        label=_("enable optimized rule execution"),
-        help=_("This option turns on a faster algorithm for matching events to rules. "),
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Optimize rule execution"),
+        label=Label("enable optimized rule execution"),
+        help_text=Help("This option turns on a faster algorithm for matching events to rules. "),
     ),
 )
 
 ConfigVariableEventConsoleActions = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="actions",
-    valuespec=lambda: ActionList(
-        Foldable(
-            valuespec=Dictionary(
-                title=_("Action"),
-                optional_keys=False,
-                elements=[
-                    (
-                        "id",
-                        ID(
-                            title=_("Action ID"),
-                            help=_(
-                                "A unique ID of this action that is used as an internal "
-                                "reference in the configuration. Changing the ID is not "
-                                "possible if still rules refer to this ID."
-                            ),
-                            allow_empty=False,
-                            size=12,
+    form_spec=lambda context: FSList(  # noqa: ARG005
+        element_template=fs.Dictionary(
+            title=Title("Action"),
+            elements={
+                "id": DictElement(
+                    required=True,
+                    parameter_form=String(
+                        title=Title("Action ID"),
+                        help_text=Help(
+                            "A unique ID of this action that is used as an internal "
+                            "reference in the configuration. Changing the ID is not "
+                            "possible if still rules refer to this ID."
                         ),
+                        custom_validate=id_validators(),
                     ),
-                    (
-                        "title",
-                        TextInput(
-                            title=_("Title"),
-                            help=_("A descriptive title of this action."),
-                            allow_empty=False,
-                            size=64,
+                ),
+                "title": DictElement(
+                    required=True,
+                    parameter_form=String(
+                        title=Title("Title"),
+                        help_text=Help("A descriptive title of this action."),
+                        field_size=fs.FieldSize.LARGE,
+                        custom_validate=[validators.LengthInRange(min_value=1)],
+                    ),
+                ),
+                "disabled": DictElement(
+                    required=True,
+                    parameter_form=BooleanChoice(
+                        title=Title("Disable"),
+                        label=Label("Currently disable execution of this action"),
+                        prefill=DefaultValue(False),
+                    ),
+                ),
+                "hidden": DictElement(
+                    required=True,
+                    parameter_form=BooleanChoice(
+                        title=Title("Hide from Status GUI"),
+                        label=Label("Do not offer this action as a command on open events"),
+                        help_text=Help(
+                            "If you enabled this option, then this action will not "
+                            "be available as an interactive user command. It is usable "
+                            "as an ad-hoc action when a rule fires, nevertheless."
                         ),
+                        prefill=DefaultValue(False),
                     ),
-                    (
-                        "disabled",
-                        Checkbox(
-                            title=_("Disable"),
-                            label=_("Currently disable execution of this action"),
-                        ),
-                    ),
-                    (
-                        "hidden",
-                        Checkbox(
-                            title=_("Hide from Status GUI"),
-                            label=_("Do not offer this action as a command on open events"),
-                            help=_(
-                                "If you enabled this option, then this action will not "
-                                "be available as an interactive user command. It is usable "
-                                "as an ad-hoc action when a rule fires, nevertheless."
-                            ),
-                        ),
-                    ),
-                    (
-                        "action",
-                        CascadingDropdown(
-                            title=_("Type of Action"),
-                            help=_("Choose the type of action to perform"),
-                            choices=[
-                                (
-                                    "email",
-                                    _("Send email"),
-                                    Dictionary(
-                                        optional_keys=False,
-                                        elements=[
-                                            (
-                                                "to",
-                                                TextInput(
-                                                    title=_("Recipient email address"),
-                                                    allow_empty=False,
-                                                ),
-                                            ),
-                                            (
-                                                "subject",
-                                                TextInput(
-                                                    title=_("Subject"),
-                                                    allow_empty=False,
-                                                    size=64,
-                                                ),
-                                            ),
-                                            (
-                                                "body",
-                                                TextAreaUnicode(
-                                                    title=_("Body"),
-                                                    help=_macros_help,
-                                                    cols=64,
-                                                    rows=10,
-                                                ),
-                                            ),
-                                        ],
+                ),
+                "action": DictElement(
+                    required=True,
+                    parameter_form=fs.CascadingSingleChoice(
+                        title=Title("Type of Action"),
+                        help_text=Help("Choose the type of action to perform"),
+                        prefill=DefaultValue("email"),
+                        elements=[
+                            fs.CascadingSingleChoiceElement(
+                                name="email",
+                                title=Title("Send email"),
+                                parameter_form=fs.Dictionary(
+                                    help_text=Help(
+                                        "The Event Console sends the email with the <tt>mail</tt> "
+                                        "command. If the command still runs after a minute, the "
+                                        "Event Console kills it."
                                     ),
-                                ),
-                                (
-                                    "script",
-                                    _("Execute Shell Script"),
-                                    Dictionary(
-                                        optional_keys=False,
-                                        elements=[
-                                            (
-                                                "script",
-                                                TextAreaUnicode(
-                                                    title=_("Script body"),
-                                                    help=_vars_help,
-                                                    cols=64,
-                                                    rows=10,
-                                                ),
+                                    elements={
+                                        "to": DictElement(
+                                            required=True,
+                                            parameter_form=String(
+                                                title=Title("Recipient email address"),
+                                                custom_validate=[
+                                                    validators.LengthInRange(min_value=1)
+                                                ],
                                             ),
-                                        ],
-                                    ),
+                                        ),
+                                        "subject": DictElement(
+                                            required=True,
+                                            parameter_form=String(
+                                                title=Title("Subject"),
+                                                field_size=fs.FieldSize.LARGE,
+                                                custom_validate=[
+                                                    validators.LengthInRange(min_value=1)
+                                                ],
+                                            ),
+                                        ),
+                                        "body": DictElement(
+                                            required=True,
+                                            parameter_form=fs.MultilineText(
+                                                title=Title("Body"),
+                                                help_text=_macros_help(),
+                                                prefill=DefaultValue(""),
+                                            ),
+                                        ),
+                                    },
                                 ),
-                            ],
-                        ),
+                            ),
+                            fs.CascadingSingleChoiceElement(
+                                name="script",
+                                title=Title("Execute shell script"),
+                                parameter_form=fs.Dictionary(
+                                    elements={
+                                        "script": DictElement(
+                                            required=True,
+                                            parameter_form=fs.MultilineText(
+                                                title=Title("Script body"),
+                                                help_text=_vars_help(),
+                                                prefill=DefaultValue(""),
+                                            ),
+                                        ),
+                                    },
+                                ),
+                            ),
+                        ],
                     ),
-                ],
-            ),
-            title_function=lambda value: not value["id"]
-            and _("New Action")
-            or (value["id"] + " - " + value["title"]),
+                ),
+            },
         ),
-        title=_("Actions (emails & scripts)"),
-        help=_(
+        title=Title("Actions (emails & scripts)"),
+        help_text=Help(
             "Configure that possible actions that can be performed when a "
             "rule triggers and also manually by a user."
         ),
-        totext=_("%d actions"),
-        add_label=_("Add new action"),
+        add_element_label=Label("Add new action"),
+        custom_validate=[_validate_referenced_action_ids],
     ),
     # TODO: Why? Can we drop this?
     allow_reset=False,
@@ -4285,12 +4783,12 @@ ConfigVariableEventConsoleActions = ConfigVariable(
 
 ConfigVariableEventConsoleArchiveOrphans = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="archive_orphans",
-    valuespec=lambda: Checkbox(
-        title=_("Force message archiving"),
-        label=_("Archive messages that do not match any rule"),
-        help=_(
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Force message archiving"),
+        label=Label("Archive messages that do not match any rule"),
+        help_text=Help(
             "When this option is enabled then messages that do not match "
             "a rule will be archived into the event history anyway (Messages "
             "that do match a rule will be archived always, as long as they are not "
@@ -4301,19 +4799,40 @@ ConfigVariableEventConsoleArchiveOrphans = ConfigVariable(
 
 ConfigVariableHostnameTranslation = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="hostname_translation",
-    valuespec=lambda: HostnameTranslation(
-        title=_("Host name translation for incoming messages"),
-        help_txt=_(
+    form_spec=lambda context: fs.Dictionary(  # noqa: ARG005
+        title=Title("Host name translation for incoming messages"),
+        help_text=Help(
             "When the Event Console receives a message than the host name "
             "that is contained in that message will be translated using "
             "this configuration. This can be used for unifying host names "
             "from message with those of actively monitored hosts. Note: this translation "
             "is happening before any rule is being applied."
         ),
+        elements={
+            "drop_domain": DictElement(
+                parameter_form=_fs_fixed_true(
+                    title=Title("Convert FQHN"),
+                    label=Label("Drop domain part (<tt>host123.foobar.de</tt> → <tt>host123</tt>)"),
+                ),
+            ),
+            **{
+                key: DictElement(parameter_form=parameter_form)
+                for key, parameter_form in translation_form_spec_elements()
+            },
+        },
+        migrate=_migrate_hostname_translation,
     ),
 )
+
+
+def _migrate_hostname_translation(value: object) -> Mapping[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a dictionary, got {value!r}")
+    if isinstance(regex := value.get("regex"), tuple):
+        return {**value, "regex": [regex]}
+    return value
 
 
 def vs_ec_event_limit_actions(notify_txt: str) -> DropdownChoice:
@@ -4393,25 +4912,108 @@ def vs_ec_host_limit(title: str) -> Dictionary:
     )
 
 
+def _form_spec_ec_event_limit_actions(notify_txt: str) -> fs.SingleChoice:
+    return fs.SingleChoice(
+        title=Title("Action"),
+        help_text=Help(
+            "Choose the action the Event Console should trigger once the limit is reached."
+        ),
+        elements=[
+            fs.SingleChoiceElement(name="stop", title=Title("Stop creating new events")),
+            fs.SingleChoiceElement(
+                name="stop_overflow", title=Title("Stop creating new events, create overflow event")
+            ),
+            fs.SingleChoiceElement(
+                name="stop_overflow_notify",
+                title=Title("Stop creating new events, create overflow event, %(notify)s")
+                % {"notify": notify_txt},
+            ),
+            fs.SingleChoiceElement(
+                name="delete_oldest", title=Title("Delete oldest event, create new event")
+            ),
+        ],
+        prefill=DefaultValue("stop_overflow_notify"),
+    )
+
+
+def _form_spec_ec_limit(
+    title: Title, help_text: Help, limit_prefill: int, notify_txt: str
+) -> fs.Dictionary:
+    return fs.Dictionary(
+        title=title,
+        help_text=help_text,
+        elements={
+            "limit": DictElement(
+                required=True,
+                parameter_form=FSInteger(
+                    title=Title("Limit"),
+                    unit_symbol="current events",
+                    custom_validate=[validators.NumberInRange(min_value=1)],
+                    prefill=DefaultValue(limit_prefill),
+                ),
+            ),
+            "action": DictElement(
+                required=True, parameter_form=_form_spec_ec_event_limit_actions(notify_txt)
+            ),
+        },
+    )
+
+
 ConfigVariableEventConsoleEventLimit = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="event_limit",
-    valuespec=lambda: Dictionary(
-        title=_("Limit amount of current events"),
-        help=_(
+    form_spec=lambda context: fs.Dictionary(  # noqa: ARG005
+        title=Title("Limit amount of current events"),
+        help_text=Help(
             "This option helps you to protect the Event Console from resource "
             "problems which may occur in case of too many current events at the "
             "same time."
         ),
-        elements=[
-            ("by_host", vs_ec_host_limit(title=_("Host limit"))),
-            ("by_rule", vs_ec_rule_limit()),
-            (
-                "overall",
-                Dictionary(
-                    title=_("Overall current events"),
-                    help=_(
+        elements={
+            "by_host": DictElement(
+                required=True,
+                parameter_form=_form_spec_ec_limit(
+                    title=Title("Host limit"),
+                    help_text=Help(
+                        "You can limit the number of current events created by a single "
+                        "host here. This is meant to "
+                        "prevent you from message storms created by one device.<br>"
+                        "Once the limit is reached, the Event Console will block "
+                        "all future incoming messages sent by this host until the "
+                        "number of current "
+                        "events has been reduced to be below this limit. In the "
+                        "moment the limit is reached, the Event Console will notify "
+                        "the configured contacts of the host."
+                    ),
+                    limit_prefill=1000,
+                    notify_txt="notify contacts of the host",
+                ),
+            ),
+            "by_rule": DictElement(
+                required=True,
+                parameter_form=_form_spec_ec_limit(
+                    title=Title("Rule limit"),
+                    help_text=Help(
+                        "You can limit the number of current events created by a single "
+                        "rule here. This is meant to "
+                        "prevent you from too generous rules creating a lot of events.<br>"
+                        "Once the limit is reached, the Event Console will stop the rule "
+                        "creating new current events until the number of current "
+                        "events has been reduced to be below this limit. In the "
+                        "moment the limit is reached, the Event Console will notify "
+                        "the configured contacts of the rule or create a notification "
+                        "with empty contact information."
+                    ),
+                    limit_prefill=1000,
+                    notify_txt="notify contacts in rule or fallback contacts",
+                ),
+            ),
+            "overall": DictElement(
+                required=True,
+                parameter_form=_form_spec_ec_limit(
+                    title=Title("Overall current events"),
+                    help_text=Help(
                         "To protect you against a continuously growing list of current "
                         "events created by different hosts or rules, you can configure "
                         "this overall limit of current events. All currently current events "
@@ -4420,268 +5022,288 @@ ConfigVariableEventConsoleEventLimit = ConfigVariable(
                         "dropped. In the moment the limit is reached, the Event Console "
                         "will create a notification with empty contact information."
                     ),
-                    elements=[
-                        (
-                            "limit",
-                            Integer(
-                                title=_("Limit"),
-                                minvalue=1,
-                                default_value=10000,
-                                unit=_("current events"),
-                            ),
-                        ),
-                        ("action", vs_ec_event_limit_actions("notify all fallback contacts")),
-                    ],
-                    optional_keys=[],
+                    limit_prefill=10000,
+                    notify_txt="notify all fallback contacts",
                 ),
             ),
-        ],
-        optional_keys=[],
+        },
     ),
 )
 
 ConfigVariableEventConsoleHistoryRotation = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="history_rotation",
-    valuespec=lambda: DropdownChoice(
-        title=_("Event history logfile rotation"),
-        help=_("Specify at which time period a new file for the event history will be created."),
-        choices=[("daily", _("daily")), ("weekly", _("weekly"))],
+    form_spec=lambda context: fs.SingleChoice(  # noqa: ARG005
+        title=Title("Event history log file rotation"),
+        help_text=Help(
+            "Specify at which time period a new file for the event history will be created."
+        ),
+        elements=[
+            fs.SingleChoiceElement(name="daily", title=Title("daily")),
+            fs.SingleChoiceElement(name="weekly", title=Title("weekly")),
+        ],
+        prefill=DefaultValue("daily"),
     ),
 )
 
 ConfigVariableEventConsoleHistoryLifetime = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="history_lifetime",
-    valuespec=lambda: Integer(
-        title=_("Event history lifetime"),
-        help=_("After this number of days old logfile of event history will be deleted."),
-        unit=_("days"),
-        minvalue=1,
+    form_spec=lambda context: FSInteger(  # noqa: ARG005
+        title=Title("Event history lifetime"),
+        help_text=Help(
+            "After this number of days old log files of the event history will be deleted."
+        ),
+        unit_symbol="days",
+        custom_validate=[validators.NumberInRange(min_value=1)],
     ),
 )
 
 ConfigVariableEventConsoleSocketQueueLength = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="socket_queue_len",
-    valuespec=lambda: Integer(
-        title=_("Max. number of pending connections to the status socket"),
-        help=_(
-            "When the Multisite GUI or the active check check_mkevents connects "
+    form_spec=lambda context: FSInteger(  # noqa: ARG005
+        title=Title("Max. number of pending connections to the status socket"),
+        help_text=Help(
+            "When the graphical user interface (GUI) or the active check check_mkevents connects "
             "to the socket of the event daemon in order to retrieve information "
-            "about current and historic events then its connection request might "
+            "about current and historic events, then its connection request might "
             "be queued before being processed. This setting defines the number of unaccepted "
             "connections to be queued before refusing new connections."
         ),
-        minvalue=1,
-        label="max.",
-        unit=_("pending connections"),
+        label=Label("max."),
+        unit_symbol="pending connections",
+        custom_validate=[validators.NumberInRange(min_value=1)],
     ),
 )
 
 ConfigVariableEventConsoleEventSocketQueueLength = ConfigVariable(
     group=ConfigVariableGroupEventConsoleGeneric,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="eventsocket_queue_len",
-    valuespec=lambda: Integer(
-        title=_("Max. number of pending connections to the event socket"),
-        help=_(
+    form_spec=lambda context: FSInteger(  # noqa: ARG005
+        title=Title("Max. number of pending connections to the event socket"),
+        help_text=Help(
             "The event socket is an alternative way for sending events "
             "to the Event Console. It is used by the Checkmk logwatch check "
             "when forwarding log messages to the Event Console. "
             "This setting defines the number of unaccepted "
             "connections to be queued before refusing new connections."
         ),
-        minvalue=1,
-        label="max.",
-        unit=_("pending connections"),
+        label=Label("max."),
+        unit_symbol="pending connections",
+        custom_validate=[validators.NumberInRange(min_value=1)],
     ),
 )
 
 ConfigVariableEventConsoleTranslateSNMPTraps = ConfigVariable(
     group=ConfigVariableGroupEventConsoleSNMP,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="translate_snmptraps",
-    valuespec=lambda: CascadingDropdown(
-        title=_("Translate SNMP traps"),
-        help=_(
-            "When this option is enabled all available SNMP MIB files will be used "
-            "to translate the incoming SNMP traps. Information which can not be "
-            "translated, e.g. because a MIB is missing, are written untouched to "
-            "the event message."
-        ),
-        choices=[
-            (False, _("Do not translate SNMP traps")),
-            (
-                True,
-                _("Translate SNMP traps using the available MIBs"),
-                Dictionary(
-                    elements=[
-                        (
-                            "add_description",
-                            FixedValue(
-                                value=True,
-                                title=_("Add OID descriptions"),
-                                totext=_("Append descriptions of OIDs to message texts"),
-                            ),
-                        ),
-                    ],
-                ),
+    form_spec=lambda context: TransformDataForLegacyFormatOrRecomposeFunction(  # noqa: ARG005
+        wrapped_form_spec=fs.CascadingSingleChoice(
+            title=Title("Translate SNMP traps"),
+            help_text=Help(
+                "When this option is enabled all available SNMP MIB files will be used "
+                "to translate the incoming SNMP traps. Information which cannot be "
+                "translated, e.g. because a MIB is missing, are written untouched to "
+                "the event message."
             ),
-        ],
-    ),
-)
-
-ConfigVariableEventConsoleSNMPCredentials = ConfigVariable(
-    group=ConfigVariableGroupEventConsoleSNMP,
-    domain=ConfigDomainEventConsole,
-    ident="snmp_credentials",
-    valuespec=lambda: ListOf(
-        valuespec=Dictionary(
+            prefill=DefaultValue("no_translation"),
             elements=[
-                (
-                    "description",
-                    TextInput(
-                        title=_("Description"),
-                    ),
+                fs.CascadingSingleChoiceElement(
+                    name="no_translation",
+                    title=Title("Do not translate SNMP traps"),
+                    parameter_form=fs.FixedValue(value=True, label=Label("")),
                 ),
-                ("credentials", SNMPCredentials(for_ec=True)),
-                (
-                    "engine_ids",
-                    ListOfStrings(
-                        valuespec=TextInput(
-                            size=24,
-                            minlen=2,
-                            allow_empty=False,
-                            regex="^[A-Fa-f0-9]*$",
-                            regex_error=_(
-                                "The engine IDs have to be configured as hex strings "
-                                "like <tt>8000000001020304</tt>."
+                fs.CascadingSingleChoiceElement(
+                    name="translate",
+                    title=Title("Translate SNMP traps using the available MIBs"),
+                    parameter_form=fs.Dictionary(
+                        elements={
+                            "add_description": DictElement(
+                                parameter_form=_fs_fixed_true(
+                                    title=Title("Add OID descriptions"),
+                                    label=Label("Append descriptions of OIDs to message texts"),
+                                ),
                             ),
-                        ),
-                        title=_("Engine IDs (only needed for SNMPv3)"),
-                        help=_(
-                            "Each SNMPv3 device has it's own engine ID. This is normally "
-                            "automatically generated, but can also be configured manually "
-                            "for some devices. As the engine ID is used for the encryption "
-                            "of SNMPv3 traps sent by the devices, Checkmk needs to know "
-                            "the engine ID to be able to decrypt the SNMP traps.<br>"
-                            "The engine IDs have to be configured as hex strings like "
-                            "<tt>8000000001020304</tt>."
-                        ),
-                        allow_empty=False,
+                        },
                     ),
                 ),
             ],
-            # NOTE: For SNMPv3, this should not be empty, otherwise users will be confused...
-            optional_keys=["engine_ids"],
         ),
-        title=_("Credentials for processing SNMP traps"),
-        help=_(
+        from_disk=_translate_snmptraps_from_disk,
+        to_disk=_translate_snmptraps_to_disk,
+    ),
+)
+
+
+def _translate_snmptraps_from_disk(value: object) -> tuple[str, object]:
+    if value is False:
+        return "no_translation", True
+    if isinstance(value, tuple) and len(value) == 2 and value[0] is True:
+        return "translate", value[1]
+    raise ValueError(f"Expected False or (True, {{...}}), got {value!r}")
+
+
+def _translate_snmptraps_to_disk(value: object) -> object:
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise ValueError(f"Expected a (name, value) tuple, got {value!r}")
+    match value:
+        case ("no_translation", _):
+            return False
+        case ("translate", options):
+            return True, options
+        case _:
+            raise ValueError(f"Unknown SNMP trap translation choice {value[0]!r}")
+
+
+ConfigVariableEventConsoleSNMPCredentials = ConfigVariable(
+    group=ConfigVariableGroupEventConsoleSNMP,
+    primary_domain=ConfigDomainEventConsole,
+    ident="snmp_credentials",
+    form_spec=lambda context: FSList(  # noqa: ARG005
+        element_template=fs.Dictionary(
+            elements={
+                "description": DictElement(
+                    required=True,
+                    parameter_form=String(title=Title("Description"), prefill=DefaultValue("")),
+                ),
+                "credentials": DictElement(
+                    required=True,
+                    parameter_form=TransformDataForLegacyFormatOrRecomposeFunction(
+                        wrapped_form_spec=create_snmp_credentials(
+                            title=Title("SNMP credentials"), default_value=None, for_ec=True
+                        ),
+                        from_disk=_reject_mismatching_snmpv3_tag,
+                        to_disk=lambda value: value,
+                    ),
+                ),
+                "engine_ids": DictElement(
+                    parameter_form=FSList(
+                        element_template=String(
+                            custom_validate=[
+                                validators.LengthInRange(min_value=2),
+                                validators.MatchRegex(
+                                    regex="^[A-Fa-f0-9]*$",
+                                    error_msg=Message(
+                                        "The engine IDs have to be configured as hex strings "
+                                        "like 8000000001020304."
+                                    ),
+                                ),
+                            ],
+                        ),
+                        title=Title("Engine IDs (only needed for SNMPv3)"),
+                        help_text=Help(
+                            "Each SNMPv3 device has its own engine ID. This is normally automatically generated, but can also be configured manually for some devices. As the engine ID is used for the encryption of SNMPv3 traps sent by the devices, Checkmk needs to know the engine ID to be able to decrypt the SNMP traps.<br>The engine IDs have to be configured as hex strings like <tt>8000000001020304</tt>."
+                        ),
+                        custom_validate=[validators.LengthInRange(min_value=1)],
+                    ),
+                ),
+            },
+        ),
+        title=Title("Credentials for processing SNMP traps"),
+        help_text=Help(
             "When you want to process SNMP traps with the Event Console it is "
             "necessary to configure the credentials to decrypt the incoming traps."
         ),
-        text_if_empty=_("SNMP traps not configured"),
+        no_element_label=Label("SNMP traps not configured"),
     ),
 )
 
 ConfigVariableEventConsoleDebugRules = ConfigVariable(
     group=ConfigVariableGroupEventConsoleLogging,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="debug_rules",
-    valuespec=lambda: Checkbox(
-        title=_("Debug rule execution"),
-        label=_("enable extensive rule logging"),
-        help=_(
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Debug rule execution"),
+        label=Label("enable extensive rule logging"),
+        help_text=Help(
             "This option turns on logging the execution of rules. For each message received "
             "the execution details of each rule are logged. This creates an immense "
             "volume of logging and should never be used in productive operation."
         ),
-        default_value=False,
+        prefill=DefaultValue(False),
     ),
 )
 
 ConfigVariableEventConsoleLogLevel = ConfigVariable(
     group=ConfigVariableGroupEventConsoleLogging,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="log_level",
-    valuespec=lambda: Dictionary(
-        title=_("Log level"),
-        help=_(
-            "You can configure the Event Console to log more details about it's actions. "
-            "These information are logged into the file <tt>%s</tt>"
+    form_spec=lambda context: DictionaryExtended(
+        title=Title("Log level"),
+        help_text=Help(
+            "You can configure the Event Console to log more details about its actions. "
+            "This information is logged into the file <tt>%(path)s</tt>."
         )
-        % site_neutral_path(cmk.utils.paths.log_dir / "mkeventd.log"),
+        % {"path": str(context.site_neutral_log_dir / "mkeventd.log")},
         elements=_ec_log_level_elements(),
-        optional_keys=[],
     ),
 )
 
 
-def _ec_log_level_elements() -> list[tuple[str, DropdownChoice]]:
-    elements = []
-
-    for component, title, help_txt in [
+def _ec_log_level_elements() -> dict[str, DictElement[int]]:
+    loggers = [
         (
             "cmk.mkeventd",
-            _("General messages"),
-            _("Log level for all log messages that are not in one of the categories below"),
+            Title("General messages"),
+            Help("Log level for all log messages that are not in one of the categories below"),
         ),
         (
             "cmk.mkeventd.EventServer",
-            _("Processing of incoming events"),
-            _("Log level for the processing of all incoming events"),
+            Title("Processing of incoming events"),
+            Help("Log level for the processing of all incoming events"),
         ),
         (
             "cmk.mkeventd.EventStatus",
-            _("Event database"),
-            _("Log level for managing already created events"),
+            Title("Event database"),
+            Help("Log level for managing already created events"),
         ),
         (
             "cmk.mkeventd.StatusServer",
-            _("Status queries"),
-            _("Log level for handling of incoming queries to the status socket"),
+            Title("Status queries"),
+            Help("Log level for handling of incoming queries to the status socket"),
         ),
         (
             "cmk.mkeventd.lock",
-            _("Locking"),
-            _(
+            Title("Locking"),
+            Help(
                 "Log level for the locking mechanics. Setting this to debug will enable "
                 "log entries for each lock/unlock action."
             ),
         ),
         (
             "cmk.mkeventd.EventServer.snmp",
-            _("SNMP trap processing"),
-            _(
+            Title("SNMP trap processing"),
+            Help(
                 "Log level for the SNMP trap processing mechanics. Setting this to debug will enable "
                 "detailed log entries for each received SNMP trap."
             ),
         ),
-    ]:
-        elements.append(
-            (
-                component,
-                LogLevelChoice(
-                    title=title,
-                    help=help_txt,
-                ),
-            )
+    ]
+    return {
+        component: DictElement(
+            required=True,
+            parameter_form=FSLogLevelChoice(
+                title=title, help_text=help_text, prefill=DefaultValue(logging.INFO)
+            ),
         )
-    return elements
+        for component, title, help_text in loggers
+    }
 
 
 ConfigVariableEventLogRuleHits = ConfigVariable(
     group=ConfigVariableGroupEventConsoleLogging,
-    domain=ConfigDomainEventConsole,
+    primary_domain=ConfigDomainEventConsole,
     ident="log_rulehits",
-    valuespec=lambda: Checkbox(
-        title=_("Log rule hits"),
-        label=_("Log hits for rules in log of Event Console"),
-        help=_(
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Log rule hits"),
+        label=Label("Log hits for rules in log of Event Console"),
+        help_text=Help(
             "If you enable this option then every time an event matches a rule "
             "(by normal hit, cancelling, counting or dropping) a log entry will be written "
             "into the log file of the Event Console. Please be aware that this might lead to "
@@ -4693,69 +5315,95 @@ ConfigVariableEventLogRuleHits = ConfigVariable(
 # TODO: Isn't this variable deprecated since 1.5? Investigate and drop/mark as deprecated
 ConfigVariableEventConsoleConnectTimeout = ConfigVariable(
     group=ConfigVariableGroupUserInterface,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_connect_timeout",
-    valuespec=lambda: Integer(
-        title=_("Connect timeout to status socket of Event Console"),
-        help=_(
-            "When the Multisite GUI connects the socket of the event daemon "
-            "in order to retrieve information about current and historic events "
+    form_spec=lambda context: fs.Integer(  # noqa: ARG005
+        title=Title("Connect timeout to status socket of Event Console"),
+        help_text=Help(
+            "When the graphical user interface (GUI) connects the socket of the event daemon "
+            "in order to retrieve information about current and historic events, "
             "then this timeout will be applied."
         ),
-        minvalue=1,
-        maxvalue=120,
-        unit="sec",
+        custom_validate=[fs.validators.NumberInRange(min_value=1, max_value=120)],
+        unit_symbol="sec",
     ),
 )
 
 ConfigVariableEventConsolePrettyPrintRules = ConfigVariable(
     group=ConfigVariableGroupWATO,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_pprint_rules",
-    valuespec=lambda: Checkbox(
-        title=_("Pretty-Print rules in config file of Event Console"),
-        label=_("enable pretty-printing of rules"),
-        help=_(
+    form_spec=lambda context: BooleanChoice(  # noqa: ARG005
+        title=Title("Pretty-Print rules in config file of Event Console"),
+        label=Label("enable pretty-printing of rules"),
+        help_text=Help(
             "When the Setup module of the Event Console saves rules to the file "
-            "<tt>mkeventd.d/wato/rules.mk</tt> it usually prints the Python "
+            "<tt>mkeventd.d/wato/rules.mk</tt>, it usually prints the Python "
             "representation of the rules-list into one single line by using the "
             "native Python code generator. Enabling this option switches to <tt>pprint</tt>, "
             "which nicely indents everything. While this is a bit slower for large "
-            "rulesets it makes debugging and manual editing simpler."
+            "rule sets, it makes debugging and manual editing simpler."
         ),
     ),
 )
 
+TITLE_MKEVENTD_NOTIFY_CONTACTGROUP = _("Send notifications to Event Console")
+
+
+def _contact_group_elements() -> Sequence[SingleChoiceElementExtended[str]]:
+    return [
+        SingleChoiceElementExtended(
+            name=name,
+            title=Title(title),  # astrein: disable=localization
+        )
+        for name, title in sorted_contact_group_choices()
+    ] + [
+        SingleChoiceElementExtended(
+            name="", title=Title("(don't send notifications to Event Console)")
+        )
+    ]
+
+
 ConfigVariableEventConsoleNotifyContactgroup = ConfigVariable(
     group=ConfigVariableGroupNotifications,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_notify_contactgroup",
-    valuespec=lambda: ContactGroupSelection(
-        title=_("Send notifications to Event Console"),
-        no_selection=_("(don't send notifications to Event Console)"),
-        label=_("send notifications of contactgroup:"),
-        help=_(
-            "If you select a contact group here, then all notifications of "
+    form_spec=lambda context: SingleChoiceExtended[str](  # noqa: ARG005
+        title=Title("Send notifications to Event Console"),
+        label=Label("send notifications to contact group:"),
+        help_text=Help(
+            "If you select a contact group here, all notifications of "
             "hosts and services in that contact group will be sent to the "
-            "event console. <b>Note</b>: you still need to create a rule "
-            "matching those messages in order to have events created. <b>Note (2)</b>: "
-            "If you are using the Checkmk Micro Core then this setting is deprecated. "
-            "Please use the notification plug-in <i>Forward Notification to Event Console</i> instead."
+            "Event Console. <b>Note</b>: you still need to create a rule "
+            "matching those messages in order to have events created. "
+            "<b>Note (2)</b>: If you are using the Checkmk Micro Core, "
+            "this setting is deprecated. Please use the notification "
+            "plug-in <i>Forward notification to Event Console</i> instead."
         ),
+        elements=_contact_group_elements,
+        prefill=DefaultValue(""),
+        invalid_element_validation=InvalidElementValidator(mode=InvalidElementMode.KEEP),
     ),
     need_restart=True,
 )
 
+# For the notifications that mkevent sends to a remote Event Console, via IPv4 only
+_validate_remote_event_console = HostAddressValidator(
+    allow_host_name=False, allow_ipv6_address=False, allow_empty=False
+)
+
 ConfigVariableEventConsoleNotifyRemoteHost = ConfigVariable(
     group=ConfigVariableGroupNotifications,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_notify_remotehost",
-    valuespec=lambda: Optional(
-        valuespec=TextInput(
-            title=_("Host running Event Console"),
+    form_spec=lambda context: OptionalChoice(  # noqa: ARG005
+        parameter_form=String(
+            label=Label("IPv4 address of remote Event Console"),
+            prefill=DefaultValue(""),
+            custom_validate=[_validate_remote_event_console],
         ),
-        title=_("Send notifications to remote Event Console"),
-        help=_(
+        title=Title("Send notifications to remote Event Console"),
+        help_text=Help(
             "This will send the notification to a Checkmk Event Console on a remote host "
             "by using syslog. <b>Note</b>: this setting will only be applied if no Event "
             "Console is running locally in this site! That way you can use the same global "
@@ -4763,8 +5411,8 @@ ConfigVariableEventConsoleNotifyRemoteHost = ConfigVariable(
             "easier. Please also make sure that <b>Send notifications to Event Console</b> "
             "is enabled."
         ),
-        label=_("Send to remote Event Console via syslog"),
-        none_label=_("Do not send to remote host"),
+        label=Label("Send to remote Event Console via syslog"),
+        none_label=Label("Do not send to remote host"),
     ),
     need_restart=True,
 )
@@ -4772,52 +5420,62 @@ ConfigVariableEventConsoleNotifyRemoteHost = ConfigVariable(
 
 ConfigVariableEventConsoleNotifyFacility = ConfigVariable(
     group=ConfigVariableGroupNotifications,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_notify_facility",
-    valuespec=lambda: DropdownChoice(
-        title=_("Syslog facility for Event Console notifications"),
-        help=_(
-            "When sending notifications from the monitoring system to the event console "
+    form_spec=lambda context: SingleChoiceExtended[int](  # noqa: ARG005
+        title=Title("Syslog facility for Event Console notifications"),
+        help_text=Help(
+            "When sending notifications from the monitoring system to the Event Console, "
             "the following syslog facility will be set for these messages. Choosing "
-            "a unique facility makes creation of rules easier."
+            "a unique facility makes the creation of rules easier."
         ),
-        choices=syslog_facilities,
+        elements=[
+            SingleChoiceElementExtended(
+                name=value,
+                title=Title(title),  # astrein: disable=localization
+            )
+            for value, title in syslog_facilities
+        ],
+        prefill=DefaultValue(16),
     ),
     need_restart=True,
 )
 
 ConfigVariableEventConsoleServiceLevels = ConfigVariable(
     group=ConfigVariableGroupNotifications,
-    domain=ConfigDomainGUI,
+    primary_domain=ConfigDomainGUI,
     ident="mkeventd_service_levels",
-    valuespec=lambda: ListOf(
-        valuespec=Tuple(
+    form_spec=lambda context: FSList(  # noqa: ARG005
+        element_template=FSTuple(
             elements=[
-                Integer(
-                    title=_("internal ID"),
-                    minvalue=0,
-                    maxvalue=100,
+                FSInteger(
+                    title=Title("internal ID"),
+                    prefill=DefaultValue(0),
+                    custom_validate=[validators.NumberInRange(min_value=0, max_value=100)],
                 ),
-                TextInput(
-                    title=_("Name / Description"),
-                    allow_empty=False,
+                String(
+                    title=Title("Name / Description"),
+                    prefill=DefaultValue(""),
+                    custom_validate=[validators.LengthInRange(min_value=1)],
                 ),
             ],
-            orientation="horizontal",
+            layout="horizontal",
         ),
-        title=_("Service levels"),
-        help=_(
-            "Here you can configure the list of possible service levels for hosts, services and "
-            "events. A service level can be assigned to a host or service by configuration. "
-            "The event console can configure each created event to have a specific service level. "
-            "Internally the level is represented as an integer number. Note: a higher number represents "
-            "a higher service level. This is important when filtering views "
-            "by the service level.<p>You can also attach service levels to hosts "
-            "and services in the monitoring. These levels will then be sent to the "
-            "Event Console when you forward notifications to it and will override the "
-            "setting of the matching rule."
+        title=Title("Service levels"),
+        help_text=Help(
+            "Here, you can configure the list of possible service levels "
+            "for hosts, services and events. A service level can be assigned "
+            "to a host or service by configuration. The Event Console can "
+            "configure each created event to have a specific service level. "
+            "Internally the level is represented by an integer number. "
+            "Note: a higher number represents a higher service level. "
+            "This is important when filtering views by the service level."
+            "<p>You can also attach service levels to hosts and services "
+            "in the monitoring. These levels will then be sent to the "
+            "Event Console when you forward notifications to it and will "
+            "override the setting of the matching rule.</p>"
         ),
-        allow_empty=False,
+        custom_validate=[validators.LengthInRange(min_value=1)],
     ),
     need_restart=False,
 )
@@ -4825,42 +5483,55 @@ ConfigVariableEventConsoleServiceLevels = ConfigVariable(
 
 class MainModuleEventConsoleRules(ABCMainModule):
     @property
+    @override
     def enabled(self) -> bool:
         return False
 
     @property
+    @override
     def mode_or_url(self) -> str:
         return makeuri_contextless_rulespec_group(request, "eventconsole")
 
     @property
+    @override
     def topic(self) -> MainModuleTopic:
         return MainModuleTopicEvents
 
     @property
+    @override
     def title(self) -> str:
         return _("Event Console rules")
 
     @property
-    def icon(self) -> Icon:
-        return {"icon": "event_console", "emblem": "settings"}
+    @override
+    def icon(self) -> StaticIcon | DynamicIcon:
+        return StaticIcon(
+            IconNames.event_console,
+            emblem="settings",
+        )
 
     @property
+    @override
     def permission(self) -> None | str:
         return "rulesets"
 
     @property
+    @override
     def description(self) -> str:
         return _("Host and service rules related to the Event Console")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 40
 
     @property
+    @override
     def is_show_more(self) -> bool:
         return True
 
     @classmethod
+    @override
     def additional_breadcrumb_items(cls) -> Iterable[BreadcrumbItem]:
         yield BreadcrumbItem(
             title="Event Console rule packs",
@@ -4869,19 +5540,23 @@ class MainModuleEventConsoleRules(ABCMainModule):
                 [("mode", "mkeventd_rule_packs")],
                 filename="wato.py",
             ),
+            id="mkeventd_rule_packs",
         )
 
 
 class RulespecGroupEventConsole(RulespecGroup):
     @property
+    @override
     def name(self) -> str:
         return "eventconsole"
 
     @property
+    @override
     def title(self) -> str:
         return _("Event Console rules")
 
     @property
+    @override
     def help(self) -> str:
         return _("Host and service rules related to the Event Console")
 
@@ -4889,7 +5564,7 @@ class RulespecGroupEventConsole(RulespecGroup):
 def _valuespec_extra_host_conf__ec_event_limit() -> Transform:
     return Transform(
         valuespec=vs_ec_host_limit(title=_("Host event limit")),
-        to_valuespec=lambda x: dict([("limit", int(x.split(":")[0])), ("action", x.split(":")[1])]),
+        to_valuespec=lambda x: {"limit": int(x.split(":")[0]), "action": x.split(":")[1]},
         from_valuespec=lambda x: "%d:%s" % (x["limit"], x["action"]),
     )
 
@@ -4932,7 +5607,11 @@ def _valuespec_active_checks_mkevents() -> Dictionary:
                         "using the host name, the IP address, or the host alias. This is due to the "
                         "fact that various event sources (e.g. syslog, snmptrapd) may refer to the "
                         "same host using different specification methods. Alternatively, you can "
-                        "specify an explicit host for which to show events."
+                        "specify an explicit host for which to show events. In an explicit "
+                        "specification, a slash separates several hosts, e.g. "
+                        "<tt>myhost/10.1.2.3</tt>. Macros like <tt>$HOSTALIAS$</tt> are inserted "
+                        "as they are, so if the alias of a host contains a slash, "
+                        "match the alias with the list above instead."
                     ),
                 ),
             ),
@@ -4971,13 +5650,14 @@ def _valuespec_active_checks_mkevents() -> Dictionary:
                 "ignore_acknowledged",
                 FixedValue(
                     value=True,
-                    title=_("Ignore acknowledged events"),
+                    title=_("Ignore acknowledged events for the service state computation"),
                     help=_(
-                        "If you check this box then only open events are honored when "
-                        "determining the event state. Acknowledged events are displayed "
-                        "(i.e. their count) but not taken into account."
+                        "If you check this box, only open events determine the service state "
+                        "and the last log message shown. The service summary still counts "
+                        "both open and acknowledged events, e.g. "
+                        "<tt>3 events (1 unacknowledged)</tt>."
                     ),
-                    totext=_("acknowledged events will not be honored"),
+                    totext=_("only open events determine the service state"),
                 ),
             ),
             (
@@ -4990,6 +5670,10 @@ def _valuespec_active_checks_mkevents() -> Dictionary:
                             title=_("Connect to the local Event Console"),
                             totext=_("local connect"),
                         ),
+                        # TODO: Let the rule choose the IP address family (any, IPv4 or IPv6) like
+                        # the HTTP checks do. The check tries IPv6 first, so for an Event Console
+                        # whose access list allows IPv4 only, users have to enter an IPv4 address
+                        # here, which gives up resolving its host name.
                         Tuple(
                             elements=[
                                 TextInput(
@@ -5006,18 +5690,36 @@ def _valuespec_active_checks_mkevents() -> Dictionary:
                             title=_("Access via TCP"),
                             help=_(
                                 "In a distributed setup where the Event Console is not running in the same "
-                                "site as the host is monitored you need to access the remote Event Console "
+                                "site as the host is monitored on, you need to access the remote Event Console "
                                 "via TCP. Please make sure that this is activated in the global settings of "
-                                "the event console. The default port number is 6558."
+                                "the Event Console. The default port number is 6558. A port after the "
+                                "host, e.g. myhost:6559 or [2001:db8::1]:6559, overrides it. The check "
+                                "tries IPv6 first, so if <i>Access to event status via TCP</i> of that "
+                                "Event Console restricts the source addresses, allow the IPv6 addresses "
+                                "of this site's host there, too."
                             ),
                         ),
                         TextInput(
-                            title=_("Access via UNIX socket"),
+                            title=_("Access via Unix socket"),
                             allow_empty=False,
                             size=64,
                         ),
                     ],
                     default_value=None,
+                ),
+            ),
+            (
+                "timeout",
+                Integer(
+                    title=_("Timeout"),
+                    help=_(
+                        "The check gives up after this time, 20 seconds by default. The check "
+                        "timeout of the monitoring core, 60 seconds by default, must be longer."
+                    ),
+                    unit=_("seconds"),
+                    minvalue=1,
+                    maxvalue=3600,
+                    default_value=20,
                 ),
             ),
             (
@@ -5039,7 +5741,7 @@ def _valuespec_active_checks_mkevents() -> Dictionary:
                 ),
             ),
         ],
-        optional_keys=["application", "remote", "ignore_acknowledged", "item"],
+        optional_keys=["application", "remote", "timeout", "ignore_acknowledged", "item"],
         ignored_keys=["less_verbose"],  # is deprecated
     )
 
@@ -5056,21 +5758,18 @@ ActiveCheckMKEventsRulespec = HostRulespec(
 
 
 def _sl_help() -> str:
-    return (
-        _(
-            "A service level is a number that describes the business impact of a host or "
-            "service. This level can be used in rules for notifications, as a filter in "
-            "views or as a criteria in rules for the Event Console. A higher service level "
-            "is assumed to be more business critical. This ruleset allows to assign service "
-            "levels to hosts and/or services. Note: if you assign a service level to "
-            "a host with the ruleset <i>Service level of hosts</i>, then this level is "
-            "inherited to all services that do <b>not</b> have explicitly assigned a service "
-            "with the ruleset <i>Service level of services</i>. Assigning no service level "
-            "is equal to defining a level of 0.<br><br>The list of available service "
-            "levels is configured via a <a href='%s'>global option.</a>"
-        )
-        % "wato.py?varname=mkeventd_service_levels&mode=edit_configvar"
-    )
+    return _(
+        "A service level is a number that describes the business impact of a host or "
+        "service. This level can be used in rules for notifications, as a filter in "
+        "views or as a criteria in rules for the Event Console. A higher service level "
+        "is assumed to be more business critical. This rule set allows to assign service "
+        "levels to hosts and/or services. Note: if you assign a service level to "
+        "a host with the rule set <i>Service level of hosts</i>, then this level is "
+        "inherited to all services that do <b>not</b> have explicitly assigned a service "
+        "with the rule set <i>Service level of services</i>. Assigning no service level "
+        "is equal to defining a level of 0.<br><br>The list of available service "
+        "levels is configured via a <a href='%(url)s'>global option.</a>"
+    ) % {"url": "global_settings.py?varname=mkeventd_service_levels"}
 
 
 def _valuespec_extra_host_conf__ec_sl() -> DropdownChoice:
@@ -5166,7 +5865,7 @@ ExtraServiceConfECContact = ServiceRulespec(
 #   | Stuff for sending monitoring notifications into the event console.   |
 #   '----------------------------------------------------------------------'
 def mkeventd_update_notification_configuration(
-    hosts: Mapping[HostName, CollectedHostAttributes],
+    hosts: Mapping[HostName, CollectedHostAttributes],  # noqa: ARG001
 ) -> None:
     contactgroup = active_config.mkeventd_notify_contactgroup
     remote_console = active_config.mkeventd_notify_remotehost
@@ -5234,47 +5933,30 @@ class MatchItemGeneratorECRulePacksAndRules(ABCMatchItemGenerator):
         name: str,
         rule_pack_loader: Callable[[], Iterable[ec.ECRulePack]],
     ) -> None:
-        super().__init__(name)
+        """The loader yields the rule packs with their proxies bound, like ec.load_rule_packs()"""
+        super().__init__(name, provider="setup")
         self._rule_pack_loader = rule_pack_loader
 
-    def generate_match_items(self) -> MatchItems:
-        for rule_pack in self._iter_rulepacks():
+    @override
+    def generate_match_items(
+        self, user_permissions: UserPermissions, _config: MatchItemConfig
+    ) -> MatchItems:
+        rule_packs = list(self._rule_pack_loader())
+        for rule_pack, pack_ref in zip(
+            dissolve_mkp_proxies(rule_packs), RulePackRef.of(rule_packs), strict=True
+        ):
             rule_pack_title = rule_pack["title"]
             rule_pack_id = rule_pack["id"]
             yield MatchItem(
                 title=f"{rule_pack_id} ({rule_pack_title})",
                 topic=_("Event Console rule packs"),
-                url=ModeEventConsoleRules.mode_url(rule_pack=rule_pack["id"]),
+                url=_rules_url(pack_ref),
                 match_texts=[rule_pack_title, rule_pack_id],
             )
-            yield from (
-                self._rule_to_match_item(rule, _rule_edit_url(rule_pack_id, nr))
-                for nr, rule in enumerate(rule_pack["rules"])
+        for rule, editor_vars in rules_with_editor_vars(rule_packs):
+            yield self._rule_to_match_item(
+                rule, makeuri_contextless(request, editor_vars, filename="wato.py")
             )
-
-    def _iter_rulepacks(self) -> Iterable[ec.ECRulePackSpec]:
-        yield from (
-            opt_rule_pack
-            for opt_rule_pack in (
-                self._rule_pack_from_rule_pack_or_mkp(rule_pack_or_mkp)
-                for rule_pack_or_mkp in self._rule_pack_loader()
-            )
-            if opt_rule_pack
-        )
-
-    def _rule_pack_from_rule_pack_or_mkp(
-        self, rule_pack_or_mkp: ec.ECRulePack
-    ) -> ec.ECRulePackSpec | None:
-        if isinstance(rule_pack_or_mkp, ec.MkpRulePackProxy):
-            return self._unpack_mkp_rule_pack(rule_pack_or_mkp.rule_pack)
-        return rule_pack_or_mkp
-
-    def _unpack_mkp_rule_pack(
-        self, mkp_rule_pack: ec.ECRulePack | None
-    ) -> ec.ECRulePackSpec | None:
-        if isinstance(mkp_rule_pack, ec.MkpRulePackProxy):
-            return self._unpack_mkp_rule_pack(mkp_rule_pack.rule_pack)
-        return mkp_rule_pack
 
     @staticmethod
     def _rule_to_match_item(rule: ec.Rule, url: str) -> MatchItem:
@@ -5288,12 +5970,14 @@ class MatchItemGeneratorECRulePacksAndRules(ABCMatchItemGenerator):
         )
 
     @staticmethod
+    @override
     def is_affected_by_change(change_action_name: str) -> bool:
         # rule packs: new-rule-pack, edit-rule-pack, ...
         # rules within rule packs: new-rule, edit-rule, ...
         return "rule" in change_action_name
 
     @property
+    @override
     def is_localization_dependent(self) -> bool:
         return False
 
@@ -5301,11 +5985,6 @@ class MatchItemGeneratorECRulePacksAndRules(ABCMatchItemGenerator):
 MatchItemEventConsole = MatchItemGeneratorECRulePacksAndRules(
     "event_console",
     lambda: ec.load_rule_packs(ec.create_paths(cmk.utils.paths.omd_root)),
-)
-MatchItemEventConsoleSettings = MatchItemGeneratorSettings(
-    "event_console_settings",
-    _("Event Console settings"),
-    ModeEventConsoleSettings,
 )
 
 
@@ -5330,8 +6009,7 @@ def send_event(event: ec.Event) -> str:
             service_level=event["sl"],
         )
     )
-
-    execute_command("CREATE", [syslog_message_str], site=event["site"])
+    LivestatusClient(sites.live()).command(ECCreate(message=syslog_message_str), event["site"])
 
     return syslog_message_str
 
@@ -5372,17 +6050,18 @@ def query_ec_directly(query: bytes, connect_timeout: int) -> dict[str, Any]:
         return ast.literal_eval(response_text.decode())
     except SyntaxError:
         raise MKGeneralException(
-            _("Invalid response from event daemon: <pre>%s</pre>") % response_text
+            _("Invalid response from event daemon: <pre>%(response_text)s</pre>")
+            % {"response_text": response_text}
         )
 
     except Exception as e:
         raise MKGeneralException(
-            _("Cannot connect to event daemon via %s: %s") % (_socket_path(), e)
+            _("Cannot connect to event daemon via %(socket_path)s: %(error)s")
+            % {"socket_path": _socket_path(), "error": e}
         )
 
 
 def form_spec() -> DictionaryExtended:
-    # TODO register CSE specific version
     return DictionaryExtended(
         title=Title("Forward to EC parameters"),
         elements={
@@ -5396,7 +6075,7 @@ def form_spec() -> DictionaryExtended:
                     ),
                     elements=[
                         SingleChoiceElementExtended(
-                            title=Title("%s") % title,
+                            title=Title("%(title)s") % {"title": title},
                             name=ident,
                         )
                         for ident, title in syslog_facilities
@@ -5410,12 +6089,7 @@ def form_spec() -> DictionaryExtended:
                         "If you set this parameter then the notifications will be sent via "
                         "syslog/UDP (port 514) to a remote Event Console or syslog server."
                     ),
-                    custom_validate=[
-                        HostAddressValidator(
-                            allow_host_name=False,
-                            allow_empty=False,
-                        )
-                    ],
+                    custom_validate=[_validate_remote_event_console],
                 )
             ),
         },

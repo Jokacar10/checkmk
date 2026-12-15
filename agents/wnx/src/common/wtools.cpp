@@ -8,9 +8,12 @@
 #include <comdef.h>
 #include <fmt/format.h>
 #include <fmt/xchar.h>
+#include <lmcons.h>
 #include <sddl.h>
 #include <shellapi.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <numeric>
@@ -26,7 +29,7 @@
 #include "wnx/logger.h"
 #pragma comment(lib, "wbemuuid.lib")
 #pragma comment(lib, "psapi.lib")
-#pragma comment(lib, "Sensapi.lib")
+#pragma comment(lib, "sensapi.lib")
 #pragma comment(lib, "iphlpapi.lib")
 
 namespace fs = std::filesystem;
@@ -63,7 +66,7 @@ bool ChangeAccessRights(
 
     // Initialize an EXPLICIT_ACCESS structure for the new ACE.
     EXPLICIT_ACCESS ea;
-    ZeroMemory(&ea, sizeof EXPLICIT_ACCESS);
+    ZeroMemory(&ea, sizeof(EXPLICIT_ACCESS));
     ea.grfAccessPermissions = access_rights;
     ea.grfAccessMode = access_mode;
     ea.grfInheritance = inheritance;
@@ -307,19 +310,18 @@ uint32_t AppRunner::goExec(std::wstring_view command_line,
         }
         prepareResources(command_line, use_pipe == UsePipe::yes);
 
-        process_id_ = cma::tools::RunStdCommand(
-                          command_line, cma::tools::WaitForEnd::no,
-                          cma::tools::InheritHandle::yes, stdio_.getWrite(),
-                          stderr_.getWrite(),
-                          CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, 0)
-                          .value_or(0);
-        if (process_id_ != 0) {
-            return process_id_;
+        const auto result = cma::tools::RunStdCommand(
+            command_line, cma::tools::WaitForEnd::no,
+            cma::tools::InheritHandle::yes, stdio_.getWrite(),
+            stderr_.getWrite(), CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, 0);
+        process_id_ = result.has_value() ? result->pid : 0;
+        if (process_id_ == 0) {
+            XLOG::l(XLOG_FLINE + " Failed updater RunStd: [{}]*",
+                    GetLastError());
+            cleanResources();
         }
 
-        XLOG::l(XLOG_FLINE + " Failed updater RunStd: [{}]*", GetLastError());
-        cleanResources();
-        return 0;
+        return process_id_;
 
     } catch (const std::exception &e) {
         XLOG::l.crit(XLOG_FLINE + " unexpected exception: '{}'", e.what());
@@ -2343,10 +2345,10 @@ uint32_t GetParentPid(uint32_t pid)  // By Napalm @ NetCore2K
 {
     ULONG_PTR pbi[6] = {0};
     ULONG size = 0;
-    LONG(WINAPI * nt_query_information_process)
-    (HANDLE ProcessHandle, ULONG ProcessInformationClass,
-     PVOID ProcessInformation, ULONG ProcessInformationLength,
-     PULONG ReturnLength) = nullptr;
+    LONG(WINAPI * nt_query_information_process)(
+        HANDLE ProcessHandle, ULONG ProcessInformationClass,
+        PVOID ProcessInformation, ULONG ProcessInformationLength,
+        PULONG ReturnLength) = nullptr;
     *(FARPROC *)&nt_query_information_process = ::GetProcAddress(
         LoadLibraryA("NTDLL.DLL"), "NtQueryInformationProcess");  // NOLINT
     if (nt_query_information_process == nullptr) {
@@ -2470,7 +2472,7 @@ HRESULT ACLInfo::query() noexcept {
 }
 
 HRESULT ACLInfo::addAceToList(ACE_HEADER *ace) noexcept {
-    auto *new_ace = static_cast<AceList *>(malloc(sizeof AceList));
+    auto *new_ace = static_cast<AceList *>(malloc(sizeof(AceList)));
     if (new_ace == nullptr) {
         return S_FALSE;
     }
@@ -2622,24 +2624,70 @@ bool PatchFileLineEnding(const fs::path &fname) noexcept {
     }
 }
 
-std::wstring GenerateRandomString(size_t max_length) noexcept {
-    std::wstring possible_characters(
-        L"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_#@$^&()[]{};:");
+namespace {
+/// The character categories of the Windows complexity requirement
+///
+/// Windows asks for three of five; the fifth is a Unicode letter that is
+/// neither upper nor lower case. One character of every category below covers
+/// that rule whatever the draw, where a draw over the union of the categories
+/// covers it only by chance. A replacement password filter can still ask for
+/// more.
+constexpr std::array<std::wstring_view, 4> g_password_categories{
+    std::wstring_view{L"ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+    std::wstring_view{L"abcdefghijklmnopqrstuvwxyz"},
+    std::wstring_view{L"0123456789"},
+    std::wstring_view{L"_#@$^&()[]{};:"},
+};
 
-    std::random_device rd;
-    std::mt19937 generator(rd());
+/// The password length used when the account policy asks for less
+constexpr uint32_t g_min_password_length{20U};
 
-    std::uniform_int_distribution dist(
-        0, static_cast<int>(possible_characters.size()) - 1);
-    std::wstring ret;
-    for (size_t i = 0; i < max_length; i++) {
-        const int random_index =
-            dist(generator);  // get index between 0 and
-                              // possible_characters.size()-1
-        ret += possible_characters[random_index];
+/// Headroom over the length the account policy reports
+///
+/// A password filter can ask for more than the policy reports and has no way
+/// to say so, so the margin is a guess. It costs nothing, and a filter that
+/// wants more than this rejects the password all the same.
+constexpr uint32_t g_password_margin{4U};
+
+/// The longest password 'NetUserAdd' accepts at level 1
+constexpr uint32_t g_max_password_length{PWLEN};
+}  // namespace
+
+std::wstring GeneratePassword(size_t length) noexcept {
+    std::mt19937 generator(std::random_device{}());
+    const auto pick = [&generator](std::wstring_view pool) {
+        std::uniform_int_distribution<size_t> dist(0, pool.size() - 1);
+        return pool[dist(generator)];
+    };
+
+    std::wstring all;
+    std::wstring password;
+    password.reserve(std::max(length, g_password_categories.size()));
+    for (const auto category : g_password_categories) {
+        password += pick(category);
+        all += category;
+    }
+    while (password.size() < length) {
+        password += pick(all);
     }
 
-    return ret;
+    // Without this the password would always start with one upper case, one
+    // lower case, one digit and one special character, in that order.
+    rs::shuffle(password, generator);
+    return password;
+}
+
+uint32_t CmaPasswordLength(uint32_t policy_min) noexcept {
+    // 'NetUserAdd' answers every password restriction with the same
+    // NERR_PasswordTooShort, so the length is the only part of the policy that
+    // can be read beforehand. The policy decides it, the constant is only the
+    // floor.
+    const uint32_t wanted = policy_min + g_password_margin;
+    return std::clamp(wanted, g_min_password_length, g_max_password_length);
+}
+
+std::wstring GenerateCmaUserPassword(uint32_t policy_min) noexcept {
+    return GeneratePassword(CmaPasswordLength(policy_min));
 }
 
 namespace {
@@ -2693,9 +2741,9 @@ InternalUser CreateCmaUserInGroup(const std::wstring &group_name,
         return {};
     }
 
-    auto pwd = GenerateRandomString(12);
-
     const uc::LdapControl primary_dc;
+    auto pwd = GenerateCmaUserPassword(primary_dc.minPasswordLength());
+
     const auto add_user_status = primary_dc.userAdd(name, pwd);
     switch (add_user_status) {
         case uc::Status::success:
@@ -3010,12 +3058,13 @@ fs::path ExecuteCommands(std::wstring_view name,
 
     auto to_exec = MakeCmdFileInTemp(safe_temp_sub_dir, name, commands);
     if (!to_exec.empty()) {
-        auto pid = cma::tools::RunStdCommand(to_exec.wstring(),
-                                             mode == ExecuteMode::sync
-                                                 ? cma::tools::WaitForEnd::yes
-                                                 : cma::tools::WaitForEnd::no);
-        if (pid != 0) {
-            XLOG::d.i("Process is started '{}'  with pid [{}]", to_exec, pid);
+        auto result = cma::tools::RunStdCommand(
+            to_exec.wstring(), mode == ExecuteMode::sync
+                                   ? cma::tools::WaitForEnd::yes
+                                   : cma::tools::WaitForEnd::no);
+        if (result && result->pid != 0) {
+            XLOG::d.i("Process is started '{}'  with pid [{}]", to_exec,
+                      result->pid);
             return to_exec;
         }
 
@@ -3146,7 +3195,7 @@ private:
 
 ACL *CombineSidsIntoACl(const SidStore &first, const SidStore &second) {
     const auto acl_size =
-        sizeof ACL + 2 * sizeof ACCESS_ALLOWED_ACE - sizeof DWORD +
+        sizeof(ACL) + 2 * sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
         GetSidLengthRequired(static_cast<UCHAR>(first.count())) +
         GetSidLengthRequired(static_cast<UCHAR>(second.count()));
 
@@ -3214,16 +3263,16 @@ bool SecurityAttributeKeeper::allocAll(SecurityLevel sl) {
     }
 
     sd_ = static_cast<SECURITY_DESCRIPTOR *>(
-        ProcessHeapAlloc(sizeof SECURITY_DESCRIPTOR));
+        ProcessHeapAlloc(sizeof(SECURITY_DESCRIPTOR)));
     sa_ = static_cast<SECURITY_ATTRIBUTES *>(
-        ProcessHeapAlloc(sizeof SECURITY_ATTRIBUTES));
+        ProcessHeapAlloc(sizeof(SECURITY_ATTRIBUTES)));
 
     if (acl_ != nullptr && sd_ != nullptr &&
         sa_ != nullptr &&  // <--- alloc check
         ::InitializeSecurityDescriptor(sd_, SECURITY_DESCRIPTOR_REVISION) ==
             TRUE &&
         ::SetSecurityDescriptorDacl(sd_, TRUE, acl_, FALSE) == TRUE) {
-        sa_->nLength = sizeof SECURITY_ATTRIBUTES;
+        sa_->nLength = sizeof(SECURITY_ATTRIBUTES);
         sa_->lpSecurityDescriptor = sd_;
         sa_->bInheritHandle = FALSE;
         return true;
@@ -3308,6 +3357,54 @@ std::vector<char> ReadFromHandle(HANDLE handle) {
     return buf;
 }
 
+std::string ReplaceBlankLineWithSeparator(const std::string &raw,
+                                          std::string_view separator) {
+    if (raw.empty()) {
+        return raw;
+    }
+
+    if (raw == "\n") {
+        return std::string(separator) + "\n";
+    }
+
+    // Remove trailing '\n' to avoid synthetic empty row from split
+    std::string_view data = raw;
+    const bool had_trailing_nl = raw.back() == '\n';
+    if (had_trailing_nl) {
+        data.remove_suffix(1);
+    }
+
+    auto is_blank = [](const auto &rng) {
+        return std::ranges::all_of(
+            rng, [](unsigned char c) { return std::isspace(c); });
+    };
+
+    auto processed_lines =
+        data | std::views::split('\n') |
+        std::views::transform([is_blank, separator](const auto &line) {
+            if (is_blank(line)) {
+                return std::string(separator);
+            }
+            return std::string(line.begin(), line.end());
+        });
+
+    std::string result;
+    bool first = true;
+    for (const auto &line : processed_lines) {
+        if (!first) {
+            result.push_back('\n');
+        }
+        first = false;
+        result.append(line);
+    }
+
+    if (had_trailing_nl && !result.empty()) {
+        result.push_back('\n');
+    }
+
+    return result;
+}
+
 std::string RunCommand(std::wstring_view cmd) {
     AppRunner ar;
     const auto ret = ar.goExecAsJob(cmd);
@@ -3373,7 +3470,7 @@ namespace {
 class MibTcpTable2Wrapper {
 public:
     MibTcpTable2Wrapper() {
-        auto size = static_cast<DWORD>(sizeof MIB_TCPTABLE2);
+        auto size = static_cast<DWORD>(sizeof(MIB_TCPTABLE2));
         reallocateBuffer(size);
 
         while (true) {
@@ -3482,7 +3579,7 @@ ACL* BuildAdminSDAcls {
 
     // Initialize an EXPLICIT_ACCESS structure for an ACE.
     // The ACE will allow Everyone read access to the key.
-    ZeroMemory(&ea, 2 * sizeof EXPLICIT_ACCESS);
+    ZeroMemory(&ea, 2 * sizeof(EXPLICIT_ACCESS));
     ea[0].grfAccessPermissions = KEY_READ;
     ea[0].grfAccessMode = SET_ACCESS;
     ea[0].grfInheritance = NO_INHERITANCE;
@@ -3539,7 +3636,7 @@ ACL* BuildAdminSDAcls {
     }
 
     // Initialize a security attributes structure.
-    sa.nLength = sizeof SECURITY_ATTRIBUTES;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
     sa.lpSecurityDescriptor = pSD;
     sa.bInheritHandle = FALSE;
 
@@ -3633,7 +3730,7 @@ uint32_t ServiceControl::getStatus() const noexcept {
     const auto buffer = reinterpret_cast<BYTE *>(&ssp);
 
     if (::QueryServiceStatusEx(service_, SC_STATUS_PROCESS_INFO, buffer,
-                               sizeof SERVICE_STATUS_PROCESS,
+                               sizeof(SERVICE_STATUS_PROCESS),
                                &bytes_needed) == FALSE) {
         XLOG::l("QueryServiceStatusEx failed [{}]", ::GetLastError());
         return 0;
@@ -3683,8 +3780,8 @@ size_t InternalUsersDb::size() const {
     return users_.size();
 }
 
-inline std::string ToUtf8(const std::wstring_view src,
-                          unsigned long &error_code) noexcept {
+std::string ToUtf8(const std::wstring_view src,
+                   unsigned long &error_code) noexcept {
     const auto in_len = static_cast<int>(src.length());
     const auto out_len = ::WideCharToMultiByte(CP_UTF8, 0, src.data(), in_len,
                                                nullptr, 0, nullptr, nullptr);
@@ -3712,21 +3809,32 @@ std::optional<uint64_t> _to_speed(uint64_t speed) {
     return speed == 0xFFFF'FFFF'FFFF'FFFF ? std::nullopt : std::optional{speed};
 }
 
+std::string DecodeMac(const IP_ADAPTER_ADDRESSES &a) {
+    if (a.PhysicalAddressLength == 0) {
+        // backward compatibility for devices with no physical address
+        return "00:00:00:00:00:00:00:00";
+    }
+
+    const auto *begin = std::begin(a.PhysicalAddress);
+    const auto *end = begin + a.PhysicalAddressLength;
+
+    return std::accumulate(std::next(begin), end, fmt::format("{:02X}", *begin),
+                           [](std::string acc, BYTE b) {
+                               acc += fmt::format(":{:02X}", b);
+                               return acc;
+                           });
+}
+
 AdapterInfo ToAdapterInfo(const IP_ADAPTER_ADDRESSES &a) {
-    const auto address = std::accumulate(
-        std::next(std::begin(a.PhysicalAddress)), std::end(a.PhysicalAddress),
-        fmt::format("{:02X}", a.PhysicalAddress[0]),
-        [](std::string_view a, BYTE b) -> std::string {
-            return fmt::format("{}:{:02X}", a, b);
-        });
+    const auto address = DecodeMac(a);
     return AdapterInfo{
         .guid{a.AdapterName},
         .friendly_name{a.FriendlyName},
         .description{a.Description},
-        .if_type{a.IfType},
+        .if_type = a.IfType,
         .receive_speed{_to_speed(a.ReceiveLinkSpeed)},
         .transmit_speed{_to_speed(a.TransmitLinkSpeed)},
-        .oper_status{a.OperStatus},
+        .oper_status = a.OperStatus,
         .mac_address{address},
     };
 }
@@ -3781,9 +3889,13 @@ namespace {
 std::vector<std::wstring> GetOsRawInfo() {
     wtools::WmiWrapper wmi;
     wmi.open();
-    wmi.connect(L"ROOT\\CIMV2");
+    if (!wmi.connect(L"ROOT\\CIMV2")) {
+        XLOG::l("Can't get raw WMI information");
+        return {};
+    }
     if (!wmi.impersonate()) {
         XLOG::l("Failed to impersonate");
+        return {};
     }
     auto [result, status] = wmi.queryTable({L"Name", L"Version"},
                                            L"Win32_OperatingSystem", L"\t", 5);
@@ -3822,6 +3934,37 @@ std::optional<OsInfo> GetOsInfo() {
         return {};
     }
     return OsInfo{.name = os_info[0], .version = os_info[1]};
+}
+
+std::optional<std::tm> GetTimeAsTm(
+    std::chrono::system_clock::time_point time_point) {
+    const auto in_time_t = std::chrono::system_clock::to_time_t(time_point);
+    std::tm buf{};
+
+    if (const auto result = ::localtime_s(&buf, &in_time_t); result != 0) {
+        XLOG::d.e("GetTimeAsTm: localtime_s failed with result {}", result);
+        return std::nullopt;
+    }
+
+    return buf;
+}
+
+///  tested indirectly
+std::optional<std::wstring> FindUserName(const PSID sid) {
+    if (sid == nullptr) {
+        return {};
+    }
+    WCHAR name[256];
+    WCHAR domain[256];
+    DWORD cchName = 256;
+    DWORD cchDomain = 256;
+    SID_NAME_USE use;
+    if (LookupAccountSidW(nullptr, sid, name, &cchName, domain, &cchDomain,
+                          &use)) {
+        return name;
+    }
+
+    return std::nullopt;
 }
 
 }  // namespace wtools

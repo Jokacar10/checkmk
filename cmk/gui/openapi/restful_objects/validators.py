@@ -2,9 +2,12 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Common operations for API endpoints."""
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
+"""Common operations for API endpoints."""
 
 import contextlib
 import dataclasses
@@ -12,10 +15,10 @@ import http.client
 import json
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NoReturn, Self
+from http import HTTPStatus
+from typing import Any, Literal, Self
 from urllib import parse
 
-import pydantic
 from marshmallow import fields as ma_fields
 from marshmallow import Schema, ValidationError
 from pydantic_core import ErrorDetails
@@ -23,21 +26,17 @@ from werkzeug.datastructures import MIMEAccept, MultiDict
 from werkzeug.http import parse_options_header
 
 from cmk import trace
-from cmk.gui import hooks
 from cmk.gui import http as cmk_http
 from cmk.gui.exceptions import MKAuthException
 from cmk.gui.http import HTTPMethod, Request
-from cmk.gui.openapi.permission_tracking import (
-    enable_permission_tracking,
-    is_permission_tracking_enabled,
-)
+from cmk.gui.openapi.permission_tracking import track_permissions
 from cmk.gui.openapi.restful_objects.content_decoder import decode
 from cmk.gui.openapi.restful_objects.params import path_parameters
 from cmk.gui.openapi.restful_objects.type_defs import ETagBehaviour, StatusCodeInt
 from cmk.gui.openapi.utils import (
     EXT,
     FIELDS,
-    RestAPIForbiddenException,
+    forbidden_from_auth_exception,
     RestAPIHeaderSchemaValidationException,
     RestAPIHeaderValidationException,
     RestAPIPathValidationException,
@@ -48,7 +47,7 @@ from cmk.gui.openapi.utils import (
     RestAPIRequestGeneralException,
     RestAPIResponseException,
 )
-from cmk.gui.utils import permission_verification as permissions
+from cmk.web.utils import permission_verification as permissions
 
 tracer = trace.get_tracer()
 _logger = logging.getLogger(__name__)
@@ -66,7 +65,7 @@ class ContentTypeValidator:
         method: HTTPMethod,
     ) -> None:
         """Validate the request content type"""
-        inbound_method = method in ("post", "put")
+        inbound_method = method in ("post", "put", "patch")
 
         # If we have a schema, we need a content-type
         if has_schema and not content_type:
@@ -91,16 +90,14 @@ class ContentTypeValidator:
             and has_schema
             and content_type_ == "application/json"
             and "charset" in options
-            and options["charset"] is not None
             and options["charset"].lower() != "utf-8"
         ):
             # but there are options.
-            if options["charset"].lower() != "utf-8":
-                raise RestAPIRequestContentTypeException(
-                    detail=f"Character set {options['charset']!r} not supported "
-                    f"for content-type {content_type_!r}.",
-                    title="Content type not valid for this endpoint.",
-                )
+            raise RestAPIRequestContentTypeException(
+                detail=f"Character set {options['charset']!r} not supported "
+                f"for content-type {content_type_!r}.",
+                title="Content type not valid for this endpoint.",
+            )
 
 
 class PathParamsValidator:
@@ -110,16 +107,19 @@ class PathParamsValidator:
     def validate_marshmallow_schema(
         path_schema: type[Schema],
         path_params: dict[str, Any],
+        context: Mapping[str, object],
     ) -> dict[str, Any]:
         """Validate path parameters against a Marshmallow schema."""
         try:
             # URL decode the path parameters before validation
             unquoted_params = {k: parse.unquote(v) for k, v in path_params.items()}
-            return path_schema().load(unquoted_params)
+            schema = path_schema()
+            schema.context.update(context)
+            return schema.load(unquoted_params)
         except ValidationError as exc:
             raise PathParamsValidator._schema_validation_exception(exc.messages)
         except MKAuthException as exc:
-            raise PathParamsValidator._auth_validation_exception(exc.args[0])
+            raise forbidden_from_auth_exception(exc) from exc
 
     @staticmethod
     def verify_marshmallow_params_presence(path: str, path_schema: type[Schema] | None) -> None:
@@ -135,29 +135,6 @@ class PathParamsValidator:
 
             path_schema:
                 A marshmallow schema which is used for path parameter validation.
-
-        Examples:
-
-            In case of success, this function will return nothing.
-
-              >>> from cmk.fields import String
-              >>> class Params(Schema):
-              ...      bar = String()
-
-              >>> PathParamsValidator.verify_marshmallow_params_presence('/foo/{bar}', Params)
-              >>> PathParamsValidator.verify_marshmallow_params_presence('/foo', None)
-
-            Yet, when problems are found, ValueErrors are raised.
-
-              >>> PathParamsValidator.verify_marshmallow_params_presence('/foo', Params)
-              Traceback (most recent call last):
-              ...
-              ValueError: Params {'bar'} not used in path /foo. Found params: set()
-
-              >>> PathParamsValidator.verify_marshmallow_params_presence('/foo/{bar}', None)
-              Traceback (most recent call last):
-              ...
-              ValueError: Params {'bar'} of path /foo/{bar} were not given in schema parameters set()
 
         Returns:
             Nothing.
@@ -209,18 +186,11 @@ class PathParamsValidator:
     @staticmethod
     def _schema_validation_exception(error_messages: list | dict) -> RestAPIPathValidationException:
         return RestAPIPathValidationException(
-            title=http.client.responses[404],
+            title=HTTPStatus.NOT_FOUND.phrase,
             detail=f"These fields have problems: {_format_fields(error_messages)}",
             fields=FIELDS(
                 error_messages if isinstance(error_messages, dict) else {"exc": error_messages},
             ),
-        )
-
-    @staticmethod
-    def _auth_validation_exception(message: str) -> RestAPIForbiddenException:
-        return RestAPIForbiddenException(
-            title=http.client.responses[403],
-            detail=message,
         )
 
 
@@ -231,39 +201,35 @@ class QueryParamsValidator:
     def validate_marshmallow_schema(
         query_schema: type[Schema],
         query_args: MultiDict,
+        context: Mapping[str, object],
     ) -> dict[str, Any]:
         """Validate query parameters against a Marshmallow schema."""
         try:
+            schema = query_schema()
             list_fields = tuple(
-                {k for k, v in query_schema().fields.items() if isinstance(v, ma_fields.List)}
+                {k for k, v in schema.fields.items() if isinstance(v, ma_fields.List)}
             )
 
             processed_args = _filter_profile_headers(_from_multi_dict(query_args, list_fields))
 
             # Validate with the schema
-            return query_schema().load(processed_args)
+            schema.context.update(context)
+            return schema.load(processed_args)
         except ValidationError as exc:
             raise QueryParamsValidator._schema_validation_exception(exc.messages)
         except MKAuthException as exc:
-            raise QueryParamsValidator._auth_validation_exception(exc.args[0])
+            raise forbidden_from_auth_exception(exc) from exc
 
     @staticmethod
     def _schema_validation_exception(
         error_messages: dict | list,
     ) -> RestAPIQueryPathValidationException:
         return RestAPIQueryPathValidationException(
-            title=http.client.responses[400],
+            title=HTTPStatus.BAD_REQUEST.phrase,
             detail=f"These fields have problems: {_format_fields(error_messages)}",
             fields=FIELDS(
                 error_messages if isinstance(error_messages, dict) else {"exc": error_messages},
             ),
-        )
-
-    @staticmethod
-    def _auth_validation_exception(message: str) -> RestAPIForbiddenException:
-        return RestAPIForbiddenException(
-            title=http.client.responses[403],
-            detail=message,
         )
 
 
@@ -276,7 +242,7 @@ class RequestDataValidator:
     ) -> RestAPIRequestDataValidationException:
         """Create a request data validation exception with consistent formatting"""
         return RestAPIRequestDataValidationException(
-            title=http.client.responses[400],
+            title=HTTPStatus.BAD_REQUEST.phrase,
             detail=f"These fields have problems: {_format_fields(error_messages)}",
             fields=FIELDS(
                 error_messages if isinstance(error_messages, dict) else {"exc": error_messages},
@@ -284,49 +250,38 @@ class RequestDataValidator:
         )
 
     @staticmethod
-    def _auth_exception(exc_detail: str) -> RestAPIForbiddenException:
-        return RestAPIForbiddenException(
-            title=http.client.responses[403],
-            detail=exc_detail,
-        )
-
-    @staticmethod
     def decode_marshmallow_schema(
         content_type: str,
         request_obj: Request,
         request_schema: type[Schema] | None,
+        context: Mapping[str, object],
     ) -> tuple[Any, str]:
         """Decode and validate request body data."""
         try:
-            return decode(content_type, request_obj, request_schema)
+            return decode(content_type, request_obj, request_schema, context)
         except ValidationError as exc:
             raise RequestDataValidator._data_validation_exception(
                 exc.messages,
             )
         except MKAuthException as exc:
-            raise RequestDataValidator._auth_exception(exc.args[0])
+            raise forbidden_from_auth_exception(exc) from exc
 
     @staticmethod
     def _format_pydantic_location(location: Iterable[str | int]) -> str:
         return ".".join(str(loc) for loc in location)
 
     @staticmethod
-    def raise_formatted_pydantic_error(
-        validation_error: pydantic.ValidationError,
-        status_code: Literal[400, 401, 403, 404, 406, 415] = 400,
-    ) -> NoReturn:
-        """Convert a Pydantic validation error to a RestAPIRequestDataValidationException."""
-        # the context may contain the actual exception, which is usually not serializable
-        # the msg contains the exception details, which is hopefully enough to understand the issue
-        raise RequestDataValidator.format_error_details(
-            status_code=status_code,
-            errors=validation_error.errors(include_context=False),
-        ) from validation_error
-
-    @staticmethod
     def format_error_details(
         errors: Iterable[ErrorDetails],
-        status_code: Literal[400, 401, 403, 404, 406, 409, 415] = 400,
+        status_code: Literal[
+            HTTPStatus.BAD_REQUEST,
+            HTTPStatus.UNAUTHORIZED,
+            HTTPStatus.FORBIDDEN,
+            HTTPStatus.NOT_FOUND,
+            HTTPStatus.NOT_ACCEPTABLE,
+            HTTPStatus.CONFLICT,
+            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+        ] = HTTPStatus.BAD_REQUEST,
     ) -> RestAPIRequestGeneralException:
         """Create a RestAPIRequestGeneralException from error details."""
         error_dict = {
@@ -357,7 +312,7 @@ class HeaderValidator:
     @staticmethod
     def _schema_validation_exception(error_messages: Any) -> RestAPIHeaderSchemaValidationException:
         return RestAPIHeaderSchemaValidationException(
-            title=http.client.responses[400],
+            title=HTTPStatus.BAD_REQUEST.phrase,
             detail=f"These fields have problems: {_format_fields(error_messages)}",
             fields=FIELDS(
                 error_messages if isinstance(error_messages, dict) else {"exc": error_messages},
@@ -402,11 +357,13 @@ class ResponseValidator:
         declared_permissions = permissions_required
 
         _logger.error(
-            "Permission mismatch: %r Params: %s Required: %s Declared: %s",
-            endpoint,
-            params,
-            required_permissions,
-            declared_permissions,
+            "Permission mismatch: %(endpoint)r Params: %(params)s Required: %(required_permissions)s Declared: %(declared_permissions)s",
+            {
+                "endpoint": endpoint,
+                "params": params,
+                "required_permissions": required_permissions,
+                "declared_permissions": declared_permissions,
+            },
         )
 
         if is_testing:
@@ -442,7 +399,7 @@ class ResponseValidator:
                 ext=EXT({"data_sent": str(response.data)}),
             )
 
-        if response.status_code == 204:
+        if response.status_code == HTTPStatus.NO_CONTENT:
             del response.content_type
 
         if response.status_code not in expected_status_codes:
@@ -569,16 +526,12 @@ class PermissionValidator:
 
         def on_permission_checked(pname: str) -> None:
             """Collect all checked permissions during execution"""
-            if not is_permission_tracking_enabled():
-                return
-
             used_permissions.add(pname)
 
             if required_permissions is None or pname not in required_permissions:
                 _logger.error(
-                    "Permission mismatch: Endpoint %r Use of undeclared permission %s",
-                    endpoint_repr,
-                    pname,
+                    "Permission mismatch: Endpoint %(endpoint_repr)r Use of undeclared permission %(permission)s",
+                    {"endpoint_repr": endpoint_repr, "permission": pname},
                 )
 
                 if is_testing:
@@ -595,12 +548,8 @@ class PermissionValidator:
     @contextlib.contextmanager
     def track_permissions(self) -> Iterator[None]:
         """Track permissions for the duration of the context."""
-        hooks.register_builtin("permission-checked", self._on_permission_checked)
-        try:
-            with enable_permission_tracking():
-                yield
-        finally:
-            hooks.unregister("permission-checked", self._on_permission_checked)
+        with track_permissions(self._on_permission_checked):
+            yield
 
 
 def _filter_profile_headers(arg_dict: ArgDict) -> ArgDict:

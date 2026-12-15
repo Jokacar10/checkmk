@@ -3,52 +3,87 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.gui.search.sorting import get_sorter
-from cmk.gui.search.type_defs import UnifiedSearchResultItem
+import dataclasses
+
+from polyfactory.factories import DataclassFactory
+
+from cmk.gui.search._sorting import get_sorter
+from cmk.shared_typing.unified_search import SortType, UnifiedSearchResultItem
 
 
-def get_unsorted_results() -> list[UnifiedSearchResultItem]:
-    return [
-        UnifiedSearchResultItem(title="Beta", url="/beta", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Charlie", url="/charlie", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Alpha", url="/alpha", provider="setup", topic="Code"),
-    ]
+class UnifiedSearchResultItemFactory(DataclassFactory[UnifiedSearchResultItem]):
+    __check_model__ = False
 
 
 def test_no_op_sorter() -> None:
-    results = get_unsorted_results()
+    sample_result = UnifiedSearchResultItemFactory.build()
+    results = [
+        dataclasses.replace(sample_result, title="Charlie"),
+        dataclasses.replace(sample_result, title="Beta"),
+        dataclasses.replace(sample_result, title="Alpha"),
+    ]
     get_sorter(None)(results)
 
-    expected = [
-        UnifiedSearchResultItem(title="Beta", url="/beta", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Charlie", url="/charlie", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Alpha", url="/alpha", provider="setup", topic="Code"),
-    ]
+    value = [result.title for result in results]
+    expected = ["Charlie", "Beta", "Alpha"]
 
-    assert results == expected
+    assert value == expected
 
 
 def test_alphabetical_sorter() -> None:
-    results = get_unsorted_results()
-    get_sorter("alphabetic")(results)
-
-    expected = [
-        UnifiedSearchResultItem(title="Alpha", url="/alpha", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Beta", url="/beta", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Charlie", url="/charlie", provider="setup", topic="Code"),
+    sample_result = UnifiedSearchResultItemFactory.build()
+    results = [
+        dataclasses.replace(sample_result, title="Charlie"),
+        dataclasses.replace(sample_result, title="Beta"),
+        dataclasses.replace(sample_result, title="Alpha"),
     ]
+    get_sorter(SortType.alphabetic)(results)
 
-    assert results == expected
+    value = [result.title for result in results]
+    expected = ["Alpha", "Beta", "Charlie"]
+
+    assert value == expected
 
 
 def test_weighted_sorter() -> None:
-    results = get_unsorted_results()
-    get_sorter("weighted_index", query="beta")(results)
-
-    expected = [
-        UnifiedSearchResultItem(title="Beta", url="/beta", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Alpha", url="/alpha", provider="setup", topic="Code"),
-        UnifiedSearchResultItem(title="Charlie", url="/charlie", provider="setup", topic="Code"),
+    sample_result = UnifiedSearchResultItemFactory.build()
+    results = [
+        dataclasses.replace(sample_result, title="Charlie"),
+        dataclasses.replace(sample_result, title="Beta"),
+        dataclasses.replace(sample_result, title="Alpha"),
     ]
+    get_sorter(SortType.weighted_index, query="beta")(results)
 
-    assert results == expected
+    value = [result.title for result in results]
+    expected = ["Beta", "Alpha", "Charlie"]
+
+    assert value == expected
+
+
+def test_exact_match_in_parenthesis_ranks_higher_than_starts_with_query() -> None:
+    sample_result = UnifiedSearchResultItemFactory.build()
+    results = [
+        dataclasses.replace(sample_result, title="Beta"),
+        dataclasses.replace(sample_result, title="Alpha(bet)"),
+    ]
+    get_sorter(SortType.weighted_index, query="bet")(results)
+
+    value = [result.title for result in results]
+    expected = ["Alpha(bet)", "Beta"]
+
+    assert value == expected
+
+
+def test_weighted_sorter_takes_into_account_context() -> None:
+    sample_result = UnifiedSearchResultItemFactory.build()
+    results = [
+        dataclasses.replace(sample_result, context="banana"),
+        dataclasses.replace(sample_result, context="apple"),
+        dataclasses.replace(sample_result, context="cookie"),
+    ]
+    get_sorter(SortType.weighted_index, query="beta")(results)
+
+    value = [result.context for result in results]
+    expected = ["apple", "banana", "cookie"]
+
+    assert value == expected

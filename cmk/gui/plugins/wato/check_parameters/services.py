@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Mapping
 
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
@@ -18,21 +17,23 @@ from cmk.gui.valuespec import (
     DropdownChoice,
     ListOf,
     ListOfStrings,
-    Migrate,
     MonitoringState,
+    RegExp,
     TextInput,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_inventory_services_rules():
+def _valuespec_inventory_services_rules() -> Dictionary:
     return Dictionary(
         title=_("Windows service discovery"),
         elements=[
             (
                 "services",
                 ListOfStrings(
-                    title=_("Services (Regular Expressions)"),
+                    title=_("Services (regular expressions)"),
+                    valuespec=RegExp(mode=RegExp.prefix, size=49),
                     size=49,
                     help=_(
                         "Regular expressions matching the beginning of the internal name "
@@ -71,8 +72,8 @@ def _valuespec_inventory_services_rules():
             ),
         ],
         help=_(
-            "This rule can be used to configure the discovery of the windows services check. "
-            "You can configure specific windows services to be monitored by the windows check by "
+            "This rule can be used to configure the inventory of the Windows services check. "
+            "You can configure specific Windows services to be monitored by the Windows check by "
             "selecting them by name, current state during the inventory, or start mode."
         ),
     )
@@ -82,13 +83,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="inventory_services_rules",
+        name=RuleGroup.DiscoveryParameters("inventory_services_rules"),
         valuespec=_valuespec_inventory_services_rules,
     )
 )
 
 
-def _item_spec_services():
+def _item_spec_services() -> TextInput:
     return TextInput(
         title=_("Name of the service"),
         help=_(
@@ -96,7 +97,7 @@ def _item_spec_services():
             "the service names with underscores. If you are unsure about the "
             "correct spelling of the name, then please look at the output of "
             "the agent (cmk -d HOSTNAME). The service names are in the first "
-            "column of the section &lt;&lt;&lt;services&gt;&gt;&gt;. Please "
+            "column of the section 'services'. Please "
             "do not mix up the service name with the display name of the service. "
             "The latter one is just being displayed as a further information."
         ),
@@ -104,76 +105,69 @@ def _item_spec_services():
     )
 
 
-def _drop_icon_key(p: Mapping[str, object]) -> Mapping[str, object]:
-    return {k: v for k, v in p.items() if k != "icon"}
-
-
-def _parameter_valuespec_services():
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "additional_servicenames",
-                    ListOfStrings(
-                        title=_("Alternative names for the service"),
-                        help=_(
-                            "Here you can specify alternative names that the service might have. "
-                            "This helps when the exact spelling of the services can changed from "
-                            "one version to another."
-                        ),
+def _parameter_valuespec_services() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "additional_servicenames",
+                ListOfStrings(
+                    title=_("Alternative names for the service"),
+                    help=_(
+                        "Here, you can specify alternative names that the service might have. "
+                        "This helps, when the exact spelling of the services can change from "
+                        "one version to another."
                     ),
                 ),
-                (
-                    "states",
-                    ListOf(
-                        valuespec=Tuple(
-                            orientation="horizontal",
-                            elements=[
-                                DropdownChoice(
-                                    title=_("Expected state"),
-                                    default_value="running",
-                                    choices=[
-                                        (None, _("ignore the state")),
-                                        ("running", _("running")),
-                                        ("paused", _("paused")),
-                                        ("stopped", _("stopped")),
-                                    ],
-                                ),
-                                DropdownChoice(
-                                    title=_("Start type"),
-                                    default_value="auto",
-                                    choices=[
-                                        (None, _("ignore the start type")),
-                                        ("demand", _("demand")),
-                                        ("disabled", _("disabled")),
-                                        ("auto", _("auto")),
-                                        ("unknown", _("unknown (old agent)")),
-                                    ],
-                                ),
-                                MonitoringState(
-                                    title=_("Resulting state"),
-                                    default_value=0,
-                                ),
-                            ],
-                        ),
-                        title=_("Services states"),
-                        help=_(
-                            "You can specify a separate monitoring state for each possible "
-                            "combination of service state and start type. If you do not use "
-                            "this parameter, then only running/auto will be assumed to be OK."
-                        ),
+            ),
+            (
+                "states",
+                ListOf(
+                    valuespec=Tuple(
+                        orientation="horizontal",
+                        elements=[
+                            DropdownChoice(
+                                title=_("Expected state"),
+                                default_value="running",
+                                choices=[
+                                    (None, _("ignore the state")),
+                                    ("running", _("running")),
+                                    ("paused", _("paused")),
+                                    ("stopped", _("stopped")),
+                                ],
+                            ),
+                            DropdownChoice(
+                                title=_("Start type"),
+                                default_value="auto",
+                                choices=[
+                                    (None, _("ignore the start type")),
+                                    ("demand", _("demand")),
+                                    ("disabled", _("disabled")),
+                                    ("auto", _("auto")),
+                                    ("unknown", _("unknown (old agent)")),
+                                ],
+                            ),
+                            MonitoringState(
+                                title=_("Resulting state"),
+                                default_value=0,
+                            ),
+                        ],
+                    ),
+                    title=_("Services states"),
+                    help=_(
+                        "You can specify a separate monitoring state for each possible "
+                        "combination of service state and start type. If you do not use "
+                        "this parameter, then only running/auto will be assumed to be OK."
                     ),
                 ),
-                (
-                    "else",
-                    MonitoringState(
-                        title=_("State if no entry matches"),
-                        default_value=2,
-                    ),
+            ),
+            (
+                "else",
+                MonitoringState(
+                    title=_("State if no entry matches"),
+                    default_value=2,
                 ),
-            ],
-        ),
-        migrate=_drop_icon_key,
+            ),
+        ],
     )
 
 

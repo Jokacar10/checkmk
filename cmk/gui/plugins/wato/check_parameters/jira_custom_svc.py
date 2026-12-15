@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Float, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_jira_custom_svc():
+def _parameter_valuespec_jira_custom_svc() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "count_diff",
                 Age(
-                    title=_("Timespan for difference calculation of total number of issues"),
+                    title=_("Time span for difference calculation of total number of issues"),
                     display=["days", "hours", "minutes"],
                     default_value=86400 * 7,
                 ),
@@ -66,7 +66,7 @@ def _parameter_valuespec_jira_custom_svc():
             (
                 "sum_diff",
                 Age(
-                    title=_("Timespan for difference calculation of summed up values"),
+                    title=_("Time span for difference calculation of summed up values"),
                     display=["days", "hours", "minutes"],
                     default_value=86400 * 7,
                 ),

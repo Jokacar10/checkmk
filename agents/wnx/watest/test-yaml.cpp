@@ -307,7 +307,7 @@ TEST(AgentConfig, SmartMerge) {
         ASSERT_EQ(run_node.size(), 3);
 
         sections_enabled = GetInternalArray(gl, vars::kSectionsEnabled);
-        ASSERT_EQ(sections_enabled.size(), 21);
+        ASSERT_EQ(sections_enabled.size(), 23);
 
         ASSERT_EQ(gl[vars::kSectionsDisabled].size(), 0);
     }
@@ -604,7 +604,7 @@ TEST(AgentConfig, FactoryConfig) {
     EXPECT_GT(GetInternalArray(groups::kGlobal, vars::kExecute).size(), 3U);
     EXPECT_TRUE(GetInternalArray(groups::kGlobal, vars::kOnlyFrom).empty());
     EXPECT_EQ(GetInternalArray(groups::kGlobal, vars::kSectionsEnabled).size(),
-              21U);
+              23U);
     EXPECT_TRUE(
         GetInternalArray(groups::kGlobal, vars::kSectionsDisabled).empty());
 
@@ -633,8 +633,9 @@ TEST(AgentConfig, FactoryConfig) {
             GetVal(logging, vars::kLogLocation, std::string("")).empty());
 
         auto debug = GetVal(logging, vars::kLogDebug, std::string("xxx"));
-        EXPECT_TRUE(debug == "yes" || debug == "all");
-        EXPECT_TRUE(GetVal(logging, vars::kLogWinDbg, false));
+        EXPECT_TRUE(debug == "yes" || debug == "all")
+            << "unexpected value for debug log: " << debug;
+        EXPECT_FALSE(GetVal(logging, vars::kLogWinDbg, true));
         EXPECT_TRUE(GetVal(logging, vars::kLogEvent, false));
 
         EXPECT_TRUE(
@@ -865,9 +866,9 @@ TEST(AgentConfig, LoadingCheck) {
         wtools::ToStr(fs::path{XLOG::l.getLogParam().filename()}.filename());
     EXPECT_TRUE(fname == std::string{kDefaultLogFileName});
     EXPECT_TRUE(XLOG::d.isFileDbg());
-    EXPECT_TRUE(XLOG::d.isWinDbg());
+    EXPECT_FALSE(XLOG::d.isWinDbg());
     EXPECT_TRUE(XLOG::l.isFileDbg());
-    EXPECT_TRUE(XLOG::l.isWinDbg());
+    EXPECT_FALSE(XLOG::l.isWinDbg());
 
     EXPECT_TRUE(!groups::g_global.enabledSections().empty());
     EXPECT_TRUE(groups::g_global.disabledSections().empty());
@@ -1041,6 +1042,111 @@ TEST(AgentConfig, MergeSeqOverride) {
     EXPECT_EQ(table.size(), 2);
     EXPECT_EQ(table[0], LW_USER_APP);
     EXPECT_EQ(table[1], LW_USER_SYS);
+}
+
+namespace {
+/// Merge winperf counter sequences in pairs, as the agent merges the files
+///
+/// Returns the result as "id:name" entries. The caller passes the sequence of
+/// the root config first, then the sequence of every file that follows.
+std::vector<std::string> MergeCounters(
+    const std::vector<std::string> &counter_sequences) {
+    auto target = YAML::Load("counters:\n" + counter_sequences.front());
+    for (size_t i = 1; i < counter_sequences.size(); ++i) {
+        const auto source = YAML::Load("counters:\n" + counter_sequences[i]);
+        details::CombineSequence("counters", target["counters"],
+                                 source["counters"], details::Combine::merge);
+    }
+
+    std::vector<std::string> entries;
+    for (const auto &entry : target["counters"]) {
+        const auto it = entry.begin();
+        entries.emplace_back(it->first.as<std::string>() + ":" +
+                             it->second.as<std::string>());
+    }
+    return entries;
+}
+}  // namespace
+
+TEST(AgentConfig, MergeSeqCombineKeepsTarget) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n",
+                             "  - 234: disk\n"
+                             "  - 510: if\n"}),
+              (std::vector<std::string>{"234:phydisk", "510:if"}))
+        << "the target wins on a duplicate name, the source only adds";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableFromSource) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n"
+                             "  - 238: processor\n",
+                             "  - 234: $DISABLE\n"}),
+              (std::vector<std::string>{"238:processor", "234:$DISABLE"}))
+        << "the source removes the entry of the target, the marker remains";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableFromTarget) {
+    EXPECT_EQ(MergeCounters({"  - 234: $DISABLE\n"
+                             "  - 238: processor\n",
+                             "  - 234: phydisk\n"}),
+              (std::vector<std::string>{"238:processor", "234:phydisk"}))
+        << "the source takes the marker of the target back";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableInTargetAlone) {
+    EXPECT_EQ(
+        MergeCounters({"  - 234: $DISABLE\n"
+                       "  - 238: processor\n",
+                       "  - 510: if\n"}),
+        (std::vector<std::string>{"234:$DISABLE", "238:processor", "510:if"}))
+        << "the marker stays when the source does not name it";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableUnknownName) {
+    EXPECT_EQ(
+        MergeCounters({"  - 238: processor\n",
+                       "  - 234: $DISABLE\n"
+                       "  - 510: if\n"}),
+        (std::vector<std::string>{"238:processor", "234:$DISABLE", "510:if"}))
+        << "a marker for a name nobody defines adds no counter";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableEverything) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n", "  - 234: $DISABLE\n"}),
+              (std::vector<std::string>{"234:$DISABLE"}))
+        << "the last counter can be removed too";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableBesideCounterInSource) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n",
+                             "  - 234: phydisk\n"
+                             "  - 234: $DISABLE\n"}),
+              (std::vector<std::string>{"234:phydisk", "234:$DISABLE"}))
+        << "a marker of the source reaches the result beside the counter, "
+           "and the consumer drops every entry of a marked name";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableBeforeCounterInSource) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n",
+                             "  - 234: $DISABLE\n"
+                             "  - 234: phydisk\n"}),
+              (std::vector<std::string>{"234:$DISABLE"}))
+        << "the order of the entries inside a file does not decide";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableTakenBackByNextFile) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n",    // root
+                             "  - 234: $DISABLE\n",   // bakery
+                             "  - 234: phydisk\n"}),  // user
+              (std::vector<std::string>{"234:phydisk"}))
+        << "the file after the marker decides";
+}
+
+TEST(AgentConfig, MergeSeqCombineDisableInLastFileWins) {
+    EXPECT_EQ(MergeCounters({"  - 234: phydisk\n",     // root
+                             "  - 234: phydisk\n",     // bakery
+                             "  - 234: $DISABLE\n"}),  // user
+              (std::vector<std::string>{"234:$DISABLE"}))
+        << "no file follows the marker, so it holds";
 }
 
 static std::string node_text =

@@ -3,14 +3,16 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Iterable, Mapping
-from typing import Any, override
+from typing import override
 
 from cmk.bi.lib import ABCBISearcher, BIHostData, BIHostSearchMatch, BIServiceSearchMatch
-from cmk.utils.labels import LabelGroups
-from cmk.utils.regex import regex
-from cmk.utils.rulesets.ruleset_matcher import matches_labels, matches_tag_condition, TagCondition
-from cmk.utils.tags import TagGroupID
+from cmk.bi.type_defs import HostChoice, HostConditions, HostRegexMatches, HostServiceConditions
+from cmk.ccc.regex import regex
+from cmk.ruleset_matcher.labels import LabelGroups
+from cmk.ruleset_matcher.matcher import matches_labels, matches_tag_condition, TagCondition
+from cmk.ruleset_matcher.tags import TagGroupID
 
 #   .--Defines-------------------------------------------------------------.
 #   |                  ____        __ _                                    |
@@ -47,23 +49,26 @@ class BISearcher(ABCBISearcher):
         self._host_regex_miss_cache.clear()
 
     @override
-    def search_hosts(self, conditions: dict) -> list[BIHostSearchMatch]:
+    def search_hosts(self, conditions: HostConditions) -> list[BIHostSearchMatch]:
         hosts, matched_re_groups = self.filter_host_choice(
             list(self.hosts.values()), conditions["host_choice"]
         )
         matched_hosts = self.filter_host_folder(hosts, conditions["host_folder"])
         matched_hosts = self.filter_host_tags(matched_hosts, conditions["host_tags"])
         matched_hosts = self.filter_host_labels(matched_hosts, conditions["host_label_groups"])
-        return [BIHostSearchMatch(x, matched_re_groups[x.name]) for x in matched_hosts]
+        return [
+            BIHostSearchMatch(host=matched_host, match_groups=matched_re_groups[matched_host.name])
+            for matched_host in matched_hosts
+        ]
 
     @override
     def filter_host_choice(
         self,
         hosts: list[BIHostData],
-        condition: dict,
-    ) -> tuple[list[BIHostData], dict]:
+        condition: HostChoice,
+    ) -> tuple[list[BIHostData], HostRegexMatches]:
         if condition["type"] == "all_hosts":
-            return hosts, self._host_match_groups(hosts)
+            return hosts, self._get_host_match_groups_by_name(hosts)
 
         if condition["type"] == "host_name_regex":
             return self.get_host_name_matches(hosts, condition["pattern"])
@@ -73,19 +78,22 @@ class BISearcher(ABCBISearcher):
 
         raise NotImplementedError("Invalid condition type %r" % condition["type"])
 
-    def _host_match_groups(self, hosts: list[BIHostData], match: str = "name") -> dict[str, tuple]:
-        return {host.name: (getattr(host, match),) for host in hosts}
+    def _get_host_match_groups_by_name(self, hosts: list[BIHostData]) -> HostRegexMatches:
+        return {host.name: (host.name,) for host in hosts}
+
+    def _get_host_match_groups_by_alias(self, hosts: list[BIHostData]) -> HostRegexMatches:
+        return {host.name: (host.alias,) for host in hosts}
 
     @override
     def get_host_name_matches(
         self,
         hosts: list[BIHostData],
         pattern: str,
-    ) -> tuple[list[BIHostData], dict]:
+    ) -> tuple[list[BIHostData], HostRegexMatches]:
         if pattern == "(.*)":
-            return hosts, self._host_match_groups(hosts)
+            return hosts, self._get_host_match_groups_by_name(hosts)
 
-        is_regex_match = any(map(lambda x: x in pattern, ["(", ")", "*", "$", "|", "[", "]"]))
+        is_regex_match = any(char in pattern for char in ["(", ")", "*", "$", "|", "[", "]"])
         if not is_regex_match:
             host = self.hosts.get(pattern)
             if host:
@@ -97,8 +105,8 @@ class BISearcher(ABCBISearcher):
         if not pattern_with_anchor.endswith("$"):
             pattern_with_anchor += "$"
 
-        matched_hosts = []
-        matched_re_groups = {}
+        matched_hosts: list[BIHostData] = []
+        matched_re_groups: HostRegexMatches = {}
         regex_pattern = regex(pattern_with_anchor)
         pattern_match_cache = self._host_regex_match_cache.setdefault(pattern_with_anchor, {})
         pattern_miss_cache = self._host_regex_miss_cache.setdefault(pattern_with_anchor, {})
@@ -126,14 +134,14 @@ class BISearcher(ABCBISearcher):
         self,
         hosts: list[BIHostData],
         pattern: str,
-    ) -> tuple[list[BIHostData], dict]:
+    ) -> tuple[list[BIHostData], HostRegexMatches]:
         if pattern == "(.*)":
-            return hosts, self._host_match_groups(hosts, "alias")
+            return hosts, self._get_host_match_groups_by_alias(hosts)
 
         # TODO: alias matches currently costs way more performance than the host matches
         #       requires alias lookup cache to fix
-        matched_hosts = []
-        matched_re_groups = {}
+        matched_hosts: list[BIHostData] = []
+        matched_re_groups: HostRegexMatches = {}
         regex_pattern = regex(pattern)
         for host in hosts:
             match = regex_pattern.match(host.alias)
@@ -152,23 +160,24 @@ class BISearcher(ABCBISearcher):
         matched_services = []
         regex_pattern = regex(pattern)
         for host_match in host_matches:
-            for service_description in host_match.host.services.keys():
+            for service_description in host_match.host.services:
                 if match := regex_pattern.match(service_description):
                     matched_services.append(
-                        BIServiceSearchMatch(host_match, service_description, tuple(match.groups()))
+                        BIServiceSearchMatch(
+                            host_match=host_match,
+                            service_description=service_description,
+                            match_groups=tuple(match.groups()),
+                        )
                     )
         return matched_services
 
     @override
-    def search_services(self, conditions: dict) -> list[BIServiceSearchMatch]:
+    def search_services(self, conditions: HostServiceConditions) -> list[BIServiceSearchMatch]:
         host_matches: list[BIHostSearchMatch] = self.search_hosts(conditions)
         service_matches = self.get_service_description_matches(
             host_matches, conditions["service_regex"]
         )
-        service_matches = self.filter_service_labels(
-            service_matches, conditions["service_label_groups"]
-        )
-        return service_matches
+        return self.filter_service_labels(service_matches, conditions["service_label_groups"])
 
     @override
     def filter_host_folder(
@@ -180,7 +189,7 @@ class BISearcher(ABCBISearcher):
             return hosts
 
         folder_path = f"{folder_path}/"
-        return (x for x in hosts if x.folder.startswith(folder_path))
+        return (host for host in hosts if host.folder.startswith(folder_path))
 
     @override
     def filter_host_tags(
@@ -207,15 +216,19 @@ class BISearcher(ABCBISearcher):
     ) -> Iterable[BIHostData]:
         if not required_label_groups:
             return hosts
-        return (x for x in hosts if matches_labels(x.labels, required_label_groups))
+        return (
+            matched_label
+            for matched_label in hosts
+            if matches_labels(matched_label.labels, required_label_groups)
+        )
 
     def filter_service_labels(
-        self, services: list[BIServiceSearchMatch], required_label_groups: Any
-    ) -> list:
+        self, services: list[BIServiceSearchMatch], required_label_groups: LabelGroups
+    ) -> list[BIServiceSearchMatch]:
         if not required_label_groups:
             return services
 
-        matched_services = []
+        matched_services: list[BIServiceSearchMatch] = []
         for service in services:
             service_data = service.host_match.host.services[service.service_description]
             if matches_labels(service_data.labels, required_label_groups):

@@ -17,10 +17,16 @@ use common::agent;
 use assert_cmd::prelude::OutputAssertExt;
 use predicates::prelude::*;
 
+// Guards the cargo build only: under Bazel the CRT linkage is enforced by
+// the build (platform flag + toolchain args) and asserted by
+// static_crt_test, and CFLAGS is not in the test env.
 #[cfg(windows)]
+#[cfg(not(feature = "build_system_bazel"))]
 #[test]
 fn test_environment() {
-    // it seems we need this flag to properly link openssl on Windows
+    // C code built via cc (e.g. ring) must not use assert(): it maps to _wassert,
+    // which libucrt doesn't provide, and we link the CRT statically.
+    // See .cargo/config.toml.
     let env_value = std::env::var("CFLAGS")
         .map_err(|e| anyhow::anyhow!("{e}"))
         .unwrap();

@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Alternative, Dictionary, Filesize, Percentage, Tuple
 
 
-def _parameter_valuespec_mssql_tablespaces():
+def _parameter_valuespec_mssql_tablespaces() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -144,6 +144,6 @@ rulespec_registry.register(
         item_spec=mssql_item_spec_instance_tablespace,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_tablespaces,
-        title=lambda: _("MSSQL Size of Tablespace"),
+        title=lambda: _("MSSQL size of tablespace"),
     )
 )

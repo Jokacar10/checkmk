@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from time import time
 from typing import Any
@@ -12,13 +14,12 @@ from cmk.agent_based.v2 import (
     check_levels,
     CheckPlugin,
     CheckResult,
-    DiscoveryResult,
     get_rate,
     get_value_store,
     LevelsT,
-    Service,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 
 
 def parse_mongodb_asserts(string_table: StringTable) -> Mapping[str, int]:
@@ -29,10 +30,6 @@ agent_section_mongodb_asserts = AgentSection(
     name="mongodb_asserts",
     parse_function=parse_mongodb_asserts,
 )
-
-
-def discover_mongodb_asserts(section: Mapping[str, int]) -> DiscoveryResult:
-    yield Service()
 
 
 def _check_mongodb_asserts(
@@ -64,7 +61,7 @@ def check_mongodb_asserts(params: Mapping[str, Any], section: Mapping[str, int])
 check_plugin_mongodb_asserts = CheckPlugin(
     name="mongodb_asserts",
     service_name="MongoDB Asserts",
-    discovery_function=discover_mongodb_asserts,
+    discovery_function=discover_one_service,
     check_function=check_mongodb_asserts,
     check_default_parameters={},
     check_ruleset_name="mongodb_asserts",

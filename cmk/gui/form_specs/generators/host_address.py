@@ -42,9 +42,7 @@ class HostAddressValidator:
         list_of_messages: list[Message] = list(self._allowed_type_names())
         full_message = Message("")
         for idx, message in enumerate(list_of_messages):
-            full_message += (
-                message + Message(", ") if idx < len(list_of_messages) - 1 else Message("")
-            )
+            full_message += message + Message(", ") if idx < len(list_of_messages) - 1 else message
 
         raise ValidationError(full_message)
 
@@ -85,7 +83,7 @@ class HostAddressValidator:
     def _is_valid_ipv6_address(self, address: str) -> bool:
         # http://stackoverflow.com/questions/319279/how-to-validate-ip-address-in-python/4017219#4017219
         try:
-            address = address.split("%")[0]
+            address = address.split("%", maxsplit=1)[0]
             socket.inet_pton(socket.AF_INET6, address)
         except OSError:  # not a valid address
             return False

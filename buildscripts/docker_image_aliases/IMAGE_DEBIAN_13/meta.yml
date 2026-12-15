@@ -1,0 +1,2 @@
+source: debian:13
+tag: int-registry.lan.checkmk.net/ci-build-images/debian:13-image-alias-master-0628fdbe8df

@@ -2,15 +2,17 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """This module defines various classes and functions for handling REST API requests in Checkmk.
 
 It includes clients for different API domains, providing methods to perform create, read, update,
 delete operations and other actions.
 """
 
-from __future__ import annotations
-
 import abc
+import base64
 import dataclasses
 import datetime
 import json
@@ -18,20 +20,12 @@ import pprint
 import time
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from typing import (
-    Any,
-    cast,
-    ClassVar,
-    Literal,
-    NoReturn,
-    NotRequired,
-    Self,
-    TYPE_CHECKING,
-    TypedDict,
-)
+from http import HTTPStatus
+from typing import Any, cast, ClassVar, Literal, NoReturn, NotRequired, override, Self, TypedDict
 
 from cmk.ccc import version
-from cmk.ccc.crash_reporting import make_crash_report_base_path
+from cmk.crash import make_crash_report_base_path
+from cmk.gui.graphing import GraphConsolidationFunction
 from cmk.gui.http import HTTPMethod
 from cmk.gui.openapi.endpoints.configuration_entity._common import to_domain_type
 from cmk.gui.openapi.endpoints.contact_group_config.common import APIInventoryPaths
@@ -43,12 +37,26 @@ from cmk.gui.type_defs import DismissableWarning, VisualContext
 from cmk.shared_typing.configuration_entity import ConfigEntityType
 from cmk.utils import paths
 
-if TYPE_CHECKING:
-    from cmk.gui.openapi.endpoints.downtime import FindByType
-
 JSON = int | str | bool | list[Any] | dict[str, Any] | None
 JSON_HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
 IF_MATCH_HEADER_OPTIONS = Literal["valid_etag", "invalid_etag", "star"] | None
+
+type WidgetComputeAction = Literal[
+    "compute-stats",
+    "compute-top-list",
+    "compute-barplot",
+    "compute-gauge",
+    "compute-alert-overview",
+    "compute-timeline",
+    "compute-timeline-count",
+    "compute-inventory",
+    "compute-site-overview",
+    "compute-state",
+    "compute-state-summary",
+    "compute-single-metric",
+    "compute-monitoring-table",
+    "compute-graph-links",
+]
 
 
 def _only_set_keys(body: dict[str, Any | None]) -> dict[str, Any]:
@@ -67,14 +75,30 @@ def set_if_match_header(
             return None
 
 
+def _if_match_header(if_match: IF_MATCH_HEADER_OPTIONS | str) -> Mapping[str, str] | None:
+    """Like set_if_match_header, but a value that is not a known keyword (and not None)
+    is sent verbatim as the If-Match header, e.g. a concrete (possibly stale) ETag."""
+    match if_match:
+        case None | "valid_etag":
+            return None
+        case "star" | "invalid_etag":
+            return set_if_match_header(if_match)
+        case _:
+            return {"If-Match": if_match}
+
+
 @dataclasses.dataclass(frozen=True)
 class Response:
     status_code: int
     body: bytes | None
     headers: Mapping[str, str]  # TODO: Use werkzeug.datastructures.Headers?
 
-    def assert_status_code(self, status_code: int) -> Response:
-        assert self.status_code == status_code
+    def assert_status_code(self, status_code: HTTPStatus) -> Response:
+        if self.status_code != status_code:
+            raise AssertionError(
+                f"Expected status code {status_code}, got {self.status_code}. "
+                f"Body: {self.body.decode('utf-8', errors='replace') if self.body else None}"
+            )
         return self
 
     @property
@@ -84,7 +108,7 @@ class Response:
 
     def assert_rest_api_crash(self) -> Self:
         """Assert that the response is a REST API crash report. Then delete the underlying file."""
-        assert self.status_code == 500
+        self.assert_status_code(HTTPStatus.INTERNAL_SERVER_ERROR)
         assert_and_delete_rest_crash_report(self.json["ext"]["id"])
         return self
 
@@ -92,7 +116,8 @@ class Response:
 def assert_and_delete_rest_crash_report(crash_id: str) -> None:
     """Assert that the REST API crash report with the given ID exists and delete it."""
     crash_file = make_crash_report_base_path(paths.omd_root) / "rest_api" / crash_id / "crash.info"
-    assert crash_file.exists()
+    if not crash_file.exists():
+        raise AssertionError(f"No REST API crash report {crash_id!r} at {crash_file}")
     crash_file.unlink()
 
 
@@ -112,6 +137,7 @@ class RestApiRequestException(Exception):
         self.body = body
         self.headers = headers
 
+    @override
     def __str__(self) -> str:
         return pprint.pformat(
             {
@@ -145,10 +171,11 @@ class RestApiException(Exception):
         self.headers = headers
         self.response = response
 
+    @override
     def __str__(self) -> str:
         try:
             formatted_body = json.loads(cast(bytes, self.response.body))
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             formatted_body = self.response.body
 
         return pprint.pformat(
@@ -170,7 +197,7 @@ class RestApiException(Exception):
         )
 
 
-def get_link(resp: dict, rel: str) -> Mapping:
+def get_link(resp: dict[str, Any], rel: str) -> Mapping[str, Any]:
     """Return the first instance of 'link' corresponding to pattern 'rel'.
 
     Searches recursively within the dictionary.
@@ -181,7 +208,7 @@ def get_link(resp: dict, rel: str) -> Mapping:
         if key == "links" and isinstance(value, list):
             for link in value:
                 if link.get("rel", "").startswith(rel):
-                    return link
+                    return link  # type: ignore[no-any-return]
         elif isinstance(value, dict):
             try:
                 return get_link(value, rel)
@@ -238,6 +265,25 @@ class StringMatcher(TypedDict, total=False):
     operator: Literal["one_of", "none_of"]
 
 
+class AnyItem(TypedDict):
+    match: Literal["any"]
+
+
+class ExactItem(TypedDict):
+    match: Literal["exact"]
+    value: str
+
+
+class ServiceIdentity(TypedDict):
+    check_plugin_name: str
+    item: AnyItem | ExactItem
+
+
+class ServiceIdentityMatcher(TypedDict, total=False):
+    match_on: list[ServiceIdentity]
+    operator: Literal["one_of", "none_of"]
+
+
 class HostTagMatcher(TypedDict):
     key: str
     operator: Literal["is", "is_not", "none_of", "one_if"]
@@ -268,6 +314,7 @@ class RuleConditions(TypedDict, total=False):
     host_labels: list[LabelMatcher]
     service_labels: list[LabelMatcher]
     service_description: StringMatcher
+    service_id: ServiceIdentityMatcher
 
 
 class RestApiClient:
@@ -344,7 +391,7 @@ class RestApiClient:
                 if time.time() > end:
                     raise TimeoutError("Redirect timeout reached")
 
-                if resp.status_code == 303:
+                if resp.status_code == HTTPStatus.SEE_OTHER:
                     # 303 See Other: we should explicitly use GET for the redirect
                     # other redirect codes should reuse the method of the original request
                     method = "get"
@@ -410,6 +457,7 @@ class RestApiClient:
         service_description: str,
         type_: Literal["single_metric", "graph"],
         time_range: TimeRange,
+        reduce: GraphConsolidationFunction,
         graph_or_metric_id: str,
         site: str | None = None,
         expect_ok: bool = True,
@@ -419,6 +467,7 @@ class RestApiClient:
             "service_description": service_description,
             "type": type_,
             "time_range": time_range,
+            "reduce": reduce,
         }
         if type_ == "graph":
             body["graph_id"] = graph_or_metric_id
@@ -439,7 +488,7 @@ class RestApiClient:
 class LicensingClient(RestApiClient):
     domain: DomainType = "licensing"
 
-    def call_online_verification(self, expect_ok: bool = False) -> Response:
+    def call_online_verification(self, expect_ok: bool = True) -> Response:
         return self.request(
             "post",
             url=f"/domain-types/{self.domain}/actions/verify/invoke",
@@ -447,7 +496,7 @@ class LicensingClient(RestApiClient):
         )
 
     def call_configure_licensing_settings(
-        self, settings: Mapping[str, str | Mapping[str, str]], expect_ok: bool = False
+        self, settings: Mapping[str, str | Mapping[str, str]], expect_ok: bool = True
     ) -> Response:
         body = {"settings": settings} if settings else {}
         return self.request(
@@ -457,15 +506,23 @@ class LicensingClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
-    def call_download_license_request(self, expect_ok: bool = False) -> Response:
+    def call_download_license_request(self, expect_ok: bool = True) -> Response:
         return self.request(
             "get",
             url="/domain-types/license_request/actions/download/invoke",
             expect_ok=expect_ok,
         )
 
+    def call_download_license_usage(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url="/domain-types/license_usage/actions/download/invoke",
+            headers={"Accept": "application/x-tgz"},
+            expect_ok=expect_ok,
+        )
+
     def call_verify_offline(
-        self, verification_response: dict[str, Any], expect_ok: bool = False
+        self, verification_response: dict[str, Any], expect_ok: bool = True
     ) -> Response:
         return self.request(
             "post",
@@ -550,11 +607,34 @@ class ActivateChangesClient(RestApiClient):
         return set_if_match_header(etag)
 
 
+def _users_to_delete(new_owners: Mapping[str, str | None]) -> dict[str, object]:
+    return {
+        "users": [
+            {"username": username, "new_owner": new_owner}
+            for username, new_owner in new_owners.items()
+        ]
+    }
+
+
 class UserClient(RestApiClient):
     domain: DomainType = "user_config"
 
+    def trigger_user_sync(
+        self,
+        expect_ok: bool = True,
+        follow_redirects: bool = False,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/sync/invoke",
+            expect_ok=expect_ok,
+            follow_redirects=follow_redirects,
+            api_version=APIVersion.UNSTABLE,
+        )
+
     def create(
         self,
+        *,
         username: str,
         fullname: str,
         customer: str | None = None,
@@ -563,7 +643,7 @@ class UserClient(RestApiClient):
         auth_option: dict[str, Any] | None = None,
         roles: list[str] | None = None,
         idle_timeout: dict[str, Any] | None = None,
-        interface_options: dict[str, str] | None = None,
+        interface_options: dict[str, Any] | None = None,
         disable_notifications: dict[str, Any] | None = None,
         disable_login: bool | None = None,
         pager_address: str | None = None,
@@ -635,28 +715,30 @@ class UserClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
-    def get_all(self, effective_attributes: bool = False, expect_ok: bool = True) -> Response:
+    def get_all(self, expect_ok: bool = True) -> Response:
         return self.request(
             "get",
             url=f"/domain-types/{self.domain}/collections/all",
-            query_params={"effective_attributes": "true" if effective_attributes else "false"},
             expect_ok=expect_ok,
         )
 
     def edit(
         self,
+        *,
         username: str,
         fullname: str | None = None,
-        customer: str = "provider",
+        customer: str | None = None,
         contactgroups: list[str] | None = None,
         authorized_sites: Sequence[str] | None = None,
         idle_timeout: dict[str, Any] | None = None,
-        interface_options: dict[str, str] | None = None,
+        interface_options: dict[str, Any] | None = None,
         auth_option: dict[str, Any] | None = None,
         disable_notifications: dict[str, bool] | None = None,
         disable_login: bool | None = None,
         contact_options: dict[str, Any] | None = None,
         pager_address: str | None = None,
+        language: str | None = None,
+        temperature_unit: str | None = None,
         extra: dict[str, Any] | None = None,
         roles: list[str] | None = None,
         start_url: str | None = None,
@@ -682,6 +764,8 @@ class UserClient(RestApiClient):
                 "contact_options": contact_options,
                 "disable_login": disable_login,
                 "pager_address": pager_address,
+                "language": language,
+                "temperature_unit": temperature_unit,
                 "start_url": start_url,
             }.items()
             if v is not None
@@ -700,12 +784,36 @@ class UserClient(RestApiClient):
         username: str,
         expect_ok: bool = True,
         etag: IF_MATCH_HEADER_OPTIONS = "star",
+        new_owner: str | None = None,
     ) -> Response:
         return self.request(
             "delete",
             url=f"/objects/{self.domain}/{username}",
+            query_params=None if new_owner is None else {"new_owner": new_owner},
             expect_ok=expect_ok,
             headers=self._set_etag_header(username, etag),
+        )
+
+    def bulk_delete(self, new_owners: Mapping[str, str | None], expect_ok: bool = True) -> Response:
+        """Delete the users given as keys, handing their elements over to the values."""
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/bulk-delete/invoke",
+            body=_users_to_delete(new_owners),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def preview_bulk_delete(
+        self, new_owners: Mapping[str, str], expect_ok: bool = True
+    ) -> Response:
+        """Show how deleting the users given as keys would hand their elements to the values."""
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/preview-bulk-delete/invoke",
+            body=_users_to_delete(new_owners),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def dismiss_warning(self, warning: DismissableWarning) -> Response:
@@ -766,8 +874,9 @@ class HostConfigClient(RestApiClient):
         attributes: Mapping[str, Any] | Any | None = None,
         bake_agent: bool | None = None,
         expect_ok: bool = True,
+        api_version: APIVersion | None = None,
     ) -> Response:
-        if bake_agent is not None:
+        if bake_agent is not None:  # noqa: SIM108
             query_params = {"bake_agent": "1" if bake_agent else "0"}
         else:
             query_params = {}
@@ -781,6 +890,7 @@ class HostConfigClient(RestApiClient):
                 "attributes": attributes or {},
             },
             expect_ok=expect_ok,
+            api_version=api_version,
         )
 
     def bulk_create(
@@ -809,7 +919,7 @@ class HostConfigClient(RestApiClient):
         bake_agent: bool | None = None,
         expect_ok: bool = True,
     ) -> Response:
-        if bake_agent is not None:
+        if bake_agent is not None:  # noqa: SIM108
             query_params = {"bake_agent": "1" if bake_agent else "0"}
         else:
             query_params = {}
@@ -941,6 +1051,33 @@ class HostConfigClient(RestApiClient):
             url=f"/domain-types/{self.domain}/actions/wait-for-completion/invoke",
             expect_ok=expect_ok,
             follow_redirects=follow_redirects,
+        )
+
+    def register(
+        self,
+        host_name: str,
+        uuid: str,
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/host_config_internal/{host_name}/actions/register/invoke",
+            body={"uuid": uuid},
+            headers=headers,
+            expect_ok=expect_ok,
+        )
+
+    def register_via_token(
+        self, host_name: str, token: str, uuid: str, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/host_config_internal/{host_name}/actions/register_via_token/invoke",
+            body={"uuid": uuid},
+            headers={"Authorization": f"CMK-TOKEN {token}"},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def _set_etag_header(
@@ -1075,6 +1212,7 @@ class FolderClient(RestApiClient):
         destination: str,
         expect_ok: bool = True,
         etag: IF_MATCH_HEADER_OPTIONS = "star",
+        api_version: APIVersion | None = None,
     ) -> Response:
         return self.request(
             "post",
@@ -1082,6 +1220,7 @@ class FolderClient(RestApiClient):
             body={"destination": destination},
             expect_ok=expect_ok,
             headers=self._set_etag_header(folder_name, etag),
+            api_version=api_version,
         )
 
     def delete(
@@ -1162,6 +1301,37 @@ class AuxTagClient(RestApiClient):
         )
 
 
+class MasterControlClient(RestApiClient):
+    domain: DomainType = "master_control"
+
+    def get(self, site_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{site_id}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        site_id: str,
+        settings: dict[str, Any],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "patch",
+            url=f"/objects/{self.domain}/{site_id}",
+            body=settings,
+            expect_ok=expect_ok,
+        )
+
+
 class GraphTimerangeClient(RestApiClient):
     domain: DomainType = "graph_timerange"
     default_version = APIVersion.UNSTABLE
@@ -1172,6 +1342,439 @@ class GraphTimerangeClient(RestApiClient):
             url=f"/objects/{self.domain}/{graph_timerange_index}",
             expect_ok=expect_ok,
         )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+
+class GraphClient(RestApiClient):
+    domain: DomainType = "graph"
+    default_version = APIVersion.INTERNAL
+
+    def fetch_data(
+        self,
+        internal: Mapping[str, object],
+        requested_time_range: Mapping[str, int],
+        consolidation_function: Literal["min", "max", "avg"],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/fetch_data/invoke",
+            body={
+                # `internal` is an Annotated[..., Json] field, i.e. a JSON-encoded string on the wire
+                "internal": json.dumps(internal),
+                "requested_time_range": requested_time_range,
+                "consolidation_function": consolidation_function,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def resolve_color(
+        self,
+        metric_name: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/resolve_color/invoke",
+            body={"metric_name": metric_name},
+            expect_ok=expect_ok,
+        )
+
+    def discover_template_graphs(
+        self,
+        hostname: str,
+        service_description: str,
+        site: str | None = None,
+        graph_id: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_template_graphs/invoke",
+            body={
+                "hostname": hostname,
+                "service_description": service_description,
+                "site": site,
+                "graph_id": graph_id,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_single_timeseries_graphs(
+        self,
+        hostname: str,
+        service_description: str,
+        metric: str,
+        color: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_single_timeseries_graphs/invoke",
+            body={
+                "hostname": hostname,
+                "service_description": service_description,
+                "metric": metric,
+                "color": color,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def translate_metric_names(
+        self,
+        hostname: str,
+        service_description: str,
+        site: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/translate_metric_names/invoke",
+            body={
+                "hostname": hostname,
+                "service_description": service_description,
+                "site": site,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def fetch_context_menu(self, add_type: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/fetch_context_menu/invoke",
+            query_params={"add_type": add_type},
+            expect_ok=expect_ok,
+        )
+
+    def export(
+        self,
+        specification: Mapping[str, Any],
+        target: str,
+        consolidation_function: str = "max",
+        time_start: int | None = None,
+        time_end: int | None = None,
+        y_range_min: float | None = None,
+        y_range_max: float | None = None,
+        time_zone: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        # y_range_min/y_range_max are omittable, not nullable: the schema has no `None` variant, so
+        # an absent bound must be a missing key, never an explicit `null`.
+        body: dict[str, Any] = {
+            "specification": specification,
+            "target": target,
+            "consolidation_function": consolidation_function,
+            "time_start": time_start,
+            "time_end": time_end,
+        }
+        if y_range_min is not None:
+            body["y_range_min"] = y_range_min
+        if y_range_max is not None:
+            body["y_range_max"] = y_range_max
+        if time_zone is not None:
+            body["time_zone"] = time_zone
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/export/invoke",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def add_to_visual(
+        self,
+        specification: Mapping[str, Any],
+        family: str,
+        target_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/add_to_visual/invoke",
+            body={"specification": specification, "family": family, "id": target_id},
+            expect_ok=expect_ok,
+        )
+
+    def add_to_container(
+        self,
+        specification: Mapping[str, Any],
+        internal: Mapping[str, object],
+        family: str,
+        target_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/add_to_container/invoke",
+            body={
+                "specification": specification,
+                # an Annotated[..., Json] field, i.e. a JSON-encoded string on the wire
+                "internal": json.dumps(internal),
+                "family": family,
+                "id": target_id,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_combined_graphs(
+        self,
+        context: Mapping[str, Mapping[str, str]],
+        graph_id: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_combined_graphs/invoke",
+            body={
+                "context": context,
+                "graph_id": graph_id,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_average_scatterplot_graphs(
+        self,
+        context: Mapping[str, Mapping[str, str]],
+        metric: str,
+        metric_color: str | None = None,
+        average_color: str | None = None,
+        median_color: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_average_scatterplot_graphs/invoke",
+            body={
+                "context": context,
+                "metric": metric,
+                "metric_color": metric_color,
+                "average_color": average_color,
+                "median_color": median_color,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_saved_custom_graph(
+        self,
+        name: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_custom_graphs/invoke",
+            body={
+                "type": "saved",
+                "name": name,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_inline_custom_graph(
+        self,
+        definition: Mapping[str, object],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_custom_graphs/invoke",
+            body={
+                "type": "inline",
+                "definition": definition,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def discover_problem_percentage_graphs(
+        self,
+        context: Mapping[str, Mapping[str, str]],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/discover_problem_percentage_graphs/invoke",
+            body={
+                "context": context,
+            },
+            expect_ok=expect_ok,
+        )
+
+    def get_pin(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/get_pin/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def set_pin(self, pin_time: int | None, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/set_pin/invoke",
+            body={"pin_time": pin_time},
+            expect_ok=expect_ok,
+        )
+
+
+class CustomGraphClient(RestApiClient):
+    domain: DomainType = "custom_graph"
+    default_version = APIVersion.UNSTABLE
+
+    def create(
+        self,
+        name: str,
+        title: str,
+        data_sources: Sequence[Mapping[str, object]],
+        graph_options: Mapping[str, object],
+        *,
+        description: str = "",
+        topic: str = "my_workplace",
+        sort_index: int = 99,
+        hidden: bool = False,
+        is_show_more: bool = False,
+        public: Mapping[str, object] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body={
+                "name": name,
+                "title": title,
+                "metadata": {
+                    "description": description,
+                    "topic": topic,
+                    "sort_index": sort_index,
+                    "hidden": hidden,
+                    "is_show_more": is_show_more,
+                    "public": public if public is not None else {"type": "private"},
+                },
+                "content": {
+                    "graph_options": graph_options,
+                    "data_sources": data_sources,
+                },
+            },
+            expect_ok=expect_ok,
+        )
+
+    def get(self, name: str, owner: str | None = None, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{name}",
+            query_params=_only_set_keys({"owner": owner}),
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        name: str,
+        title: str,
+        data_sources: Sequence[Mapping[str, object]],
+        graph_options: Mapping[str, object],
+        *,
+        description: str = "",
+        topic: str = "my_workplace",
+        sort_index: int = 99,
+        hidden: bool = False,
+        is_show_more: bool = False,
+        public: Mapping[str, object] | None = None,
+        owner: str | None = None,
+        etag: IF_MATCH_HEADER_OPTIONS = "valid_etag",
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{name}",
+            query_params=_only_set_keys({"owner": owner}),
+            body={
+                "title": title,
+                "metadata": {
+                    "description": description,
+                    "topic": topic,
+                    "sort_index": sort_index,
+                    "hidden": hidden,
+                    "is_show_more": is_show_more,
+                    "public": public if public is not None else {"type": "private"},
+                },
+                "content": {
+                    "graph_options": graph_options,
+                    "data_sources": data_sources,
+                },
+            },
+            headers=self._set_etag_header(name, owner, etag),
+            expect_ok=expect_ok,
+        )
+
+    def delete(
+        self,
+        name: str,
+        owner: str | None = None,
+        etag: IF_MATCH_HEADER_OPTIONS = "valid_etag",
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{name}",
+            query_params=_only_set_keys({"owner": owner}),
+            headers={
+                **(self._set_etag_header(name, owner, etag) or {}),
+                "Accept": "application/json",
+            },
+            expect_ok=expect_ok,
+        )
+
+    def list_metadata(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url="/domain-types/custom_graph_metadata/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def fetch_data(
+        self,
+        data_sources: Sequence[Mapping[str, object]],
+        graph_options: Mapping[str, object],
+        requested_time_range: Mapping[str, int],
+        consolidation_function: Literal["min", "max", "avg"],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/fetch_data/invoke",
+            body={
+                "content": {
+                    "graph_options": graph_options,
+                    "data_sources": data_sources,
+                },
+                "requested_time_range": requested_time_range,
+                "consolidation_function": consolidation_function,
+            },
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def designer_config(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/designer_config/invoke",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def _set_etag_header(
+        self, name: str, owner: str | None, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(name, owner).headers["ETag"]}
+        return set_if_match_header(etag)
+
+
+class SidebarElementClient(RestApiClient):
+    domain: DomainType = "sidebar_element"
+    default_version = APIVersion.UNSTABLE
 
     def get_all(self, expect_ok: bool = True) -> Response:
         return self.request(
@@ -1262,7 +1865,7 @@ class RuleClient(RestApiClient):
             expect_ok=expect_ok,
         )
         if expect_ok:
-            resp.assert_status_code(204)
+            resp.assert_status_code(HTTPStatus.NO_CONTENT)
         return resp
 
     def create(
@@ -1448,6 +2051,100 @@ class HostTagGroupClient(RestApiClient):
         )
 
 
+class CustomHostAttrClient(RestApiClient):
+    domain: DomainType = "custom_host_attribute"
+
+    def create(
+        self,
+        name: str,
+        title: str,
+        topic: str | None = None,
+        help_text: str | None = None,
+        show_in_table: bool | None = None,
+        add_custom_macro: bool | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = {"name": name, "title": title}
+        if topic is not None:
+            body["topic"] = topic
+        if help_text is not None:
+            body["help"] = help_text
+        if show_in_table is not None:
+            body["show_in_table"] = show_in_table
+        if add_custom_macro is not None:
+            body["add_custom_macro"] = add_custom_macro
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def get(self, name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{name}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        name: str,
+        title: str | None = None,
+        topic: str | None = None,
+        help_text: str | None = None,
+        show_in_table: bool | None = None,
+        add_custom_macro: bool | None = None,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        body: dict[str, Any] = {}
+        if title is not None:
+            body["title"] = title
+        if topic is not None:
+            body["topic"] = topic
+        if help_text is not None:
+            body["help"] = help_text
+        if show_in_table is not None:
+            body["show_in_table"] = show_in_table
+        if add_custom_macro is not None:
+            body["add_custom_macro"] = add_custom_macro
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{name}",
+            body=body,
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(name, etag),
+        )
+
+    def delete(
+        self,
+        name: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{name}",
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(name, etag),
+        )
+
+    def _set_etag_header(
+        self, name: str, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(name).headers["ETag"]}
+        return set_if_match_header(etag)
+
+
 class PasswordClient(RestApiClient):
     domain: DomainType = "password"
 
@@ -1458,26 +2155,29 @@ class PasswordClient(RestApiClient):
         password: str,
         shared: Sequence[str],
         editable_by: str | None = None,
-        _owner: str | None = None,
         comment: str | None = None,
         customer: str | None = None,
         expect_ok: bool = True,
     ) -> Response:
+        body: dict[str, Any] = _only_set_keys(
+            {
+                "ident": ident,
+                "title": title,
+                "password": password,
+                "shared": shared,
+                "editable_by": editable_by,
+                "comment": comment,
+            }
+        )
+        if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT:
+            body["customer"] = customer if customer is not None else "provider"
+        elif customer is not None:
+            body["customer"] = customer
+
         return self.request(
             "post",
             url=f"/domain-types/{self.domain}/collections/all",
-            body=_only_set_keys(
-                {
-                    "ident": ident,
-                    "title": title,
-                    "password": password,
-                    "shared": shared,
-                    "editable_by": editable_by,
-                    "owner": _owner,
-                    "comment": comment,
-                    "customer": "provider" if customer is None else customer,
-                }
-            ),
+            body=body,
             expect_ok=expect_ok,
         )
 
@@ -1511,19 +2211,22 @@ class PasswordClient(RestApiClient):
         expect_ok: bool = True,
         etag: IF_MATCH_HEADER_OPTIONS = "star",
     ) -> Response:
+        body = _only_set_keys(
+            {
+                "title": title,
+                "comment": comment,
+                "editable_by": editable_by,
+                "password": password,
+                "shared": shared,
+            }
+        )
+        if customer is not None:
+            body["customer"] = customer
+
         return self.request(
             "put",
             url=f"/objects/{self.domain}/{ident}",
-            body=_only_set_keys(
-                {
-                    "title": title,
-                    "comment": comment,
-                    "editable_by": editable_by,
-                    "password": password,
-                    "shared": shared,
-                    "customer": customer,
-                }
-            ),
+            body=body,
             expect_ok=expect_ok,
             headers=self._set_etag_header(ident, etag),
         )
@@ -1549,6 +2252,424 @@ class PasswordClient(RestApiClient):
         return set_if_match_header(etag)
 
 
+class MapsClient(RestApiClient):
+    domain: DomainType = "map"
+    default_version = APIVersion.UNSTABLE
+
+    def create(
+        self,
+        config: dict[str, Any],
+        visibility: dict[str, Any] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = {"config": config}
+        if visibility is not None:
+            body["visibility"] = visibility
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def get(self, name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{name}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        name: str,
+        config: dict[str, Any],
+        visibility: dict[str, Any] | None = None,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        body: dict[str, Any] = {"config": config}
+        if visibility is not None:
+            body["visibility"] = visibility
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{name}",
+            body=body,
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(name, etag),
+        )
+
+    def delete(
+        self,
+        name: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{name}",
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(name, etag),
+        )
+
+    def get_authoring_settings(self, expect_ok: bool = True) -> Response:
+        # Internal: the SPA's own editor defaults, not part of the public API.
+        return self.request(
+            "get",
+            url="/domain-types/maps_settings/collections/all",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    # The endpoints below are internal too: they back the Maps SPA only.
+
+    def _internal_get(
+        self, url: str, query_params: Mapping[str, str] | None, expect_ok: bool
+    ) -> Response:
+        return self.request(
+            "get",
+            url=url,
+            query_params=query_params,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def _internal_post(self, url: str, body: dict[str, Any], expect_ok: bool) -> Response:
+        return self.request(
+            "post", url=url, body=body, expect_ok=expect_ok, api_version=APIVersion.INTERNAL
+        )
+
+    def get_host_geo(self, host_name: str, expect_ok: bool = True) -> Response:
+        return self._internal_get(f"/objects/maps_host_geo/{host_name}", None, expect_ok)
+
+    def get_perf_metrics(
+        self, host_name: str, service_description: str | None = None, expect_ok: bool = True
+    ) -> Response:
+        query = {"host_name": host_name}
+        if service_description is not None:
+            query["service_description"] = service_description
+        return self._internal_get(
+            "/domain-types/maps_perf_metrics/collections/all", query, expect_ok
+        )
+
+    def get_group_members(
+        self, group_type: str, group_name: str, expect_ok: bool = True
+    ) -> Response:
+        return self._internal_get(
+            "/domain-types/maps_member/collections/group",
+            {"group_type": group_type, "group_name": group_name},
+            expect_ok,
+        )
+
+    def get_dyngroup_members(
+        self, object_filter: str, object_types: str = "host", expect_ok: bool = True
+    ) -> Response:
+        return self._internal_get(
+            "/domain-types/maps_member/collections/dyngroup",
+            {"object_filter": object_filter, "object_types": object_types},
+            expect_ok,
+        )
+
+    def show_host_members(self, host_names: list[str], expect_ok: bool = True) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_member/actions/show-hosts/invoke",
+            {"host_names": host_names},
+            expect_ok,
+        )
+
+    def search_members(
+        self, terms: list[dict[str, str]], host_names: list[str], expect_ok: bool = True
+    ) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_member/actions/search/invoke",
+            {"terms": terms, "host_names": host_names},
+            expect_ok,
+        )
+
+    def get_folders(self, expect_ok: bool = True) -> Response:
+        return self._internal_get("/domain-types/maps_folder/collections/all", None, expect_ok)
+
+    def get_sites(self, expect_ok: bool = True) -> Response:
+        return self._internal_get("/domain-types/maps_site/collections/all", None, expect_ok)
+
+    def resolve_metric_info(self, body: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_metric_info/actions/resolve/invoke", body, expect_ok
+        )
+
+    def bulk_resolve_metric_info(
+        self, entries: list[dict[str, str]], expect_ok: bool = True
+    ) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_metric_info/actions/bulk-resolve/invoke",
+            {"entries": entries},
+            expect_ok,
+        )
+
+    def get_aggregations(self, expect_ok: bool = True) -> Response:
+        return self._internal_get("/domain-types/maps_aggregation/collections/all", None, expect_ok)
+
+    def get_aggregation_tree(self, aggregation_id: str, expect_ok: bool = True) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_aggregation/actions/show-tree/invoke",
+            {"aggregation_id": aggregation_id},
+            expect_ok,
+        )
+
+    def get_aggregation_states(
+        self, aggregation_ids: list[str], expect_ok: bool = True
+    ) -> Response:
+        return self._internal_post(
+            "/domain-types/maps_aggregation/actions/show-states/invoke",
+            {"aggregation_ids": aggregation_ids},
+            expect_ok,
+        )
+
+    def get_images(self, expect_ok: bool = True) -> Response:
+        return self._internal_get("/domain-types/maps_image/collections/all", None, expect_ok)
+
+    def get_image_usage(self, name: str, expect_ok: bool = True) -> Response:
+        return self._internal_get(
+            f"/objects/maps_image/{name}/actions/usage/invoke", None, expect_ok
+        )
+
+    def get_session(self, expect_ok: bool = True) -> Response:
+        return self._internal_get("/domain-types/maps_session/collections/all", None, expect_ok)
+
+    def get_signed_map(self, name: str, expect_ok: bool = True) -> Response:
+        return self._internal_get(f"/objects/maps_signed_map/{name}", None, expect_ok)
+
+    def resolve_access(
+        self,
+        body: dict[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/maps_access/actions/resolve/invoke",
+            body=body,
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def resolve_link_targets(
+        self,
+        body: dict[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/maps_link_targets/actions/resolve/invoke",
+            body=body,
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def show_monitored_sites(
+        self,
+        body: dict[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/maps_monitored_sites/actions/show/invoke",
+            body=body,
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def run_command(self, body: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/maps_command/actions/run/invoke",
+            body=body,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def get_form_schema(
+        self, spec: str, data: dict[str, Any] | None = None, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/maps_form/{spec}/actions/schema/invoke",
+            body={} if data is None else {"data": data},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def parse_form(self, spec: str, data: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/maps_form/{spec}/actions/parse/invoke",
+            body={"data": data},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def upload_image(
+        self, filename: str, content_type: str, content: bytes, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/maps_image/collections/all",
+            body={
+                "filename": filename,
+                "content_type": content_type,
+                "content": base64.b64encode(content).decode("ascii"),
+            },
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_image(self, name: str, force: bool = False, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/maps_image/{name}",
+            query_params={"force": "true" if force else "false"},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def upload_background(
+        self,
+        name: str,
+        filename: str,
+        content_type: str,
+        content: bytes,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/map/{name}/actions/upload-background/invoke",
+            body={
+                "filename": filename,
+                "content_type": content_type,
+                "content": base64.b64encode(content).decode("ascii"),
+            },
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_background(self, name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/map/{name}/actions/delete-background/invoke",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def parse_cfg(self, filename: str, content: bytes, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/map/actions/parse-cfg/invoke",
+            body={"filename": filename, "content": base64.b64encode(content).decode("ascii")},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def _set_etag_header(
+        self, name: str, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(name).headers["ETag"]}
+        return set_if_match_header(etag)
+
+
+class CustomerClient(RestApiClient):
+    domain: DomainType = "customer"
+
+    def create(
+        self,
+        customer_id: str,
+        name: str,
+        macros: Sequence[Mapping[str, str]] | None = None,
+        customer_report_layout: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = {"id": customer_id, "name": name}
+        if macros is not None:
+            body["macros"] = list(macros)
+        if customer_report_layout is not None:
+            body["customer_report_layout"] = customer_report_layout
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def get(self, customer_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{customer_id}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        customer_id: str,
+        name: str | None = None,
+        macros: Sequence[Mapping[str, str]] | None = None,
+        customer_report_layout: str | None = None,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if macros is not None:
+            body["macros"] = list(macros)
+        if customer_report_layout is not None:
+            body["customer_report_layout"] = customer_report_layout
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{customer_id}",
+            body=body,
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(customer_id, etag),
+        )
+
+    def delete(
+        self,
+        customer_id: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{customer_id}",
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(customer_id, etag),
+        )
+
+    def _set_etag_header(
+        self, customer_id: str, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(customer_id).headers["ETag"]}
+        return set_if_match_header(etag)
+
+
 class AgentClient(RestApiClient):
     domain: DomainType = "agent"
 
@@ -1566,7 +2687,7 @@ class AgentClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
-    def bake_and_sign(self, key_id: int, passphrase: str, expect_ok: bool = True) -> Response:
+    def bake_and_sign(self, key_id: str, passphrase: str, expect_ok: bool = True) -> Response:
         return self.request(
             "post",
             url=f"/domain-types/{self.domain}/actions/bake_and_sign/invoke",
@@ -1585,9 +2706,150 @@ class AgentClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
+    def create_download_token(
+        self, body: Mapping[str, Any] | None = None, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/agent_download_token/collections/all",
+            body=dict(body) if body else {},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_registration_token(
+        self,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/agent_registration_token/collections/all",
+            body=dict(body),
+            headers=headers,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def download_by_host_via_token(
+        self,
+        token: str,
+        *,
+        os_type: str = "linux_tgz",
+        agent_type: str = "host_name",
+        host_name: str | None = None,
+        folder: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        query_params: dict[str, str] = {"os_type": os_type, "agent_type": agent_type}
+        if host_name is not None:
+            query_params["host_name"] = host_name
+        if folder is not None:
+            query_params["folder"] = folder
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/download_by_host_via_token/invoke",
+            query_params=query_params,
+            headers={
+                "Authorization": f"CMK-TOKEN {token}",
+                "Accept": "application/octet-stream",
+            },
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+
+class AgentDeploymentInternalClient(RestApiClient):
+    domain: DomainType = "agent_deployment_internal"
+    default_version = APIVersion.INTERNAL
+
+    def status(
+        self,
+        host_name: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{host_name}/actions/status/invoke",
+            body=dict(body),
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+        )
+
+    def download(
+        self,
+        host_name: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{host_name}/actions/download/invoke",
+            body=dict(body),
+            headers={"Accept": "application/octet-stream", **(headers or {})},
+            expect_ok=expect_ok,
+        )
+
+
+class AgentDeploymentForwardedClient(RestApiClient):
+    domain: DomainType = "agent_deployment_forwarded"
+    default_version = APIVersion.INTERNAL
+
+    def status(
+        self,
+        host_name: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{host_name}/actions/status/invoke",
+            body=dict(body),
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+        )
+
+    def download(
+        self,
+        host_name: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{host_name}/actions/download/invoke",
+            body=dict(body),
+            headers={"Accept": "application/octet-stream", **(headers or {})},
+            expect_ok=expect_ok,
+        )
+
+
+class AgentUpdaterUsageClient(RestApiClient):
+    domain: DomainType = "agent"
+    default_version = APIVersion.INTERNAL
+
+    def get(
+        self,
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/updater_usage/invoke",
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+        )
+
 
 class DowntimeClient(RestApiClient):
     domain: DomainType = "downtime"
+    type FindByType = Literal["query", "by_id", "params", "hostgroup", "servicegroup"]
 
     def get(self, downtime_id: int, site_id: str, expect_ok: bool = True) -> Response:
         return self.request(
@@ -1778,7 +3040,7 @@ class DowntimeClient(RestApiClient):
 
     @staticmethod
     def _update_find_by_type(
-        body: dict,
+        body: dict[str, object],
         find_type: FindByType,
         site_id: str | None = None,
         downtime_id: str | None = None,
@@ -1841,15 +3103,15 @@ class GroupConfig(RestApiClient):
         self,
         name: str,
         alias: str,
-        customer: str = "provider",
+        customer: str | None = None,
         inventory_paths: APIInventoryPaths | None = None,
         expect_ok: bool = True,
     ) -> Response:
         body: dict[str, Any] = {"name": name, "alias": alias}
         if inventory_paths:
             body["inventory_paths"] = inventory_paths
-        if version.edition(paths.omd_root) is version.Edition.CME:
-            body["customer"] = customer
+        if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT:
+            body["customer"] = customer if customer is not None else "provider"
 
         return self.request(
             "post",
@@ -1860,15 +3122,15 @@ class GroupConfig(RestApiClient):
 
 
 class HostGroupClient(GroupConfig):
-    domain: Literal["host_group_config"] = "host_group_config"
+    domain: DomainType = "host_group_config"
 
 
 class ServiceGroupClient(GroupConfig):
-    domain: Literal["service_group_config"] = "service_group_config"
+    domain: DomainType = "service_group_config"
 
 
 class ContactGroupClient(GroupConfig):
-    domain: Literal["contact_group_config"] = "contact_group_config"
+    domain: DomainType = "contact_group_config"
 
 
 class SiteManagementClient(RestApiClient):
@@ -1938,21 +3200,6 @@ class HostClient(RestApiClient):
         return self.request(
             "get",
             url=url,
-            expect_ok=expect_ok,
-        )
-
-    # TODO: DEPRECATED(17003) - remove in 2.5
-    def get_all(
-        self,
-        query: dict[str, Any],
-        columns: Sequence[str] = ("name",),
-        expect_ok: bool = True,
-    ) -> Response:
-        params = {"query": json.dumps(query), "columns": columns}
-        return self.request(
-            "get",
-            url="/domain-types/host/collections/all",
-            query_params=params,
             expect_ok=expect_ok,
         )
 
@@ -2050,6 +3297,25 @@ class RuleNotificationClient(RestApiClient):
         return self.request(
             "post",
             url=f"/objects/{self.domain}/{rule_id}/actions/delete/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def move(
+        self,
+        rule_id: str,
+        position: Literal[
+            "top_of_list", "bottom_of_list", "before_specific_rule", "after_specific_rule"
+        ],
+        dest_rule_id: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = {"position": position}
+        if dest_rule_id is not None:
+            body["rule_id"] = dest_rule_id
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{rule_id}/actions/move/invoke",
+            body=body,
             expect_ok=expect_ok,
         )
 
@@ -2282,7 +3548,7 @@ class CommentClient(RestApiClient):
         )
 
         if expect_ok:
-            res.assert_status_code(204)
+            res.assert_status_code(HTTPStatus.NO_CONTENT)
 
         return res
 
@@ -2407,13 +3673,6 @@ class DcdClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
-    def get_all(self, expect_ok: bool = True) -> Response:
-        return self.request(
-            "get",
-            url=f"/domain-types/{self.domain}/collections/all",
-            expect_ok=expect_ok,
-        )
-
     def create(
         self,
         dcd_id: str,
@@ -2512,6 +3771,103 @@ class DcdClient(RestApiClient):
         )
 
 
+class DcdTelemetryMetricsClient(RestApiClient):
+    domain: Literal["dcd_telemetry_metrics"] = "dcd_telemetry_metrics"
+    default_version = APIVersion.INTERNAL
+
+    def get(self, dcd_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{dcd_id}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def create(
+        self,
+        dcd_id: str,
+        site: str,
+        title: (
+            str | None
+        ) = None,  # Set as optional in order to run tests on missing fields behavior
+        comment: str | None = None,
+        documentation_url: str | None = None,
+        disabled: bool | None = None,
+        interval: int | None = None,
+        connector_type: str | None = None,
+        discover_on_creation: bool | None = None,
+        validity_period: int | None = None,
+        maximum_number_of_hosts: int | None = None,
+        creation_rules: list[dict[str, Any]] | None = None,
+        host_name_lookup_rules: list[dict[str, Any]] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = _only_set_keys(
+            {
+                "dcd_id": dcd_id,
+                "title": title,
+                "site": site,
+                "comment": comment,
+                "documentation_url": documentation_url,
+                "disabled": disabled,
+                "connector": _only_set_keys(
+                    {
+                        "connector_type": connector_type,
+                        "interval": interval,
+                        "discover_on_creation": discover_on_creation,
+                        "validity_period": validity_period,
+                        "maximum_number_of_hosts": maximum_number_of_hosts,
+                        "creation_rules": creation_rules,
+                        "host_name_lookup_rules": host_name_lookup_rules,
+                    }
+                ),
+            }
+        )
+
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def delete(
+        self,
+        dcd_id: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{dcd_id}",
+            headers=self._etag_header(dcd_id, etag),
+            expect_ok=expect_ok,
+        )
+
+    def validate_host_name_template(
+        self, host_name_template: str, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/validate_host_name_template/invoke",
+            body={"host_name_template": host_name_template},
+            expect_ok=expect_ok,
+        )
+
+    def _etag_header(
+        self, dcd_id: str, etag: IF_MATCH_HEADER_OPTIONS | str
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(dcd_id).headers["ETag"]}
+        return _if_match_header(etag)
+
+
 class AuditLogClient(RestApiClient):
     domain: DomainType = "audit_log"
 
@@ -2542,7 +3898,7 @@ class AuditLogClient(RestApiClient):
         )
 
         if expect_ok:
-            result.assert_status_code(200)
+            result.assert_status_code(HTTPStatus.OK)
 
         return result
 
@@ -2554,7 +3910,7 @@ class AuditLogClient(RestApiClient):
         )
 
         if expect_ok:
-            result.assert_status_code(204)
+            result.assert_status_code(HTTPStatus.NO_CONTENT)
 
         return result
 
@@ -2652,7 +4008,7 @@ class BiAggregationClient(RestApiClient):
     ) -> Response:
         url = f"/domain-types/{self.domain}/actions/aggregation_state/invoke"
         if query_params is not None:
-            url += f"?{urllib.parse.urlencode(_only_set_keys(query_params))}"
+            url += f"?{urllib.parse.urlencode(_only_set_keys(query_params), doseq=True)}"
 
         return self.request(
             "get",
@@ -2736,6 +4092,27 @@ class UserRoleClient(RestApiClient):
         )
 
 
+class UserMessageClient(RestApiClient):
+    domain: DomainType = "user_message"
+    version: APIVersion = APIVersion.UNSTABLE
+
+    def acknowledge(self, message_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{message_id}/actions/acknowledge/invoke",
+            expect_ok=expect_ok,
+            api_version=self.version,
+        )
+
+    def delete(self, message_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{message_id}",
+            expect_ok=expect_ok,
+            api_version=self.version,
+        )
+
+
 class AutocompleteClient(RestApiClient):
     domain: DomainType = "autocomplete"
 
@@ -2781,6 +4158,21 @@ class SAMLConnectionClient(RestApiClient):
             url=f"/domain-types/{self.domain}/collections/all",
             body=saml_data,
             expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        saml_connection_id: str,
+        saml_data: dict[str, Any],
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "valid_etag",
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{saml_connection_id}",
+            body=saml_data,
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(saml_connection_id, etag),
         )
 
     def delete(
@@ -2834,6 +4226,9 @@ class ServiceClient(RestApiClient):
 class ServiceDiscoveryClient(RestApiClient):
     service_discovery_domain: DomainType = "service_discovery"
     discovery_run_domain: DomainType = "discovery_run"
+    service_discovery_run_domain: DomainType = "service_discovery_run"
+    # `update_discovery_phase` is an action on the host object, not on a discovery domain.
+    host_domain: DomainType = "host"
 
     def bulk_discovery(
         self,
@@ -2848,7 +4243,7 @@ class ServiceDiscoveryClient(RestApiClient):
         follow_redirects: bool = True,
         expect_ok: bool = True,
     ) -> Response:
-        body: dict = {
+        body: dict[str, object] = {
             "hostnames": hostnames,
             "options": {
                 "monitor_undecided_services": monitor_undecided_services,
@@ -2877,6 +4272,57 @@ class ServiceDiscoveryClient(RestApiClient):
         return self.request(
             "get",
             url=f"/objects/{self.discovery_run_domain}/{id_}",
+            expect_ok=expect_ok,
+        )
+
+    def start_service_discovery(
+        self, host_name: str, mode: str = "refresh", expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.service_discovery_run_domain}/actions/start/invoke",
+            body={"host_name": host_name, "mode": mode},
+            expect_ok=expect_ok,
+            follow_redirects=False,
+        )
+
+    def wait_for_service_discovery_completion(
+        self, host_name: str, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.service_discovery_run_domain}/{host_name}/actions/wait-for-completion/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def get_service_discovery_status(self, host_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.service_discovery_run_domain}/{host_name}",
+            expect_ok=expect_ok,
+        )
+
+    def update_service_phase(
+        self,
+        host_name: str,
+        *,
+        check_type: str,
+        service_item: str | None,
+        target_phase: str,
+        api_version: APIVersion | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        # The body params are keyword-only on purpose: three of them are interchangeable strings
+        # to a type checker, and transposing two yields a puzzling 400 rather than an error here.
+        return self.request(
+            "put",
+            url=(f"/objects/{self.host_domain}/{host_name}/actions/update_discovery_phase/invoke"),
+            body={
+                "check_type": check_type,
+                "service_item": service_item,
+                "target_phase": target_phase,
+            },
+            api_version=api_version,
             expect_ok=expect_ok,
         )
 
@@ -2954,6 +4400,18 @@ class LDAPConnectionClient(RestApiClient):
             return {"If-Match": self.get(ldap_connection_id).headers["ETag"]}
         return set_if_match_header(etag)
 
+    def test_connection(
+        self,
+        ldap_connection_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{ldap_connection_id}/actions/test/invoke",
+            expect_ok=expect_ok,
+            api_version=APIVersion.UNSTABLE,
+        )
+
 
 class ParentScanClient(RestApiClient):
     domain: DomainType = "parent_scan"
@@ -2962,9 +4420,9 @@ class ParentScanClient(RestApiClient):
         self,
         host_names: Sequence[str],
         gateway_hosts: Any,
-        performance_settings: dict | None = None,
+        performance_settings: dict[str, object] | None = None,
         force_explicit_parents: bool | None = None,
-        expect_ok: bool = True,
+        expect_ok: bool = True,  # noqa: ARG002
     ) -> Response:
         body = {
             "host_names": host_names,
@@ -3070,6 +4528,20 @@ class QuickSetupClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
+    def get_stage_action_result(self, job_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/quick_setup_stage_action_result/{job_id}",
+            expect_ok=expect_ok,
+        )
+
+    def get_action_result(self, job_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/quick_setup_action_result/{job_id}",
+            expect_ok=expect_ok,
+        )
+
 
 class ConfigurationEntityClient(RestApiClient):
     domain: DomainType = "configuration_entity"
@@ -3131,32 +4603,6 @@ class ConfigurationEntityClient(RestApiClient):
         return self.request(
             "get",
             url=f"/domain-types/form_spec/collections/{to_domain_type(entity_type)}?entity_type_specifier={entity_type_specifier}",
-            expect_ok=expect_ok,
-        )
-
-
-class ManagedRobotsClient(RestApiClient):
-    domain: DomainType = "managed_robots"
-
-    def show(self, robot_id: str, expect_ok: bool = True) -> Response:
-        return self.request(
-            "get",
-            url=f"/objects/{self.domain}/{robot_id}",
-            expect_ok=expect_ok,
-        )
-
-    def delete(self, robot_id: str, expect_ok: bool = True) -> Response:
-        return self.request(
-            "delete",
-            url=f"/objects/{self.domain}/{robot_id}",
-            expect_ok=expect_ok,
-        )
-
-    def create(self, managed_robot_data: dict[str, Any], expect_ok: bool = True) -> Response:
-        return self.request(
-            "post",
-            url=f"/domain-types/{self.domain}/collections/all",
-            body=managed_robot_data,
             expect_ok=expect_ok,
         )
 
@@ -3230,11 +4676,49 @@ class BrokerConnectionClient(RestApiClient):
 
 class OtelConfigClient(RestApiClient):
     domain: DomainType = "otel_collector_config"
+    receivers_domain: DomainType = "otel_collector_config_receivers"
+    prom_scrapers_domain: DomainType = "otel_collector_config_prom_scrape"
+    bundles_domain: DomainType = "otel_collector_config_bundles"
     default_version = APIVersion.UNSTABLE
 
     def get_all(self, expect_ok: bool = True) -> Response:
         return self.request(
-            "get", url=f"/domain-types/{self.domain}/collections/all", expect_ok=expect_ok
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def get_receivers(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.receivers_domain}/collections/all",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def get_receiver(self, config_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.receivers_domain}/{config_id}",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def get_prom_scrapers(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.prom_scrapers_domain}/collections/all",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def get_prom_scraper(self, config_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.prom_scrapers_domain}/{config_id}",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def create(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
@@ -3243,6 +4727,42 @@ class OtelConfigClient(RestApiClient):
             url=f"/domain-types/{self.domain}/collections/all",
             body=dict(payload),
             expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_receivers(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.receivers_domain}/collections/all",
+            body=dict(payload),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_prom_scrape(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.prom_scrapers_domain}/collections/all",
+            body=dict(payload),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_bundle(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.bundles_domain}/collections/all",
+            body=dict(payload),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_bundle(self, bundle_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.bundles_domain}/{bundle_id}",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def edit(self, config_id: str, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
@@ -3251,12 +4771,101 @@ class OtelConfigClient(RestApiClient):
             url=f"/objects/{self.domain}/{config_id}",
             body=dict(payload),
             expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def edit_receivers(
+        self,
+        config_id: str,
+        payload: Mapping[str, Any],
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.receivers_domain}/{config_id}",
+            body=dict(payload),
+            headers=self._receiver_etag_header(config_id, etag),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def edit_prom_scrape(
+        self,
+        config_id: str,
+        payload: Mapping[str, Any],
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.prom_scrapers_domain}/{config_id}",
+            body=dict(payload),
+            headers=self._prom_scrape_etag_header(config_id, etag),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def delete(self, config_id: str, expect_ok: bool = True) -> Response:
         return self.request(
             "delete",
             url=f"/objects/{self.domain}/{config_id}",
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_receivers(
+        self,
+        config_id: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.receivers_domain}/{config_id}",
+            headers=self._receiver_etag_header(config_id, etag),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_prom_scrape(
+        self,
+        config_id: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.prom_scrapers_domain}/{config_id}",
+            headers=self._prom_scrape_etag_header(config_id, etag),
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def _receiver_etag_header(
+        self, config_id: str, etag: IF_MATCH_HEADER_OPTIONS | str
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get_receiver(config_id).headers["ETag"]}
+        return _if_match_header(etag)
+
+    def _prom_scrape_etag_header(
+        self, config_id: str, etag: IF_MATCH_HEADER_OPTIONS | str
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get_prom_scraper(config_id).headers["ETag"]}
+        return _if_match_header(etag)
+
+
+class OtelCollectorClient(RestApiClient):
+    domain: DomainType = "otel_collector"
+    default_version = APIVersion.INTERNAL
+
+    def update(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "put",
+            url=f"/domain-types/{self.domain}/actions/update/invoke",
+            body=dict(payload),
             expect_ok=expect_ok,
         )
 
@@ -3346,18 +4955,44 @@ class VisualFilterClient(RestApiClient):
         )
 
 
+class VisualFilterGroupClient(RestApiClient):
+    domain: DomainType = "visual_filter_group"
+    default_version = APIVersion.INTERNAL
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+
 class DashboardClient(RestApiClient):
     domain: DomainType = "dashboard"
     domain_relative: DomainType = "dashboard_relative_grid"
     domain_responsive: DomainType = "dashboard_responsive_grid"
     domain_metadata: DomainType = "dashboard_metadata"
+    domain_token: DomainType = "dashboard_token"
     default_version = APIVersion.UNSTABLE
 
-    def list_dashboard_metadata(self) -> Response:
+    def list_dashboard_metadata(self, all_owners: bool = False) -> Response:
         return self.request(
             "get",
             url=f"/domain-types/{self.domain_metadata}/collections/all",
+            query_params={"all_owners": "true"} if all_owners else None,
             expect_ok=True,
+        )
+
+    def show_dashboard_metadata(
+        self, dashboard_id: str, owner: str | None = None, expect_ok: bool = True
+    ) -> Response:
+        url = f"/objects/{self.domain_metadata}/{dashboard_id}"
+        if owner is not None:
+            url += f"?owner={owner}"
+        return self.request(
+            "get",
+            url=url,
+            expect_ok=expect_ok,
         )
 
     def get_relative_grid_dashboard(self, dashboard_id: str, expect_ok: bool = True) -> Response:
@@ -3384,6 +5019,16 @@ class DashboardClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
+    def clone_as_relative_grid_dashboard(
+        self, payload: dict[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_relative}/actions/clone/invoke",
+            body=payload,
+            expect_ok=expect_ok,
+        )
+
     def create_responsive_grid_dashboard(
         self, payload: dict[str, Any], expect_ok: bool = True
     ) -> Response:
@@ -3392,6 +5037,27 @@ class DashboardClient(RestApiClient):
             url=f"/domain-types/{self.domain_responsive}/collections/all",
             body=payload,
             expect_ok=expect_ok,
+        )
+
+    def clone_as_responsive_grid_dashboard(
+        self, payload: dict[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_responsive}/actions/clone/invoke",
+            body=payload,
+            expect_ok=expect_ok,
+        )
+
+    def clone_from_relative_grid_dashboard(
+        self, payload: dict[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_responsive}/actions/clone_from_relative_grid/invoke",
+            body=payload,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def edit_relative_grid_dashboard(
@@ -3433,13 +5099,58 @@ class DashboardClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
-    def compute_top_list(
-        self, top_list_config: dict[str, Any], context: VisualContext, _ok: bool = True
+    def compute_widget_titles(self, widgets: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/compute-widget-titles/invoke",
+            body={
+                "widgets": widgets,
+            },
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def compute_widget(
+        self,
+        action: WidgetComputeAction,
+        body: dict[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
     ) -> Response:
         return self.request(
             "post",
-            url=f"/domain-types/{self.domain}/actions/compute-top-list/invoke",
-            body={"content": top_list_config, "context": context},
+            url=f"/domain-types/{self.domain}/actions/{action}/invoke",
+            body=body,
+            headers=headers,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_dashboard_token(self, payload: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_token}/collections/all",
+            body=payload,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def edit_dashboard_token(self, payload: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_token}/actions/edit/invoke",
+            body=payload,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def delete_dashboard_token(self, payload: dict[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain_token}/actions/delete/invoke",
+            body=payload,
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
 
@@ -3465,6 +5176,13 @@ class ConstantClient(RestApiClient):
         return self.request(
             "get",
             url=f"/objects/{self.domain}/visual_info/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def list_widget_available_inventory(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/widget_available_inventory/collections/all",
             expect_ok=expect_ok,
         )
 
@@ -3504,6 +5222,7 @@ class RelayClient(RestApiClient):
             url=f"/domain-types/{self.domain}/collections/all",
             body=relay_data,
             expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
         )
 
     def edit(
@@ -3543,6 +5262,1052 @@ class RelayClient(RestApiClient):
             expect_ok=expect_ok,
         )
 
+    def create_with_token(
+        self, token: str, relay_data: dict[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=relay_data,
+            headers={"Authorization": f"CMK-TOKEN {token}"},
+            expect_ok=expect_ok,
+            api_version=APIVersion.INTERNAL,
+        )
+
+    def create_registration_token(
+        self, body: dict[str, Any] | None = None, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/relay_registration_token/collections/all",
+            body=body or {},
+            expect_ok=expect_ok,
+        )
+
+
+class DataBackendClient(RestApiClient):
+    domain: DomainType = "data_backend"
+    default_version = APIVersion.INTERNAL
+
+    def update(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "patch",
+            url=f"/domain-types/{self.domain}/actions/update/invoke",
+            body=dict(payload),
+            expect_ok=expect_ok,
+        )
+
+    def get_status(self, site_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/get/invoke",
+            query_params={"site_id": site_id},
+            expect_ok=expect_ok,
+            api_version=APIVersion.UNSTABLE,
+        )
+
+    def update_feature_locations(
+        self, payload: Mapping[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "patch",
+            url=f"/domain-types/{self.domain}/actions/update_feature_locations/invoke",
+            body=dict(payload),
+            expect_ok=expect_ok,
+        )
+
+    def test_central_connection(
+        self, payload: Mapping[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/test_central_connection/invoke",
+            body=dict(payload),
+            expect_ok=expect_ok,
+        )
+
+    def show_central_connection_test(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/actions/show_central_connection_test/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def abort_central_connection_test(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/abort_central_connection_test/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def show_implied_changes(self, payload: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/show_implied_changes/invoke",
+            body=dict(payload),
+            expect_ok=expect_ok,
+        )
+
+
+class TelemetryMetricsClient(RestApiClient):
+    domain: DomainType = "telemetry_metrics"
+    default_version = APIVersion.INTERNAL
+
+    def names_with_types(self, value: str | None = None, expect_ok: bool = True) -> Response:
+        body: dict[str, Any] = {} if value is None else {"value": value}
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/names_with_types/invoke",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+
+class SyntheticMonitoringClient(RestApiClient):
+    domain: DomainType = "synthetic_test_execution"
+    default_version = APIVersion.INTERNAL
+
+    def list_buckets(self, body: Mapping[str, object], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/list_buckets/invoke",
+            body=dict(body),
+            expect_ok=expect_ok,
+        )
+
+    def list_executions(self, body: Mapping[str, object], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/list/invoke",
+            body=dict(body),
+            expect_ok=expect_ok,
+        )
+
+    def list_labels(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/list_labels/invoke",
+            expect_ok=expect_ok,
+        )
+
+    def show_execution(
+        self,
+        execution_id: str,
+        site_id: str,
+        host_name: str,
+        service_description: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{execution_id}",
+            query_params={
+                "site_id": site_id,
+                "host_name": host_name,
+                "service_description": service_description,
+            },
+            expect_ok=expect_ok,
+        )
+
+
+class SyntheticMonitoringExplorerPresetClient(RestApiClient):
+    domain: DomainType = "synthetic_monitoring_explorer_preset"
+    default_version = APIVersion.INTERNAL
+
+    def create(self, body: Mapping[str, object], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=dict(body),
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get", url=f"/domain-types/{self.domain}/collections/all", expect_ok=expect_ok
+        )
+
+    def update(
+        self, preset_id: str, body: Mapping[str, object], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "put", url=f"/objects/{self.domain}/{preset_id}", body=dict(body), expect_ok=expect_ok
+        )
+
+    def delete(self, preset_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete", url=f"/objects/{self.domain}/{preset_id}", expect_ok=expect_ok
+        )
+
+
+class CustomServiceClient(RestApiClient):
+    domain: DomainType = "custom_service"
+    default_version = APIVersion.UNSTABLE
+
+    def create(
+        self,
+        configuration_name: str,
+        host_assignment: Mapping[str, Any],
+        configuration: Mapping[str, Any],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body={
+                "configuration_name": configuration_name,
+                "host_assignment": dict(host_assignment),
+                "configuration": dict(configuration),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def resolve_host_name_template(
+        self, body: Mapping[str, object], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/resolve_host_name_template/invoke",
+            body=dict(body),
+            expect_ok=expect_ok,
+        )
+
+    def show_opentelemetry_data(
+        self, host_names: Sequence[str], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/opentelemetry_data/invoke",
+            body={"host_names": list(host_names)},
+            expect_ok=expect_ok,
+        )
+
+    def get(self, configuration_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        configuration_name: str,
+        host_assignment: Mapping[str, Any],
+        configuration: Mapping[str, Any],
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            body={
+                "host_assignment": dict(host_assignment),
+                "configuration": dict(configuration),
+            },
+            headers=self._etag_header(configuration_name, etag),
+            expect_ok=expect_ok,
+        )
+
+    def _etag_header(
+        self, configuration_name: str, etag: IF_MATCH_HEADER_OPTIONS | str
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(configuration_name).headers["ETag"]}
+        return _if_match_header(etag)
+
+    def delete(self, configuration_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            expect_ok=expect_ok,
+        )
+
+    def template_attributes(
+        self, metric_step: Mapping[str, Any], expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/template_attributes/invoke",
+            body=dict(metric_step),
+            expect_ok=expect_ok,
+        )
+
+
+class AlertClient(RestApiClient):
+    domain: DomainType = "telemetry_alert"
+    default_version = APIVersion.UNSTABLE
+
+    def create(
+        self,
+        configuration_name: str,
+        service_match: Mapping[str, Any],
+        conditions: Mapping[str, Any] | None = None,
+        thresholds: Mapping[str, Any] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        body: dict[str, Any] = {
+            "configuration_name": configuration_name,
+            "service_match": dict(service_match),
+        }
+        if conditions is not None:
+            body["conditions"] = dict(conditions)
+        if thresholds is not None:
+            body["thresholds"] = dict(thresholds)
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=body,
+            expect_ok=expect_ok,
+        )
+
+    def get(self, configuration_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def delete(self, configuration_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            expect_ok=expect_ok,
+        )
+
+    def edit(
+        self,
+        configuration_name: str,
+        body: Mapping[str, Any],
+        etag: IF_MATCH_HEADER_OPTIONS | str = "star",
+        expect_ok: bool = True,
+    ) -> Response:
+        """Send the body as it is, so a test can send fields the endpoint does not take."""
+        headers: Mapping[str, str] | None
+        if etag == "valid_etag":
+            headers = {"If-Match": self.get(configuration_name).headers["ETag"]}
+        else:
+            headers = _if_match_header(etag)
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{configuration_name}",
+            body=dict(body),
+            headers=headers,
+            expect_ok=expect_ok,
+        )
+
+    def preview_data(
+        self,
+        service_match: Mapping[str, Any],
+        requested_time_range: Mapping[str, int],
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/preview_data/invoke",
+            body={
+                "service_match": dict(service_match),
+                "requested_time_range": dict(requested_time_range),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def search_services(
+        self,
+        service_match: Mapping[str, Any],
+        conditions: Mapping[str, Any] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/search_services/invoke",
+            body={
+                "service_match": dict(service_match),
+                **({} if conditions is None else {"conditions": dict(conditions)}),
+            },
+            expect_ok=expect_ok,
+        )
+
+
+class PagetypeTopicClient(RestApiClient):
+    domain: DomainType = "pagetype_topic"
+    default_version = APIVersion.INTERNAL
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+
+class GlobalSettingClient(RestApiClient):
+    """Client for the global settings endpoints, which also serve Event Console settings."""
+
+    domain: DomainType = "global_setting"
+    default_version = APIVersion.INTERNAL
+
+    def get(self, varname: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{varname}",
+            expect_ok=expect_ok,
+        )
+
+    def update(
+        self,
+        varname: str,
+        value: Any,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/{self.domain}/{varname}",
+            body={"value": value},
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(varname, etag),
+        )
+
+    def delete(
+        self,
+        varname: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/{self.domain}/{varname}",
+            expect_ok=expect_ok,
+            headers=self._set_etag_header(varname, etag),
+        )
+
+    def get_site(self, site_id: str, varname: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/site_connection/{site_id}/{self.domain}/{varname}",
+            expect_ok=expect_ok,
+        )
+
+    def update_site(
+        self,
+        site_id: str,
+        varname: str,
+        value: Any,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "put",
+            url=f"/objects/site_connection/{site_id}/{self.domain}/{varname}",
+            body={"value": value},
+            expect_ok=expect_ok,
+            headers=self._set_site_etag_header(site_id, varname, etag),
+        )
+
+    def delete_site(
+        self,
+        site_id: str,
+        varname: str,
+        expect_ok: bool = True,
+        etag: IF_MATCH_HEADER_OPTIONS = "star",
+    ) -> Response:
+        return self.request(
+            "delete",
+            url=f"/objects/site_connection/{site_id}/{self.domain}/{varname}",
+            expect_ok=expect_ok,
+            headers=self._set_site_etag_header(site_id, varname, etag),
+        )
+
+    def _set_etag_header(
+        self, varname: str, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get(varname).headers["ETag"]}
+        return set_if_match_header(etag)
+
+    def _set_site_etag_header(
+        self, site_id: str, varname: str, etag: IF_MATCH_HEADER_OPTIONS
+    ) -> Mapping[str, str] | None:
+        if etag == "valid_etag":
+            return {"If-Match": self.get_site(site_id, varname).headers["ETag"]}
+        return set_if_match_header(etag)
+
+
+class JavascriptCrashReportClient(RestApiClient):
+    domain: DomainType = "javascript_crash_report"
+    default_version = APIVersion.INTERNAL
+
+    def create(self, body: Mapping[str, Any], expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/collections/all",
+            body=dict(body),
+            expect_ok=expect_ok,
+        )
+
+
+class GuiSessionClient(RestApiClient):
+    domain: DomainType = "gui_session"
+    default_version = APIVersion.INTERNAL
+
+    def identify(
+        self,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/identify/invoke",
+            body=dict(body),
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+        )
+
+    def delegate(
+        self,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url=f"/domain-types/{self.domain}/actions/delegate/invoke",
+            body=dict(body),
+            headers=dict(headers) if headers else None,
+            expect_ok=expect_ok,
+        )
+
+
+class IconClient(RestApiClient):
+    domain: DomainType = "icon"
+    default_version = APIVersion.INTERNAL
+
+    def get_all(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def get_all_emblems(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url="/domain-types/icon_emblem/collections/all",
+            expect_ok=expect_ok,
+        )
+
+    def get_all_categories(self, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url="/domain-types/icon_category/collections/all",
+            expect_ok=expect_ok,
+        )
+
+
+class HistoricalEventConsole(RestApiClient):
+    domain: DomainType = "historical_event"
+    default_version = APIVersion.UNSTABLE
+
+    def get(
+        self,
+        event_id: str,
+        site_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{event_id}?site_id={site_id}",
+            expect_ok=expect_ok,
+        )
+
+    def get_all(
+        self,
+        *,
+        site_id: str | None = None,
+        event_ids: Sequence[int] | None = None,
+        host: str | None = None,
+        application: str | None = None,
+        state: Literal["warning", "ok", "critical", "unknown"] | None = None,
+        phase: Literal["open", "ack", "closed", "delayed", "counting"] | None = None,
+        query: str | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            expect_ok=expect_ok,
+            query_params=_only_set_keys(
+                {
+                    "event_ids": event_ids,
+                    "query": query,
+                    "host": host,
+                    "application": application,
+                    "state": state,
+                    "phase": phase,
+                    "site_id": site_id,
+                }
+            ),
+        )
+
+
+class HostAvailabilityClient(RestApiClient):
+    domain: DomainType = "host_availability"
+    default_version = APIVersion.UNSTABLE
+
+    def list_all(
+        self,
+        time_range_from: str,
+        time_range_until: str,
+        site_id: str | None = None,
+        log_row_limit: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            query_params=_only_set_keys(
+                {
+                    "time_range_from": time_range_from,
+                    "time_range_until": time_range_until,
+                    "log_row_limit": log_row_limit,
+                    "site_id": site_id,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+    def get(
+        self,
+        host_name: str,
+        time_range_from: str,
+        time_range_until: str,
+        site_id: str | None = None,
+        log_row_limit: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/{self.domain}/{host_name}",
+            query_params=_only_set_keys(
+                {
+                    "time_range_from": time_range_from,
+                    "time_range_until": time_range_until,
+                    "log_row_limit": log_row_limit,
+                    "site_id": site_id,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+
+class ServiceAvailabilityClient(RestApiClient):
+    domain: DomainType = "service_availability"
+    default_version = APIVersion.UNSTABLE
+
+    def list_all(
+        self,
+        time_range_from: str,
+        time_range_until: str,
+        site_id: str | None = None,
+        host_name: str | None = None,
+        log_row_limit: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            query_params=_only_set_keys(
+                {
+                    "site_id": site_id,
+                    "host_name": host_name,
+                    "time_range_from": time_range_from,
+                    "time_range_until": time_range_until,
+                    "log_row_limit": log_row_limit,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+    def get(
+        self,
+        host_name: str,
+        service_name: str,
+        time_range_from: str,
+        time_range_until: str,
+        site_id: str | None = None,
+        log_row_limit: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/host/{host_name}/service_availability",
+            query_params=_only_set_keys(
+                {
+                    "service_name": service_name,
+                    "time_range_from": time_range_from,
+                    "time_range_until": time_range_until,
+                    "log_row_limit": log_row_limit,
+                    "site_id": site_id,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+
+class RuleSchemaClient(RestApiClient):
+    domain: DomainType = "rule_schema"
+    default_version = APIVersion.UNSTABLE
+
+    def list(
+        self,
+        *,
+        kind: list[str] | None = None,
+        include_deprecated: bool | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/domain-types/{self.domain}/collections/all",
+            query_params=_only_set_keys({"kind": kind, "include_deprecated": include_deprecated}),
+            expect_ok=expect_ok,
+        )
+
+    def get(self, ruleset_name: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get", url=f"/objects/{self.domain}/{ruleset_name}", expect_ok=expect_ok
+        )
+
+    def convert(self, ruleset_name: str, value: object, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{ruleset_name}/actions/convert/invoke",
+            body={"value": value},
+            expect_ok=expect_ok,
+        )
+
+    def validate(self, ruleset_name: str, value_raw: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "post",
+            url=f"/objects/{self.domain}/{ruleset_name}/actions/validate/invoke",
+            body={"value_raw": value_raw},
+            expect_ok=expect_ok,
+        )
+
+
+class HostRelationDetectionClient(RestApiClient):
+    default_version = APIVersion.INTERNAL
+
+    def suggest(
+        self,
+        words: list[str] | None = None,
+        values: list[dict[str, str]] | None = None,
+        look_in: list[str] | None = None,
+        scope: dict[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/host_relation_detection/actions/suggest/invoke",
+            body={
+                "words": words or [],
+                "values": values or [],
+                "look_in": ["names", "values"] if look_in is None else look_in,
+                **({} if scope is None else {"scope": scope}),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def scan(
+        self,
+        findings: list[dict[str, object]] | None = None,
+        scope: dict[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/host_relation_detection/actions/scan/invoke",
+            body={
+                "findings": (
+                    [{"id": "word:ilo", "kind": "management", "words": ["ilo", "bmc"]}]
+                    if findings is None
+                    else findings
+                ),
+                **({} if scope is None else {"scope": scope}),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def accept(
+        self,
+        scan_id: str,
+        findings: list[str],
+        excluded: list[str] | None = None,
+        answers: dict[str, str] | None = None,
+        resolutions: dict[str, str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/domain-types/host_relation_detection/actions/accept/invoke",
+            body={
+                "scan_id": scan_id,
+                "findings": findings,
+                "excluded": excluded or [],
+                "answers": answers or {},
+                "resolutions": resolutions or {},
+            },
+            expect_ok=expect_ok,
+        )
+
+    def show(self, job_id: str, expect_ok: bool = True) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/host_relation_detection/{job_id}",
+            expect_ok=expect_ok,
+        )
+
+    def rows(
+        self, job_id: str, query: Mapping[str, str | int] | None = None, expect_ok: bool = True
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/objects/host_relation_detection/{job_id}/collections/rows"
+            + (f"?{urllib.parse.urlencode(query)}" if query else ""),
+            expect_ok=expect_ok,
+        )
+
+
+class MonitorHostsClient(RestApiClient):
+    default_version = APIVersion.INTERNAL
+
+    def get(
+        self,
+        hostname: str,
+        site_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/monitor/hosts/{hostname}",
+            query_params={"site_id": site_id},
+            expect_ok=expect_ok,
+        )
+
+    def get_events(
+        self,
+        hostname: str,
+        site_id: str,
+        service_name: str | None = None,
+        time_window_days: int | None = None,
+        limit: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/monitor/hosts/{hostname}/events",
+            query_params={
+                "site_id": site_id,
+                **_only_set_keys(
+                    {
+                        "service_name": service_name,
+                        "time_window_days": time_window_days,
+                        "limit": limit,
+                    }
+                ),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def list_all(
+        self,
+        limit: int | None,
+        q: str | None = None,
+        sort: list[str] | None = None,
+        filters: dict[str, Any] | None = None,
+        fields: list[str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        # ``limit`` is always sent (including an explicit ``None``), not routed through
+        # ``_only_set_keys`` which would drop the ``None``.
+        return self.request(
+            "post",
+            url="/monitor/hosts",
+            body={
+                "limit": limit,
+                **_only_set_keys(
+                    {
+                        "q": q,
+                        "sort": sort,
+                        "filter": filters,
+                        "fields": fields,
+                    }
+                ),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def list_host_services(
+        self,
+        hostname: str,
+        site_id: str,
+        limit: int | None,
+        sort: list[str] | None = None,
+        filters: dict[str, Any] | None = None,
+        fields: list[str] | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        # ``limit`` is always sent (including an explicit ``None``), not routed through
+        # ``_only_set_keys`` which would drop the ``None``.
+        return self.request(
+            "post",
+            url=f"/monitor/hosts/{hostname}/services",
+            query_params={"site_id": site_id},
+            body={
+                "limit": limit,
+                **_only_set_keys({"sort": sort, "filter": filters, "fields": fields}),
+            },
+            expect_ok=expect_ok,
+        )
+
+    def get_service_overview(
+        self,
+        hostname: str,
+        site_id: str,
+        service_name: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/monitor/hosts/{hostname}/service",
+            query_params={"site_id": site_id, "service_name": service_name},
+            expect_ok=expect_ok,
+        )
+
+    def action_menu(
+        self,
+        hostname: str,
+        site_id: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "get",
+            url=f"/monitor/hosts/{hostname}/action_menu",
+            query_params={"site_id": site_id},
+            expect_ok=expect_ok,
+        )
+
+    def service_action_menu(
+        self,
+        hostname: str,
+        site_id: str,
+        service_name: str,
+        expect_ok: bool = True,
+        include_setup_links: bool | None = None,
+    ) -> Response:
+        query_params = {"site_id": site_id, "service_name": service_name}
+        if include_setup_links is not None:
+            query_params["include_setup_links"] = str(include_setup_links).lower()
+        return self.request(
+            "get",
+            url=f"/monitor/hosts/{hostname}/service/action_menu",
+            query_params=query_params,
+            expect_ok=expect_ok,
+        )
+
+    def reschedule(
+        self,
+        hosts: list[dict[str, str]],
+        spread_minutes: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/monitor/hosts/actions/reschedule",
+            body=_only_set_keys(
+                {
+                    "hosts": hosts,
+                    "spread_minutes": spread_minutes,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+    def reschedule_services(
+        self,
+        services: list[dict[str, str]],
+        spread_minutes: int | None = None,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/monitor/services/actions/reschedule",
+            body=_only_set_keys(
+                {
+                    "services": services,
+                    "spread_minutes": spread_minutes,
+                }
+            ),
+            expect_ok=expect_ok,
+        )
+
+    def acknowledge_services(
+        self,
+        services: list[dict[str, str]],
+        comment: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/monitor/services/actions/acknowledge",
+            body={"services": services, "comment": comment},
+            expect_ok=expect_ok,
+        )
+
+    def schedule_service_downtime(
+        self,
+        services: list[dict[str, str]],
+        comment: str,
+        start_time: str,
+        end_time: str,
+        expect_ok: bool = True,
+    ) -> Response:
+        return self.request(
+            "post",
+            url="/monitor/services/actions/schedule_downtime",
+            body={
+                "services": services,
+                "comment": comment,
+                "start_time": start_time,
+                "end_time": end_time,
+            },
+            expect_ok=expect_ok,
+        )
+
+
+class DisabledEndpointStubClient(RestApiClient):
+    """Test-only client for verifying the disabled_endpoint mechanism returns 403."""
+
+    def get_legacy(self, expect_ok: bool = True) -> Response:
+        return self.request("get", "/test-disabled-legacy-stub", expect_ok=expect_ok)
+
+    def get_versioned(self, expect_ok: bool = True) -> Response:
+        return self.request("get", "/test-disabled-versioned-stub", expect_ok=expect_ok)
+
 
 @dataclasses.dataclass
 class ClientRegistry:
@@ -3566,11 +6331,20 @@ class ClientRegistry:
     AuxTag: AuxTagClient
     TimePeriod: TimePeriodClient
     GraphTimerange: GraphTimerangeClient
+    Graph: GraphClient
+    CustomGraph: CustomGraphClient
+    MasterControl: MasterControlClient
     Rule: RuleClient
     Ruleset: RulesetClient
     HostTagGroup: HostTagGroupClient
+    CustomHostAttr: CustomHostAttrClient
     Password: PasswordClient
+    Maps: MapsClient
+    Customer: CustomerClient
     Agent: AgentClient
+    AgentDeploymentInternal: AgentDeploymentInternalClient
+    AgentDeploymentForwarded: AgentDeploymentForwardedClient
+    AgentUpdaterUsage: AgentUpdaterUsageClient
     Downtime: DowntimeClient
     HostGroup: HostGroupClient
     ServiceGroup: ServiceGroupClient
@@ -3580,28 +6354,50 @@ class ClientRegistry:
     Comment: CommentClient
     EventConsole: EventConsoleClient
     Dcd: DcdClient
+    DcdTelemetryMetrics: DcdTelemetryMetricsClient
     AuditLog: AuditLogClient
     BiPack: BiPackClient
     BiAggregation: BiAggregationClient
     BiRule: BiRuleClient
     UserRole: UserRoleClient
+    UserMessage: UserMessageClient
     AutoComplete: AutocompleteClient
     Service: ServiceClient
     ServiceDiscovery: ServiceDiscoveryClient
     LdapConnection: LDAPConnectionClient
     SamlConnection: SAMLConnectionClient
+    SidebarElement: SidebarElementClient
     ParentScan: ParentScanClient
     QuickSetup: QuickSetupClient
-    ManagedRobots: ManagedRobotsClient
     BrokerConnection: BrokerConnectionClient
     BackgroundJob: BackgroundJobClient
     Acknowledge: AcknowledgeClient
     OtelConfigClient: OtelConfigClient
+    OtelCollectorClient: OtelCollectorClient
     VisualFilterClient: VisualFilterClient
+    VisualFilterGroupClient: VisualFilterGroupClient
     DashboardClient: DashboardClient
     ConstantClient: ConstantClient
     ViewClient: ViewClient
     RelayClient: RelayClient
+    DataBackendClient: DataBackendClient
+    TelemetryMetricsClient: TelemetryMetricsClient
+    PagetypeTopicClient: PagetypeTopicClient
+    IconClient: IconClient
+    GlobalSetting: GlobalSettingClient
+    JavascriptCrashReport: JavascriptCrashReportClient
+    GuiSession: GuiSessionClient
+    HistoricalEventConsole: HistoricalEventConsole
+    HostAvailability: HostAvailabilityClient
+    ServiceAvailability: ServiceAvailabilityClient
+    DisabledEndpointStub: DisabledEndpointStubClient
+    HostRelationDetection: HostRelationDetectionClient
+    RuleSchema: RuleSchemaClient
+    MonitorHosts: MonitorHostsClient
+    CustomService: CustomServiceClient
+    Alert: AlertClient
+    SyntheticMonitoring: SyntheticMonitoringClient
+    SyntheticMonitoringExplorerPreset: SyntheticMonitoringExplorerPresetClient
 
 
 def get_client_registry(request_handler: RequestHandler, url_prefix: str) -> ClientRegistry:
@@ -3614,13 +6410,22 @@ def get_client_registry(request_handler: RequestHandler, url_prefix: str) -> Cli
         Host=HostClient(request_handler, url_prefix),
         Folder=FolderClient(request_handler, url_prefix),
         GraphTimerange=GraphTimerangeClient(request_handler, url_prefix),
+        Graph=GraphClient(request_handler, url_prefix),
+        CustomGraph=CustomGraphClient(request_handler, url_prefix),
+        MasterControl=MasterControlClient(request_handler, url_prefix),
         AuxTag=AuxTagClient(request_handler, url_prefix),
         TimePeriod=TimePeriodClient(request_handler, url_prefix),
         Rule=RuleClient(request_handler, url_prefix),
         Ruleset=RulesetClient(request_handler, url_prefix),
         HostTagGroup=HostTagGroupClient(request_handler, url_prefix),
+        CustomHostAttr=CustomHostAttrClient(request_handler, url_prefix),
         Password=PasswordClient(request_handler, url_prefix),
+        Maps=MapsClient(request_handler, url_prefix),
+        Customer=CustomerClient(request_handler, url_prefix),
         Agent=AgentClient(request_handler, url_prefix),
+        AgentDeploymentInternal=AgentDeploymentInternalClient(request_handler, url_prefix),
+        AgentDeploymentForwarded=AgentDeploymentForwardedClient(request_handler, url_prefix),
+        AgentUpdaterUsage=AgentUpdaterUsageClient(request_handler, url_prefix),
         Downtime=DowntimeClient(request_handler, url_prefix),
         HostGroup=HostGroupClient(request_handler, url_prefix),
         ServiceGroup=ServiceGroupClient(request_handler, url_prefix),
@@ -3630,11 +6435,13 @@ def get_client_registry(request_handler: RequestHandler, url_prefix: str) -> Cli
         Comment=CommentClient(request_handler, url_prefix),
         EventConsole=EventConsoleClient(request_handler, url_prefix),
         Dcd=DcdClient(request_handler, url_prefix),
+        DcdTelemetryMetrics=DcdTelemetryMetricsClient(request_handler, url_prefix),
         AuditLog=AuditLogClient(request_handler, url_prefix),
         BiPack=BiPackClient(request_handler, url_prefix),
         BiAggregation=BiAggregationClient(request_handler, url_prefix),
         BiRule=BiRuleClient(request_handler, url_prefix),
         UserRole=UserRoleClient(request_handler, url_prefix),
+        UserMessage=UserMessageClient(request_handler, url_prefix),
         AutoComplete=AutocompleteClient(request_handler, url_prefix),
         Service=ServiceClient(request_handler, url_prefix),
         ServiceDiscovery=ServiceDiscoveryClient(request_handler, url_prefix),
@@ -3642,14 +6449,36 @@ def get_client_registry(request_handler: RequestHandler, url_prefix: str) -> Cli
         ParentScan=ParentScanClient(request_handler, url_prefix),
         SamlConnection=SAMLConnectionClient(request_handler, url_prefix),
         QuickSetup=QuickSetupClient(request_handler, url_prefix),
-        ManagedRobots=ManagedRobotsClient(request_handler, url_prefix),
         BrokerConnection=BrokerConnectionClient(request_handler, url_prefix),
         BackgroundJob=BackgroundJobClient(request_handler, url_prefix),
         Acknowledge=AcknowledgeClient(request_handler, url_prefix),
         OtelConfigClient=OtelConfigClient(request_handler, url_prefix),
+        OtelCollectorClient=OtelCollectorClient(request_handler, url_prefix),
         VisualFilterClient=VisualFilterClient(request_handler, url_prefix),
+        VisualFilterGroupClient=VisualFilterGroupClient(request_handler, url_prefix),
         DashboardClient=DashboardClient(request_handler, url_prefix),
         ConstantClient=ConstantClient(request_handler, url_prefix),
         ViewClient=ViewClient(request_handler, url_prefix),
         RelayClient=RelayClient(request_handler, url_prefix),
+        SidebarElement=SidebarElementClient(request_handler, url_prefix),
+        DataBackendClient=DataBackendClient(request_handler, url_prefix),
+        TelemetryMetricsClient=TelemetryMetricsClient(request_handler, url_prefix),
+        PagetypeTopicClient=PagetypeTopicClient(request_handler, url_prefix),
+        IconClient=IconClient(request_handler, url_prefix),
+        GlobalSetting=GlobalSettingClient(request_handler, url_prefix),
+        JavascriptCrashReport=JavascriptCrashReportClient(request_handler, url_prefix),
+        GuiSession=GuiSessionClient(request_handler, url_prefix),
+        HistoricalEventConsole=HistoricalEventConsole(request_handler, url_prefix),
+        HostAvailability=HostAvailabilityClient(request_handler, url_prefix),
+        ServiceAvailability=ServiceAvailabilityClient(request_handler, url_prefix),
+        DisabledEndpointStub=DisabledEndpointStubClient(request_handler, url_prefix),
+        HostRelationDetection=HostRelationDetectionClient(request_handler, url_prefix),
+        RuleSchema=RuleSchemaClient(request_handler, url_prefix),
+        MonitorHosts=MonitorHostsClient(request_handler, url_prefix),
+        CustomService=CustomServiceClient(request_handler, url_prefix),
+        Alert=AlertClient(request_handler, url_prefix),
+        SyntheticMonitoring=SyntheticMonitoringClient(request_handler, url_prefix),
+        SyntheticMonitoringExplorerPreset=SyntheticMonitoringExplorerPresetClient(
+            request_handler, url_prefix
+        ),
     )

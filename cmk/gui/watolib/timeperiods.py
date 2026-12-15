@@ -4,19 +4,18 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Callable
+from typing import override
 
 from cmk.ccc.plugin_registry import Registry
-from cmk.ccc.user import UserId
+from cmk.gui.config import Config
 from cmk.gui.hooks import request_memoize
 from cmk.gui.http import request
 from cmk.gui.i18n import _
-from cmk.gui.utils.urls import makeuri_contextless
 from cmk.gui.valuespec import DropdownChoice
 from cmk.gui.watolib.simple_config_file import WatoSimpleConfigFile
 from cmk.gui.watolib.utils import wato_root_dir
 from cmk.utils.timeperiod import (
-    add_builtin_timeperiods,
-    cleanup_timeperiod_caches,
+    builtin_timeperiods,
     is_builtin_timeperiod,
     remove_builtin_timeperiods,
     timeperiod_spec_alias,
@@ -24,13 +23,15 @@ from cmk.utils.timeperiod import (
     TimeperiodSpec,
     TimeperiodSpecs,
 )
+from cmk.web.utils.urls import makeuri_contextless
 
-from . import changes as _changes
+from .config_domain_name import CORE
+from .pending_changes import Change, ChangeScope, PendingChanges
 
 TIMEPERIOD_ID_PATTERN = r"^[-a-z0-9A-Z_]+\Z"
 TimeperiodUsage = tuple[str, str]
 
-TimeperiodUsageFinder = Callable[[str], list[TimeperiodUsage]]
+TimeperiodUsageFinder = Callable[[str, Config], list[TimeperiodUsage]]
 
 
 # The WatoConfigFile hierarchy is broken in many ways regarding typing, so we have to add some
@@ -61,18 +62,18 @@ def _project(name: TimeperiodName) -> str:
 # NOTE: This is a variation of cmk.utils.timeperiod.load_timeperiods(). Can we somehow unify this?
 @request_memoize()
 def load_timeperiods() -> TimeperiodSpecs:
-    return add_builtin_timeperiods(TimePeriodsConfigFile().load_timeperiod_specs_for_reading())
+    return {**TimePeriodsConfigFile().load_timeperiod_specs_for_reading(), **builtin_timeperiods()}
 
 
 def save_timeperiods(timeperiods: TimeperiodSpecs, pprint_value: bool) -> None:
     TimePeriodsConfigFile().save_timeperiod_specs(
         remove_builtin_timeperiods(timeperiods), pprint_value
     )
-    cleanup_timeperiod_caches()
     load_timeperiods.cache_clear()  # type: ignore[attr-defined]
 
 
 class TimeperiodUsageFinderRegistry(Registry[TimeperiodUsageFinder]):
+    @override
     def plugin_name(self, instance: TimeperiodUsageFinder) -> str:
         return instance.__name__
 
@@ -109,24 +110,26 @@ def load_timeperiod(name: TimeperiodName) -> TimeperiodSpec:
 def delete_timeperiod(
     name: TimeperiodName,
     *,
-    user_id: UserId | None,
+    config: Config,
     pprint_value: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     if is_builtin_timeperiod(name):
-        raise TimePeriodBuiltInError()
+        raise TimePeriodBuiltInError
     time_periods = TimePeriodsConfigFile().load_timeperiod_specs_for_modification()
     if name not in time_periods:
         raise TimePeriodNotFoundError
-    if usages := list(find_usages_of_timeperiod(name)):
+    if usages := list(find_usages_of_timeperiod(name, config)):
         raise TimePeriodInUseError(usages=usages)
     del time_periods[name]
     save_timeperiods(time_periods, pprint_value)
-    _changes.add_change(
-        action_name="edit-timeperiods",
-        text=_("Deleted time period %s") % name,
-        user_id=user_id,
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name="edit-timeperiods",
+            text=_("Deleted time period %(name)s") % {"name": name},
+            domains=[CORE],
+        ),
+        ChangeScope.all_activation_sites(),
     )
 
 
@@ -134,24 +137,25 @@ def modify_timeperiod(
     name: TimeperiodName,
     timeperiod: TimeperiodSpec,
     *,
-    user_id: UserId | None,
     pprint_value: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     if is_builtin_timeperiod(name):
-        raise TimePeriodBuiltInError()
+        raise TimePeriodBuiltInError
 
     existing_timeperiods = TimePeriodsConfigFile().load_timeperiod_specs_for_modification()
     if name not in existing_timeperiods:
-        raise TimePeriodNotFoundError()
+        raise TimePeriodNotFoundError
 
     existing_timeperiods[name] = timeperiod
     save_timeperiods(existing_timeperiods, pprint_value)
-    _changes.add_change(
-        action_name="edit-timeperiods",
-        text=_("Modified time period %s") % name,
-        user_id=user_id,
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name="edit-timeperiods",
+            text=_("Modified time period %(name)s") % {"name": name},
+            domains=[CORE],
+        ),
+        ChangeScope.all_activation_sites(),
     )
 
 
@@ -159,24 +163,25 @@ def create_timeperiod(
     name: TimeperiodName,
     timeperiod: TimeperiodSpec,
     *,
-    user_id: UserId | None,
     pprint_value: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     if is_builtin_timeperiod(name):
-        raise TimePeriodBuiltInError()
+        raise TimePeriodBuiltInError
 
     existing_timeperiods = TimePeriodsConfigFile().load_timeperiod_specs_for_modification()
     if name in existing_timeperiods:
-        raise TimePeriodAlreadyExistsError()
+        raise TimePeriodAlreadyExistsError
 
     existing_timeperiods[name] = timeperiod
     save_timeperiods(existing_timeperiods, pprint_value)
-    _changes.add_change(
-        action_name="edit-timeperiods",
-        text=_("Created new time period %s") % name,
-        user_id=user_id,
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name="edit-timeperiods",
+            text=_("Created new time period %(name)s") % {"name": name},
+            domains=[CORE],
+        ),
+        ChangeScope.all_activation_sites(),
     )
 
 
@@ -189,7 +194,7 @@ class TimeperiodSelection(DropdownChoice[str]):
     def __init__(
         self,
         title: str | None = None,
-        help: str | None = None,
+        help: str | None = None,  # noqa: A002
     ) -> None:
         super().__init__(
             choices=self._get_choices,
@@ -211,7 +216,7 @@ class TimeperiodSelection(DropdownChoice[str]):
         return sorted(elements, key=lambda x: x[1].lower())
 
 
-def find_usages_of_timeperiod(time_period_name: str) -> list[TimeperiodUsage]:
+def find_usages_of_timeperiod(time_period_name: str, config: Config) -> list[TimeperiodUsage]:
     """Find all usages of a timeperiod
 
     Possible usages:
@@ -225,7 +230,7 @@ def find_usages_of_timeperiod(time_period_name: str) -> list[TimeperiodUsage]:
     """
     used_in: list[TimeperiodUsage] = []
     for finder in timeperiod_usage_finder_registry.values():
-        used_in += finder(time_period_name)
+        used_in += finder(time_period_name, config)
     used_in += _find_usages_in_other_timeperiods(time_period_name)
     return used_in
 

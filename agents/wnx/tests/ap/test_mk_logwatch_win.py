@@ -3,22 +3,25 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 # fmt: off
 
+import contextlib
 import locale
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import pytest
 
 import agents.plugins.mk_logwatch as lw
 
-try:
+with contextlib.suppress(ImportError):  # only needed for type comments
     from collections.abc import Sequence
-except ImportError:
-    pass  # only needed for type comments
 
 _SEP = os.sep.encode()
 _SEP_U = _SEP.decode("utf-8")
@@ -92,36 +95,22 @@ CLUSTER empty
 
 
 @pytest.fixture(name="parsed_config", scope="module")
-def _get_parsed_config() -> (
-    tuple[lw.GlobalOptions, Sequence[lw.PatternConfigBlock], Sequence[lw.ClusterConfigBlock]]
-):
+def _get_parsed_config() -> ( tuple[lw.GlobalOptions, Sequence[lw.PatternConfigBlock], Sequence[lw.ClusterConfigBlock]]):
     return lw.read_config(_TEST_CONFIG.split("\n"), files=[], debug=False)
 
 
-def text_type():
-    if sys.version_info[0] == 2:
-        return unicode  # noqa: F821
-    return str
-
-
-def binary_type():
-    if sys.version_info[0] == 2:
-        return str
-    return bytes
-
-
 def ensure_text(s, encoding='utf-8', errors='strict'):
-    if isinstance(s, binary_type()):
+    if isinstance(s, bytes):
         return s.decode(encoding, errors)
-    if isinstance(s, text_type()):
+    if isinstance(s, str):
         return s
     raise TypeError("not expecting type '%s'" % type(s))
 
 
 def ensure_binary(s, encoding='utf-8', errors='strict'):
-    if isinstance(s, text_type()):
+    if isinstance(s, str):
         return s.encode(encoding, errors)
-    if isinstance(s, binary_type()):
+    if isinstance(s, bytes):
         return s
     raise TypeError("not expecting type '%s'" % type(s))
 
@@ -189,8 +178,8 @@ def test_options_setter_regex(
     assert opt.regex.flags == expected_flags
 
 
-def test_get_config_files(tmpdir: str) -> None:
-    fake_config_dir = os.path.join(str(tmpdir), "test")
+def test_get_config_files(tmp_path: Path) -> None:
+    fake_config_dir = os.path.join(str(tmp_path), "test")
     os.mkdir(fake_config_dir)
 
     logwatch_d_dir = os.path.join(fake_config_dir, "logwatch.d")
@@ -405,21 +394,21 @@ def test_get_status_filename(
     ],
 )
 def test_state_load(
-    tmpdir: str | bytes, state_data: str, state_dict: Mapping[str, Mapping[str, object]]
+    tmp_path: Path, state_data: str, state_dict: Mapping[str, Mapping[str, object]]
 ) -> None:
     # setup for reading
-    file_path = os.path.join(str(tmpdir), "logwatch.state.testcase")
+    file_path = os.path.join(str(tmp_path), "logwatch.state.testcase")
 
     # In case the file is not created yet, read should not raise
     state = lw.State(file_path).read()
-    assert not state._data
+    assert not state._data  # noqa: SLF001
 
     with open(file_path, "wb") as f:
         f.write(state_data.encode("utf-8"))
 
     # loading and __getitem__
     state = lw.State(file_path).read()
-    assert state._data == state_dict
+    assert state._data == state_dict  # noqa: SLF001
     for expected_data in state_dict.values():
         key = expected_data['file']
         assert isinstance(key, str)
@@ -448,11 +437,11 @@ def test_state_load(
         },
     ],
 )
-def test_state_write(tmpdir: str | bytes, state_dict: Mapping[str, Mapping[str, object]]) -> None:
+def test_state_write(tmp_path: Path, state_dict: Mapping[str, Mapping[str, object]]) -> None:
     # setup for writing
-    file_path = os.path.join(str(tmpdir), "logwatch.state.testcase")
+    file_path = os.path.join(str(tmp_path), "logwatch.state.testcase")
     state = lw.State(file_path)
-    assert not state._data
+    assert not state._data  # noqa: SLF001
 
     # writing
     for data in state_dict.values():
@@ -465,7 +454,7 @@ def test_state_write(tmpdir: str | bytes, state_dict: Mapping[str, Mapping[str, 
     state.write()
 
     read_state = lw.State(file_path).read()
-    assert read_state._data == state_dict
+    assert read_state._data == state_dict  # noqa: SLF001
 
 
 STAR_FILES = [
@@ -523,7 +512,7 @@ def test_find_matching_logfiles(
     for actual, expected in zip(sorted(files), fake_fs_file_suffixes):
         assert _end_with(actual[0], expected=_cvt(expected[0]))
 
-        assert isinstance(actual[1], text_type())
+        assert isinstance(actual[1], str)
         assert actual[1].startswith(fake_fs_path_u)
         assert actual[1] == expected[1]
 
@@ -557,7 +546,7 @@ def test_log_lines_iter_encoding(
     monkeypatch.setattr(os, 'read', lambda *_args: buff)
     monkeypatch.setattr(os, 'lseek', lambda *_args: len(buff))
     with lw.LogLinesIter('void', None) as log_iter:
-        assert log_iter._enc == encoding
+        assert log_iter._enc == encoding  # noqa: SLF001
         assert log_iter.get_position() == position
 
 
@@ -568,7 +557,7 @@ def test_log_lines_iter() -> None:
         assert log_iter.get_position() == 101
 
         line = log_iter.next_line()
-        assert isinstance(line, text_type())
+        assert isinstance(line, str)
         assert (
             line
             == "# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and\n"
@@ -635,18 +624,18 @@ def _latin_1_encoding():
         ),
     ],
 )
-def test_non_ascii_line_processing(
-    tmpdir, monkeypatch, use_specific_encoding, lines, expected_result
+def test_non_ascii_line_processing(  # type: ignore[misc]
+    tmp_path, use_specific_encoding, lines, expected_result
 ):
     # Write test logfile first
-    log_path = os.path.join(str(tmpdir), "testlog")
+    log_path = os.path.join(str(tmp_path), "testlog")
     with open(log_path, "wb") as f:
         f.write(b"\n".join(lines) + b"\n")
 
     # Now test processing
     with lw.LogLinesIter(log_path, None) as log_iter:
         if use_specific_encoding:
-            log_iter._enc = use_specific_encoding
+            log_iter._enc = use_specific_encoding  # noqa: SLF001
 
         result = []
         while True:
@@ -772,7 +761,7 @@ class MockStdout:
         ),
     ],
 )
-def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expected_output):
+def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expected_output):  # type: ignore[misc]
 
     section = lw.LogfileSection((logfile, logfile))
     section.options.values.update(opt_raw)
@@ -780,7 +769,7 @@ def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expecte
     # we want to test utf-8 file, so please
     if os.name == "nt":
         section.options.values.update({"encoding": "utf-8"})
-    section._compiled_patterns = patterns
+    section._compiled_patterns = patterns  # noqa: SLF001
 
     monkeypatch.setattr(sys, 'stdout', MockStdout())
     header, warning_and_errors = lw.process_logfile(section, state, False)
@@ -808,7 +797,7 @@ def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expecte
 def test_filter_maxcontextlines(
     input_lines: list[str], before: int, after: int, expected_output: list[str]
 ) -> None:
-    assert expected_output == list(lw._filter_maxcontextlines(input_lines, before, after))
+    assert expected_output == list(lw._filter_maxcontextlines(input_lines, before, after))  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
@@ -836,11 +825,11 @@ def test_filter_maxcontextlines(
 def test_filter_consecutive_duplicates(
     input_lines: Sequence[str], nocontext: bool, expected_output: Sequence[str]
 ) -> None:
-    assert expected_output == list(lw._filter_consecutive_duplicates(input_lines, nocontext))
+    assert expected_output == list(lw._filter_consecutive_duplicates(input_lines, nocontext))  # noqa: SLF001
 
 
 @pytest.fixture
-def fake_filesystem(tmpdir):
+def fake_filesystem(tmp_path):
     root = [
         # name     | type  | content/target
         ("file.log", "file", None),
@@ -894,13 +883,13 @@ def fake_filesystem(tmpdir):
         else:
             os.link(source, obj_path)
 
-    create_recursively(str(tmpdir), "root", "dir", root)
+    create_recursively(str(tmp_path), "root", "dir", root)
 
-    return os.path.join(str(tmpdir), "root")
+    return os.path.join(str(tmp_path), "root")
 
 
-def test_process_batches(tmpdir, mocker):
-    mocker.patch.object(lw, "MK_VARDIR", str(tmpdir))
+def test_process_batches(tmp_path, mocker):
+    mocker.patch.object(lw, "MK_VARDIR", str(tmp_path))
     lw.process_batches(
         [lw.ensure_text_type(l) for l in ["line1", "line2"]],
         "batch_id",
@@ -910,7 +899,7 @@ def test_process_batches(tmpdir, mocker):
     )
     assert os.path.isfile(
         os.path.join(
-            str(tmpdir),
+            str(tmp_path),
             "logwatch-batches",
             "__remote" if os.name == "nt" else "::remote",
             "logwatch-batch-file-batch_id",
@@ -922,16 +911,18 @@ def _get_file_info(tmp_path, file_name):
     return lw.get_file_info(os.path.join(str(tmp_path), "root", file_name))
 
 
-def test_get_uniq_id_one_file(fake_filesystem, tmpdir):
-    file_id, sz = _get_file_info(tmpdir, "file.log")
+@pytest.mark.usefixtures("fake_filesystem")
+def test_get_uniq_id_one_file(tmp_path):  # type: ignore[misc]
+    file_id, sz = _get_file_info(tmp_path, "file.log")
     assert file_id > 1
     assert sz == 0
-    assert (file_id, sz) == _get_file_info(tmpdir, "file.log")
+    assert (file_id, sz) == _get_file_info(tmp_path, "file.log")
 
 
-def test_get_uniq_id_with_hard_link(fake_filesystem, tmpdir):
+@pytest.mark.usefixtures("fake_filesystem")
+def test_get_uniq_id_with_hard_link(tmp_path):  # type: ignore[misc]
     info = [
-        _get_file_info(tmpdir, f)
+        _get_file_info(tmp_path, f)
         for f in ("file.log", "hard_linked_file.log", "hard_link_to_file.log")
     ]
     assert {s for (_, s) in info} == {0}
@@ -940,6 +931,6 @@ def test_get_uniq_id_with_hard_link(fake_filesystem, tmpdir):
     assert info[1][0] == info[2][0]
 
 
-def test_main(tmpdir, mocker):
-    mocker.patch.object(lw, "MK_VARDIR", str(tmpdir))
+def test_main(tmp_path, mocker):
+    mocker.patch.object(lw, "MK_VARDIR", str(tmp_path))
     lw.main()

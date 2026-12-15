@@ -20,13 +20,17 @@ pub fn migrate_registered_connections(path: impl AsRef<Path>) -> AnyhowResult<()
         return Ok(());
     }
 
+    let mut migrated_registry = config::Registry::writable_empty(path.as_ref())?;
+    // Another process may have migrated it while this one waited for the lock.
+    if config::Registry::from_file(path.as_ref()).is_ok() {
+        return Ok(());
+    }
+
     let registered_connections_legacy = RegisteredConnections::load_missing_safe(path.as_ref())
         .context(format!(
         "Failed to load registered connections from {:?}, both with current and with legacy format",
         path.as_ref()
     ))?;
-
-    let mut migrated_registry = config::Registry::new(path.as_ref())?;
 
     for (connection_mode, legacy_connections) in [
         (
@@ -85,6 +89,7 @@ fn migrate_standard_connection(
         config::TrustedConnectionWithRemote {
             trust: connection.into(),
             receiver_port: coordinates.port,
+            agent_update_authorization: Default::default(),
         },
     )
 }
@@ -147,7 +152,7 @@ impl Into<config::TrustedConnection> for Connection {
             uuid: self.uuid,
             private_key: self.private_key,
             certificate: self.certificate,
-            root_cert: self.root_cert,
+            root_certs: vec![self.root_cert],
         }
     }
 }
@@ -230,7 +235,10 @@ mod test {
     #[test]
     fn test_up_to_date_registry_untouched() {
         let tmp_path = NamedTempPath::new();
-        config::Registry::new(&tmp_path).unwrap().save().unwrap();
+        config::Registry::writable(&tmp_path)
+            .unwrap()
+            .save()
+            .unwrap();
         let mtime_before_migration = std::fs::metadata(&tmp_path).unwrap().modified().unwrap();
         assert!(migrate_registered_connections(&tmp_path).is_ok());
         let mtime_after_migration = std::fs::metadata(&tmp_path).unwrap().modified().unwrap();
@@ -263,10 +271,7 @@ mod test {
             connection_push.trust.certificate.to_string(),
             "certificate_push"
         );
-        assert_eq!(
-            connection_push.trust.root_cert.to_string(),
-            "root_cert_push"
-        );
+        assert_eq!(connection_push.trust.root_certs, vec!["root_cert_push"]);
         assert_eq!(connection_push.receiver_port, 8000);
 
         let (site_id_pull, connection_pull) = migrated_registry
@@ -286,10 +291,7 @@ mod test {
             connection_pull.trust.certificate.to_string(),
             "certificate_pull"
         );
-        assert_eq!(
-            connection_pull.trust.root_cert.to_string(),
-            "root_cert_pull"
-        );
+        assert_eq!(connection_pull.trust.root_certs, vec!["root_cert_pull"]);
         assert_eq!(connection_pull.receiver_port, 8000);
 
         let connection_imported = migrated_registry
@@ -308,10 +310,7 @@ mod test {
             connection_imported.certificate.to_string(),
             "certificate_imported"
         );
-        assert_eq!(
-            connection_imported.root_cert.to_string(),
-            "root_cert_imported"
-        );
+        assert_eq!(connection_imported.root_certs, vec!["root_cert_imported"]);
     }
 
     #[test]

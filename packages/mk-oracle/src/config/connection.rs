@@ -1,26 +1,36 @@
-// Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
-// This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
-// conditions defined in the file COPYING, which is part of this source code package.
+// Copyright (C) 2025 Checkmk GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
 
 use super::defines::{defaults, keys};
+use super::grid::GridInfrastructure;
 use super::yaml::{Get, Yaml};
-use crate::types::{HostName, InstanceName, Port, ServiceName, ServiceType};
+use crate::types::{HostName, Port};
+use anyhow::Context;
 use anyhow::Result;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Debug, Clone, Default)]
 pub enum EngineTag {
     Auto,
+    #[default]
     Std,
     SqlPlus,
     Jdbc,
-}
-
-impl Default for EngineTag {
-    fn default() -> Self {
-        Self::Std
-    }
 }
 
 impl EngineTag {
@@ -40,15 +50,32 @@ impl EngineTag {
 
 #[derive(PartialEq, Debug, Clone)]
 pub struct Connection {
-    hostname: HostName,         // "localhost" if not defined
-    port: Port,                 // 1521 if not defined
-    timeout: u64,               // 5 if not defined
+    /// The node name under Grid Infrastructure, "localhost" otherwise.
+    hostname: HostName,
+    port: Option<Port>,         // 1521 if not defined
+    timeout: Option<u64>,       // 5 if not defined
     tns_admin: Option<PathBuf>, // config dir if not defined
+    /// The `olr.loc` path as configured, which need not exist on this node.
     oracle_local_registry: Option<PathBuf>,
-    service_name: Option<ServiceName>,
-    service_type: Option<ServiceType>,
-    instance: Option<InstanceName>,
+    /// Grid Infrastructure as actually found on this node.
+    grid: Option<GridInfrastructure>,
     engine: EngineTag, // Std if not defined
+}
+
+/// The host to connect to when the configuration names none.
+///
+/// A listener under Grid Infrastructure binds the node address, so the
+/// loopback address is not necessarily reachable. Legacy `mk_oracle` defaults
+/// the database host to the node name on such a node and to `localhost`
+/// everywhere else.
+fn default_hostname(grid: Option<&GridInfrastructure>) -> String {
+    match grid.and_then(|_| crate::platform::node_name()) {
+        Some(name) => {
+            log::info!("Grid Infrastructure node: connecting to '{name}' instead of localhost");
+            name
+        }
+        None => defaults::CONNECTION_HOST_NAME.to_string(),
+    }
 }
 
 impl Connection {
@@ -57,46 +84,29 @@ impl Connection {
         if conn.is_badvalue() {
             return Ok(None);
         }
+        let oracle_local_registry = conn
+            .get_string(keys::ORACLE_LOCAL_REGISTRY)
+            .map(PathBuf::from);
+        let grid = GridInfrastructure::detect(oracle_local_registry.as_deref());
+
         Ok(Some(Self {
             hostname: conn
                 .get_string(keys::HOSTNAME)
-                .map(|s| {
-                    if s.is_empty() {
-                        defaults::CONNECTION_HOST_NAME.to_string()
-                    } else {
-                        s
-                    }
-                })
-                .unwrap_or_else(|| defaults::CONNECTION_HOST_NAME.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_hostname(grid.as_ref()))
                 .to_lowercase()
                 .into(),
             tns_admin: conn.get_string(keys::TNS_ADMIN).map(PathBuf::from),
-            oracle_local_registry: conn
-                .get_string(keys::ORACLE_LOCAL_REGISTRY)
-                .map(PathBuf::from),
-            service_name: conn.get_string(keys::SERVICE_NAME).map(ServiceName::from),
-            service_type: conn.get_string(keys::SERVICE_TYPE).map(ServiceType::from),
-            instance: conn
-                .get_string(keys::INSTANCE)
-                .as_deref()
-                .map(InstanceName::from),
-            port: Port(conn.get_int::<u16>(keys::PORT).unwrap_or_else(|| {
-                log::debug!("no port specified, using default");
-                defaults::CONNECTION_PORT
-            })),
-            timeout: conn.get_int::<u64>(keys::TIMEOUT).unwrap_or_else(|| {
-                log::debug!("no timeout specified, using default");
-                defaults::CONNECTION_TIMEOUT
-            }),
+            oracle_local_registry,
+            grid,
+            port: conn.get_int::<u16>(keys::PORT).map(Port::from),
+            timeout: conn.get_int::<u64>(keys::TIMEOUT),
             engine: {
                 let value: String = conn
                     .get_string(keys::ENGINE)
                     .unwrap_or_default()
                     .to_lowercase();
-                EngineTag::from_string(value.as_str()).unwrap_or_else(|| {
-                    log::info!("Unknown engine '{}'", &value);
-                    EngineTag::default()
-                })
+                EngineTag::from_string(value.as_str()).unwrap_or_default()
             },
         }))
     }
@@ -105,10 +115,12 @@ impl Connection {
         self.hostname.clone()
     }
     pub fn port(&self) -> Port {
-        self.port.clone()
+        self.port
+            .clone()
+            .unwrap_or(Port::from(defaults::CONNECTION_PORT))
     }
     pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout)
+        Duration::from_secs(self.timeout.unwrap_or(defaults::CONNECTION_TIMEOUT))
     }
     pub fn tns_admin(&self) -> Option<&PathBuf> {
         self.tns_admin.as_ref()
@@ -116,17 +128,11 @@ impl Connection {
     pub fn oracle_local_registry(&self) -> Option<&PathBuf> {
         self.oracle_local_registry.as_ref()
     }
+    pub fn grid(&self) -> Option<&GridInfrastructure> {
+        self.grid.as_ref()
+    }
     pub fn engine_tag(&self) -> &EngineTag {
         &self.engine
-    }
-    pub fn service_name(&self) -> Option<&ServiceName> {
-        self.service_name.as_ref()
-    }
-    pub fn service_type(&self) -> Option<&ServiceType> {
-        self.service_type.as_ref()
-    }
-    pub fn instance(&self) -> Option<&InstanceName> {
-        self.instance.as_ref()
     }
     pub fn is_local(&self) -> bool {
         self.hostname() == HostName::from("localhost".to_owned())
@@ -138,8 +144,8 @@ impl Connection {
 /// This function is used to set the TNS_ADMIN environment variable
 /// Location may be changed in the future
 pub fn add_tns_admin_to_env(conn: &Connection) {
+    let config = std::path::PathBuf::from(std::env::var("MK_CONFDIR").unwrap_or_default());
     if let Some(tns_admin) = conn.tns_admin() {
-        let config = std::path::PathBuf::from(std::env::var("MK_CONFDIR").unwrap_or_default());
         let tns_admin = config.join(tns_admin);
         if tns_admin.exists() && tns_admin.is_dir() {
             log::info!("TNS_ADMIN directory '{}' ", tns_admin.display());
@@ -152,20 +158,81 @@ pub fn add_tns_admin_to_env(conn: &Connection) {
                 tns_admin.display()
             );
         }
+    } else {
+        if std::env::var("TNS_ADMIN").is_err() {
+            log::info!(
+                "No TNS_ADMIN specified, using default path: {}",
+                config.display()
+            );
+            unsafe {
+                std::env::set_var("TNS_ADMIN", config);
+            }
+        }
     }
 }
 
+/// Sets up the wallet environment by creating a sqlnet.ora file in MK_CONFDIR with the wallet location.
+///
+/// This allows wallet authentication without requiring a pre-existing sqlnet.ora file.
+/// The default wallet directory is MK_CONFDIR/oracle_wallet.
+/// If sqlnet.ora already exists, it will not be overwritten.
+pub fn setup_wallet_environment(env_var: Option<String>) -> anyhow::Result<()> {
+    let config_dir = std::path::PathBuf::from(
+        std::env::var(env_var.unwrap_or("MK_CONFDIR".to_string())).unwrap_or_else(|_| ".".into()),
+    );
+
+    let sqlnet_path = config_dir.join("sqlnet.ora");
+    if sqlnet_path.exists() {
+        log::info!(
+            "sqlnet.ora already exists at '{}', skipping creation",
+            sqlnet_path.display()
+        );
+        return Ok(());
+    }
+
+    let wallet_path = config_dir.join("oracle_wallet");
+    let wallet_display_path = wallet_path
+        .canonicalize()
+        .unwrap_or_else(|_| wallet_path.clone());
+
+    log::info!(
+        "Setting up wallet environment with wallet location: {}",
+        wallet_display_path.display()
+    );
+
+    let sqlnet_content = format!(
+        r#"# Auto-generated by mk-oracle for wallet authentication
+NAMES.DIRECTORY_PATH = (TNSNAMES, EZCONNECT)
+WALLET_LOCATION = (SOURCE = (METHOD = FILE) (METHOD_DATA = (DIRECTORY = {})))
+SQLNET.WALLET_OVERRIDE = TRUE
+"#,
+        wallet_display_path.display()
+    );
+    fs::write(&sqlnet_path, &sqlnet_content)
+        .with_context(|| format!("Failed to write sqlnet.ora to '{}'", sqlnet_path.display()))?;
+
+    log::info!(
+        "Created sqlnet.ora at '{}' with wallet location '{}'",
+        sqlnet_path.display(),
+        wallet_display_path.display()
+    );
+
+    Ok(())
+}
+
+/// The connection used when the configuration has no `connection` block at
+/// all. It still consults the node, because Grid Infrastructure announces
+/// itself through `olr.loc` rather than through the plugin configuration.
 impl Default for Connection {
     fn default() -> Self {
+        let grid = GridInfrastructure::detect(None);
         Self {
-            hostname: HostName::from(defaults::CONNECTION_HOST_NAME.to_string()),
+            hostname: HostName::from(default_hostname(grid.as_ref())),
             oracle_local_registry: None,
+            grid,
             tns_admin: None,
-            service_name: None,
-            service_type: None,
-            instance: None,
-            port: Port(defaults::CONNECTION_PORT),
-            timeout: defaults::CONNECTION_TIMEOUT,
+            port: None,
+            timeout: None,
             engine: EngineTag::default(),
         }
     }
@@ -188,35 +255,37 @@ connection:
   # not defined in docu, reserved for a future use
   service_name: service_NAME  #
   service_type: dedicated # dedicated or shared
-  instance: instance_NAME
+  instance_name: instance_NAME
   engine: std
+"#;
+
+        pub const CONNECTION_WITH_SID: &str = r#"
+connection:
+  hostname: "localhost"
+  port: 1521
+  sid: FREE
 "#;
     }
 
     #[test]
     fn test_connection_full() {
-        assert_eq!(&InstanceName::from("alice").to_string(), "ALICE");
-        assert_eq!(
-            &InstanceName::from(&("alice".to_string())).to_string(),
-            "ALICE"
-        );
         assert_eq!(
             Connection::from_yaml(&create_yaml(data::CONNECTION_FULL))
                 .unwrap()
                 .unwrap(),
             Connection {
                 hostname: HostName::from("alice".to_string()),
-                port: Port(9999),
-                timeout: 341,
+                port: Some(Port(9999)),
+                timeout: Some(341),
                 tns_admin: Some(PathBuf::from("/path/to/oracle/config/files/")),
                 oracle_local_registry: Some(PathBuf::from("/etc/oracle/olr.loc")),
-                service_name: Some(ServiceName::from("service_NAME")),
-                service_type: Some(ServiceType::from("dedicated")),
-                instance: Some(InstanceName::from("instance_NAME")),
                 engine: EngineTag::Std,
+                ..Default::default()
             }
         );
     }
+    /// Assumes the test machine does not run Grid Infrastructure, which is
+    /// what makes the default host `localhost`.
     #[test]
     fn test_connection_default() {
         assert_eq!(
@@ -225,20 +294,29 @@ connection:
                 hostname: HostName::from("localhost".to_string()),
                 tns_admin: None,
                 oracle_local_registry: None,
-                service_name: None,
-                service_type: None,
-                instance: None,
-                port: Port(1521),
-                timeout: 5,
+                grid: None,
+                port: None,
+                timeout: None,
                 engine: EngineTag::default(),
             }
         );
     }
+
+    #[test]
+    fn test_connection_with_only_sid() {
+        let conn = Connection::from_yaml(&create_yaml(data::CONNECTION_WITH_SID))
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn.hostname(), HostName::from("localhost".to_string()));
+        assert_eq!(conn.port(), Port(1521));
+    }
+
     fn create_connection_with_engine(value: &str) -> String {
         format!(
             r#"
 connection:
     hostname: "localhost"
+    service_name: "will not be used"
     engine: {value}
 "#
         )
@@ -252,6 +330,7 @@ connection:
                 .unwrap(),
             Connection::default()
         );
+        assert!(Connection::from_yaml(&create_connection_yaml_no_service_name()).is_ok());
         assert_eq!(
             Connection::from_yaml(&create_connection_yaml_empty_host())
                 .unwrap()
@@ -274,6 +353,16 @@ connection:
     }
 
     fn create_connection_yaml_default() -> Yaml {
+        const SOURCE: &str = r#"
+connection:
+    hostname: "localhost"
+    _nothing: "nothing"
+    service_name: ''
+"#;
+        create_yaml(SOURCE)
+    }
+
+    fn create_connection_yaml_no_service_name() -> Yaml {
         const SOURCE: &str = r#"
 connection:
     hostname: "localhost"
@@ -358,5 +447,22 @@ connection:
         assert!(conn_local.is_local());
         assert!(conn_1.is_local());
         assert!(!conn_non_local.is_local());
+    }
+
+    /// The configured path wins over the standard locations, so a path that
+    /// does not exist keeps the connection off the Grid Infrastructure
+    /// defaults no matter what the test machine has installed.
+    #[test]
+    fn test_connection_without_grid_infrastructure() {
+        let conn = Connection::from_yaml(&create_yaml(
+            r#"
+connection:
+  oracle_local_registry: "/no/such/olr.loc"
+"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(conn.grid().is_none());
+        assert_eq!(conn.hostname(), HostName::from("localhost".to_string()));
     }
 }

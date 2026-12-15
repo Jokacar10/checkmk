@@ -2,7 +2,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-$CMK_VERSION = "2.5.0b1"
+$CMK_VERSION = "3.0.0-beta.1"
 $HKLM = "HKLM:\"
 
 function GetEnvVar {
@@ -79,6 +79,19 @@ function GetTimeUntil {
     return $epoch + $script:delay + 300
 }
 
+# Render a timestamp with the invariant culture.
+#
+# In a custom .NET format string "/" and ":" are the date and time separator
+# placeholders. Without an explicit culture they become the separators of the
+# host locale, so 'M/d/yyyy' yields "11.26.2026" on a German host.
+function FormatMkDateTime {
+    param (
+        [datetime]$dateTime,
+        [string]$format
+    )
+    return $dateTime.ToString($format, [cultureinfo]::InvariantCulture)
+}
+
 function StartSection {
     param (
         [string]$name,
@@ -96,8 +109,8 @@ function GetWmiObject {
     $entries = Get-CimInstance -ClassName $strClass -Namespace "root\cimv2"
     foreach ($entry in $entries) {
         $sortedProperties = $entry.PSObject.Properties |
-        Where-Object { $_.Name -in $arrVars } |
-        Sort-Object Name
+            Where-Object { $_.Name -in $arrVars } |
+            Sort-Object Name
 
         foreach ($property in  $sortedProperties) {
             if ($arrVars -contains $property.Name) {
@@ -160,8 +173,8 @@ function GetNetworkAdapter {
         # Only handle Adapters with a MAC address and exclude AsyncMac
         if ($adapter.ServiceName -ne "AsyncMac" -and -not [string]::IsNullOrEmpty($adapter.MACAddress)) {
             $sortedProperties = $adapter.PSObject.Properties |
-            Where-Object { $_.Name -in $arrVars } |
-            Sort-Object Name
+                Where-Object { $_.Name -in $arrVars } |
+                Sort-Object Name
             foreach ($property in $sortedProperties) {
                 if ($arrVars -contains $property.Name) {
                     if ($property.Value -is [array]) {
@@ -181,6 +194,8 @@ function GetNetworkAdapter {
                 if ($adapterConfig.IPSubnet) {
                     Write-Output ("Subnet: {0}" -f ($adapterConfig.IPSubnet -join " "))
                 }
+                # Not read by the master parser any more; 2.5.0 and older still put it
+                # into hardware/nwadapter. Drop once those are out of support.
                 if ($adapterConfig.DefaultIPGateway) {
                     Write-Output ("DefaultGateway: {0}" -f ($adapterConfig.DefaultIPGateway -join " "))
                 }
@@ -215,6 +230,16 @@ function GetRouteTable {
             Write-Output ("{0}|{1}|{2}|{3}|{4}" -f $rtType, $rtTarget, $rtMask, $rtGateway, $rtDevice)
         }
     }
+
+    # IPv6 routes: the mask column carries the prefix length
+    foreach ($route in Get-NetRoute -AddressFamily IPv6 -ErrorAction SilentlyContinue) {
+        $rtType = if ($route.NextHop -eq "::") { "direct" } else { "indirect" }
+        $rtTarget, $rtPrefix = $route.DestinationPrefix -split "/"
+        $rtDevice = [string]$indexNames[[int]$route.InterfaceIndex]
+        if ($rtDevice) {
+            Write-Output ("{0}|{1}|{2}|{3}|{4}" -f $rtType, $rtTarget, $rtPrefix, $route.NextHop, $rtDevice)
+        }
+    }
 }
 
 function GetSoftwareFromInstaller {
@@ -228,7 +253,7 @@ function GetSoftwareFromInstaller {
     if (-not $installer) {
         $installer = New-Object -ComObject WindowsInstaller.Installer
     }
-    
+
     # Try getting products using ProductsEx
     try {
         $products = $installer.ProductsEx("", $WI_SID_EVERYONE, $WI_ALL_CONTEXTS)
@@ -281,7 +306,7 @@ function GetUpdates {
         $installedOn = $_.InstalledOn
         if ($installedOn -is [datetime]) {
             # Remove leading zeros using 'M/d/yyyy'
-            $installedOn = $installedOn.ToString("M/d/yyyy")
+            $installedOn = FormatMkDateTime $installedOn 'M/d/yyyy'
         }
         Write-Output "$computerName,$($_.Description),$($_.HotFixID),$($installedOn)"
     }
@@ -322,7 +347,12 @@ function GetSoftwareFromRegistry {
                     }
 
                     if ($null -ne $value -and $value -is [string]) {
-                        $values += $value
+                        $values += $value.Replace(
+                            # We have seen output that contains ASCII control characters.
+                            # If we don't replace them, they will break the parsing later on.
+                            # Replacing NUL with the empty string does not affect the output shown in the HW/SW inventory, since NUL is anyway rendered as the empty string.
+                            "$([char]0)", ""
+                        )
                         if ($var -ne "PSChildName") {
                             $booleanContent = $true
                         }
@@ -333,7 +363,7 @@ function GetSoftwareFromRegistry {
                 }
 
                 if ($booleanContent) {
-                    Write-Output ($values -join "$([char]31)")
+                    Write-Output ($values -join "$([char]0)")
                 }
             }
         }
@@ -353,13 +383,29 @@ function RecurseFolderForExecs {
             $fileVersion = (Get-Item $_.FullName).VersionInfo.FileVersionRaw
 
             # Output file details
-            Write-Output ("$($_.FullName)|$(Get-Date $_.LastWriteTime -Format 'M/d/yyyy HH:mm:ss')|$($_.Length)||$fileVersion|")
+            $writeTime = FormatMkDateTime $_.LastWriteTime 'M/d/yyyy HH:mm:ss'
+            Write-Output ("$($_.FullName)|$writeTime|$($_.Length)||$fileVersion|")
         }
     }
 
     # Recursively process subfolders
     Get-ChildItem -Path $folderPath -Directory | ForEach-Object {
         RecurseFolderForExecs $_.FullName
+    }
+}
+
+function GetIpParametersTable {
+    $addresses = Get-NetIPAddress -ErrorAction SilentlyContinue
+
+    $items = foreach ($addr in $addresses) {
+        "{0} {1} {2}" -f $addr.IPAddress, $addr.PrefixOrigin, $addr.SuffixOrigin
+    }
+
+    if ($items) {
+        "Parameters: {0}" -f ($items -join ",")
+    }
+    else {
+        "Parameters:"
     }
 }
 
@@ -373,9 +419,12 @@ function GetSoftwareFromFilesystem {
 
 Initialize
 $result = CreateTimestamp
-Write-Output $result
 if ($result -eq "Exiting the script because timestamp is too young.") {
     return
+}
+else {
+    # other cases are irrelevant: problems with I/O, lack of STATE_DIR, etc.
+    # some additional diags will be added with separate commit
 }
 $timeUntil = GetTimeUntil
 
@@ -418,6 +467,8 @@ GetWmiObject "Win32_VideoController" @("Name", "Description", "Caption", "Adapte
 # Network Adapter
 StartSection "win_networkadapter" 58 $timeUntil
 GetNetworkAdapter @("Name", "ServiceName", "MACAddress", "AdapterType", "DeviceID", "NetworkAddresses", "Speed")
+# Network Adapter Parameters IP address, prefix, suffix, etc.
+GetIpParametersTable
 
 # Route Table
 StartSection "win_ip_r" 124 $timeUntil
@@ -432,7 +483,7 @@ StartSection "win_wmi_updates" 44 $timeUntil
 GetUpdates
 
 # Search Registry
-StartSection "win_reg_uninstall" 31 $timeUntil
+StartSection "win_reg_uninstall" 0 $timeUntil
 GetSoftwareFromRegistry
 
 # Search exes

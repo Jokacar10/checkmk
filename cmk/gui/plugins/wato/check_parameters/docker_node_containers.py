@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_docker_node_containers():
+def _parameter_valuespec_docker_node_containers() -> Dictionary:
     return Dictionary(
         help=_(
             "Allows to define absolute levels for all, running, paused, and stopped containers."

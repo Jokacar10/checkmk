@@ -10,22 +10,28 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersStorage,
 )
-from cmk.gui.valuespec import Percentage, TextInput, Tuple
+from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_esx_vsphere_datastores():
+def _item_spec_esx_vsphere_datastores() -> TextInput:
     return TextInput(
-        title=_("Datastore name"), help=_("The name of the datastore"), allow_empty=False
+        title=_("Data store name"),
+        help=_(
+            "The name of the data store. If several data stores share a name, "
+            "it is followed by the volume ID of the data store."
+        ),
+        allow_empty=False,
     )
 
 
-def _parameter_valuespec_esx_vsphere_datastores():
+def _parameter_valuespec_esx_vsphere_datastores() -> Dictionary:
     return vs_filesystem(
         extra_elements=[
             (
                 "provisioning_levels",
                 Tuple(
                     title=_("Provisioning levels"),
+                    # astrein: disable=localization-named-placeholder
                     help=_(
                         # xgettext: no-python-format
                         "A provisioning of more than 100% is called "
@@ -58,6 +64,6 @@ rulespec_registry.register(
         item_spec=_item_spec_esx_vsphere_datastores,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_esx_vsphere_datastores,
-        title=lambda: _("ESX Datastores (used space and growth)"),
+        title=lambda: _("ESX data stores (used space and growth)"),
     )
 )

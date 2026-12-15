@@ -14,6 +14,7 @@ CAP_PROGRAMS="bin/mkeventd_open514 lib/nagios/plugins/check_icmp lib/nagios/plug
 APACHE_OMD_CONF="/etc/apache2/conf.d/zzz_omd.conf"
 
 # Source debconf library.
+# shellcheck source=/dev/null
 . /usr/share/debconf/confmodule
 
 # summary of how this script can be called:
@@ -28,6 +29,8 @@ APACHE_OMD_CONF="/etc/apache2/conf.d/zzz_omd.conf"
 # for details, see http://www.debian.org/doc/debian-policy/ or
 # the debian-policy package
 
+# dash, the /bin/sh of Debian and Ubuntu, supports local.
+# shellcheck disable=SC3043
 setperm() {
     local user="$1"
     local group="$2"
@@ -48,11 +51,11 @@ case "$1" in
         mkdir /etc/bash_completion.d
     fi
     update-alternatives --install /omd/versions/default \
-       omd /omd/versions/{CMK_VERSION}.{CMK_EDITION} 38 \
-       --slave /usr/bin/omd omd.bin /omd/versions/{CMK_VERSION}.{CMK_EDITION}/bin/omd \
-       --slave /etc/bash_completion.d/omd omd.bash_completion /omd/versions/{CMK_VERSION}.{CMK_EDITION}/lib/omd/bash_completion \
+       omd "$BASE_PATH" 38 \
+       --slave /usr/bin/omd omd.bin "$BASE_PATH/bin/omd" \
+       --slave /etc/bash_completion.d/omd omd.bash_completion "$BASE_PATH/lib/omd/bash_completion" \
        --slave /usr/share/man/man8/omd.8.gz omd.man8 \
-               /omd/versions/{CMK_VERSION}.{CMK_EDITION}/share/man/man8/omd.8.gz
+               "$BASE_PATH/share/man/man8/omd.8.gz"
 
     # -- looking for group nagios, create it, if not exist
     if ! getent group omd > /dev/null ; then
@@ -84,10 +87,31 @@ case "$1" in
         # set the capabilities and once that fails we fall back to setuid.
         if ! setcap "$CAP" "$PROGRAM_PATH"; then
             echo "Failed to set capabilities $CAP for $PROGRAM. Falling back to setuid."
-            chmod 4750 "$PROGRAM"
+            chmod 4750 "$PROGRAM_PATH"
         fi
       fi
     done
+
+    # We can't use dh_python3's py3compile here because we have a custom python interpreter.
+    # Keep in sync with omd/omd.spec.in!
+    # Remember to adopt tests/system/singlesite/bundled_software/test_python.py:test_python_is_bytecode_compiled
+    # in case you modify exclusions!
+    echo "pre-compile bytecode (.pyc) for Python files.."
+    "${BASE_PATH}/bin/python3" -m compileall \
+        -x "check_mk/agents/plugins|/skel/" \
+        -s "${BASE_PATH}" \
+        "${BASE_PATH}" \
+    >/dev/null
+
+    # Unpack the signed Windows agent plugins shipped as a tar, if present and
+    # non-empty. The tar is produced by the Windows signing CI job; on builds
+    # without signing it is empty or zero-size, in which case unpacking is a
+    # no-op or skipped. Keep in sync with the %post section of omd/omd.spec.in!
+    SIGNED_PLUGINS_DIR="${BASE_PATH}/share/check_mk/agents/windows/plugins/signed"
+    if [ -s "${SIGNED_PLUGINS_DIR}/signed_plugins.tar" ]; then
+        echo "Unpacking signed Windows agent plugins.."
+        tar xf "${SIGNED_PLUGINS_DIR}/signed_plugins.tar" -C "${SIGNED_PLUGINS_DIR}"
+    fi
 
     db_stop
     # -- create apache config include if not exist
@@ -112,9 +136,12 @@ case "$1" in
     if ! test -e /etc/apache2/mods-enabled/rewrite.load; then
        a2enmod rewrite
     fi
+    if ! test -e /etc/apache2/mods-enabled/headers.load; then
+       a2enmod headers
+    fi
 
     echo "New default version is {CMK_VERSION}.{CMK_EDITION}."
-    update-alternatives --set omd /omd/versions/{CMK_VERSION}.{CMK_EDITION}
+    update-alternatives --set omd "$BASE_PATH"
 
     DEFAULT=/etc/default/omd
 
@@ -147,7 +174,7 @@ case "$1" in
 
   triggered)
     echo "Apache update detected: sites must be restarted"
-    /omd/versions/{CMK_VERSION}.{CMK_EDITION}/lib/omd/restart_site_apache
+    "$BASE_PATH/lib/omd/restart_site_apache"
     ;;
 
   *)

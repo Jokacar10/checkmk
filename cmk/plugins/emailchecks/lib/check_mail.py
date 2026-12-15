@@ -2,7 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Tries to connect to an IMAP or POP3 server and returns OK if successfull."""
+"""check_mail
+
+Tries to connect to an IMAP or POP3 server and returns OK if successfull.i
+"""
 
 import argparse
 import base64
@@ -22,6 +25,8 @@ from cmk.plugins.emailchecks.lib.connections import (
     CleanupMailboxError,
     ConnectError,
     EWS,
+    GraphApi,
+    GraphApiMessage,
     IMAP,
     MailMessages,
     make_fetch_connection,
@@ -36,7 +41,8 @@ from cmk.plugins.emailchecks.lib.utils import (
 
 
 def create_argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    prog, description = __doc__.split("\n\n")
+    parser = argparse.ArgumentParser(prog=prog, description=description)
     parser.add_argument(
         "--forward-ec", action="store_true", help="Forward matched mails to the event console (EC)"
     )
@@ -108,7 +114,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 def syslog_time(localtime: time.struct_time = time.localtime()) -> str:
     """
-    >>> syslog_time(time.strptime("Sep 22 21:20:19", "%b %d %H:%M:%S"))
+    >>> syslog_time(time.strptime("2025 Sep 22 21:20:19", "%Y %b %d %H:%M:%S"))
     'Sep 22 21:20:19'
     """
     return time.strftime("%b %d %H:%M:%S", localtime)
@@ -142,24 +148,18 @@ def prepare_messages_for_ec(args: Args, mails: MailMessages) -> list[str]:
     messages: list[str] = []
     cur_time = syslog_time()
     priority = 5  # OK
+    subject: str
 
     for _index, msg in sorted(mails.items()):
         if isinstance(msg, EWSMessage):
-            subject = msg.subject
-            log_line = (
-                subject
-                + " | "  # type: ignore[operator]
-                + (
-                    msg.text_body[: args.body_limit]  # type: ignore[index]
-                    if msg.text_body  # type: ignore[truthy-bool]
-                    else "No mail body found."
-                )
-            )
-
+            subject = str(msg.subject)
+            log_line = f"{subject} | {(str(msg.text_body)[: args.body_limit] if str(msg.text_body) else 'No mail body found.')}"
         elif isinstance(msg, POPIMAPMessage):
-            subject = msg.get("Subject", "None")  # type: ignore[arg-type]
+            subject = msg.get("Subject", "None")
             log_line = _get_imap_or_pop_log_line(msg, args.body_limit)
-
+        elif isinstance(msg, GraphApiMessage):
+            subject = msg.subject
+            log_line = f"{subject} | {(msg.body['content'][: args.body_limit] if msg.body else 'No mail body found.')}"
         else:
             assert_never(msg)  # type: ignore[arg-type]
 
@@ -170,11 +170,11 @@ def prepare_messages_for_ec(args: Args, mails: MailMessages) -> list[str]:
         if args.forward_app:
             application = args.forward_app
             if args.match_subject:
-                matches = re.match(args.match_subject, subject)  # type: ignore[call-overload]
+                matches = re.match(args.match_subject, subject)
                 for num, match in enumerate(matches.groups() if matches else []):
                     application = application.replace("\\%d" % (num + 1,), match)
         else:
-            application = subject.replace("\n", "")  # type: ignore[attr-defined]
+            application = subject.replace("\n", "")
 
         # Construct the final syslog message
         messages.append(
@@ -274,9 +274,9 @@ def check_mail(args: Args) -> CheckResult:
             result = forward_to_ec(args, ec_messages)
 
             # (Copy and) Delete the forwarded mails if configured
-            if args.cleanup:
+            if args.cleanup and fetched_mails:
                 if args.cleanup != "delete":
-                    if not isinstance(connection, IMAP | EWS):
+                    if not isinstance(connection, IMAP | EWS | GraphApi):
                         raise CleanupMailboxError(
                             f"Copying mails is not implemented for {type(connection)!r}"
                         )
@@ -292,3 +292,7 @@ def check_mail(args: Args) -> CheckResult:
 def main() -> None:
     logging.getLogger().name = "check_mail"
     active_check_main(create_argument_parser(), check_mail)
+
+
+if __name__ == "__main__":
+    main()

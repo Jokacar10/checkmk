@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState
 
 
-def _parameter_valuespec_threepar_remotecopy():
+def _parameter_valuespec_threepar_remotecopy() -> Dictionary:
     return Dictionary(
         elements=[
             (

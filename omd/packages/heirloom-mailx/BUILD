@@ -1,16 +1,24 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mklink")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:patchelf.bzl", "set_runpath")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
+
+set_runpath(
+    name = "mailx_runpath",
+    srcs = ["@heirloom-mailx//:mailx"],
+    rpaths = ["$ORIGIN/../lib"],
+    tags = ["manual"],
+)
 
 pkg_files(
     name = "bin_pkg",
     srcs = [
-        "@heirloom-mailx//:mailx",
+        ":mailx_runpath",
     ],
     attributes = pkg_attributes(
         mode = "0755",
     ),
     prefix = "bin",
-    renames = {"@heirloom-mailx//:mailx": "heirloom-mailx"},
+    renames = {":mailx_runpath": "heirloom-mailx"},
     tags = ["manual"],
 )
 
@@ -28,6 +36,7 @@ pkg_tar(
     ],
     extension = "tar.gz",
     package_file_name = "share/man/man1/heirloom-mailx.1.gz",
+    stamp = 1,
     tags = ["manual"],
 )
 
@@ -55,6 +64,7 @@ pkg_tar(
         ":mailx_link",
         ":share_pkg",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )

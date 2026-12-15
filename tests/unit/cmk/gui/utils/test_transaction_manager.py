@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: ARG001  # Unused fixtures are needed for setup side effects
 
 import time
 from collections.abc import Generator
@@ -20,8 +21,8 @@ def fixture_transaction_ids() -> list[str]:
 
 
 @pytest.fixture(name="tm")
-def fixture_tm(transaction_ids: list[str]) -> Generator[TransactionManager, None, None]:
-    def transids(lock=False):
+def fixture_tm(transaction_ids: list[str]) -> Generator[TransactionManager]:
+    def transids(lock: bool = False) -> list[str]:
         return transaction_ids
 
     def save_transids(transids: list[str]) -> None:
@@ -33,18 +34,17 @@ def fixture_tm(transaction_ids: list[str]) -> Generator[TransactionManager, None
 @pytest.mark.usefixtures("request_context")
 def test_request_context_integration() -> None:
     assert callable(transactions.transaction_valid)
-    assert callable(transactions.is_transaction)
     assert callable(transactions.check_transaction)
 
 
 def test_transaction_new_id(tm: TransactionManager) -> None:
-    assert tm._new_transids == []
+    assert tm._new_transids == []  # noqa: SLF001
     trans_id = tm.get()
     assert isinstance(trans_id, str)
-    assert tm._new_transids == [trans_id]
+    assert tm._new_transids == [trans_id]  # noqa: SLF001
 
 
-@pytest.mark.usefixtures("mocker")
+@pytest.mark.usefixtures("mocker", "request_context")
 @pytest.mark.parametrize(
     "transid,ignore_transids,result,is_existing",
     [
@@ -69,12 +69,11 @@ def test_transaction_valid(
     ignore_transids: bool,
     result: bool,
     is_existing: bool,
-    request_context: None,
 ) -> None:
-    assert tm._ignore_transids is False
+    assert tm._ignore_transids is False  # noqa: SLF001
     if ignore_transids:
         tm.ignore()
-        assert tm._ignore_transids is True
+        assert tm._ignore_transids is True  # noqa: SLF001
 
     if transid is not None:
         transid = transid.replace("%time%", str(int(time.time())))
@@ -86,45 +85,32 @@ def test_transaction_valid(
         assert transid is not None
         transaction_ids.append(transid)
 
-    assert tm.transaction_valid() == result
+    assert tm.transaction_valid(request) == result
 
 
-def test_is_transaction(tm: TransactionManager, request_context: None) -> None:
-    assert not tm.is_transaction()
-    request.set_var("_transid", "123")
-    assert tm.is_transaction()
+@pytest.mark.usefixtures("monkeypatch", "request_context")
+def test_check_transaction_invalid(tm: TransactionManager) -> None:
+    assert tm.check_transaction(request) is False
 
 
-@pytest.mark.usefixtures("monkeypatch")
-def test_check_transaction_invalid(tm: TransactionManager, request_context: None) -> None:
-    assert tm.check_transaction() is False
-
-
-@pytest.mark.usefixtures("monkeypatch")
+@pytest.mark.usefixtures("monkeypatch", "request_context")
 def test_check_transaction_valid(
-    transaction_ids: list[str],
-    tm: TransactionManager,
-    mocker: MockerFixture,
-    request_context: None,
+    transaction_ids: list[str], tm: TransactionManager, mocker: MockerFixture
 ) -> None:
     valid_transid = "%d/abc" % time.time()
     request.set_var("_transid", valid_transid)
     transaction_ids.append(valid_transid)
 
     invalidate = mocker.patch.object(tm, "_invalidate")
-    assert tm.check_transaction() is True
+    assert tm.check_transaction(request) is True
     invalidate.assert_called_once_with(valid_transid)
 
 
-@pytest.mark.usefixtures("monkeypatch")
-def test_check_transaction_automation(
-    tm: TransactionManager,
-    mocker: MockerFixture,
-    request_context: None,
-) -> None:
+@pytest.mark.usefixtures("monkeypatch", "request_context")
+def test_check_transaction_automation(tm: TransactionManager, mocker: MockerFixture) -> None:
     tm.ignore()
     request.set_var("_transid", "-1")
 
     invalidate = mocker.patch.object(tm, "_invalidate")
-    assert tm.check_transaction() is True
+    assert tm.check_transaction(request) is True
     invalidate.assert_not_called()

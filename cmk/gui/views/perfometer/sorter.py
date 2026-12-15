@@ -5,42 +5,34 @@
 
 from collections.abc import Mapping
 
-from cmk.gui.config import Config
-from cmk.gui.graphing._from_api import metrics_from_api, perfometers_from_api
+from cmk.gui.config import Config, RequestCacheConfig
+from cmk.gui.graphing import registered_metrics, registered_perfometers
 from cmk.gui.http import Request
 from cmk.gui.i18n import _l
 from cmk.gui.log import logger
 from cmk.gui.type_defs import Row
 from cmk.gui.views.sorter import Sorter
+from cmk.web.utils.request_cache import RequestCache
 
 from .base import Perfometer
 
 
-def sort_perfometer(
+def _sort_perfometer(
     r1: Row,
     r2: Row,
     *,
-    parameters: Mapping[str, object] | None,
+    parameters: Mapping[str, object] | None,  # noqa: ARG001
     config: Config,
-    request: Request,
+    request: Request,  # noqa: ARG001
+    request_cache: RequestCache[RequestCacheConfig],  # noqa: ARG001
 ) -> int:
     try:
-        v1 = tuple(
-            -float("inf") if s is None else s
-            for s in Perfometer(
-                r1,
-                metrics_from_api,
-                perfometers_from_api,
-            ).sort_value()
-        )
-        v2 = tuple(
-            -float("inf") if s is None else s
-            for s in Perfometer(
-                r2,
-                metrics_from_api,
-                perfometers_from_api,
-            ).sort_value()
-        )
+        v1 = Perfometer(
+            r1, registered_metrics(), registered_perfometers(), debug=config.debug
+        ).sort_value()
+        v2 = Perfometer(
+            r2, registered_metrics(), registered_perfometers(), debug=config.debug
+        ).sort_value()
         return (v1 > v2) - (v1 < v2)
     except Exception:
         logger.exception("error sorting perfometer values")
@@ -53,11 +45,13 @@ SorterPerfometer = Sorter(
     ident="perfometer",
     title=_l("Perf-O-Meter"),
     columns=[
+        "host_name",
+        "service_description",
         "service_perf_data",
         "service_state",
         "service_check_command",
         "service_pnpgraph_present",
         "service_plugin_output",
     ],
-    sort_function=sort_perfometer,
+    sort_function=_sort_perfometer,
 )

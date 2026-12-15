@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, MonitoringState, TextInput, Tuple
 
 
-def _parameter_valuespec_oracle_undostat():
+def _parameter_valuespec_oracle_undostat() -> Dictionary:
     return Dictionary(
         elements=[
             (

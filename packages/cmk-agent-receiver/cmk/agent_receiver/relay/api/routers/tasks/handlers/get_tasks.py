@@ -2,36 +2,39 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-
-
 import dataclasses
 
+from cmk.agent_receiver.relay.api.routers.tasks.libs.config_task_factory import ConfigTaskFactory
+from cmk.agent_receiver.relay.api.routers.tasks.libs.retrieve_config_serial import (
+    retrieve_config_serial,
+)
 from cmk.agent_receiver.relay.api.routers.tasks.libs.tasks_repository import (
-    Task,
+    RelayTask,
     TasksRepository,
     TaskStatus,
 )
-from cmk.agent_receiver.relay.lib.relays_repository import RelaysRepository
 from cmk.agent_receiver.relay.lib.shared_types import (
     RelayID,
-    RelayNotFoundError,
+    Serial,
     TaskID,
 )
-from cmk.agent_receiver.relay.lib.site_auth import InternalAuth
 
 
 @dataclasses.dataclass
 class GetRelayTasksHandler:
     tasks_repository: TasksRepository
-    relay_repository: RelaysRepository
+    config_task_factory: ConfigTaskFactory
 
-    def process(self, relay_id: RelayID, status: TaskStatus | None) -> list[Task]:
-        auth = InternalAuth()
-        if not self.relay_repository.has_relay(relay_id, auth):
-            raise RelayNotFoundError(relay_id)
+    async def process(
+        self, relay_id: RelayID, status: TaskStatus | None, relay_serial: Serial | None
+    ) -> list[RelayTask]:
+        current_serial = retrieve_config_serial()
+        if relay_serial is not None and relay_serial != current_serial:
+            _ = await self.config_task_factory.create_for_relay(relay_id, current_serial)
+
         return self._get_tasks(relay_id, status)
 
-    def _get_tasks(self, relay_id: RelayID, status: TaskStatus | None) -> list[Task]:
+    def _get_tasks(self, relay_id: RelayID, status: TaskStatus | None) -> list[RelayTask]:
         candidate_tasks = self.tasks_repository.get_tasks(relay_id)
         if not candidate_tasks:
             return []
@@ -43,13 +46,6 @@ class GetRelayTasksHandler:
 @dataclasses.dataclass
 class GetRelayTaskHandler:
     tasks_repository: TasksRepository
-    relay_repository: RelaysRepository
 
-    def process(self, relay_id: RelayID, task_id: TaskID) -> Task:
-        auth = InternalAuth()
-        if not self.relay_repository.has_relay(relay_id, auth):
-            raise RelayNotFoundError(relay_id)
-        return self._get_task(relay_id, task_id)
-
-    def _get_task(self, relay_id: RelayID, task_id: TaskID) -> Task:
+    def process(self, relay_id: RelayID, task_id: TaskID) -> RelayTask:
         return self.tasks_repository.get_task(relay_id, task_id)

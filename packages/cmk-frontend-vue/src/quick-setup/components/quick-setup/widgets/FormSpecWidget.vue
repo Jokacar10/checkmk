@@ -4,14 +4,12 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkHelpText from 'cmk-ui-library/components/CmkHelpText.vue'
+import { untranslated } from 'cmk-ui-library/lib/i18n'
 import { computed, ref, watch } from 'vue'
 
-import { untranslated } from '@/lib/i18n'
-
-import HelpText from '@/components/HelpText.vue'
-
 import type { ValidationMessages } from '@/form'
-import FormEdit from '@/form/components/FormEdit.vue'
+import FormEdit from '@/form/FormEdit.vue'
 
 import { type FormSpecWidgetProps } from './widget_types'
 
@@ -43,7 +41,7 @@ watch(
     <tbody>
       <tr>
         <td>
-          <HelpText :help="untranslated(form_spec.spec.help)" />
+          <CmkHelpText :help="untranslated(form_spec.spec.help)" />
           <FormEdit
             v-model:data="internal"
             :spec="form_spec.spec"

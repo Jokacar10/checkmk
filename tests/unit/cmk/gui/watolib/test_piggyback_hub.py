@@ -8,37 +8,35 @@ from contextlib import nullcontext as does_not_raise
 
 import pytest
 
-from livestatus import SiteConfiguration
-
 from cmk.ccc.hostaddress import HostAddress
 from cmk.ccc.site import SiteId
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.type_defs import GlobalSettings
 from cmk.gui.watolib.piggyback_hub import _validate_piggyback_hub_config, compute_new_config
+from cmk.livestatus_client import SiteConfiguration
 
 
 def default_site_config() -> SiteConfiguration:
     return SiteConfiguration(
-        {
-            "id": SiteId("mysite"),
-            "alias": "Site mysite",
-            "socket": ("local", None),
-            "disable_wato": True,
-            "disabled": False,
-            "insecure": False,
-            "url_prefix": "/mysite/",
-            "multisiteurl": "",
-            "persist": False,
-            "replicate_ec": False,
-            "replicate_mkps": False,
-            "replication": "slave",
-            "timeout": 5,
-            "user_login": True,
-            "proxy": None,
-            "user_sync": "all",
-            "status_host": None,
-            "message_broker_port": 5672,
-        }
+        id=SiteId("mysite"),
+        alias="Site mysite",
+        socket=("local", None),
+        disable_wato=True,
+        disabled=False,
+        insecure=False,
+        url_prefix="/mysite/",
+        multisiteurl="",
+        persist=False,
+        replicate_ec=False,
+        replicate_mkps=False,
+        replication="slave",
+        timeout=5,
+        user_login=True,
+        proxy=None,
+        user_attribute_sync_connections="all",
+        status_host=None,
+        message_broker_port=5672,
+        is_trusted=False,
     )
 
 
@@ -99,6 +97,14 @@ def test_update_sites_with_hub_config() -> None:
             },
             pytest.raises(MKUserError),
             id="only_remote_site_enabled",
+        ),
+        pytest.param(
+            {
+                "central_site": {},
+                "remote_site_1": {"site_piggyback_hub": True},
+            },
+            does_not_raise(),
+            id="setting_unavailable_on_the_central_site",
         ),
     ],
 )

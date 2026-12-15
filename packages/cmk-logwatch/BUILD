@@ -1,0 +1,109 @@
+load("@aspect_rules_py//py:defs.bzl", "py_library")
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
+load("@cmk_requirements//:requirements.bzl", "requirement")
+load("@rules_python//python:packaging.bzl", "py_wheel")
+load("//bazel/rules:doctest.bzl", "py_doc_test")
+load("//bazel/rules:package_wheel.bzl", "package_wheel")
+load("//bazel/rules:py_cmk_test.bzl", "py_cmk_test")
+load("//bazel/rules:py_requirements_test.bzl", "py_requirements_test")
+
+exports_files([
+    "dev-requirements.in",
+    "requirements.in",
+])
+
+py_library(
+    name = "config",
+    srcs = ["cmk/logwatch/config.py"],
+    imports = ["."],
+    visibility = ["//cmk:__subpackages__"],
+    deps = [
+        "//packages/cmk-plugin-apis:agent_based",
+    ],
+)
+
+py_library(
+    name = "plugins",
+    srcs = glob(["cmk/plugins/logwatch/**/*.py"]),
+    data = [
+        "cmk/plugins/logwatch/py.typed",
+    ] + glob([
+        "cmk/plugins/logwatch/checkman/*",
+    ]),
+    imports = ["."],
+    visibility = [
+        "//cmk:__subpackages__",
+        "//tests:__subpackages__",
+    ],
+    deps = [
+        ":config",
+        "//packages/cmk-ccc:hostaddress",
+        "//packages/cmk-ec:forwarder",
+        "//packages/cmk-ec:syslog",
+        "//packages/cmk-plugin-apis:agent_based",
+    ],
+)
+
+py_cmk_test(
+    name = "plugins-test",
+    size = "small",
+    srcs = glob(["cmk_logwatch_tests/unit/cmk/plugins/logwatch/**/*.py"]),
+    deps = [
+        ":plugins",
+        requirement("pytest-mock"),
+    ],
+)
+
+py_doc_test(
+    name = "doctest",
+    size = "small",
+    srcs = [
+        ":config",
+        ":plugins",
+    ],
+)
+
+filegroup(
+    name = "py_typed",
+    srcs = glob(["**/py.typed"]),
+)
+
+filegroup(
+    name = "checkman",
+    srcs = glob(
+        ["cmk/plugins/logwatch/checkman/**/*"],
+    ),
+)
+
+py_wheel(
+    name = "wheel",
+    distribution = "cmk-logwatch",
+    strip_path_prefixes = ["packages/cmk-logwatch"],
+    tags = ["manual"],
+    version = "1.0.0",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":checkman",
+        ":config",
+        ":plugins",
+    ],
+)
+
+build_test(
+    name = "build_test",
+    targets = ["wheel"],
+)
+
+package_wheel(
+    name = "pkg_tar",
+    visibility = ["//visibility:public"],
+    whl = "wheel",
+)
+
+py_requirements_test(
+    name = "requirements-test",
+    libs = [
+        ":plugins",
+    ],
+    requirements_in = "requirements.in",
+)

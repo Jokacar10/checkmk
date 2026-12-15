@@ -3,24 +3,27 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="type-arg"
+
 
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Self, TypedDict
+from typing import override, Self, TypedDict
 
 from cmk.ccc.user import UserId
 from cmk.gui import pagetypes
 from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.foldable_container import foldable_container
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.permissions import permission_registry
-from cmk.gui.utils.csrf_token import check_csrf_token
+from cmk.gui.pages import PageContext
+from cmk.gui.permissions import all_permissions
 from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.utils.session import session
 from cmk.gui.valuespec import (
     Alternative,
     FixedValue,
@@ -32,7 +35,9 @@ from cmk.gui.valuespec import (
     Tuple,
     ValueSpec,
 )
-from cmk.utils.urls import is_allowed_url
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.urls import is_allowed_url
 
 from ._base import SidebarSnapin
 from ._helpers import begin_footnote_links, end_footnote_links, iconlink, link
@@ -41,7 +46,7 @@ from ._helpers import begin_footnote_links, end_footnote_links, iconlink, link
 class BookmarkSpec(TypedDict):
     title: str
     url: str
-    icon: None | str
+    icon: None | DynamicIcon
     topic: None | str
 
 
@@ -58,6 +63,7 @@ class BookmarkListConfig(pagetypes.OverridableConfig):
 
 class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
     @classmethod
+    @override
     def deserialize(cls, page_dict: Mapping[str, object]) -> Self:
         deserialized = BookmarkListModel.model_validate(page_dict)
         return cls(
@@ -73,6 +79,7 @@ class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
             )
         )
 
+    @override
     def serialize(self) -> dict[str, object]:
         return BookmarkListModel(
             name=self.config.name,
@@ -86,14 +93,17 @@ class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
         ).model_dump()
 
     @classmethod
+    @override
     def type_name(cls) -> str:
         return "bookmark_list"
 
     @classmethod
-    def type_icon(cls) -> str:
-        return "bookmark_list"
+    @override
+    def type_icon(cls) -> StaticIcon | DynamicIcon:
+        return StaticIcon(IconNames.bookmark_list)
 
     @classmethod
+    @override
     def phrase(cls, phrase: pagetypes.PagetypePhrase) -> str:
         return {
             "title": _("Bookmark list"),
@@ -106,15 +116,20 @@ class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
         }.get(phrase, pagetypes.Base.phrase(phrase))
 
     @classmethod
+    @override
     def parameters(
         cls, mode: pagetypes.PageMode, user_permissions: UserPermissions
     ) -> list[tuple[str, list[tuple[float, str, ValueSpec]]]]:
-        def bookmark_config_to_vs(v):
+        def bookmark_config_to_vs(
+            v: BookmarkSpec | None,
+        ) -> tuple[str, str, DynamicIcon | None, str | None] | None:
             if v:
                 return (v["title"], v["url"], v["icon"], v["topic"])
             return v
 
-        def bookmark_vs_to_config(v):
+        def bookmark_vs_to_config(
+            v: tuple[str, str, DynamicIcon | None, str | None],
+        ) -> BookmarkSpec:
             return {
                 "title": v[0],
                 "url": v[1],
@@ -211,15 +226,14 @@ class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
 
     @classmethod
     def _topic_choices(cls, user_permissions: UserPermissions) -> list[tuple[str, str]]:
-        topics = set()
-        instances = BookmarkList.load(user_permissions)
-        for instance in instances.instances_sorted():
-            if instance.is_permitted(user_permissions):
-                for topic, _bookmarks in instance.bookmarks_by_topic():
-                    if topic is None:
-                        topic = instance.default_bookmark_topic()
-                    topics.add(topic)
-        return [(t, t) for t in sorted(list(topics))]
+        return sorted(
+            {
+                (topic, topic)
+                for instance in BookmarkList.load().instances_sorted()
+                if instance.is_permitted(user_permissions)
+                for topic, _bookmarks in instance.bookmarks_by_topic()
+            }
+        )
 
     @classmethod
     def validate_url(cls, value: str, varprefix: str) -> None:
@@ -274,43 +288,47 @@ class BookmarkList(pagetypes.Overridable[BookmarkListConfig]):
 
 class Bookmarks(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "bookmarks"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Bookmarks")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _(
             "A simple and yet practical snap-in allowing to create "
-            "bookmarks to views and other content in the main frame"
+            "bookmarks to views and other pages"
         )
 
+    @override
     def show(self, config: Config) -> None:
         for topic, bookmarks in self._get_bookmarks_by_topic(
-            UserPermissions.from_config(config, permission_registry)
+            UserPermissions.from_config(config, all_permissions())
         ):
             with foldable_container(
                 treename="bookmarks",
                 id_=topic,
-                isopen=False,
+                isopen=user.get_tree_state("bookmarks", topic, False),
                 title=topic,
                 indent=False,
             ):
                 for bookmark in bookmarks:
                     icon = bookmark["icon"]
                     if not icon:
-                        icon = "bookmark_list"
+                        icon = DynamicIconName("bookmark_list")
 
                     iconlink(bookmark["title"], bookmark["url"], icon)
 
         begin_footnote_links()
         link(
             _("Add bookmark"),
-            "javascript:void(0)",
-            onclick="cmk.sidebar.add_bookmark()",
+            "#",
+            click_action=ClickAction(action="add_bookmark"),
         )
         link(_("Edit"), "bookmark_lists.py")
         end_footnote_links()
@@ -319,25 +337,22 @@ class Bookmarks(SidebarSnapin):
         self, user_permissions: UserPermissions
     ) -> list[tuple[str, list[BookmarkSpec]]]:
         topics: dict[str, list[BookmarkSpec]] = {}
-        instances = BookmarkList.load(user_permissions)
+        instances = BookmarkList.load()
         for instance in instances.instances_sorted():
             if instance.is_permitted(user_permissions):
                 for topic, bookmarks in instance.bookmarks_by_topic():
-                    if topic is None:
-                        topic = instance.default_bookmark_topic()
-                    bookmark_list = topics.setdefault(topic, [])
-                    bookmark_list += bookmarks
+                    topics.setdefault(topic, []).extend(bookmarks)
         return sorted(topics.items())
 
-    def _ajax_add_bookmark(self, config: Config) -> None:
-        check_csrf_token()
+    def _ajax_add_bookmark(self, ctx: PageContext) -> None:
+        check_csrf_token(session, request, i18n=_)
         title = request.var("title")
         url = request.var("url")
         user_permissions = UserPermissions.from_config(config, permission_registry)
         if title and url:
             BookmarkList.validate_url(url, "url")
-            self._add_bookmark(title, url, user_permissions)
-        self.show(config)
+            self._add_bookmark(title, url, ctx.user_permissions)
+        self.show(ctx.config)
 
     def _add_bookmark(self, title: str, url: str, user_permissions: UserPermissions) -> None:
         assert user.id is not None
@@ -384,7 +399,8 @@ class Bookmarks(SidebarSnapin):
                     url = "../" + url
         return url
 
-    def page_handlers(self) -> dict[str, Callable[[Config], None]]:
+    @override
+    def page_handlers(self) -> dict[str, Callable[[PageContext], None]]:
         return {
             "add_bookmark": self._ajax_add_bookmark,
         }

@@ -5,10 +5,11 @@
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
+from typing import override
 
 from cmk.ccc.hostaddress import HostName
-from cmk.utils.labels import ABCLabelConfig, Labels
-from cmk.utils.rulesets.ruleset_matcher import (
+from cmk.ruleset_matcher.labels import ABCLabelConfig, Labels
+from cmk.ruleset_matcher.matcher import (
     RulesetMatcher,
     RuleSpec,
 )
@@ -21,6 +22,7 @@ class LabelConfig(ABCLabelConfig):
     host_label_rules: Sequence[RuleSpec[Mapping[str, str]]]
     service_label_rules: Sequence[RuleSpec[Mapping[str, str]]]
 
+    @override
     def host_labels(self, host_name: HostName, /) -> Labels:
         """Returns the configured labels for a host"""
         return self.matcher.get_host_values_merged(
@@ -30,6 +32,7 @@ class LabelConfig(ABCLabelConfig):
             lambda _: {},
         )
 
+    @override
     def service_labels(
         self,
         host_name: HostName,

@@ -3,32 +3,23 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from typing import Literal, override, TypedDict
 
 from marshmallow import validate
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
-from cmk.bi.lib import (
-    ABCBIAggregationFunction,
-    AggregationFunctionKind,
-    AggregationFunctionSerialized,
-    bi_aggregation_function_registry,
-    BIStates,
-    ReqConstant,
-    ReqInteger,
-    ReqNested,
-    ReqString,
-)
+from cmk.bi.fields import ReqConstant, ReqInteger, ReqNested, ReqString
+from cmk.bi.lib import ABCBIAggregationFunction, bi_aggregation_function_registry, BIState
 from cmk.bi.schema import Schema
+from cmk.bi.type_defs import AggregationFunctionKind, AggregationFunctionSerialized
 
 _bi_criticality_level: dict[int, int] = {
-    BIStates.OK: 0,
-    BIStates.PENDING: 2,
-    BIStates.WARN: 4,
-    BIStates.UNKNOWN: 6,
-    BIStates.CRIT: 8,
+    BIState.OK: 0,
+    BIState.PENDING: 2,
+    BIState.WARN: 4,
+    BIState.UNKNOWN: 6,
+    BIState.CRIT: 8,
 }
 
 # The reversed mapping is used to generate aggregation function return value
@@ -38,7 +29,7 @@ _reversed_bi_criticality_level = {v: k for k, v in _bi_criticality_level.items()
 def map_states(states: list[int], index: int, restricted_bi_level: int) -> int:
     new_states = sorted(_bi_criticality_level[state] for state in states)
     level = min(restricted_bi_level, new_states[index])
-    return _reversed_bi_criticality_level.get(level, BIStates.UNKNOWN)
+    return _reversed_bi_criticality_level.get(level, BIState.UNKNOWN)
 
 
 #   .--Best----------------------------------------------------------------.
@@ -58,13 +49,13 @@ class BIAggregationFunctionBestSerialized(AggregationFunctionSerialized):
 
 @bi_aggregation_function_registry.register
 class BIAggregationFunctionBest(ABCBIAggregationFunction):
-    @override
     @classmethod
+    @override
     def kind(cls) -> AggregationFunctionKind:
         return "best"
 
-    @override
     @classmethod
+    @override
     def schema(cls) -> type[BIAggregationFunctionBestSchema]:
         return BIAggregationFunctionBestSchema
 
@@ -124,13 +115,13 @@ class BIAggregationFunctionWorstSerialized(AggregationFunctionSerialized):
 
 @bi_aggregation_function_registry.register
 class BIAggregationFunctionWorst(ABCBIAggregationFunction):
-    @override
     @classmethod
+    @override
     def kind(cls) -> AggregationFunctionKind:
         return "worst"
 
-    @override
     @classmethod
+    @override
     def schema(cls) -> type[BIAggregationFunctionWorstSchema]:
         return BIAggregationFunctionWorstSchema
 
@@ -189,13 +180,13 @@ class BIAggregationFunctionCountOKSerialized(AggregationFunctionSerialized):
 
 @bi_aggregation_function_registry.register
 class BIAggregationFunctionCountOK(ABCBIAggregationFunction):
-    @override
     @classmethod
+    @override
     def kind(cls) -> AggregationFunctionKind:
         return "count_ok"
 
-    @override
     @classmethod
+    @override
     def schema(cls) -> type[BIAggregationFunctionCountOKSchema]:
         return BIAggregationFunctionCountOKSchema
 
@@ -218,11 +209,11 @@ class BIAggregationFunctionCountOK(ABCBIAggregationFunction):
         ok_nodes = states.count(0)
 
         if self._check_levels(ok_nodes, len(states), self.levels_ok):
-            state = BIStates.OK
+            state = BIState.OK
         elif self._check_levels(ok_nodes, len(states), self.levels_warn):
-            state = BIStates.WARN
+            state = BIState.WARN
         else:
-            state = BIStates.CRIT
+            state = BIState.CRIT
 
         return int(state)
 
@@ -269,7 +260,7 @@ class BIAggregationFunctionCountOKSchema(Schema):
 class BIAggregationFunctionSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {k: v.schema() for k, v in bi_aggregation_function_registry.items()}
+    type_schemas = {k: v.schema() for k, v in bi_aggregation_function_registry.items()}  # type: ignore[mutable-override]
 
     # type_schemas ={
     #    "worst": BIAggregationFunctionWorstSchema,

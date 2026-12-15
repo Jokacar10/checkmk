@@ -7,9 +7,10 @@
 
 usage() {
     cat >&2 <<-HERE
-usage: $(basename "${0}") [--filter]
+usage: $(basename "${0}") [--filter] [--with-packages]
 
    --filter:             read file candidates from lines of stdin (one file per line)
+   --with-packages:      include Python files from packages/ directory
 HERE
     exit 1
 }
@@ -22,6 +23,7 @@ get_candidates_from_stdin() {
 }
 
 get_candidates_from_filesystem() {
+    local with_packages="$1"
     cd "$(dirname "$(dirname "$(realpath "$0")")")" || exit $?
 
     SEARCH=
@@ -29,26 +31,28 @@ get_candidates_from_filesystem() {
     SEARCH+=" active_checks"
     SEARCH+=" agents"
     SEARCH+=" buildscripts"
-    SEARCH+=" bin"
-    PRUNE+=" -path $(realpath bin)/cmk -prune -o" # symlink to bin/check_mk + confusion with cmk/ directory
     SEARCH+=" cmk"
     SEARCH+=" doc"
     PRUNE+=" -path $(realpath doc/treasures) -prune -o" # our "treasures" need much more love before they can be linted
-    if [ -d "omd/packages/enterprise" ]; then
-        SEARCH+=" omd/packages/enterprise/alert_handlers"
-        SEARCH+=" omd/packages/enterprise/bin"
-        SEARCH+=" omd/packages/enterprise/saml2/attribute_mappings"
-    fi
     SEARCH+=" locale"
-    SEARCH+=" notifications"
     # Do not search whole omd/ because it may contain unpacked sub-packages
-    SEARCH+=" omd/license_sources"
+    if [ -d "omd/non-free/packages" ]; then
+        SEARCH+=" omd/non-free/packages"
+    fi
+    SEARCH+=" omd/dependency_management"
     SEARCH+=" omd/packages/appliance"
     SEARCH+=" omd/packages/maintenance"
     SEARCH+=" omd/packages/omd"
     SEARCH+=" omd/packages/check_mk"
     SEARCH+=" scripts"
     SEARCH+=" tests"
+    # Include packages/ directory if --with-packages is given
+    if [ "$with_packages" = "true" ] && [ -d "packages" ]; then
+        SEARCH+=" packages"
+    fi
+    if [ "$with_packages" = "true" ] && [ -d "non-free/packages" ]; then
+        SEARCH+=" non-free/packages"
+    fi
     # The submodule is not checked out in the CI, so it should also not be checked locally.
     # The content of that repo needs to be checked by it's own CI
     PRUNE+=" -path $(realpath tests/qa-test-data) -prune -o"
@@ -75,31 +79,76 @@ get_candidates_from_filesystem() {
 filter_for_python_files() {
     local repo_path
     repo_path="$(dirname "$(dirname "$(realpath "$0")")")"
+    local with_packages="$1"
+    # grep and sort take file names as bytes then, also ones that aren't valid in the
+    # caller's locale.
+    local -x LC_ALL=C
+    local tmpfile
+    tmpfile=$(mktemp)
+    trap 'rm -f "$tmpfile"' EXIT
 
-    # use "-r" over "--no-run-if-empty" and "-0" over "--null" to work on alpine
-    # Exclude files below packages: The package specific jobs deal with them
+    # Exclude files below packages: The package specific jobs deal with them (unless --with-packages is given)
     # Don't look into .werks folder: werks may contain a python shebang for documentation and should not be linted of course
-    grep --null --null-data -v -e "^$repo_path/packages/" -e "^$repo_path/non-free/packages/" -e "$repo_path/.werks" |
-        sort --zero-terminated |
-        xargs -r -0 \
-            grep --binary-files=without-match --files-with-matches '^#!.*python3\( -P\)\?'
+    if [ "$with_packages" = "true" ]; then
+        # Only exclude .werks, include packages/
+        grep --null --null-data -v -e "$repo_path/.werks" |
+            sort --zero-terminated >"$tmpfile"
+    else
+        # Exclude both packages/ and .werks
+        grep --null --null-data -v -e "^$repo_path/packages/" -e "$repo_path/.werks" |
+            sort --zero-terminated >"$tmpfile"
+    fi
+
+    # only output unique python files
+    {
+        # Files with a Python shebang, which only counts in the first line, read as bytes. grep
+        # exits with 1 for files without one, and with 2 on errors, which stop xargs with 124.
+        # shellcheck disable=SC2016
+        xargs -r -0 sh -c '
+            pattern=$1
+            shift
+            grep --binary-files=without-match --directories=skip --with-filename --line-number \
+                --max-count=1 -e "$pattern" -- "$@"
+            [ $? -le 1 ] || exit 255
+        ' sh '^#!.*python3\( -P\)\?' <"$tmpfile" | sed -n 's/:1:#!.*$//p'
+        local shebang_search=${PIPESTATUS[0]}
+        # Also output all .py files, even if the shebang search failed, before failing.
+        xargs -r -0 printf '%s\n' <"$tmpfile" | grep '\.py$' || true
+        [ "${shebang_search}" -eq 0 ]
+    } | sort -u
+    [ "${PIPESTATUS[0]}" -eq 0 ]
 }
 
 main() {
-    if [ $# -eq 0 ]; then
-        get_candidates_from_filesystem | filter_for_python_files
-    elif [ $# -eq 1 ]; then
+    local with_packages="false"
+    local filter_mode="false"
+
+    # Parse arguments
+    while [ $# -gt 0 ]; do
         case $1 in
             --filter)
-                # in the filtering case, no match by grep is OK!
-                get_candidates_from_stdin | filter_for_python_files || true
+                filter_mode="true"
+                shift
+                ;;
+            --with-packages)
+                with_packages="true"
+                shift
                 ;;
             *)
                 usage
                 ;;
         esac
+    done
+
+    # Execute based on mode
+    if [ "$filter_mode" = "true" ]; then
+        get_candidates_from_stdin | filter_for_python_files "$with_packages"
     else
-        usage
+        get_candidates_from_filesystem "$with_packages" | filter_for_python_files "$with_packages"
+        # A find error, e.g. on an unreadable directory, leaves files out, so fail after listing
+        # the others.
+        local statuses=("${PIPESTATUS[@]}")
+        [ "${statuses[0]}" -eq 0 ] && [ "${statuses[1]}" -eq 0 ]
     fi
 }
 

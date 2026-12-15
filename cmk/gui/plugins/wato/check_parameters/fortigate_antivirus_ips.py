@@ -19,7 +19,8 @@ def _parameter_valuespec_fortigate_antivirus_ips(rate_name: str) -> Dictionary:
                 "detections",
                 Tuple(
                     title=_("Detection rate"),
-                    help=_("Define levels on the %s detection rate.") % rate_name,
+                    help=_("Define levels on the %(rate_name)s detection rate.")
+                    % {"rate_name": rate_name},
                     elements=[
                         Float(
                             title=_("Warning at"),
@@ -49,7 +50,7 @@ rulespec_registry.register(
             title=_("Virtual domain index"),
         ),
         parameter_valuespec=lambda: _parameter_valuespec_fortigate_antivirus_ips(_("virus")),
-        title=lambda: _("Fortinet FortiGate AntiVirus Detections"),
+        title=lambda: _("Fortinet FortiGate AntiVirus detections"),
     )
 )
 
@@ -61,6 +62,6 @@ rulespec_registry.register(
             title=_("Virtual domain index"),
         ),
         parameter_valuespec=lambda: _parameter_valuespec_fortigate_antivirus_ips(_("intrusion")),
-        title=lambda: _("Fortinet FortiGate IPS Detections"),
+        title=lambda: _("Fortinet FortiGate IPS detections"),
     )
 )

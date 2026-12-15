@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 #include "livestatus/Attributes.h"
 #include "livestatus/Average.h"
@@ -111,7 +112,7 @@ NebCore::NebCore(std::map<unsigned long, std::unique_ptr<Downtime>> &downtimes,
         _hosts_by_designation[mk::unsafe_tolower(hst->name)] = hst;
     }
 
-    for (::service *svc = service_list; svc != nullptr; svc = svc->next) {
+    for (const ::service *svc = service_list; svc != nullptr; svc = svc->next) {
         iservices_by_handle_[svc] = std::make_unique<NebService>(*svc, *this);
     }
 
@@ -274,7 +275,7 @@ size_t NebCore::maxLinesPerLogFile() const {
 Command NebCore::find_command(const std::string &name) const {
     // Older Nagios headers are not const-correct... :-P
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-    if (command *cmd = ::find_command(const_cast<char *>(name.c_str()))) {
+    if (const command *cmd = ::find_command(const_cast<char *>(name.c_str()))) {
         return Command{._name = cmd->name, ._command_line = cmd->command_line};
     }
     return Command{._name = "", ._command_line = ""};
@@ -282,7 +283,7 @@ Command NebCore::find_command(const std::string &name) const {
 
 std::vector<Command> NebCore::commands() const {
     std::vector<Command> commands;
-    for (command *cmd = command_list; cmd != nullptr; cmd = cmd->next) {
+    for (const command *cmd = command_list; cmd != nullptr; cmd = cmd->next) {
         commands.push_back(
             Command{._name = cmd->name, ._command_line = cmd->command_line});
     }
@@ -708,23 +709,25 @@ bool NebCore::handleGet(InputBuffer &input, OutputBuffer &output,
 }
 
 void NebCore::answerCommandRequest(const ExternalCommand &command) {
-    if (command.name() == "MK_LOGWATCH_ACKNOWLEDGE") {
+    const auto name{command.name()};
+    if (name == "MK_LOGWATCH_ACKNOWLEDGE") {
         answerCommandMkLogwatchAcknowledge(command);
         return;
     }
-    if (command.name() == "DEL_CRASH_REPORT") {
+    if (name == "DEL_CRASH_REPORT") {
         answerCommandDelCrashReport(command);
         return;
     }
-    if (command.name().starts_with("EC_")) {
-        answerCommandEventConsole("COMMAND " + command.name().substr(3) +
+    if (name.starts_with("EC_")) {
+        answerCommandEventConsole("COMMAND " + name.substr(3) +
                                   command.arguments());
         return;
     }
-    // Nagios doesn't have a LOG command, so we map it to the custom command
-    // _LOG, which we implement for ourselves.
-    answerCommandNagios(command.name() == "LOG" ? command.withName("_LOG")
-                                                : command);
+    // Nagios doesn't have a LOG or ROTATE_LOGFILE command, so we map it to a
+    // custom command which we handle in broker_external_command().
+    answerCommandNagios(name == "LOG" || name == "ROTATE_LOGFILE"
+                            ? command.withName("_" + name)
+                            : command);
 }
 
 void NebCore::answerCommandMkLogwatchAcknowledge(
@@ -779,6 +782,6 @@ void NebCore::answerCommandEventConsole(const std::string &command) {
 }
 
 void NebCore::answerCommandNagios(const ExternalCommand &command) {
-    const std::lock_guard<std::mutex> lg(_command_mutex);
+    const std::scoped_lock sl{_command_mutex};
     nagios_compat_submit_external_command(command.str().c_str());
 }

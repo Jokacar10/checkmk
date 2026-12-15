@@ -3,13 +3,19 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
 from collections.abc import Mapping
 from typing import Any
 
-from cmk.ccc.version import Edition, edition
-from cmk.gui.form_specs.private.dictionary_extended import DictGroupExtended, DictionaryExtended
+from cmk.ccc.version import Edition
 from cmk.gui.http import request
+from cmk.gui.i18n import _
+from cmk.rulesets.internal.form_specs import (
+    DictGroupExtended,
+    DictionaryExtended,
+    DictionaryGroupLayout,
+)
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
@@ -26,55 +32,61 @@ from cmk.rulesets.v1.form_specs import (
     String,
 )
 from cmk.rulesets.v1.form_specs.validators import EmailAddress as ValidateEmailAddress
-from cmk.shared_typing.vue_formspec_components import DictionaryGroupLayout
-from cmk.utils import paths
 
-from ._helpers import _get_url_prefix_setting
+from ._helpers import get_url_prefix_setting
 
 
-def form_spec_mail() -> DictionaryExtended:
-    # TODO register CSE specific version
+def form_spec_mail(edition: Edition) -> DictionaryExtended:
+    elements = _parameter_elements(is_cloud=edition == Edition.CLOUD)
+    ignored_elements = ("no_floating_graphs",)
+
+    def _keep_known_settings(value: object) -> Mapping[str, object]:
+        assert isinstance(value, dict)
+        return {k: v for k, v in value.items() if k in elements or k in ignored_elements}
+
+    # TODO register Cloud specific version
     return DictionaryExtended(
-        title=Title("HTML Email parameters"),
-        elements=_parameter_elements(is_cse=edition(paths.omd_root) == Edition.CSE),
-        ignored_elements=("no_floating_graphs",),
+        title=Title("HTML email parameters"),
+        elements=elements,
+        ignored_elements=ignored_elements,
+        migrate=_keep_known_settings,
     )
 
 
-def _parameter_elements(is_cse: bool) -> dict[str, DictElement[Any]]:
+def _parameter_elements(is_cloud: bool) -> dict[str, DictElement[Any]]:
     return (
-        _settings_elements(is_cse)
-        | _header_elements(is_cse)
+        _settings_elements(is_cloud)
+        | _header_elements(is_cloud)
         | _content_elements()
         | _testing_elements()
         | _bulk_elements()
     )
 
 
-def _settings_elements(is_cse: bool) -> dict[str, DictElement[Any]]:
-    return _url_prefix_setting(is_cse)
+def _settings_elements(is_cloud: bool) -> dict[str, DictElement[Any]]:
+    return _url_prefix_setting(is_cloud)
 
 
-def _url_prefix_setting(is_cse: bool) -> dict[str, DictElement[Any]]:
+def _url_prefix_setting(is_cloud: bool) -> dict[str, DictElement[Any]]:
     return {
-        "url_prefix": _get_url_prefix_setting(
-            is_cse,
+        "url_prefix": get_url_prefix_setting(
+            is_cloud,
             default_value="automatic_https" if request.is_ssl_request else "automatic_http",
             group_title="Settings",
         )
     }
 
 
-def form_spec_asciimail() -> DictionaryExtended:
+def form_spec_asciimail(edition: Edition) -> DictionaryExtended:
     return DictionaryExtended(
-        title=Title("ASCII Email parameters"),
-        elements=_elements_ascii(is_cse=edition(paths.omd_root) == Edition.CSE),
+        title=Title("Legacy email (ASCII) parameters"),
+        elements=_elements_ascii(is_cloud=edition == Edition.CLOUD),
     )
 
 
-def _elements_ascii(is_cse: bool) -> Mapping[str, DictElement[Any]]:
-    elements = {
-        "from": _from_address_element(is_cse),
+def _elements_ascii(is_cloud: bool) -> Mapping[str, DictElement[Any]]:
+    return {
+        "from": _from_address_element(is_cloud),
         "reply_to": _reply_to(),
         "host_subject": _host_subject(),
         "service_subject": _service_subject(),
@@ -121,17 +133,15 @@ $LONGSERVICEOUTPUT$
             ),
         ),
         "bulk_sort_order": _bulk_sort_order(),
-        "disable_multiplexing": _disable_multiplexing(is_cse),
+        "disable_multiplexing": _disable_multiplexing(is_cloud),
     }
 
-    return elements
 
-
-def _header_elements(is_cse: bool) -> dict[str, DictElement[Any]]:
+def _header_elements(is_cloud: bool) -> dict[str, DictElement[Any]]:
     return {
-        "from": _from_address_element(is_cse),
+        "from": _from_address_element(is_cloud),
         "reply_to": _reply_to(),
-        "disable_multiplexing": _disable_multiplexing(is_cse),
+        "disable_multiplexing": _disable_multiplexing(is_cloud),
         "host_subject": _host_subject(),
         "service_subject": _service_subject(),
     }
@@ -166,7 +176,7 @@ def _content_elements() -> dict[str, DictElement[Any]]:
                     ),
                     MultipleChoiceElement(
                         name="address",
-                        title=Title("IP Address of Hosts"),
+                        title=Title("IP address of hosts"),
                     ),
                     MultipleChoiceElement(
                         name="abstime",
@@ -178,7 +188,7 @@ def _content_elements() -> dict[str, DictElement[Any]]:
                     ),
                     MultipleChoiceElement(
                         name="longoutput",
-                        title=Title("Plugin output"),
+                        title=Title("Plug-in output"),
                     ),
                     MultipleChoiceElement(
                         name="ack_author",
@@ -186,7 +196,15 @@ def _content_elements() -> dict[str, DictElement[Any]]:
                     ),
                     MultipleChoiceElement(
                         name="ack_comment",
-                        title=Title("Acknowledgement comment"),
+                        title=Title("Acknowledgment comment"),
+                    ),
+                    MultipleChoiceElement(
+                        name="notification_author",
+                        title=Title("Notification author"),
+                    ),
+                    MultipleChoiceElement(
+                        name="notification_comment",
+                        title=Title("Notification comment"),
                     ),
                     MultipleChoiceElement(
                         name="perfdata",
@@ -195,6 +213,10 @@ def _content_elements() -> dict[str, DictElement[Any]]:
                     MultipleChoiceElement(
                         name="graph",
                         title=Title("Time series graph"),
+                    ),
+                    MultipleChoiceElement(
+                        name="hostchildren",
+                        title=Title("Affected child hosts (host notifications only)"),
                     ),
                     MultipleChoiceElement(
                         name="notesurl",
@@ -260,7 +282,7 @@ def _content_elements() -> dict[str, DictElement[Any]]:
             parameter_form=Integer(
                 title=Title("Number of graphs per notification (default: 5)"),
                 label=Label("Show up to"),
-                unit_symbol="graphs",
+                unit_symbol=_("graphs"),
                 prefill=DefaultValue(5),
                 help_text=Help(
                     "Sets a limit for the number of graphs that are displayed in a notification."
@@ -283,7 +305,7 @@ def _bulk_elements() -> dict[str, DictElement[Any]]:
                     "Limit number of events with graphs per bulk notification (default: 5)"
                 ),
                 label=Label("Show graphs for the first"),
-                unit_symbol="notifications",
+                unit_symbol=_("notifications"),
                 prefill=DefaultValue(5),
                 help_text=Help(
                     "Sets a limit for the number of notifications in a bulk for "
@@ -315,7 +337,7 @@ def _testing_elements() -> dict[str, DictElement[Any]]:
     }
 
 
-def _from_address_element(is_cse: bool) -> DictElement[Any]:
+def _from_address_element(is_cloud: bool) -> DictElement[Any]:
     return DictElement(
         group=DictGroupExtended(
             title=Title("Email header"),
@@ -338,7 +360,7 @@ def _from_address_element(is_cse: bool) -> DictElement[Any]:
                 ),
             },
         ),
-        render_only=is_cse,
+        render_only=is_cloud,
     )
 
 
@@ -368,7 +390,7 @@ def _reply_to() -> DictElement[Any]:
     )
 
 
-def _disable_multiplexing(is_cse: bool) -> DictElement[Any]:
+def _disable_multiplexing(is_cloud: bool) -> DictElement[Any]:
     return DictElement(
         group=DictGroupExtended(
             title=Title("Email header"),
@@ -392,7 +414,7 @@ def _disable_multiplexing(is_cse: bool) -> DictElement[Any]:
                 "were notified."
             ),
         ),
-        render_only=is_cse,
+        render_only=is_cloud,
     )
 
 
@@ -405,7 +427,7 @@ def _host_subject() -> DictElement[Any]:
         parameter_form=String(
             title=Title("Subject line for host notifications"),
             help_text=Help(
-                "Here you are allowed to use "
+                "Here, you are allowed to use "
                 "all macros that are defined in "
                 "the notification context."
             ),
@@ -425,7 +447,7 @@ def _service_subject() -> DictElement[Any]:
         parameter_form=String(
             title=Title("Subject line for service notifications"),
             help_text=Help(
-                "Here you are allowed to use "
+                "Here, you are allowed to use "
                 "all macros that are defined in "
                 "the notification context."
             ),

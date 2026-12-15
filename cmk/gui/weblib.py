@@ -3,25 +3,24 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.pages import PageEndpoint, PageRegistry
+from cmk.gui.pages import PageContext, PageEndpoint, PageRegistry
 from cmk.gui.utils.selection_id import SelectionId
 
 
 def register(page_registry: PageRegistry) -> None:
-    page_registry.register(PageEndpoint("tree_openclose", ajax_tree_openclose))
-    page_registry.register(PageEndpoint("ajax_set_rowselection", ajax_set_rowselection))
+    page_registry.register(PageEndpoint("tree_openclose", _ajax_tree_openclose))
+    page_registry.register(PageEndpoint("ajax_set_rowselection", _ajax_set_rowselection))
 
 
-def ajax_tree_openclose(config: Config) -> None:
+def _ajax_tree_openclose(ctx: PageContext) -> None:  # noqa: ARG001
     tree = request.get_str_input_mandatory("tree")
     name = request.get_str_input_mandatory("name")
 
-    user.set_tree_state(tree, name, request.get_str_input("state"))  # type: ignore[no-untyped-call]
+    user.set_tree_state(tree, name, request.get_str_input("state"))
     user.save_tree_states()
     response.set_data("OK")  # Write out something to make debugging easier
 
@@ -38,12 +37,12 @@ def ajax_tree_openclose(config: Config) -> None:
 #   +----------------------------------------------------------------------+
 
 
-def init_selection() -> None:
+def init_selection(selection_livetime: int) -> None:
     """Generate the initial selection_id"""
-    user.cleanup_old_selections()
+    user.cleanup_old_selections(selection_livetime)
 
 
-def ajax_set_rowselection(config: Config) -> None:
+def _ajax_set_rowselection(ctx: PageContext) -> None:  # noqa: ARG001
     ident = request.get_str_input_mandatory("id")
     action = request.get_str_input_mandatory("action", "set")
     if action not in ["add", "del", "set", "unset"]:

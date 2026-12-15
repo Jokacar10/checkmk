@@ -3,14 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Callable, Mapping
 
-from cmk.gui import bi
-from cmk.gui.form_specs.private import (
-    SingleChoiceElementExtended,
-    SingleChoiceExtended,
-)
-from cmk.gui.form_specs.private.user_selection import (
+from cmk.rulesets.internal.form_specs import (
+    Autocompleter,
+    AutocompleterData,
+    AutocompleterParams,
+    StringAutocompleter,
     UserSelection,
     UserSelectionFilter,
 )
@@ -55,7 +56,7 @@ def _credential_vs() -> CascadingSingleChoice:
                         "username": DictElement(
                             required=True,
                             parameter_form=String(
-                                title=Title("User name"),
+                                title=Title("Username"),
                                 custom_validate=(validators.LengthInRange(min_value=0),),
                             ),
                         ),
@@ -75,7 +76,7 @@ def _credential_vs() -> CascadingSingleChoice:
                 ),
             ),
         ],
-        help_text=Help("Here you can configure the credentials to be used."),
+        help_text=Help("Here, you can configure the credentials to be used."),
         title=Title("Login credentials"),
         prefill=DefaultValue("automation"),
     )
@@ -95,7 +96,7 @@ def _bi_aggregate() -> Dictionary:
                         ),
                         CascadingSingleChoiceElement(
                             name="remote",
-                            title=Title("Connect to site url"),
+                            title=Title("Connect to site URL"),
                             parameter_form=Dictionary(
                                 elements={
                                     "url": DictElement(
@@ -142,14 +143,19 @@ def _bi_aggregate() -> Dictionary:
                         "aggr_group_prefix": DictElement(
                             required=False,
                             parameter_form=List(
-                                element_template=SingleChoiceExtended(
-                                    elements=[
-                                        SingleChoiceElementExtended(
-                                            name=value,
-                                            title=Title(title),  # pylint: disable=localization-of-non-literal-string
-                                        )
-                                        for value, title in bi.aggregation_group_choices()
-                                    ],
+                                element_template=StringAutocompleter(
+                                    title=Title("Group"),
+                                    autocompleter=Autocompleter(
+                                        data=AutocompleterData(
+                                            ident="bi_aggregation_groups",
+                                            params=AutocompleterParams(
+                                                show_independent_of_context=True,
+                                                strict=False,
+                                                escape_regex=False,
+                                            ),
+                                        ),
+                                    ),
+                                    custom_validate=(validators.LengthInRange(min_value=1),),
                                 ),
                                 title=Title("By aggregation group prefix"),
                                 add_element_label=Label("Add new group"),
@@ -263,7 +269,7 @@ def _bi_aggregate() -> Dictionary:
 
 def _parameter_form() -> Dictionary:
     return Dictionary(
-        title=Title("BI Aggregations"),
+        title=Title("BI aggregations"),
         elements={
             "options": DictElement(
                 required=True,
@@ -305,7 +311,7 @@ def _tuple_do_dict_with_keys(*keys: str) -> Callable[[object], Mapping[str, obje
     def _tuple_to_dict(
         param: object,
     ) -> Mapping[str, object]:
-        match param:
+        match param:  # type: ignore[exhaustive-match]
             case tuple():
                 return dict(zip(keys, param))
             case dict() as already_migrated:
@@ -317,7 +323,7 @@ def _tuple_do_dict_with_keys(*keys: str) -> Callable[[object], Mapping[str, obje
 
 rule_spec_special_agent_bi = SpecialAgent(
     name="bi",
-    title=Title("BI Aggregations"),
+    title=Title("BI aggregations"),
     topic=Topic.APPLICATIONS,
     parameter_form=_parameter_form,
 )

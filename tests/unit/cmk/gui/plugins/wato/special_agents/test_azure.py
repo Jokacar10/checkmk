@@ -4,11 +4,11 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from cmk.plugins.azure.rulesets.azure import CCE_AZURE_SERVICES, RAW_AZURE_SERVICES
-from cmk.plugins.azure.special_agent.agent_azure import ALL_METRICS
+from cmk.plugins.azure_deprecated.rulesets.azure import CCE_AZURE_SERVICES, RAW_AZURE_SERVICES
+from cmk.plugins.azure_deprecated.special_agent.agent_azure import ALL_METRICS
 
 
-def test_all_services_present_in_gui():
+def test_all_services_present_in_gui() -> None:
     # Test that all services fetched by the agent are selectable in the GUI.
     # This is to avoid to forget to add a new service in the GUI when adding it to the agent.
     all_gui_services = [

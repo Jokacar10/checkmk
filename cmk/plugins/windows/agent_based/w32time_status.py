@@ -7,7 +7,7 @@
 # (W32TIME_STATUS_INFO docs... provides some technical insight into what `w32tm` is showing.)
 
 # Example output from agent (but note all strings and numbers are localized):
-# <<<w32time_status:sep(0)>>>
+# <<<w32time_status>>>
 # Leap Indicator: 0(no warning)
 # Stratum: 4 (secondary reference - syncd by (S)NTP)
 # Precision: -23 (119.209ns per tick)
@@ -28,7 +28,7 @@
 
 
 # Example with service started but not yet synced
-# <<<w32time_status:sep(0)>>>
+# <<<w32time_status>>>
 # Leap Indicator: 3(not synchronized)
 # Stratum: 0 (unspecified)
 # Precision: -23 (119.209ns per tick)
@@ -55,14 +55,13 @@ from cmk.agent_based.v2 import (
     check_levels,
     CheckPlugin,
     CheckResult,
-    DiscoveryResult,
     LevelsT,
     render,
     Result,
-    Service,
     State,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 
 from .w32time_lib import before_parens, in_parens, parse_float, parse_hex, parse_int
 
@@ -79,18 +78,20 @@ class Params(TypedDict):
     offset: LevelsT[float]
     time_since_last_successful_sync: LevelsT[float]
     states: StateParams
+    stratum: LevelsT[int]
 
 
 DEFAULT_PARAMS = Params(
-    offset=("no_levels", None),
+    offset=("fixed", (0.2, 0.5)),
     time_since_last_successful_sync=("no_levels", None),
     states=StateParams(
-        never_synced=int(State.OK),
-        no_data=int(State.OK),
+        never_synced=int(State.WARN),
+        no_data=int(State.WARN),
         stale_data=int(State.OK),
-        time_diff_too_large=int(State.OK),
-        shutting_down=int(State.OK),
+        time_diff_too_large=int(State.WARN),
+        shutting_down=int(State.WARN),
     ),
+    stratum=("fixed", (5, 5)),
 )
 
 
@@ -114,18 +115,36 @@ class QueryStatus:
     seconds_since_last_good_sync: float
 
 
-def parse_w32time_status(string_table: StringTable) -> QueryStatus:
-    # Hack, in some languages (e.g. German) some lines may run long and wrap
-    # If there is no ":" to split on, just drop the lines. In theory this isn't
-    # really enough, because a partial line could probably have a ":" in it. In
-    # practice and testing, it has been fine.
-    string_table = [s for s in string_table if ":" in s[0]]
+@dataclass(frozen=True, kw_only=True)
+class ErrorStatus:
+    error: str
 
-    # Important that we split on ":" and not ": " as some languages have some lines without a space.
-    lines = [s[0].split(":", 1)[1].strip() for s in string_table]
 
+def parse_w32time_status(string_table: StringTable) -> QueryStatus | ErrorStatus:
+    lines: list[str] = []
+
+    for row in string_table:
+        line = " ".join(row)
+
+        # TODO(sk,re): Kill hack using proper section separator(lack of them), ':'. Win Agent!
+        # Hack, in some languages (e.g. German) some lines may run long and wrap
+        # If there is no ":" to split on, just drop the lines. In theory this isn't
+        # really enough, because a partial line could probably have a ":" in it. In
+        # practice and testing, it has been fine.
+        if ":" not in line:
+            continue
+
+        # Important that we split on ":" and not ": " as some languages have some lines without a space.
+        value = line.split(":", 1)[1].strip()
+        lines.append(value)
+
+    # If service is not available we expect 1 line with error only(see agent code).
+    if len(lines) == 1:
+        return ErrorStatus(error=lines[0])
+
+    # We expect exactly 16 lines after filtering, this is not robust still simple and clear.
     # Some of these are probably not useful and can go away.
-    query_status = QueryStatus(
+    return QueryStatus(
         leap_indicator=parse_int(before_parens(lines[0])),
         stratum=parse_int(before_parens(lines[1])),
         precision=parse_int(before_parens(lines[2])),
@@ -143,17 +162,12 @@ def parse_w32time_status(string_table: StringTable) -> QueryStatus:
         last_sync_error=parse_int(before_parens(lines[14])),
         seconds_since_last_good_sync=parse_float(lines[15]),
     )
-    return query_status
 
 
 agent_section_w32time_status = AgentSection(
     name="w32time_status",
     parse_function=parse_w32time_status,
 )
-
-
-def discover_w32time_status(section: QueryStatus) -> DiscoveryResult:
-    yield Service()
 
 
 def _sync_result_to_check_result(state_params: StateParams, result: int) -> CheckResult:
@@ -184,10 +198,20 @@ def _sync_result_to_check_result(state_params: StateParams, result: int) -> Chec
             yield Result(state=State.UNKNOWN, notice="Sync status: Unexpected sync result")
 
 
-def check_w32time_status(params: Params, section: QueryStatus) -> CheckResult:
+def check_w32time_status(params: Params, section: QueryStatus | ErrorStatus) -> CheckResult:
+    if isinstance(section, ErrorStatus):
+        yield Result(
+            state=State.WARN,
+            summary=section.error or "Windows time service reported an error without a message",
+        )
+        return
+
+    # Parameter merging is not a deep merge, so merge states against defaults.
+    states = DEFAULT_PARAMS["states"] | params.get("states", {})
+
     if section.state_machine == 0 and section.reference_id == 0:
         yield Result(
-            state=State(params["states"]["never_synced"]),
+            state=State(states["never_synced"]),
             summary="Never synchronized (w32tm reported reference ID and state machine both 0)",
         )
         return
@@ -235,18 +259,18 @@ def check_w32time_status(params: Params, section: QueryStatus) -> CheckResult:
 
     yield from check_levels(
         value=section.stratum,
-        notice_only=True,
+        levels_upper=params["stratum"],
         label="Stratum",
         render_func=str,
     )
 
-    yield from _sync_result_to_check_result(params["states"], section.last_sync_error)
+    yield from _sync_result_to_check_result(states, section.last_sync_error)
 
 
 check_plugin_w32time_status = CheckPlugin(
     name="w32time_status",
     service_name="Windows time service",
-    discovery_function=discover_w32time_status,
+    discovery_function=discover_one_service,
     check_ruleset_name="w32time_status",
     check_default_parameters=DEFAULT_PARAMS,
     check_function=check_w32time_status,

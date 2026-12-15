@@ -1,0 +1,1 @@
+FROM int-registry.lan.checkmk.net/ci-build-images/sle15@sha256:e4450a1451a45d56679cc06467e2f6de2adccd04d2bf925cee6541e0b451dcb6

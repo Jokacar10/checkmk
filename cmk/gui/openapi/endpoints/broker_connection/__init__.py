@@ -2,6 +2,9 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Broker Connection
 
 The broker connection endpoints give you the flexibility to configure peer to
@@ -18,11 +21,11 @@ The broker connection endpoints allow for:
 """
 
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any
 
-from livestatus import BrokerConnections, ConnectionId
-
-from cmk.ccc.site import SiteId
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.fields.definitions import ConnectionIdentifier
@@ -44,16 +47,24 @@ from cmk.gui.openapi.restful_objects.constructors import (
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.restful_objects.type_defs import DomainObject
 from cmk.gui.openapi.utils import problem, serve_json
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.broker_connections import (
     BrokerConnectionConfig,
     BrokerConnectionInfo,
     SiteConnectionInfo,
 )
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
 from cmk.gui.watolib.site_management import (
     add_changes_after_editing_broker_connection,
     SitesApiMgr,
 )
+from cmk.livestatus_client import BrokerConnections, ConnectionId, SiteConfigurations
+from cmk.web.utils import permission_verification as permissions
 
 PERMISSIONS = permissions.Perm("wato.sites")
 
@@ -70,7 +81,7 @@ CONNECTION_ID_SHOULD_EXIST = {
 
 def _validation_error(exc: MKUserError) -> Response:
     return problem(
-        status=400,
+        status=HTTPStatus.BAD_REQUEST,
         title="Initiating and accepting peer are already connected",
         detail=str(exc),
     )
@@ -94,10 +105,11 @@ def _serialize_broker_connection(
     ".../collection",
     method="get",
     tag_group="Checkmk Internal",
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     response_schema=BrokerConnectionResponseCollection,
     permissions_required=PERMISSIONS,
 )
-def show_broker_connections(params: Mapping[str, Any]) -> Response:
+def show_broker_connections(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show all peer to peer broker connections"""
     user.need_permission("wato.sites")
     all_connections: BrokerConnections = SitesApiMgr().get_broker_connections()
@@ -119,6 +131,7 @@ def show_broker_connections(params: Mapping[str, Any]) -> Response:
     "cmk/show",
     method="get",
     tag_group="Checkmk Internal",
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     path_params=[CONNECTION_ID_SHOULD_EXIST],
     response_schema=BrokerConnectionResponse,
     permissions_required=PERMISSIONS,
@@ -144,7 +157,7 @@ def _validate_and_save_boker_connection(
     *,
     is_new_connection: bool,
     pprint_value: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> BrokerConnectionConfig:
     connection_info = BrokerConnectionInfo(
         connecter=SiteConnectionInfo(site_id=connection_request["connecter"]["site_id"]),
@@ -164,7 +177,7 @@ def _validate_and_save_boker_connection(
         connection_id=connection_id_request,
         is_new_broker_connection=is_new_connection,
         sites=list(site_to_update),
-        use_git=use_git,
+        pending_changes=pending_changes,
     )
 
     return connection_obj
@@ -175,6 +188,7 @@ def _validate_and_save_boker_connection(
     "cmk/create",
     method="post",
     tag_group="Checkmk Internal",
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     response_schema=BrokerConnectionResponse,
     request_schema=BrokerConnectionRequestCreate,
     permissions_required=PERMISSIONS,
@@ -192,7 +206,12 @@ def create_broker_connection(params: Mapping[str, Any]) -> Response:
             connection_request=connection_request,
             is_new_connection=True,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
     except MKUserError as exc:
         return _validation_error(exc)
@@ -206,6 +225,7 @@ def create_broker_connection(params: Mapping[str, Any]) -> Response:
     "cmk/update",
     method="put",
     tag_group="Checkmk Internal",
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     path_params=[CONNECTION_ID_SHOULD_EXIST],
     response_schema=BrokerConnectionResponse,
     request_schema=BrokerConnectionRequestUpdate,
@@ -228,7 +248,12 @@ def edit_broker_connection(params: Mapping[str, Any]) -> Response:
             connection_request=connection_request,
             is_new_connection=False,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
     except MKUserError as exc:
         return _validation_error(exc)
@@ -242,6 +267,7 @@ def edit_broker_connection(params: Mapping[str, Any]) -> Response:
     ".../delete",
     method="delete",
     tag_group="Checkmk Internal",
+    additional_status_codes=[HTTPStatus.FORBIDDEN],
     path_params=[CONNECTION_ID_SHOULD_EXIST],
     output_empty=True,
     permissions_required=PERMISSIONS,
@@ -260,15 +286,36 @@ def delete_broker_connection(params: Mapping[str, Any]) -> Response:
         connection_id=connection_id_request,
         is_new_broker_connection=False,
         sites=list(site_to_update),
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(show_broker_connections, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show_broker_connection, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(create_broker_connection, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(edit_broker_connection, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_broker_connection, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(show_broker_connections)
+    endpoint_registry.register(show_broker_connection)
+    endpoint_registry.register(create_broker_connection)
+    endpoint_registry.register(edit_broker_connection)
+    endpoint_registry.register(delete_broker_connection)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(make_audit_log_change_hook(use_git=use_git), index_update_change_hook),
+    )

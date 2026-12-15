@@ -21,15 +21,35 @@ class Text(Widget):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Code(Widget):
+    widget_type: str = field(default="code", init=False)
+    code: str
+    title: str = ""
+    download_filename: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class NoteText(Widget):
     widget_type: str = field(default="note_text", init=False)
     text: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)
+class FormKeyCondition:
+    """Met while the value of the form spec `form_spec_id` contains the key `key`, for example
+    while an optional dictionary element is enabled."""
+
+    form_spec_id: FormSpecId
+    key: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class Dialog(Widget):
     widget_type: str = field(default="dialog", init=False)
     text: str = ""
+    variant: Literal["info", "warning"] = "info"
+    # Shown only while the condition is met. Without a condition, the dialog is always shown.
+    condition: FormKeyCondition | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

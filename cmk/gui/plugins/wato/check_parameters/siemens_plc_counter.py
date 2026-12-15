@@ -12,9 +12,9 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_siemens_plc_counter():
+def _item_spec_siemens_plc_counter() -> TextInput:
     return TextInput(
-        title=_("Device Name and Value Ident"),
+        title=_("Device name and value ident"),
         help=_(
             "You need to concatenate the device name which is configured in the special agent "
             "for the PLC device separated by a space with the ident of the value which is also "
@@ -23,7 +23,7 @@ def _item_spec_siemens_plc_counter():
     )
 
 
-def _parameter_valuespec_siemens_plc_counter():
+def _parameter_valuespec_siemens_plc_counter() -> Dictionary:
     return Dictionary(
         elements=[
             (

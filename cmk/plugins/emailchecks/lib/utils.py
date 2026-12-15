@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
 """Common module for mail related active checks
 Current responsibilities include:
@@ -26,9 +27,10 @@ from typing import Any
 
 import urllib3
 
-import cmk.utils.password_store
 from cmk.plugins.emailchecks.lib import connections
 from cmk.plugins.emailchecks.lib.ac_args import add_trx_arguments, Scope
+
+LOGGER = logging.getLogger(__name__)
 
 Args = argparse.Namespace
 Status = int
@@ -45,7 +47,7 @@ class ForwardToECError(Exception):
 
 
 def fetch_mails(
-    connection: connections.POP3 | connections.IMAP | connections.EWS,
+    connection: connections.POP3 | connections.IMAP | connections.EWS | connections.GraphApi,
     subject_pattern: str = "",
 ) -> connections.MailMessages:
     """Return mails contained in the currently selected folder matching @subject_pattern"""
@@ -53,11 +55,11 @@ def fetch_mails(
 
     def matches(subject: None | str) -> bool:
         if pattern and not pattern.match(subject or ""):
-            logging.debug("filter mail with non-matching subject %r", subject)
+            LOGGER.debug("filter mail with non-matching subject %(subject)r", {"subject": subject})
             return False
         return True
 
-    logging.debug("pattern used to receive mails: %s", pattern)
+    LOGGER.debug("pattern used to receive mails: %(pattern)s", {"pattern": pattern})
     try:
         return connection.fetch_mails(matches)
     except Exception as exc:
@@ -105,7 +107,7 @@ def _active_check_main_core(
     args = parse_arguments(argument_parser, argv)
     logging.basicConfig(
         level=(
-            {0: logging.WARN, 1: logging.INFO, 2: logging.DEBUG}.get(args.verbose, logging.DEBUG)
+            {0: logging.WARNING, 1: logging.INFO, 2: logging.DEBUG}.get(args.verbose, logging.DEBUG)
             if args.debug or args.verbose > 0
             else logging.CRITICAL
         )
@@ -123,9 +125,11 @@ def _active_check_main_core(
         # Bug in mypy's typeshed.
         imaplib.Debug = args.verbose  # type: ignore[attr-defined]
 
-    logging.getLogger("exchangelib").setLevel(logging.WARN)
+    logging.getLogger("exchangelib").setLevel(logging.WARNING)
 
-    logging.debug("use protocol for fetching: %r", args.fetch_protocol)
+    LOGGER.debug(
+        "use protocol for fetching: %(fetch_protocol)r", {"fetch_protocol": args.fetch_protocol}
+    )
     try:
         return check_fn(args)
     except (
@@ -173,12 +177,7 @@ def active_check_main(
     WARN: 1
     CRIT: 2
     UNKNOWN: 3
-
-    Because it modifies sys.argv and part of the functionality is terminating the process with
-    the correct return code it's hard to test in unit tests.
-    Therefore _active_check_main_core and _output_check_result should be used for unit tests since
-    they are not meant to modify the system environment or terminate the process."""
-    cmk.utils.password_store.replace_passwords()
+    """
     exitcode, status, perfdata = _active_check_main_core(argument_parser, check_fn, sys.argv[1:])
     _output_check_result(status, perfdata)
     raise SystemExit(exitcode)

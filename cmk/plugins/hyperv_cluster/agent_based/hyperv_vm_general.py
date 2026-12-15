@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 # Thanks to Andreas Döhler for the contribution.
 
 from collections.abc import Mapping
@@ -54,7 +56,10 @@ def _check_power_state(section: Section, params: GeneralParams) -> CheckResult:
         return
 
     power_state_mapping = params["power_state"]
-    state_value = power_state_mapping.get(power_state.lower(), State.UNKNOWN.value)
+    default_mapping = hyperv_vm_general_default_params["power_state"]
+    state_value = power_state_mapping.get(
+        power_state.lower(), default_mapping.get(power_state.lower(), State.UNKNOWN.value)
+    )
     yield Result(state=State(state_value), summary=f"State: {power_state}")
 
 

@@ -2,30 +2,40 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 """Modes for managing users and contacts"""
 
 import base64
 import time
 import traceback
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from typing import cast, Literal, overload
+from dataclasses import asdict
+from datetime import datetime
+from typing import cast, Literal, NamedTuple, overload, override, TypedDict
 
+from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
-from cmk.ccc.version import Edition, edition
+from cmk.ccc.version import Edition
 from cmk.crypto.password import Password, PasswordPolicy
-from cmk.gui import background_job, forms, gui_background_job, userdb
-from cmk.gui.background_job import JobTarget
+from cmk.events.notify_types import EventRule
+from cmk.gui import forms, userdb
+from cmk.gui.background_job import job as background_job
+from cmk.gui.background_job.job import JobTarget
+from cmk.gui.background_job.wato import ActionHandler, GUIBackgroundJobManager
 from cmk.gui.breadcrumb import Breadcrumb, BreadcrumbItem
 from cmk.gui.config import active_config, Config
 from cmk.gui.customer import ABCCustomerAPI, customer_api
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
-from cmk.gui.i18n import _, _u, get_language_alias, get_languages
-from cmk.gui.ldap.ldap_connector import LDAPUserConnector
+from cmk.gui.i18n import _, _u, get_language_alias, get_languages, ungettext
+from cmk.gui.ldap_integration.ldap_connector import LDAPUserConnector
 from cmk.gui.log import logger
 from cmk.gui.logged_in import user
+from cmk.gui.ntop import ntop_connection
 from cmk.gui.page_menu import (
     make_checkbox_selection_topic,
     make_confirmed_form_submit_link,
@@ -37,11 +47,12 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
-from cmk.gui.permissions import permission_registry
+from cmk.gui.pages import PageContext
+from cmk.gui.permissions import all_permissions
 from cmk.gui.table import show_row_count, table_element
-from cmk.gui.type_defs import ActionResult, Choices, CustomUserAttrSpec, PermissionName, UserSpec
+from cmk.gui.type_defs import ActionResult, CustomUserAttrSpec, UserSpec
 from cmk.gui.user_connection_config_types import UserConnectionConfig
-from cmk.gui.user_sites import get_configured_site_choices
+from cmk.gui.user_sites import activation_sites, get_configured_site_choices
 from cmk.gui.userdb import (
     active_connections,
     ConnectorType,
@@ -55,21 +66,10 @@ from cmk.gui.userdb import (
 )
 from cmk.gui.userdb.htpasswd import hash_password
 from cmk.gui.userdb.user_sync_job import sync_entry_point, UserSyncArgs, UserSyncBackgroundJob
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.ntop import get_ntop_connection_mandatory, is_ntop_available
-from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.utils.roles import UserPermissions, UserPermissionSerializableConfig
 from cmk.gui.utils.selection_id import SelectionId
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeactionuri,
-    makeuri,
-    makeuri_contextless,
-)
-from cmk.gui.utils.user_security_message import SecurityNotificationEvent, send_security_message
 from cmk.gui.valuespec import (
     Alternative,
     DualListChoice,
@@ -78,67 +78,128 @@ from cmk.gui.valuespec import (
     TextInput,
     UserID,
 )
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.audit_log_url import make_object_audit_log_url
+from cmk.gui.watolib.config_sync import get_site_globals
 from cmk.gui.watolib.groups_io import load_contact_group_information
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link, make_action_link
 from cmk.gui.watolib.mode import mode_registry, mode_url, ModeRegistry, redirect, WatoMode
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
 from cmk.gui.watolib.sites import ldap_connections_are_configurable
 from cmk.gui.watolib.timeperiods import load_timeperiods
+from cmk.gui.watolib.user_element_handover import (
+    CustomerSiteHandover,
+    element_kinds,
+    NewOwnerCandidates,
+    NewOwnerChoices,
+    published_elements_of,
+    users_needing_new_owner_choice,
+)
+from cmk.gui.watolib.user_element_handover import PublishedElement as PublishedUserElement
+from cmk.gui.watolib.user_element_kinds import ElementKind
 from cmk.gui.watolib.user_scripts import load_notification_scripts
 from cmk.gui.watolib.users import (
     create_user,
     delete_users,
-    edit_users,
+    edit_user,
     get_vs_user_idle_timeout,
     make_user_object_ref,
+    refuse_own_account,
     user_features_registry,
     verify_password_policy,
 )
+from cmk.livestatus_client import SiteConfigurations
+from cmk.shared_typing.mode_user_delete import (
+    NewOwner,
+    OwnerChoice,
+    PublishedElement,
+    UserDelete,
+    UserToDelete,
+)
 from cmk.utils import paths, render
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash, get_flashed_messages
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import (
+    makeactionuri,
+    makeactionuri_contextless,
+    makeuri,
+    makeuri_contextless,
+)
+
+from ._user_security_message import (
+    SecurityNotificationEvent,
+    send_security_message,
+)
+
+
+def _iter_ntop_connections(sites: SiteConfigurations) -> Iterator[dict]:
+    seen = {
+        site_id: get_site_globals(site_id, site_config).get("ntop_connection", {})
+        for site_id, site_config in sites.items()
+    } | {omd_site(): ntop_connection().get_connection()}
+    for conn in seen.values():
+        if conn:
+            yield conn
 
 
 def register(_mode_registry: ModeRegistry) -> None:
     _mode_registry.register(ModeUsers)
     _mode_registry.register(ModeEditUser)
+    _mode_registry.register(ModeDeleteUsers)
 
 
 def has_customer(
+    edition: Edition,
     user_cxn: UserConnector | None,
     cust_api: ABCCustomerAPI,
     user_spec: UserSpec,
 ) -> str | None:
-    if edition(paths.omd_root) is not Edition.CME:
+    if edition is not Edition.ULTIMATEMT:
         return None
 
-    if isinstance(user_cxn, LDAPUserConnector):
-        if user_cxn.customer_id is not None:
-            return cust_api.get_customer_name_by_id(user_cxn.customer_id)
+    if isinstance(user_cxn, LDAPUserConnector) and user_cxn.customer_id is not None:
+        return cust_api.get_customer_name_by_id(user_cxn.customer_id)
     return cust_api.get_customer_name(user_spec)
 
 
 class ModeUsers(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "users"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["users"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._job = UserSyncBackgroundJob()
         self._job_snapshot = UserSyncBackgroundJob().get_status_snapshot()
-        self._can_create_and_delete_users = edition(paths.omd_root) != Edition.CSE
+        self._can_create_and_delete_users = edition != Edition.CLOUD
 
+    @override
     def title(self) -> str:
         return _("Users")
 
+    @override
     def _topic_breadcrumb_item(self) -> Iterable[BreadcrumbItem]:
         # Since we are in the users mode, we don't need to add the
         # "Users" topic to the breadcrumb. Else we get "Users > Users"
         return ()
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         topics = (
             [
@@ -147,8 +208,12 @@ class ModeUsers(WatoMode):
                     entries=[
                         PageMenuEntry(
                             title=_("Add user"),
-                            icon_name="new",
-                            item=make_simple_link(folder_preserving_link([("mode", "edit_user")])),
+                            icon_name=StaticIcon(IconNames.new),
+                            item=make_simple_link(
+                                makeuri_contextless(
+                                    request, [("mode", "edit_user")], filename="wato.py"
+                                )
+                            ),
                             is_shortcut=True,
                             is_suggested=True,
                         ),
@@ -205,7 +270,7 @@ class ModeUsers(WatoMode):
             yield PageMenuEntry(
                 title=_("Delete users"),
                 shortcut_title=_("Delete selected users"),
-                icon_name="delete",
+                icon_name=StaticIcon(IconNames.delete),
                 item=make_confirmed_form_submit_link(
                     form_name="bulk_delete_form",
                     button_name="_bulk_delete_users",
@@ -219,7 +284,7 @@ class ModeUsers(WatoMode):
             yield PageMenuEntry(
                 title=_("Migrate users"),
                 shortcut_title=_("Migrate selected users"),
-                icon_name="migrate",
+                icon_name=StaticIcon(IconNames.migrate_users),
                 item=make_simple_link(
                     makeuri_contextless(
                         request,
@@ -238,25 +303,24 @@ class ModeUsers(WatoMode):
     def _page_menu_entries_synchronized_users(
         self, user_connections: Sequence[UserConnectionConfig]
     ) -> Iterator[PageMenuEntry]:
-        if _sync_possible(user_connections):
-            if not self._job_snapshot.is_active:
-                yield PageMenuEntry(
-                    title=_("Synchronize users"),
-                    icon_name="replicate",
-                    item=make_simple_link(makeactionuri(request, transactions, [("_sync", 1)])),
-                )
+        if _sync_possible(user_connections) and not self._job_snapshot.is_active:
+            yield PageMenuEntry(
+                title=_("Synchronize users"),
+                icon_name=StaticIcon(IconNames.replicate),
+                item=make_simple_link(makeactionuri(request, transactions.get(), [("_sync", 1)])),
+            )
 
-                yield PageMenuEntry(
-                    title=_("Last synchronization result"),
-                    icon_name="background_job_details",
-                    item=make_simple_link(self._job.detail_url()),
-                )
+            yield PageMenuEntry(
+                title=_("Last synchronization result"),
+                icon_name=StaticIcon(IconNames.background_job_details),
+                item=make_simple_link(self._job.detail_url()),
+            )
 
     def _page_menu_entries_user_messages(self) -> Iterator[PageMenuEntry]:
         if user.may("general.message"):
             yield PageMenuEntry(
                 title=_("Send user messages"),
-                icon_name="message",
+                icon_name=StaticIcon(IconNames.message),
                 item=make_simple_link("message.py"),
             )
 
@@ -264,41 +328,73 @@ class ModeUsers(WatoMode):
         if user.may("wato.custom_attributes"):
             yield PageMenuEntry(
                 title=_("Custom attributes"),
-                icon_name="custom_attr",
-                item=make_simple_link(folder_preserving_link([("mode", "user_attrs")])),
+                icon_name=StaticIcon(IconNames.custom_attr),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "user_attrs")], filename="wato.py")
+                ),
             )
 
         if ldap_connections_are_configurable():
             yield PageMenuEntry(
                 title=_("LDAP & Active Directory"),
-                icon_name="ldap",
-                item=make_simple_link(folder_preserving_link([("mode", "ldap_config")])),
+                icon_name=StaticIcon(IconNames.ldap),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "ldap_config")], filename="wato.py")
+                ),
             )
 
-        # The SAML2 config mode is only registered under non-CRE, non-CSE editions
+        # The SAML2 config mode is only registered under commercial (non cloud) editions
         if mode_registry.get("saml_config") is not None:
             yield PageMenuEntry(
-                title=_("SAML authentication"),
-                icon_name="saml",
-                item=make_simple_link(folder_preserving_link([("mode", "saml_config")])),
+                title=_("SAML connections"),
+                icon_name=StaticIcon(IconNames.saml),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "saml_config")], filename="wato.py")
+                ),
             )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url())
+
+        for message in get_flashed_messages():
+            html.show_message(message.msg)
 
         if self._can_create_and_delete_users and (
             delete_user := request.get_validated_type_input(UserId, "_delete")
         ):
-            delete_users(
+            customer_site_handover = user_features_registry.features().customer_site_handover(
+                config.sites, config.debug
+            )
+            if users_needing_new_owner_choice(
+                [delete_user], userdb.load_users(), customer_site_handover
+            ):
+                return redirect(ModeDeleteUsers.mode_url_for([delete_user]))
+            deleted = delete_users(
                 [delete_user],
                 user_features_registry.features().sites,
                 get_user_attributes(config.wato_user_attrs),
+                config.user_connections,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
                 use_git=config.wato_use_git,
                 acting_user=user,
+                pprint_value=config.wato_pprint_config,
+                user_permissions=UserPermissions.from_config(config, all_permissions()),
+                customer_site_handover=customer_site_handover,
+                new_owners={},
             )
+            if deleted.used_in_notification_rule:
+                self._render_related_rule_warning(deleted.used_in_notification_rule)
+            if deleted.deleted:
+                flash(
+                    _("Successfully deleted the following user '%(delete_user)s'")
+                    % {"delete_user": delete_user}
+                )
             return redirect(self.mode_url())
 
         if request.var("_sync"):
@@ -313,6 +409,9 @@ class ModeUsers(WatoMode):
                                 enforce_sync=True,
                                 custom_user_attributes=config.wato_user_attrs,
                                 default_user_profile=config.default_user_profile,
+                                user_permission_config=UserPermissionSerializableConfig.from_global_config(
+                                    config
+                                ),
                             ),
                         ),
                         background_job.InitialStatusArgs(
@@ -335,11 +434,20 @@ class ModeUsers(WatoMode):
         if self._can_create_and_delete_users and request.var("_bulk_delete_users"):
             self._bulk_delete_users_after_confirm(
                 get_user_attributes(config.wato_user_attrs),
+                config.user_connections,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
                 use_git=config.wato_use_git,
+                pprint_value=config.wato_pprint_config,
+                user_permissions=UserPermissions.from_config(config, all_permissions()),
+                customer_site_handover=user_features_registry.features().customer_site_handover(
+                    config.sites, config.debug
+                ),
             )
             return redirect(self.mode_url())
 
-        action_handler = gui_background_job.ActionHandler(self.breadcrumb())
+        action_handler = ActionHandler(self.breadcrumb())
         action_handler.handle_actions()
         if action_handler.did_acknowledge_job():
             self._job_snapshot = UserSyncBackgroundJob().get_status_snapshot()
@@ -349,27 +457,84 @@ class ModeUsers(WatoMode):
         return None
 
     def _bulk_delete_users_after_confirm(
-        self, user_attributes: Sequence[tuple[str, UserAttribute]], *, use_git: bool
+        self,
+        user_attributes: Sequence[tuple[str, UserAttribute]],
+        user_connections: Sequence[UserConnectionConfig],
+        *,
+        pending_changes: PendingChanges,
+        use_git: bool,
+        pprint_value: bool,
+        user_permissions: UserPermissions,
+        customer_site_handover: CustomerSiteHandover,
     ) -> None:
         selected_users = []
         users = userdb.load_users()
-        for varname, _value in request.itervars(prefix="_c_user_"):
+        for varname, _value in request.itervars(prefix=_SELECTION_ROW_PREFIX):
             if html.get_checkbox(varname):
-                user_id = UserId(
-                    base64.b64decode(varname.split("_c_user_")[-1].encode("utf-8")).decode("utf-8")
-                )
+                user_id = _user_of_selection_row(varname)
                 if user_id in users:
                     selected_users.append(user_id)
 
+        if users_needing_new_owner_choice(selected_users, users, customer_site_handover):
+            raise redirect(ModeDeleteUsers.mode_url_for(selected_users))
+
         if selected_users:
-            delete_users(
+            deleted = delete_users(
                 selected_users,
                 user_features_registry.features().sites,
                 user_attributes,
+                user_connections,
+                pending_changes=pending_changes,
                 use_git=use_git,
                 acting_user=user,
+                pprint_value=pprint_value,
+                user_permissions=user_permissions,
+                customer_site_handover=customer_site_handover,
+                new_owners={},
             )
 
+            if deleted.used_in_notification_rule:
+                self._render_related_rule_warning(deleted.used_in_notification_rule)
+
+            if deleted.deleted:
+                flash(
+                    _("Successfully deleted the following %(label)s: %(users)s")
+                    % {
+                        "label": ungettext("user", "users", len(deleted.deleted)),
+                        "users": (",").join(deleted.deleted),
+                    }
+                )
+
+    def _render_related_rule_warning(self, related_rules: dict[UserId, list[EventRule]]) -> None:
+        for user_id, rules in related_rules.items():
+            rule_count = len(rules)
+            rule_singular_plural = ungettext("rule", "rules", rule_count)
+            flash(
+                _(
+                    "The deleted user '%(user_id)s' is used as only specific user by %(rule_count)d notification %(rule_singular_plural)s. Please adjust the affected %(affected_rules)s."
+                )
+                % {
+                    "user_id": user_id,
+                    "rule_count": rule_count,
+                    "rule_singular_plural": rule_singular_plural,
+                    "affected_rules": html.render_a(
+                        _(" notification %(rule_singular_plural)s")
+                        % {"rule_singular_plural": rule_singular_plural},
+                        href=makeuri(
+                            request,
+                            [
+                                ("mode", "notifications"),
+                                ("search", f"\\b(?:users:|{user_id})\\b"),
+                                ("filled_in", "inpage_search_form"),
+                            ],
+                            filename="wato.py",
+                        ),
+                    ),
+                },
+                msg_type="warning",
+            )
+
+    @override
     def page(self, config: Config) -> None:
         if not self._job_snapshot.exists:
             # Skip if snapshot doesnt exists
@@ -400,14 +565,17 @@ class ModeUsers(WatoMode):
         users = userdb.load_users()
         with html.form_context("bulk_delete_form", method="POST"):
             self._show_user_list(
-                users, config.wato_user_attrs, user_online_maxage=config.user_online_maxage
+                users,
+                config.wato_user_attrs,
+                user_online_maxage=config.user_online_maxage,
+                table_row_limit=config.table_row_limit,
             )
         self._show_user_list_footer(users)
 
-    def _job_details_link(self):
+    def _job_details_link(self) -> HTML:
         return HTMLWriter.render_a("%s" % self._job.get_title(), href=self._job.detail_url())
 
-    def _job_details_url(self):
+    def _job_details_url(self) -> str:
         return makeuri_contextless(
             request,
             [
@@ -418,14 +586,14 @@ class ModeUsers(WatoMode):
             filename="wato.py",
         )
 
-    def _show_job_info(self):
+    def _show_job_info(self) -> None:
         if self._job_snapshot.is_active:
             html.h3(_("Current status of synchronization process"))
             html.browser_reload = 0.8
         else:
             html.h3(_("Result of last synchronization process"))
 
-        job_manager = gui_background_job.GUIBackgroundJobManager()
+        job_manager = GUIBackgroundJobManager()
         job_manager.show_job_details_from_snapshot(job_snapshot=self._job_snapshot)
         html.br()
 
@@ -435,6 +603,7 @@ class ModeUsers(WatoMode):
         custom_user_attributes: Sequence[CustomUserAttrSpec],
         *,
         user_online_maxage: int,
+        table_row_limit: int,
     ) -> None:
         user_attributes = get_user_attributes(custom_user_attributes)
         visible_custom_attrs = [
@@ -447,8 +616,14 @@ class ModeUsers(WatoMode):
         html.div("", id_="row_info")
 
         customer = customer_api()
-        with table_element("users", None, empty_text=_("No users are defined yet.")) as table:
+        with table_element(
+            "users",
+            None,
+            empty_text=_("No users are defined yet."),
+            limit=table_row_limit,
+        ) as table:
             online_threshold = time.time() - user_online_maxage
+            login_timeout_store = userdb.LoginTimeoutStore()
             for uid, user_spec in sorted(entries, key=lambda x: x[1].get("alias", x[0]).lower()):
                 table.row()
 
@@ -458,7 +633,9 @@ class ModeUsers(WatoMode):
                         "_toggle_group",
                         type_="button",
                         class_="checkgroup",
-                        onclick="cmk.selection.toggle_all_rows(this.form);",
+                        **ClickAction(
+                            action="selection_toggle_all_rows", arguments={"in_form": "true"}
+                        ).data_attributes(),
                         value="X",
                     ),
                     sortable=False,
@@ -466,7 +643,7 @@ class ModeUsers(WatoMode):
                 )
 
                 if uid != user.id:
-                    html.checkbox("_c_user_%s" % base64.b64encode(uid.encode("utf-8")).decode())
+                    html.checkbox(_selection_row(uid))
 
                 user_connection_id = user_spec.get("connector")
                 connection = get_connection(user_connection_id)
@@ -474,33 +651,47 @@ class ModeUsers(WatoMode):
                 # Buttons
                 table.cell(_("Actions"), css=["buttons"])
                 if connection:  # only show edit buttons when the connector is available and enabled
-                    edit_url = folder_preserving_link([("mode", "edit_user"), ("edit", uid)])
-                    html.icon_button(edit_url, _("Properties"), "edit")
+                    edit_url = makeuri_contextless(
+                        request, [("mode", "edit_user"), ("edit", uid)], filename="wato.py"
+                    )
+                    html.icon_button(edit_url, _("Properties"), StaticIcon(IconNames.edit))
 
                     if self._can_create_and_delete_users:
-                        clone_url = folder_preserving_link([("mode", "edit_user"), ("clone", uid)])
-                        html.icon_button(clone_url, _("Create a copy of this user"), "clone")
+                        clone_url = makeuri_contextless(
+                            request, [("mode", "edit_user"), ("clone", uid)], filename="wato.py"
+                        )
+                        html.icon_button(
+                            clone_url, _("Create a copy of this user"), StaticIcon(IconNames.clone)
+                        )
 
                 user_alias = user_spec.get("alias", "")
                 if self._can_create_and_delete_users:
                     delete_url = make_confirm_delete_link(
-                        url=make_action_link([("mode", "users"), ("_delete", uid)]),
+                        i18n=_,
+                        url=makeactionuri_contextless(
+                            request,
+                            transactions.get(),
+                            [("mode", "users"), ("_delete", uid)],
+                            filename="wato.py",
+                        ),
                         title=_("Delete user"),
                         suffix=user_alias,
-                        message=_("ID: %s") % uid,
+                        message=_("ID: %(uid)s") % {"uid": uid},
                     )
-                    html.icon_button(delete_url, _("Delete"), "delete")
+                    html.icon_button(delete_url, _("Delete"), StaticIcon(IconNames.delete))
 
-                notifications_url = folder_preserving_link(
+                notifications_url = makeuri_contextless(
+                    request,
                     [
                         ("mode", "user_notifications"),
                         ("user", uid),
-                    ]
+                    ],
+                    filename="wato.py",
                 )
                 html.icon_button(
                     notifications_url,
                     _("Custom notification table of this user"),
-                    "notifications",
+                    StaticIcon(IconNames.notifications),
                 )
 
                 # ID
@@ -510,25 +701,25 @@ class ModeUsers(WatoMode):
                 if user.may("wato.show_last_user_activity"):
                     last_seen, auth_type = userdb.get_last_seen(user_spec)
                     if last_seen >= online_threshold:
-                        title = _("Online (%s %s via %s)") % (
-                            render.date(last_seen),
-                            render.time_of_day(last_seen),
-                            auth_type,
-                        )
-                        img_txt = "checkmark"
+                        title = _("Online (%(date)s %(time)s via %(auth_type)s)") % {
+                            "date": render.date(last_seen),
+                            "time": render.time_of_day(last_seen),
+                            "auth_type": auth_type,
+                        }
+                        img_txt = StaticIcon(IconNames.checkmark)
                     elif last_seen != 0:
-                        title = _("Offline (%s %s via %s)") % (
-                            render.date(last_seen),
-                            render.time_of_day(last_seen),
-                            auth_type,
-                        )
-                        img_txt = "cross_grey"
+                        title = _("Offline (%(date)s %(time)s via %(auth_type)s)") % {
+                            "date": render.date(last_seen),
+                            "time": render.time_of_day(last_seen),
+                            "auth_type": auth_type,
+                        }
+                        img_txt = StaticIcon(IconNames.cross_grey)
                     elif last_seen == 0:
                         title = _("Never")
-                        img_txt = "hyphen"
+                        img_txt = StaticIcon(IconNames.hyphen)
 
                     table.cell(_("Act."))
-                    html.icon(img_txt, title)
+                    html.static_icon(img_txt, title=title)  # type: ignore[possibly-undefined]
 
                     table.cell(_("Last seen"))
                     if last_seen != 0:
@@ -539,7 +730,10 @@ class ModeUsers(WatoMode):
                         html.write_text_permissive(_("Never"))
 
                 if cust := has_customer(
-                    user_cxn=connection, cust_api=customer, user_spec=user_spec
+                    edition=self._edition,
+                    user_cxn=connection,
+                    cust_api=customer,
+                    user_spec=user_spec,
                 ):
                     table.cell(_("Customer"), cust)
 
@@ -573,18 +767,45 @@ class ModeUsers(WatoMode):
                 table.cell(_("Authentication"), auth_method)
 
                 table.cell(_("State"), sortable=False)
-                if user_spec["locked"]:
-                    html.icon("user_locked", _("The login is currently locked"))
+                if login_timeout_store.timeout_status(uid, None, datetime.now(), cleanup=False):
+                    html.static_icon(
+                        StaticIcon(IconNames.user_locked), title=_("Temporarily timed out")
+                    )
+                if user_spec.get("locked", False):
+                    html.static_icon(
+                        StaticIcon(IconNames.user_locked), title=_("The login is currently locked")
+                    )
+
+                if quarantine := user_spec.get("ldap_quarantine"):
+                    retention = active_config.ldap_quarantine_period
+                    quarantined_on = render.date(quarantine["quarantined_on"])
+                    if retention is not None:
+                        deletion = _("scheduled for deletion on %(date)s") % {
+                            "date": render.date(quarantine["quarantined_on"] + retention)
+                        }
+                    else:
+                        deletion = _("deletion pending on the next synchronization")
+                    html.static_icon(
+                        StaticIcon(IconNames.pending_task),
+                        title=_("Quarantined since %(date)s (source: %(source)s); %(deletion)s")
+                        % {
+                            "date": quarantined_on,
+                            "source": quarantine["connection_id"],
+                            "deletion": deletion,
+                        },
+                    )
 
                 if "disable_notifications" in user_spec and isinstance(
                     user_spec["disable_notifications"], bool
                 ):
-                    disable_notifications_opts = {"disable": user_spec["disable_notifications"]}
+                    disable_notifications_opts = {"disable": user_spec["disable_notifications"]}  # type: ignore[unreachable]
                 else:
                     disable_notifications_opts = user_spec.get("disable_notifications", {})
 
                 if disable_notifications_opts.get("disable", False):
-                    html.icon("notif_disabled", _("Notifications are disabled"))
+                    html.static_icon(
+                        StaticIcon(IconNames.notif_disabled), title=_("Notifications are disabled")
+                    )
 
                 # Full name / Alias
                 table.cell(_("Alias"), user_alias)
@@ -594,17 +815,10 @@ class ModeUsers(WatoMode):
 
                 # Roles
                 table.cell(_("Roles"))
-                if user_spec.get("roles", []):
-                    role_links = [
-                        (
-                            folder_preserving_link([("mode", "edit_role"), ("edit", role)]),
-                            roles[role].get("alias"),
-                        )
-                        for role in user_spec["roles"]
-                    ]
+                if role_links := _get_user_role_links(user_spec.get("roles", []), roles):
                     html.write_html(
                         HTML.without_escaping(", ").join(
-                            HTMLWriter.render_a(alias, href=link) for (link, alias) in role_links
+                            HTMLWriter.render_a(link.alias, href=link.url) for link in role_links
                         )
                     )
 
@@ -616,7 +830,11 @@ class ModeUsers(WatoMode):
                         contact_groups[c]["alias"] if c in contact_groups else c for c in cgs
                     ]
                     cg_urls = [
-                        folder_preserving_link([("mode", "edit_contact_group"), ("edit", c)])
+                        makeuri_contextless(
+                            request,
+                            [("mode", "edit_contact_group"), ("edit", c)],
+                            filename="wato.py",
+                        )
                         for c in cgs
                     ]
                     html.write_html(
@@ -652,12 +870,12 @@ class ModeUsers(WatoMode):
             html.open_div(class_="info")
             html.write_text_permissive(
                 _(
-                    "Note: you haven't defined any contact groups yet. If you <a href='%s'>"
+                    "Note: you haven't defined any contact groups yet. If you <a href='%(url)s'>"
                     "create some contact groups</a> you can assign users to them und thus "
                     "make them monitoring contacts. Only monitoring contacts can receive "
                     "notifications."
                 )
-                % url
+                % {"url": url}
             )
             html.write_text_permissive(
                 " you can assign users to them und thus "
@@ -667,23 +885,209 @@ class ModeUsers(WatoMode):
             html.close_div()
 
 
+class ModeDeleteUsers(WatoMode):
+    """Asks who takes over the published elements of the users to delete."""
+
+    @classmethod
+    @override
+    def name(cls) -> str:
+        return "delete_users"
+
+    @staticmethod
+    @override
+    def static_permissions() -> Collection[PermissionName]:
+        return ["users", "edit"]
+
+    @classmethod
+    @override
+    def parent_mode(cls) -> type[WatoMode] | None:
+        return ModeUsers
+
+    @classmethod
+    def mode_url_for(cls, users_to_delete: Sequence[UserId]) -> str:
+        # Kept on the server: a bulk deletion can select more users than fit into a URL.
+        selection_id = SelectionId.generate()
+        user.set_rowselection(
+            selection_id, "users", [_selection_row(user_id) for user_id in users_to_delete], "set"
+        )
+        return cls.mode_url(selection=selection_id)
+
+    @override
+    def title(self) -> str:
+        if len(user.get_rowselection(SelectionId.from_request(request), "users")) == 1:
+            return _("Delete user")
+        return _("Delete users")
+
+    @override
+    def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
+        return PageMenu(dropdowns=[], breadcrumb=breadcrumb)
+
+    @override
+    def page(self, config: Config) -> None:
+        users = userdb.load_users()
+        users_to_delete = _requested_users_to_delete(users)
+        api = customer_api()
+        permissions = UserPermissions.from_config(config, all_permissions())
+        customer_site_handover = user_features_registry.features().customer_site_handover(
+            config.sites, config.debug
+        )
+        kinds = element_kinds()
+        published = {user_id: published_elements_of(user_id) for user_id in users_to_delete}
+        sites_of = customer_site_handover.sites_of(users_to_delete, users)
+        with_elements = [
+            user_id for user_id in users_to_delete if published[user_id] or user_id in sites_of
+        ]
+        choices = NewOwnerCandidates(
+            users=users,
+            users_to_delete=users_to_delete,
+            api=api,
+            user_permissions=permissions,
+            customer_site_handover=customer_site_handover,
+            kinds=kinds,
+        ).choices(
+            {user_id: {item.kind for item in published[user_id]} for user_id in with_elements}
+        )
+        html.vue_component(
+            "cmk-mode-user-delete",
+            data=asdict(
+                _user_delete_props(
+                    users_to_delete,
+                    users,
+                    published,
+                    sites_of,
+                    choices,
+                    kinds,
+                    api,
+                    users_url=ModeUsers.mode_url(),
+                    notification_rules_url=makeuri_contextless(
+                        request,
+                        [("mode", "notifications"), ("filled_in", "inpage_search_form")],
+                        filename="wato.py",
+                    ),
+                )
+            ),
+        )
+
+
+def _user_delete_props(
+    users_to_delete: Sequence[UserId],
+    users: Mapping[UserId, UserSpec],
+    published: Mapping[UserId, Sequence[PublishedUserElement]],
+    sites_of: Mapping[UserId, Sequence[SiteId]],
+    choices: NewOwnerChoices,
+    kinds: Mapping[str, ElementKind],
+    api: ABCCustomerAPI,
+    *,
+    users_url: str,
+    notification_rules_url: str,
+) -> UserDelete:
+    return UserDelete(
+        users=[
+            UserToDelete(
+                id=user_id,
+                alias=users[user_id].get("alias", user_id),
+                customer=api.get_customer_name(users[user_id]) or None,
+                published=[
+                    PublishedElement(
+                        kind=item.kind,
+                        kind_title=kinds[item.kind].title,
+                        name=item.name,
+                        title=item.title,
+                    )
+                    for item in published[user_id]
+                ],
+                owner_choice=str(choices.choice_of[user_id]),
+                customer_sites=list(sites_of.get(user_id, [])),
+            )
+            for user_id in users_to_delete
+            if user_id in choices.choice_of
+        ],
+        users_without_elements=[
+            user_id for user_id in users_to_delete if user_id not in choices.choice_of
+        ],
+        owner_choices=[
+            OwnerChoice(
+                id=str(choice),
+                owners=[
+                    NewOwner(id=owner, title=f"{owner} - {users[owner].get('alias', owner)}")
+                    for owner in candidates
+                ],
+            )
+            for choice, candidates in enumerate(choices.candidates)
+        ],
+        users_url=users_url,
+        notification_rules_url=notification_rules_url,
+    )
+
+
+_SELECTION_ROW_PREFIX = "_c_user_"
+
+
+def _selection_row(user_id: UserId) -> str:
+    return _SELECTION_ROW_PREFIX + base64.b64encode(user_id.encode("utf-8")).decode()
+
+
+def _user_of_selection_row(row: str) -> UserId:
+    return UserId(
+        base64.b64decode(row.removeprefix(_SELECTION_ROW_PREFIX).encode("utf-8")).decode("utf-8")
+    )
+
+
+def _requested_users_to_delete(users: Mapping[UserId, UserSpec]) -> list[UserId]:
+    requested = [
+        _user_of_selection_row(row)
+        for row in user.get_rowselection(SelectionId.from_request(request), "users")
+    ]
+    if not requested:
+        raise MKUserError(None, _("No users to delete."))
+    if missing := [user_id for user_id in requested if user_id not in users]:
+        raise MKUserError(None, _("Unknown users: %(users)s") % {"users": ", ".join(missing)})
+    refuse_own_account(user.id, requested)
+    return list(dict.fromkeys(requested))
+
+
+class _RoleAlias(TypedDict):
+    alias: str
+
+
+class _RoleLinkSpec(NamedTuple):
+    alias: str
+    url: str
+
+
+def _get_user_role_links(
+    user_roles: list[str], roles: Mapping[str, _RoleAlias]
+) -> Sequence[_RoleLinkSpec]:
+    return [
+        _RoleLinkSpec(
+            alias=roles[user_role]["alias"] if user_role in roles else user_role,
+            url=makeuri_contextless(
+                request, [("mode", "edit_role"), ("edit", user_role)], filename="wato.py"
+            ),
+        )
+        for user_role in user_roles
+    ]
+
+
 # TODO: Create separate ModeCreateUser()
 # TODO: Move CME specific stuff to CME related class
 # TODO: Refactor action / page to use less hand crafted logic (valuespecs instead?)
 class ModeEditUser(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_user"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["users"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeUsers
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, edit: str) -> str: ...
@@ -693,15 +1097,17 @@ class ModeEditUser(WatoMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
+    @override
     def _breadcrumb_url(self) -> str:
         assert self._user_id is not None
         return self.mode_url(edit=self._user_id)
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
 
         # Load data that is referenced - in order to display dropdown
         # boxes and to check for validity.
@@ -712,8 +1118,9 @@ class ModeEditUser(WatoMode):
 
         self._vs_customer = customer_api().vs_customer()
 
-        self._can_edit_users = edition(paths.omd_root) != Edition.CSE
+        self._can_edit_users = edition != Edition.CLOUD
 
+    @override
     def _from_vars(self) -> None:
         # TODO: Should we turn the both fields below into UserId | None?
         try:
@@ -738,7 +1145,7 @@ class ModeEditUser(WatoMode):
 
         # TODO: Nuke the field below? It effectively hides facts about _user_id for mypy.
         self._is_new_user: bool = self._user_id is None
-        self._users = userdb.load_users(lock=transactions.is_transaction())
+        self._users = userdb.load_users(lock=request.has_var("_transid"))
         new_user = new_user_template("htpasswd", active_config.default_user_profile)
 
         if self._user_id is not None:
@@ -753,11 +1160,13 @@ class ModeEditUser(WatoMode):
             self._user.get("connector"), get_user_attributes(active_config.wato_user_attrs)
         )
 
+    @override
     def title(self) -> str:
         if self._is_new_user:
             return _("Add user")
-        return _("Edit user %s") % self._user_id
+        return _("Edit user %(user_id)s") % {"user_id": self._user_id}
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = make_simple_form_page_menu(
             _("User"), breadcrumb, form_name="user", button_name="_save"
@@ -777,13 +1186,15 @@ class ModeEditUser(WatoMode):
         if not self._is_new_user:
             yield PageMenuEntry(
                 title=_("Notification rules"),
-                icon_name="topic_events",
+                icon_name=StaticIcon(IconNames.topic_events),
                 item=make_simple_link(
-                    folder_preserving_link(
+                    makeuri_contextless(
+                        request,
                         [
                             ("mode", "user_notifications"),
                             ("user", self._user_id),
-                        ]
+                        ],
+                        filename="wato.py",
                     )
                 ),
             )
@@ -792,7 +1203,7 @@ class ModeEditUser(WatoMode):
             assert self._user_id is not None
             yield PageMenuEntry(
                 title=_("Audit log"),
-                icon_name="auditlog",
+                icon_name=StaticIcon(IconNames.auditlog),
                 item=make_simple_link(
                     make_object_audit_log_url(make_user_object_ref(self._user_id))
                 ),
@@ -801,17 +1212,22 @@ class ModeEditUser(WatoMode):
         if not self._is_new_user:
             yield PageMenuEntry(
                 title=_("Remove two-factor authentication"),
-                icon_name="2fa",
+                icon_name=StaticIcon(IconNames.twofa),
                 item=make_simple_link(
                     make_confirm_delete_link(
-                        url=make_action_link(
+                        i18n=_,
+                        url=makeactionuri_contextless(
+                            request,
+                            transactions.get(),
                             [
                                 ("mode", "edit_user"),
                                 ("user", self._user_id),
                                 ("_disable_two_factor", "1"),
-                            ]
+                            ],
+                            filename="wato.py",
                         ),
-                        title=_("Remove two-factor authentication of %s") % self._user_id,
+                        title=_("Remove two-factor authentication of %(user_id)s")
+                        % {"user_id": self._user_id},
                     )
                 ),
                 is_enabled=(
@@ -821,10 +1237,11 @@ class ModeEditUser(WatoMode):
                 ),
             )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("users"))
 
         if self._user_id is not None and request.has_var("_disable_two_factor"):
@@ -842,7 +1259,7 @@ class ModeEditUser(WatoMode):
             self._get_identity_userattrs(user_attrs)
 
         # We always store secrets for automation users. Also in editions that are not allowed
-        # to edit users *hust* CSE *hust*
+        # to edit users *hust* Cloud *hust*
         is_automation_user = self._user.get("is_automation_user", False)
         if is_automation_user or self._can_edit_users:
             self._get_security_userattrs(
@@ -850,6 +1267,8 @@ class ModeEditUser(WatoMode):
                 PasswordPolicy(
                     config.password_policy.get("min_length"),
                     config.password_policy.get("num_groups"),
+                    config.password_policy.get("wordlist_check", True),
+                    paths.wordlist_file,
                 ),
             )
 
@@ -882,16 +1301,27 @@ class ModeEditUser(WatoMode):
                 user_attrs,
                 user_features_registry.features().sites,
                 user_attributes,
+                config.user_connections,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
                 use_git=config.wato_use_git,
                 acting_user=user,
+                pprint_value=config.wato_pprint_config,
             )
         else:
-            edit_users(
-                {self._user_id: user_attrs},
+            edit_user(
+                self._user_id,
+                user_attrs,
                 user_features_registry.features().sites,
                 user_attributes,
+                config.user_connections,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
                 use_git=config.wato_use_git,
                 acting_user=user,
+                pprint_value=config.wato_pprint_config,
             )
 
         return redirect(mode_url("users"))
@@ -914,7 +1344,7 @@ class ModeEditUser(WatoMode):
         # Pager
         user_attrs["pager"] = request.get_str_input_mandatory("pager", "").strip()
 
-        if edition(paths.omd_root) is Edition.CME:
+        if self._edition is Edition.ULTIMATEMT:
             customer = self._vs_customer.from_html_vars("customer")
             self._vs_customer.validate_value(customer, "customer")
 
@@ -936,18 +1366,6 @@ class ModeEditUser(WatoMode):
                 user_attrs["authorized_sites"] = authorized_sites
             elif "authorized_sites" in user_attrs:
                 del user_attrs["authorized_sites"]
-
-        # ntopng
-        if is_ntop_available():
-            ntop_connection = get_ntop_connection_mandatory()
-            # ntop_username_attribute will be the name of the custom attribute or false
-            # see corresponding Setup rule
-            ntop_username_attribute = ntop_connection.get("use_custom_attribute_as_ntop_username")
-            if ntop_username_attribute:
-                # TODO: Dynamically fiddling around with a TypedDict is a bit questionable
-                user_attrs[ntop_username_attribute] = request.get_str_input_mandatory(  # type: ignore[literal-required]
-                    ntop_username_attribute
-                )
 
     def _increment_auth_serial(self, user_attrs: UserSpec) -> None:
         user_attrs["serial"] = user_attrs.get("serial", 0) + 1
@@ -1048,11 +1466,12 @@ class ModeEditUser(WatoMode):
         self._handle_auth_attributes(user_attrs, password_policy)
 
         # Roles
-        if edition(paths.omd_root) != Edition.CSE:
+        if self._edition != Edition.CLOUD:
             user_attrs["roles"] = [
-                role for role in self._roles.keys() if html.get_checkbox("role_" + role)
+                role for role in self._roles if html.get_checkbox("role_" + role)
             ]
 
+    @override
     def page(self, config: Config) -> None:
         # Let exceptions from loading notification scripts happen now
         load_notification_scripts()
@@ -1061,13 +1480,15 @@ class ModeEditUser(WatoMode):
             self._show_form(
                 config.default_language,
                 config.wato_user_attrs,
-                UserPermissions.from_config(config, permission_registry),
+                config.sites,
+                UserPermissions.from_config(config, all_permissions()),
             )
 
     def _show_form(
         self,
         default_language: str,
         custom_user_attributes: Sequence[CustomUserAttrSpec],
+        sites: SiteConfigurations,
         user_permissions: UserPermissions,
     ) -> None:
         html.prevent_password_auto_completion()
@@ -1075,7 +1496,7 @@ class ModeEditUser(WatoMode):
         is_automation_user = self._user.get("is_automation_user", False)
 
         if self._can_edit_users:
-            self._render_identity(custom_user_attr_topics)
+            self._render_identity(custom_user_attr_topics, sites)
             self._render_security(
                 {
                     "password",
@@ -1087,6 +1508,7 @@ class ModeEditUser(WatoMode):
                 },
                 custom_user_attr_topics,
                 is_automation_user,
+                sites,
                 user_permissions,
             )
         elif is_automation_user:
@@ -1097,29 +1519,37 @@ class ModeEditUser(WatoMode):
                 },
                 None,
                 is_automation_user,
+                sites,
                 user_permissions,
             )
 
         # Contact groups
         forms.header(_("Contact groups"), isopen=False)
         forms.section()
-        groups_page_url = folder_preserving_link([("mode", "contact_groups")])
-        hosts_assign_url = folder_preserving_link(
+        groups_page_url = makeuri_contextless(
+            request, [("mode", "contact_groups")], filename="wato.py"
+        )
+        hosts_assign_url = makeuri_contextless(
+            request,
             [
                 ("mode", "edit_ruleset"),
                 ("varname", "host_contactgroups"),
-            ]
+            ],
+            filename="wato.py",
         )
-        services_assign_url = folder_preserving_link(
+        services_assign_url = makeuri_contextless(
+            request,
             [
                 ("mode", "edit_ruleset"),
                 ("varname", "service_contactgroups"),
-            ]
+            ],
+            filename="wato.py",
         )
 
         if not self._contact_groups:
             html.write_text_permissive(
-                _("Please first create some <a href='%s'>contact groups</a>") % groups_page_url
+                _("Please first create some <a href='%(groups_page_url)s'>contact groups</a>")
+                % {"groups_page_url": groups_page_url}
             )
         else:
             entries = sorted(
@@ -1137,7 +1567,9 @@ class ModeEditUser(WatoMode):
                     html.hidden_field("cg_" + gid, "1" if is_member else "")
 
                 if not self._is_locked("contactgroups") or is_member:
-                    url = folder_preserving_link([("mode", "edit_contact_group"), ("edit", gid)])
+                    url = makeuri_contextless(
+                        request, [("mode", "edit_contact_group"), ("edit", gid)], filename="wato.py"
+                    )
                     html.a(alias, href=url)
                     html.br()
 
@@ -1148,14 +1580,18 @@ class ModeEditUser(WatoMode):
             _(
                 "Contact groups are used to assign monitoring "
                 "objects to users. If you haven't defined any contact groups yet, "
-                "then first <a href='%s'>do so</a>. "
+                "then first <a href='%(groups_page_url)s'>do so</a>. "
                 "Hosts and services can be assigned to contact groups using this "
-                "<a href='%s'>rule for hosts</a> and this "
-                "<a href='%s'>rule for services</a>.<br><br>"
+                "<a href='%(hosts_assign_url)s'>rule for hosts</a> and this "
+                "<a href='%(services_assign_url)s'>rule for services</a>.<br><br>"
                 "If you do not put the user into any contact group "
                 "then no monitoring contact will be created for the user."
             )
-            % (groups_page_url, hosts_assign_url, services_assign_url)
+            % {
+                "groups_page_url": groups_page_url,
+                "hosts_assign_url": hosts_assign_url,
+                "services_assign_url": services_assign_url,
+            }
         )
 
         forms.header(_("Notifications"), isopen=False)
@@ -1175,7 +1611,7 @@ class ModeEditUser(WatoMode):
                 "that is not known to the monitoring. "
                 "This can happen when you forward notifications from the Event Console. "
                 "<br><br>Notification fallback can also configured in the global "
-                'setting <a href="wato.py?mode=edit_configvar&varname=notification_fallback_email">'
+                'setting <a href="global_settings.py?varname=notification_fallback_email">'
                 "Fallback email address for notifications</a>."
             )
         )
@@ -1200,7 +1636,9 @@ class ModeEditUser(WatoMode):
         html.hidden_fields()
 
     def _render_identity(
-        self, custom_user_attr_topics: dict[str, list[tuple[str, UserAttribute]]]
+        self,
+        custom_user_attr_topics: dict[str, list[tuple[str, UserAttribute]]],
+        sites: SiteConfigurations,
     ) -> None:
         forms.header(_("Identity"))
 
@@ -1238,7 +1676,7 @@ class ModeEditUser(WatoMode):
         self._lockable_input("pager", "")
         html.help(_("The pager address is optional "))
 
-        if edition(paths.omd_root) is Edition.CME:
+        if self._edition is Edition.ULTIMATEMT:
             forms.section(self._vs_customer.title())
             self._vs_customer.render_input("customer", customer_api().get_customer_id(self._user))
 
@@ -1253,24 +1691,19 @@ class ModeEditUser(WatoMode):
             html.write_text_permissive(vs_sites.value_to_html(authorized_sites))
         html.help(vs_sites.help())
 
-        self._show_custom_user_attributes(custom_user_attr_topics.get("ident", []))
+        ident_attrs = custom_user_attr_topics.get("ident", [])
+        # ntop_alias is rendered conditionally below; split it out to avoid showing
+        # it unconditionally alongside the other identity attributes.
+        ntop_ident_attrs = [(n, a) for n, a in ident_attrs if n == "ntop_alias"]
+        self._show_custom_user_attributes([(n, a) for n, a in ident_attrs if n != "ntop_alias"])
 
-        # ntopng
-        if is_ntop_available():
-            ntop_connection = get_ntop_connection_mandatory()
-            # ntop_username_attribute will be the name of the custom attribute or false
-            # see corresponding Setup rule
-            ntop_username_attribute = ntop_connection.get("use_custom_attribute_as_ntop_username")
-            if ntop_username_attribute:
-                forms.section(_("ntopng username"))
-                self._lockable_input(ntop_username_attribute, "")
-                html.help(
-                    _(
-                        "The corresponding username in ntopng of the current Checkmk user. "
-                        "It is used, in case the user mapping to ntopng is configured to use this "
-                        "custom attribute"
-                    )
-                )
+        # ntopng — show the ntop_alias field only when the global setting is enabled
+        if ntop_connection().is_available():
+            for ntop_conn in _iter_ntop_connections(sites):
+                ntop_username_attribute = ntop_conn.get("use_custom_attribute_as_ntop_username")
+                if ntop_username_attribute == "ntop_alias" and ntop_ident_attrs:
+                    self._show_custom_user_attributes(ntop_ident_attrs)
+                    return
 
     def _render_security(
         self,
@@ -1286,6 +1719,7 @@ class ModeEditUser(WatoMode):
         ],
         custom_user_attr_topics: dict[str, list[tuple[str, UserAttribute]]] | None,
         is_automation: bool,
+        sites: SiteConfigurations,  # noqa: ARG002
         user_permissions: UserPermissions,
     ) -> None:
         forms.header(_("Security"))
@@ -1332,10 +1766,10 @@ class ModeEditUser(WatoMode):
                     )
                 else:
                     html.write_text_permissive(
-                        _("Not permitted to change the password. Change can not be enforced.")
+                        _("Not permitted to change the password. Change cannot be enforced.")
                     )
             else:
-                html.i(_("The password can not be changed (It is locked by the user connector)."))
+                html.i(_("The password cannot be changed (it is locked by the user connector)."))
                 html.hidden_field("_password", "")
                 html.hidden_field("_password2", "")
 
@@ -1356,16 +1790,23 @@ class ModeEditUser(WatoMode):
                 size=30,
                 id_="automation_secret",
                 placeholder="******" if "automation_secret" in self._user else "",
-                autocomplete="off",
+                autocomplete="new-password",
             )
             html.write_text_permissive(" ")
             html.open_b(style=["position: relative", "top: 4px;"])
             html.write_text_permissive(" &nbsp;")
             html.icon_button(
-                "javascript:cmk.wato.randomize_secret('automation_secret', '16', '%s');"
-                % _("Copied secret to clipboard"),
+                None,
                 _("Create random secret and copy secret to clipboard"),
-                "random",
+                StaticIcon(IconNames.random),
+                click_action=ClickAction(
+                    action="randomize_secret",
+                    arguments={
+                        "id": "automation_secret",
+                        "length": 16,
+                        "message": _("Copied secret to clipboard"),
+                    },
+                ),
             )
             html.close_b()
             html.close_div()
@@ -1377,7 +1818,7 @@ class ModeEditUser(WatoMode):
             )
             html.help(
                 _(
-                    "In order to reuse that secret for other rules, e.g. <i>Bi Aggregations</i>, <i>Dynamic host configuration</i>"
+                    "In order to reuse that secret for other rules, e.g. <i>Bi aggregations</i>, <i>Dynamic host configuration</i>"
                 )
             )
             html.close_div()
@@ -1439,13 +1880,17 @@ class ModeEditUser(WatoMode):
                 html.open_td()
                 if not self._is_locked("roles"):
                     html.checkbox("role_" + role_id, role_id in self._user.get("roles", []))
-                    url = folder_preserving_link([("mode", "edit_role"), ("edit", role_id)])
+                    url = makeuri_contextless(
+                        request, [("mode", "edit_role"), ("edit", role_id)], filename="wato.py"
+                    )
                     html.a(role["alias"], href=url)
                 else:
                     is_member = role_id in self._user.get("roles", [])
                     if is_member:
                         is_member_of_at_least_one = True
-                        url = folder_preserving_link([("mode", "edit_role"), ("edit", role_id)])
+                        url = makeuri_contextless(
+                            request, [("mode", "edit_role"), ("edit", role_id)], filename="wato.py"
+                        )
                         html.a(role["alias"], href=url)
                     html.hidden_field("role_" + role_id, "1" if is_member else "")
                 html.close_td()
@@ -1465,7 +1910,7 @@ class ModeEditUser(WatoMode):
             html.write_text_permissive(value)
             html.hidden_field(name, value)
         else:
-            html.text_input(name, value, size=73)
+            html.text_input(varname=name, default_value=value, size=73)
 
     def _pw_suffix(self) -> str:
         if self._is_new_user:
@@ -1478,7 +1923,7 @@ class ModeEditUser(WatoMode):
         checked when modifying an existing user"""
         return not self._is_new_user and attr in self._locked_attributes
 
-    def _vs_sites(self):
+    def _vs_sites(self) -> Alternative:
         return Alternative(
             title=_("Monitored sites"),
             help=_(
@@ -1518,7 +1963,7 @@ class ModeEditUser(WatoMode):
 
 
 def select_language(user_spec: UserSpec, default_language: str) -> None:
-    languages: Choices = [(ident, alias) for (ident, alias) in get_languages()]
+    languages: list[Choice] = [(ident, alias) for (ident, alias) in get_languages()]
     if not languages:
         return
 
@@ -1527,7 +1972,8 @@ def select_language(user_spec: UserSpec, default_language: str) -> None:
         0,
         (
             "_default_",
-            _("Use the default language (%s)") % get_language_alias(default_language),
+            _("Use the default language (%(language)s)")
+            % {"language": get_language_alias(default_language)},
         ),
     )
 
@@ -1561,4 +2007,23 @@ def _sync_possible(user_connections: Sequence[UserConnectionConfig]) -> bool:
     return any(
         connection.type() == ConnectorType.LDAP
         for _connection_id, connection in active_connections(user_connections)
+    )
+
+
+def _pending_changes(
+    *,
+    config: Config,
+    local_site: SiteId,
+    acting_user: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(config.sites),
+        local_site=local_site,
+        acting_user=acting_user,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=config.wato_use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
     )

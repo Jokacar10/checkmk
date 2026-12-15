@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/theoremlp/rules_multitool/main/lockfile.schema.json",
+  "clang-format": {
+    "binaries": [
+      {
+        "kind": "file",
+        "url": "https://ci-binary-artifacts-710145618630-eu-central-1-an.s3.eu-central-1.amazonaws.com/dl/llvm/clang-format/21.1.8/linux/amd64/static/bin",
+        "sha256": "e307841591a873835a68e811479855672d5c6b8ff80b0dbe143b1f798a8171d3",
+        "os": "linux",
+        "cpu": "x86_64"
+      }
+    ]
+  },
+  "clang-tidy": {
+    "binaries": [
+      {
+        "kind": "file",
+        "url": "https://ci-binary-artifacts-710145618630-eu-central-1-an.s3.eu-central-1.amazonaws.com/dl/llvm/clang-tidy/21.1.8/linux/amd64/static/bin",
+        "sha256": "c066bf447d4fb2b4d95bd933d8e86792d2fa634a1c06865ef466b97d61c92fd6",
+        "os": "linux",
+        "cpu": "x86_64"
+      }
+    ]
+  },
+  "ruff": {
+    "binaries": [
+      {
+        "kind": "archive",
+        "url": "https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3",
+        "file": "ruff-x86_64-unknown-linux-gnu/ruff",
+        "os": "linux",
+        "cpu": "x86_64"
+      }
+    ]
+  }
+}

@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import gzip
+import io
+import json
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+from cmk.ccc import store
+from cmk.ccc.hostaddress import HostName
+
+from .paths import InventoryPaths, TreePath, TreePathGz
+from .serialization import deserialize_tree, SDMetaAndRawTree, SDRawTree
+from .trees import ImmutableTree
+
+
+def rename(
+    omd_root: Path, *, old_host_name: HostName, new_host_name: HostName
+) -> Sequence[Literal["inv", "invarch"]]:
+    inv_paths = InventoryPaths(omd_root)
+    actions: set[Literal["inv", "invarch"]] = set()
+    for old_file_path, new_file_path in zip(
+        inv_paths.host_tree_files(HostName(old_host_name)),
+        inv_paths.host_tree_files(HostName(new_host_name)),
+        strict=True,
+    ):
+        try:
+            old_file_path.rename(new_file_path)
+            actions.add("inv")
+        except FileNotFoundError:
+            pass
+
+    for old_directory, new_directory in [
+        (
+            inv_paths.archive_host(HostName(old_host_name)),
+            inv_paths.archive_host(HostName(new_host_name)),
+        ),
+        (
+            inv_paths.delta_cache_host(HostName(old_host_name)),
+            inv_paths.delta_cache_host(HostName(new_host_name)),
+        ),
+    ]:
+        try:
+            shutil.move(old_directory, new_directory)
+            actions.add("invarch")
+        except FileNotFoundError:
+            pass
+
+    return list(actions)
+
+
+def load_tree_from_tree_path(tree_path: TreePath) -> ImmutableTree:
+    if raw_tree := store.load_text_from_file(tree_path.path):
+        return deserialize_tree(json.loads(raw_tree))
+    if raw_tree := store.load_object_from_file(tree_path.legacy, default=None, debug=False):
+        return deserialize_tree(raw_tree)
+    return ImmutableTree()
+
+
+def save_raw_tree(tree_path: TreePath, raw_tree: SDRawTree) -> None:
+    tree_path.path.parent.mkdir(parents=True, exist_ok=True)
+    store.save_text_to_file(tree_path.path, json.dumps(raw_tree) + "\n")
+
+
+def save_raw_tree_gz(tree_path_gz: TreePathGz, meta_and_raw_tree: SDMetaAndRawTree) -> None:
+    tree_path_gz.path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as f:
+        f.write((json.dumps(meta_and_raw_tree) + "\n").encode("utf-8"))
+    store.save_bytes_to_file(tree_path_gz.path, buf.getvalue())

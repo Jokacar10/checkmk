@@ -3,31 +3,36 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
+"""agent_siemens_plc
+
+Checkmk special agent for monitoring Siemens PLC devices.
+"""
+
 import argparse
 import logging
-import os
 import socket
 import sys
+from collections.abc import Iterator, Sequence
 from itertools import groupby
+from typing import Any
 
 import snap7
-from snap7.common import load_library
 from snap7.type import Areas
 
-from cmk.special_agents.v0_unstable.agent_common import SectionWriter
-
 # prevent snap7 logger to log errors directly to console
-snap7.common.logger.setLevel(logging.CRITICAL + 10)
+logging.getLogger("snap7").setLevel(logging.CRITICAL + 10)
 
 DATATYPES = {
     # type-name   size(bytes) parse-function
     # A size of None means the size is provided by configuration
-    "dint": (4, lambda data, offset, size, bit: _get_dint(data, offset)),
-    "real": (8, lambda data, offset, size, bit: snap7.util.get_real(data, offset)),
-    "bit": (1, lambda data, offset, size, bit: snap7.util.get_bool(data, offset, bit)),
+    "dint": (4, lambda data, offset, size, bit: _get_dint(data, offset)),  # noqa: ARG005
+    "real": (8, lambda data, offset, size, bit: snap7.util.get_real(data, offset)),  # noqa: ARG005
+    "bit": (1, lambda data, offset, size, bit: snap7.util.get_bool(data, offset, bit)),  # noqa: ARG005
     # str currently handles "zeichen" (character?) formated strings. For byte coded strings
     # we would have to use get_string(data, offset-1)) from snap7.utils
-    "str": (None, lambda data, offset, size, bit: data[offset : offset + size]),
+    "str": (None, lambda data, offset, size, bit: data[offset : offset + size]),  # noqa: ARG005
 }
 
 HOSTSPEC_HELP_TEXT = """HOSTSPECS:
@@ -59,7 +64,7 @@ VALUES:
                                 needs to be unique within a group of VALUETYPES."""
 
 
-def parse_spec(hostspec):
+def parse_spec(hostspec: str) -> dict[str, Any] | int:
     """
     >>> parse_spec('4fcm;10.2.90.20;0;2;102;merker,5.3,bit,flag,Filterturm_Sammelstoerung_Telefon')
     {\
@@ -87,8 +92,8 @@ def parse_spec(hostspec):
             return 1
 
         if ":" in p[0]:
-            area_name, db_number = p[0].split(":")
-            db_number = int(db_number)
+            area_name, db_number_str = p[0].split(":")
+            db_number = int(db_number_str)
         elif p[0] in ["merker", "input", "output", "counter", "timer"]:
             area_name, db_number = p[0], None
         else:
@@ -113,7 +118,7 @@ def parse_spec(hostspec):
             datatype = p[2]
         value.update(
             {
-                "datatype": datatype,
+                "datatype": datatype,  # type: ignore[dict-item]
             }
         )
 
@@ -136,9 +141,10 @@ def parse_spec(hostspec):
     }
 
 
-def parse_arguments(sys_argv):
+def parse_arguments(sys_argv: Sequence[str]) -> argparse.Namespace:
+    prog, description = __doc__.split("\n\n", maxsplit=1)
     parser = argparse.ArgumentParser(
-        "Checkmk Siemens PLC agent", formatter_class=argparse.RawTextHelpFormatter
+        prog=prog, description=description, formatter_class=argparse.RawTextHelpFormatter
     )
 
     parser.add_argument(
@@ -171,7 +177,7 @@ def parse_arguments(sys_argv):
     return parser.parse_args(sys_argv)
 
 
-def _get_dint(_bytearray, byte_index):
+def _get_dint(_bytearray: bytearray, byte_index: int) -> int:
     """
     Get int value from bytearray.
 
@@ -195,12 +201,14 @@ def _area_name_to_area_id(area_name: str) -> Areas:
     }[area_name]
 
 
-def _addresses_from_area_values(values):
+def _addresses_from_area_values(
+    values: list[dict[str, Any]],
+) -> tuple[int | None, int | None]:
     # We want to have a minimum number of reads. We try to only use
     # a single read and detect the memory area to fetch dynamically
     # based on the configured values
-    start_address = None
-    end_address = None
+    start_address: int | None = None
+    end_address: int | None = None
     for device_value in values:
         byte = device_value["byte"]
         if start_address is None or byte < start_address:
@@ -220,8 +228,10 @@ def _addresses_from_area_values(values):
     return start_address, end_address
 
 
-def _cast_values(values, start_address, area_value):
-    cast_values = []
+def _cast_values(
+    values: list[dict[str, Any]], start_address: int, area_value: bytearray
+) -> list[tuple[str, str, Any]]:
+    cast_values: list[tuple[str, str, Any]] = []
     for device_value in values:
         datatype = device_value["datatype"]
         if isinstance(datatype, tuple):
@@ -230,7 +240,7 @@ def _cast_values(values, start_address, area_value):
         else:
             size, parse_func = DATATYPES[datatype]
 
-        value = parse_func(
+        value = parse_func(  # type: ignore[no-untyped-call]
             area_value,
             device_value["byte"] - start_address,
             size,
@@ -242,7 +252,9 @@ def _cast_values(values, start_address, area_value):
     return cast_values
 
 
-def _group_device_values(device):
+def _group_device_values(
+    device: dict[str, Any],
+) -> Iterator[tuple[tuple[str, int | None], Iterator[dict[str, Any]]]]:
     """A device can have multiple sets of values. Group them by area name and db_number,
     so that the start and end address of the memroy area can be determined and only needs
     to be fetched once form the client.
@@ -272,22 +284,19 @@ def _group_device_values(device):
     )
 
 
-def _snap7error(hostname, custom_text, raw_error_message):
+def _snap7error(hostname: str, custom_text: str, raw_error_message: Exception) -> str:
     error_message = str(raw_error_message).replace("b' ", "'")
     return f"Host {hostname}: {custom_text}: {error_message}"
 
 
-def main(sys_argv=None):
+def main(sys_argv: Sequence[str] | None = None) -> None:
     args = parse_arguments(sys_argv or sys.argv[1:])
 
     socket.setdefaulttimeout(args.timeout)
 
-    # The dynamic library detection of snap7's load_library using ctypes.util.find_library does not
-    # work for some reason. Load the library from our standard path.
-    load_library(lib_location="%s/lib/libsnap7.so" % os.environ["OMD_ROOT"])
-
     client = snap7.client.Client()
 
+    has_error = False
     for device in args.hostspec:
         hostname = device["host_name"]
 
@@ -295,6 +304,7 @@ def main(sys_argv=None):
             client.connect(device["host_address"], device["rack"], device["slot"], device["port"])
         except Exception as e:
             sys.stderr.write(_snap7error(hostname, "Error connecting to device", e) + "\n")
+            has_error = True
             continue
 
         try:
@@ -302,6 +312,7 @@ def main(sys_argv=None):
         except Exception as e:
             cpu_state = None
             sys.stderr.write(_snap7error(hostname, "Error reading device CPU state", e) + "\n")
+            has_error = True
 
         parsed_area_values = []
         for (area_name, db_number), iter_values in _group_device_values(device):
@@ -310,23 +321,27 @@ def main(sys_argv=None):
             try:
                 area_value = client.read_area(
                     _area_name_to_area_id(area_name),
-                    db_number,
-                    start_address,
-                    size=end_address - start_address,
+                    db_number,  # type: ignore[arg-type]
+                    start_address,  # type: ignore[arg-type]
+                    size=end_address - start_address,  # type: ignore[operator]
                 )
             except Exception as e:
                 sys.stderr.write(_snap7error(hostname, "Error reading data area", e) + "\n")
+                has_error = True
                 continue
 
-            parsed_area_values.extend(_cast_values(values, start_address, area_value))
+            parsed_area_values.extend(_cast_values(values, start_address, area_value))  # type: ignore[arg-type]
 
-        with SectionWriter("siemens_plc_cpu_state", None) as writer:
-            if cpu_state is not None:
-                writer.append(cpu_state)
+        sys.stdout.write("<<<siemens_plc_cpu_state>>>\n")
+        if cpu_state is not None:
+            sys.stdout.write(f"{cpu_state}\n")
 
-        with SectionWriter("siemens_plc", None) as writer:
-            for values in parsed_area_values:
-                writer.append("{} {} {} {}".format(hostname, *values))
+        sys.stdout.write("<<<siemens_plc>>>\n")
+        for values in parsed_area_values:  # type: ignore[assignment]
+            sys.stdout.write("{} {} {} {}\n".format(hostname, *values))
+
+    if has_error:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

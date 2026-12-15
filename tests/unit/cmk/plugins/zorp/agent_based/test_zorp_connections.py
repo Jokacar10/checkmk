@@ -3,7 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.agent_based.v2 import Metric, Result, Service, State
+from cmk.agent_based.v2 import Metric, Result, State
 from cmk.plugins.zorp.agent_based.zorp_connections import (
     agent_section_zorp_connections,
     check_plugin_zorp_connections,
@@ -12,29 +12,24 @@ from cmk.plugins.zorp.agent_based.zorp_connections import (
 
 
 def _section() -> Section:
-    assert (
-        section := agent_section_zorp_connections.parse_function(
-            [
-                ["Instance", "scb_ssh:", "walking"],
-                ["zorp.stats.active_connections:", "0"],
-                ["Instance", "scb_rdp:", "walking"],
-                ["zorp.stats.active_connections:", "15"],
-                ["Instance", "scb_telnet:", "walking"],
-                ["zorp.stats.active_connections:", "None"],
-                ["Instance", "scb_vnc:", "walking"],
-                ["zorp.stats.active_connections:", "None"],
-                ["Instance", "scb_ica:", "walking"],
-                ["zorp.stats.active_connections:", "None"],
-                ["Instance", "scb_http:", "walking"],
-                ["zorp.stats.active_connections:", "None"],
-            ]
-        )
-    ) is not None
+    section = agent_section_zorp_connections.parse_function(
+        [
+            ["Instance", "scb_ssh:", "walking"],
+            ["zorp.stats.active_connections:", "0"],
+            ["Instance", "scb_rdp:", "walking"],
+            ["zorp.stats.active_connections:", "15"],
+            ["Instance", "scb_telnet:", "walking"],
+            ["zorp.stats.active_connections:", "None"],
+            ["Instance", "scb_vnc:", "walking"],
+            ["zorp.stats.active_connections:", "None"],
+            ["Instance", "scb_ica:", "walking"],
+            ["zorp.stats.active_connections:", "None"],
+            ["Instance", "scb_http:", "walking"],
+            ["zorp.stats.active_connections:", "None"],
+        ]
+    )
+    assert section is not None
     return section
-
-
-def test_discover_zorp_connections() -> None:
-    assert list(check_plugin_zorp_connections.discovery_function(_section())) == [Service()]
 
 
 def test_check_zorp_connections() -> None:

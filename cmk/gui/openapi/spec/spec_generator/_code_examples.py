@@ -9,19 +9,23 @@ be referenced in the result of _build_code_templates.
 
 """
 
+# mypy: disable-error-code="type-arg"
+
 import functools
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, cast, NamedTuple, TypeAlias
+from http import HTTPStatus
+from typing import Any, NamedTuple
 
 import jinja2
 from apispec import APISpec
 
+from cmk.ccc.jsontype import JsonSerializable
+from cmk.gui.openapi.framework import APIVersion
 from cmk.gui.openapi.restful_objects.params import fill_out_path_template
 from cmk.gui.openapi.restful_objects.type_defs import CodeSample, OpenAPIParameter
 from cmk.gui.openapi.spec.spec_generator._type_defs import SpecEndpoint
-from cmk.utils.jsontype import JsonSerializable
 
 CODE_TEMPLATE_MACROS = """
 {%- macro comments(comment_format="# ", request_schema_multiple=False) %}
@@ -76,8 +80,9 @@ import urllib.request
 
 HOST_NAME = "{{ hostname }}"
 SITE_NAME = "{{ site }}"
+API_VERSION = "{{ api_version }}"
 PROTO = "http" #[http|https]
-API_URL = f"{PROTO}://{HOST_NAME}/{SITE_NAME}/check_mk/api/1.0"
+API_URL = f"{PROTO}://{HOST_NAME}/{SITE_NAME}/check_mk/api/{API_VERSION}"
 
 USERNAME = "{{ username }}"
 PASSWORD = "{{ password }}"
@@ -98,7 +103,7 @@ request = urllib.request.Request(
         "Authorization": f"Bearer {USERNAME} {PASSWORD}",
         {%- if content_type %}
         "Accept": "{{ content_type }}",
-        {% endif %}
+        {%- endif %}
         {{- list_params(header_params) }}
     },
     {{- comments(comment_format="    # ", request_schema_multiple=request_schema_multiple) }}
@@ -124,8 +129,9 @@ CODE_TEMPLATE_CURL = """
 
 HOST_NAME="{{ hostname }}"
 SITE_NAME="{{ site }}"
+API_VERSION="{{ api_version }}"
 PROTO="http" #[http|https]
-API_URL="$PROTO://$HOST_NAME/$SITE_NAME/check_mk/api/1.0"
+API_URL="$PROTO://$HOST_NAME/$SITE_NAME/check_mk/api/$API_VERSION"
 
 USERNAME="{{ username }}"
 PASSWORD="{{ password }}"
@@ -146,7 +152,7 @@ curl {%- if includes_redirect %} -L {%- endif %} \\
   --header "Authorization: Bearer $USERNAME $PASSWORD" \\
   {%- if content_type %}
   --header "Accept: {{ content_type }}" \\
-  {% endif %}
+  {%- endif %}
 {%- for header in header_params %}
   --header "{{ header.name }}: {{ header.example }}" \\
 {%- endfor %}
@@ -178,8 +184,9 @@ CODE_TEMPLATE_HTTPIE = """
 #!/bin/bash
 HOST_NAME="{{ hostname }}"
 SITE_NAME="{{ site }}"
+API_VERSION="{{ api_version }}"
 PROTO="http" #[http|https]
-API_URL="$PROTO://$HOST_NAME/$SITE_NAME/check_mk/api/1.0"
+API_URL="$PROTO://$HOST_NAME/$SITE_NAME/check_mk/api/$API_VERSION"
 
 USERNAME="{{ username }}"
 PASSWORD="{{ password }}"
@@ -195,9 +202,9 @@ http {{ request_method | upper }} "$API_URL{{ request_endpoint | fill_out_parame
     "Authorization: Bearer $USERNAME $PASSWORD" \\
     {%- if content_type %}
     "Accept: {{ content_type }}" \\
-    {% endif %}
+    {%- endif %}
 {%- for header in header_params %}
-    '{{ header.name }}:{{ header.example }}' \\
+    '{{ header.name }}: {{ header.example }}' \\
 {%- endfor %}
 {%- if query_params %}
  {%- for param in query_params %}
@@ -226,8 +233,9 @@ import shutil {%- endif %}
 
 HOST_NAME = "{{ hostname }}"
 SITE_NAME = "{{ site }}"
+API_VERSION = "{{ api_version }}"
 PROTO = "http" #[http|https]
-API_URL = f"{PROTO}://{HOST_NAME}/{SITE_NAME}/check_mk/api/1.0"
+API_URL = f"{PROTO}://{HOST_NAME}/{SITE_NAME}/check_mk/api/{API_VERSION}"
 
 USERNAME = "{{ username }}"
 PASSWORD = "{{ password }}"
@@ -318,32 +326,7 @@ def first_sentence(text: str) -> str:
     return "".join(re.split(r"(\w\.)", text)[:2])
 
 
-def _transform_params(param_list):
-    """Transform a list of parameters to a dict addressable by name.
-
-    Args:
-        param_list:
-            A list of parameters.
-
-    Examples:
-
-        >>> _transform_params([
-        ...     {'name': 'foo', 'in': 'query'},
-        ...     'bar',
-        ...     {'name': 'ETag', 'in': 'header'},
-        ... ])
-        {'foo': {'name': 'foo', 'in': 'query'}}
-
-
-    Returns:
-        A dict with the key being the parameters name and the value being the parameter.
-    """
-    return {
-        param["name"]: param for param in param_list if "in" in param and param["in"] != "header"
-    }
-
-
-JsonObject: TypeAlias = dict[str, JsonSerializable]
+type JsonObject = dict[str, JsonSerializable]
 
 
 def _httpie_request_body_lines(prefix: str, field: JsonObject, lines: list[str]) -> list[str]:
@@ -360,9 +343,8 @@ def _httpie_request_body_lines(prefix: str, field: JsonObject, lines: list[str])
             case list():
                 lines.append(prefix + key + ":=" + "'" + json.dumps(example) + "'")
             case dict():
-                nested = cast(dict, example)
                 _httpie_request_body_lines(
-                    f"{prefix}{key}", {f"[{key}]": val for key, val in nested.items()}, lines
+                    f"{prefix}{key}", {f"[{key}]": val for key, val in example.items()}, lines
                 )
             case _:
                 raise ValueError(f"Value of unexpected type: {example} of type {type(example)}")
@@ -406,6 +388,7 @@ def code_samples(
     path_params: Sequence[OpenAPIParameter],
     query_params: Sequence[OpenAPIParameter],
     site_name: str,
+    api_version: APIVersion,
 ) -> list[CodeSample]:
     """Create a list of rendered code sample Objects
 
@@ -422,6 +405,7 @@ def code_samples(
                 .render(
                     hostname="localhost",
                     site=site_name,
+                    api_version=str(api_version),
                     username="automation",
                     password="test123",
                     content_type=spec_endpoint.content_type,
@@ -486,7 +470,7 @@ def _extract_example(parameters: Sequence[Mapping[str, object]]) -> Sequence[dic
     return out
 
 
-def format_nicely(value: Any, indent_level: int = 0) -> str:
+def format_nicely(value: object, indent_level: int = 0) -> str:
     if isinstance(value, dict):
         out = "{\n"
         indent_prefix = (indent_level + 1) * 4 * " "
@@ -530,7 +514,7 @@ def _jinja_environment(spec: APISpec) -> jinja2.Environment:
     >>> env = _jinja_environment(SPEC)  # doctest: +SKIP
     >>> result = env.get_template('curl').render(  # doctest: +SKIP
     ...     hostname='localhost',
-    ...     site='heute',
+    ...     site='mysite',
     ...     username='automation',
     ...     password='test123',
     ...     path_params=[],
@@ -548,9 +532,9 @@ def _jinja_environment(spec: APISpec) -> jinja2.Environment:
     # NOTE:
     # This is not a security problem, as this is an Environment which accepts no data from the web
     # but is only used to fill in our code examples.
-    tmpl_env = jinja2.Environment(  # nosec B701 # BNS:bbfc92
+    tmpl_env = jinja2.Environment(
         extensions=["jinja2.ext.loopcontrols"],
-        autoescape=False,  # because copy-paste we don't want HTML entities in our code examples.
+        autoescape=False,  # because copy-paste we don't want HTML entities in our code examples.  # noqa: S701
         loader=jinja2.DictLoader(TEMPLATES),
         undefined=jinja2.StrictUndefined,
         keep_trailing_newline=True,
@@ -586,21 +570,45 @@ def formatted_if_statement_for_responses(
 
     """
     formatted_str = ""
-    target_requests = "requests" == code_example
+    target_requests = code_example == "requests"
     status_code_field = "status_code" if target_requests else "status"
     retrieve_data_code = (
         "    pprint.pprint(resp.json())\n"
         if target_requests
         else "    pprint.pprint(json.loads(resp.read().decode()))\n"
     )
+
+    # some clients like requests follow redirects automatically, so the final
+    # response carries the status code of the redirect target, not the 3xx.
+    # we simply add all potentially relevant success status codes for such cases
+    if any(300 <= code < 400 for code in expected_response_status_codes):
+        if HTTPStatus.OK not in expected_response_status_codes:
+            expected_response_status_codes.append(HTTPStatus.OK)
+        if HTTPStatus.NO_CONTENT not in expected_response_status_codes:
+            expected_response_status_codes.append(HTTPStatus.NO_CONTENT)
+
+    if (
+        HTTPStatus.OK in expected_response_status_codes
+        and HTTPStatus.CREATED in expected_response_status_codes
+    ):
+        unknown_success = True
+        expected_response_status_codes.remove(HTTPStatus.CREATED)
+    else:
+        unknown_success = False
+
     for status_code in sorted(expected_response_status_codes):
         if status_code < 400:
+            status_check = (
+                "in (200, 201)"
+                if status_code == HTTPStatus.OK and unknown_success
+                else f"== {status_code}"
+            )
             if len(formatted_str) == 0:
-                formatted_str += f"if resp.{status_code_field} == {status_code}:\n"
+                formatted_str += f"if resp.{status_code_field} {status_check}:\n"
             else:
-                formatted_str += f"elif resp.{status_code_field} == {status_code}:\n"
+                formatted_str += f"elif resp.{status_code_field} {status_check}:\n"
 
-            if status_code == 200:
+            if status_code in (HTTPStatus.OK, HTTPStatus.CREATED):
                 if downloadable:
                     formatted_str += "    file_name = resp.headers['content-disposition'].split('filename=')[1].strip('\"')\n"
                     formatted_str += "    with open(file_name, 'wb') as out_file:\n"
@@ -615,10 +623,13 @@ def formatted_if_statement_for_responses(
 
                 else:
                     formatted_str += retrieve_data_code
-            elif status_code == 204:
+            elif status_code == HTTPStatus.NO_CONTENT:
                 formatted_str += "    print('Done')\n"
             elif status_code >= 300:
                 formatted_str += "    print('Redirected to', resp.headers['location'])\n"
+            else:
+                # unexpected status code, but we need to generate valid code
+                formatted_str += "    pass\n"
 
     if target_requests:
         formatted_str += "else:\n"
@@ -652,7 +663,7 @@ def to_param_dict(params: list[OpenAPIParameter]) -> dict[str, OpenAPIParameter]
 
 
 @jinja2.pass_context
-def fill_out_parameters(ctx: dict[str, Any], val: str) -> str:
+def fill_out_parameters(ctx: dict[str, Any], val: str) -> str:  # type: ignore[explicit-any, misc]
     """Fill out path parameters, either using the global parameter or the endpoint defined ones.
 
     This assumes the parameters to be defined as such:
@@ -691,7 +702,7 @@ def fill_out_parameters(ctx: dict[str, Any], val: str) -> str:
     return fill_out_path_template(val, to_param_dict(ctx["path_params"]))
 
 
-def indent(s, skip_lines=0, spaces=2):
+def indent(s: str, skip_lines: int = 0, spaces: int = 2) -> str:
     """Indent a text by a number of spaces.
 
     Lines can be skipped from the start by using the `skip_lines` parameter.

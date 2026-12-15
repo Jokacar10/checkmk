@@ -2,16 +2,23 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from __future__ import annotations
+
 
 from cmk import fields
 from cmk.gui import fields as gui_fields
 from cmk.gui.fields import base
 from cmk.gui.openapi.restful_objects import response_schemas
 
+_RULESET_NAME_HINT = (
+    "Note: Since Checkmk 3.0 discovery rulesets are referred to by"
+    " `discovery_parameters:<OLD NAME>`. Using `<OLD NAME>` on its"
+    " own will stop working in Checkmk 3.1."
+)
+
+
 RULESET_NAME = {
     "ruleset_name": fields.String(
-        description="The name of the ruleset.",
+        description=f"The name of the ruleset. {_RULESET_NAME_HINT}",
         example="host_groups",
         required=True,
     )
@@ -20,7 +27,7 @@ RULESET_NAME = {
 
 class RulesetExtensions(base.BaseSchema):
     name = fields.String(
-        description="The name of the ruleset",
+        description=f"The name of the ruleset. {_RULESET_NAME_HINT}",
         example="host_groups",
     )
     folder = gui_fields.FolderField(required=True, example="~router")
@@ -31,19 +38,19 @@ class RulesetExtensions(base.BaseSchema):
 
 
 class RulesetObject(response_schemas.DomainObject):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "ruleset",
         description="Domain type of this object.",
         example="ruleset",
     )
-    extensions = fields.Nested(
+    extensions = fields.Nested(  # type: ignore[mutable-override]
         RulesetExtensions,
         description="Specific attributes related to rulesets.",
     )
 
 
 class RulesetCollection(response_schemas.DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "ruleset",
         description="Domain type of this object.",
         example="ruleset",

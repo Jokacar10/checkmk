@@ -3,22 +3,27 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import abc
-from contextlib import contextmanager
-from typing import Any, Literal, TypeGuard
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, Literal, override, TypeGuard
 
 import cmk.gui.view_utils
-from cmk.gui.config import active_config
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import Row
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import output_funnel
-from cmk.gui.utils.urls import makeuri_contextless, urlencode_vars
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri_contextless, urlencode_vars
 
 from .helpers import get_state_assumption_key
 
@@ -41,8 +46,11 @@ class ABCFoldableTreeRenderer(abc.ABC):
         row: Row,
         omit_root: bool,
         expansion_level: int,
+        only_diff: bool,
         only_problems: bool,
         lazy: bool,
+        *,
+        escape_plugin_output: bool,
         wrap_texts: Literal["wrap", "nowrap"] = "nowrap",
         show_frozen_difference: bool = False,
     ) -> None:
@@ -50,8 +58,10 @@ class ABCFoldableTreeRenderer(abc.ABC):
         self._show_frozen_difference = show_frozen_difference
         self._omit_root = omit_root
         self._expansion_level = expansion_level
+        self._only_diff = only_diff
         self._only_problems = only_problems
         self._lazy = lazy
+        self._escape_plugin_output = escape_plugin_output
         self._wrap_texts = wrap_texts
         self._load_tree_state()
 
@@ -64,7 +74,7 @@ class ABCFoldableTreeRenderer(abc.ABC):
 
     @abc.abstractmethod
     def css_class(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def render(self) -> HTML:
         with output_funnel.plugged():
@@ -85,6 +95,7 @@ class ABCFoldableTreeRenderer(abc.ABC):
                 ("title", title),
                 ("omit_root", "yes" if self._omit_root else ""),
                 ("renderer", self.__class__.__name__),
+                ("only_diff", "yes" if self._only_diff else ""),
                 ("only_problems", "yes" if self._only_problems else ""),
                 ("reqhosts", ",".join("%s#%s" % sitehost for sitehost in affected_hosts)),
             ]
@@ -93,7 +104,7 @@ class ABCFoldableTreeRenderer(abc.ABC):
         html.open_div(id_=url_id, class_="bi_tree_container")
         self._show_subtree(
             tree,
-            path=tuple([("frozen_" if self._show_frozen_difference else "") + tree[2]["title"]]),
+            path=(("frozen_" if self._show_frozen_difference else "") + tree[2]["title"],),
             show_host=len(affected_hosts) > 1,
         )
         html.close_div()
@@ -106,13 +117,27 @@ class ABCFoldableTreeRenderer(abc.ABC):
         show_host: bool,
         frozen_marker_set: bool = False,
     ) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _get_tree(self) -> BIAggrTreeState:
         tree = self._row["aggr_treestate"]
+        if self._show_frozen_difference and self._only_diff:
+            tree = self._filter_tree_only_diff(tree)
         if self._only_problems:
             tree = self._filter_tree_only_problems(tree)
         return tree
+
+    def _filter_tree_only_diff(self, tree: BIAggrTreeState) -> BIAggrTreeState:
+        state, assumed_state, node, subtrees = tree
+        new_subtrees: list[BIAggrTreeState | BILeafTreeState] = []
+        for subtree in subtrees:
+            if subtree[2]["frozen_marker"]:
+                if is_leaf(subtree):
+                    new_subtrees.append(subtree)
+                elif is_aggr(subtree):
+                    new_subtrees.append(self._filter_tree_only_diff(subtree))
+
+        return state, assumed_state, node, new_subtrees
 
     # Convert tree to tree contain only node in non-OK state
     def _filter_tree_only_problems(self, tree: BIAggrTreeState) -> BIAggrTreeState:
@@ -146,14 +171,19 @@ class ABCFoldableTreeRenderer(abc.ABC):
     def _omit_content(self, path: tuple[str, ...]) -> bool:
         return self._lazy and not self._is_open(path)
 
-    def _get_mousecode(self, path: tuple[str, ...]) -> str:
-        return "%s(this, %d);" % (self._toggle_js_function(), self._omit_content(path))
+    def _get_mousecode(self, path: tuple[str, ...]) -> ClickAction:
+        return ClickAction(
+            action=self._toggle_click_action(),
+            arguments={"lazy": "true" if self._omit_content(path) else "false"},
+        )
 
     @abc.abstractmethod
-    def _toggle_js_function(self) -> str:
-        raise NotImplementedError()
+    def _toggle_click_action(self) -> Literal["bi_toggle_box", "bi_toggle_subtree"]:
+        raise NotImplementedError
 
-    def _show_leaf(self, tree: BILeafTreeState, show_host: bool) -> None:
+    def _show_leaf(
+        self, tree: BILeafTreeState, show_host: bool, frozen_marker_rendered: bool = False
+    ) -> None:
         site, host = tree[2]["host"]
         service = tree[2].get("service")
 
@@ -177,34 +207,42 @@ class ABCFoldableTreeRenderer(abc.ABC):
                 filename="view.py",
             )
 
-        with self._show_node(tree, show_host):
+        with self._show_node(tree, show_host, frozen_marker_rendered=frozen_marker_rendered):
             self._assume_icon(site, host, service)
 
             if show_host:
-                html.a(host.replace(" ", "&nbsp;"), href=host_url)
+                html.a(host.replace(" ", "&nbsp;"), href=host_url)  # type: ignore[possibly-undefined]
                 html.b(HTML.without_escaping("&diams;"), class_="bullet")
 
             if not service:
-                html.a(_("Host&nbsp;status"), href=host_url)
+                html.a(_("Host state"), href=host_url)  # type: ignore[possibly-undefined]
             else:
-                html.a(service.replace(" ", "&nbsp;"), href=service_url)
+                html.a(service.replace(" ", "&nbsp;"), href=service_url)  # type: ignore[possibly-undefined]
 
     @abc.abstractmethod
-    def _show_node(self, tree, show_host, mousecode=None, img_class=None):
-        raise NotImplementedError()
+    def _show_node(
+        self,
+        tree: BIAggrTreeState | BILeafTreeState,
+        show_host: bool,
+        mousecode: ClickAction | None = None,
+        img_class: str | None = None,
+        frozen_marker_rendered: bool = False,
+    ) -> AbstractContextManager[None]:
+        raise NotImplementedError
 
-    def _assume_icon(self, site, host, service):
+    def _assume_icon(self, site: str, host: str, service: str | None) -> None:
         ass = user.bi_assumptions.get(get_state_assumption_key(site, host, service))
         current_state = str(ass).lower()
 
         html.icon_button(
             url=None,
             title=_("Assume another state for this item (reload page to activate)"),
-            icon="assume_%s" % current_state,
-            onclick="cmk.bi.toggle_assumption(this, '{}', '{}', '{}');".format(
-                site, host, service.replace("\\", "\\\\") if service else ""
-            ),
+            icon=DynamicIconName("assume_%s" % current_state),
             cssclass="assumption",
+            click_action=ClickAction(
+                action="bi_toggle_assumption",
+                arguments={"site": site, "host": host, "service": service or ""},
+            ),
         )
 
     def _render_bi_state(self, state: int) -> str:
@@ -220,12 +258,15 @@ class ABCFoldableTreeRenderer(abc.ABC):
 
 
 class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
+    @override
     def css_class(self) -> str:
         return "aggrtree"
 
-    def _toggle_js_function(self) -> str:
-        return "cmk.bi.toggle_subtree"
+    @override
+    def _toggle_click_action(self) -> Literal["bi_toggle_box", "bi_toggle_subtree"]:
+        return "bi_toggle_subtree"
 
+    @override
     def _show_subtree(
         self,
         tree: BIAggrTreeState | BILeafTreeState,
@@ -234,7 +275,7 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
         frozen_marker_set: bool = False,
     ) -> None:
         if is_leaf(tree):
-            self._show_leaf(tree, show_host)
+            self._show_leaf(tree, show_host, frozen_marker_set)
             return
         if not is_aggr(tree):
             raise ValueError("Invalid tree state")
@@ -242,14 +283,17 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
         html.open_span(class_="title")
 
         is_empty = len(tree[3]) == 0
-        if is_empty:
-            mc = None
-        else:
-            mc = self._get_mousecode(path)
+        mc = None if is_empty else self._get_mousecode(path)
 
         css_class = "open" if self._is_open(path) else "closed"
 
-        with self._show_node(tree, show_host, mousecode=mc, img_class=css_class):
+        with self._show_node(
+            tree,
+            show_host,
+            mousecode=mc,
+            img_class=css_class,
+            frozen_marker_rendered=frozen_marker_set,
+        ):
             if tree[2].get("icon"):
                 html.write_html(html.render_icon(tree[2]["icon"]))
                 html.write_text_permissive("&nbsp;")
@@ -258,7 +302,7 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
                 html.icon_button(
                     tree[2]["docu_url"],
                     _("Context information about this rule"),
-                    "url",
+                    StaticIcon(IconNames.url),
                     target="_blank",
                 )
                 html.write_text_permissive("&nbsp;")
@@ -287,9 +331,10 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
         frozen_marker_set: bool,
     ) -> None:
         if not node[2].get("hidden"):
-            new_path = tuple([*path, node[2]["title"]])
+            new_path = (*path, node[2]["title"])
             frozen_marker = node[2].get("frozen_marker")
             frozen_aggregation_css = ""
+            frozen_symbol = ""
             tooltip_text = ""
             if not frozen_marker_set and frozen_marker and self._show_frozen_difference:
                 if frozen_marker.status == "new":
@@ -297,17 +342,25 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
                         tooltip_text = _("This node is not in the frozen aggregation")
                     else:
                         tooltip_text = _("These nodes are not in the frozen aggregation")
+                    frozen_symbol = "+"
                     frozen_aggregation_css = "frozen_aggregation missing_in_frozen_aggregation"
-                else:
+                elif frozen_marker.status == "missing":
                     if is_leaf(new_path):
                         tooltip_text = _("This node is only in the frozen aggregation")
                     else:
                         tooltip_text = _("These nodes are only in the frozen aggregation")
+                    frozen_symbol = "-"
                     frozen_aggregation_css = "frozen_aggregation only_in_frozen_aggregation"
+                elif frozen_marker.status == "changed":
+                    tooltip_text = _(
+                        "This node is configured differently in the frozen aggregation"
+                    )
+                    frozen_symbol = "~"
+                    frozen_aggregation_css = "frozen_aggregation changed_in_frozen_aggregation"
             html.open_li(class_=frozen_aggregation_css)
-            if frozen_aggregation_css and frozen_marker:
+            if frozen_aggregation_css and frozen_marker and frozen_symbol:
                 html.span(
-                    "+" if frozen_marker.status == "new" else "-",
+                    frozen_symbol,
                     class_=["frozen_marker", frozen_marker.status],
                     title=tooltip_text,
                 )
@@ -320,13 +373,15 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
             html.close_li()
 
     @contextmanager
-    def _show_node(
+    @override
+    def _show_node(  # type: ignore[misc]
         self,
-        tree,
-        show_host,
-        mousecode=None,
-        img_class=None,
-    ):
+        tree: BIAggrTreeState | BILeafTreeState,
+        show_host: bool,
+        mousecode: ClickAction | None = None,
+        img_class: str | None = None,
+        frozen_marker_rendered: bool = False,
+    ) -> Iterator[None]:
         # Check if we have an assumed state: comparing assumed state (tree[1]) with state (tree[0])
         if tree[1] and tree[0] != tree[1]:
             addclass = ["assumed"]
@@ -347,9 +402,9 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
         if mousecode:
             if img_class:
                 html.img(
-                    src=theme.url("images/tree_closed.svg"),
+                    src=theme.detect_icon_path("tree_closed", prefix="icon_"),
                     class_=["treeangle", img_class],
-                    onclick=mousecode,
+                    **mousecode.data_attributes(),
                 )
 
             html.open_span(class_=["content", "name"])
@@ -358,27 +413,46 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
         # TODO: Check whehter tree[0]["in_downtime"] == 2 is possible at all. Seems like this is
         #       deprecated and that by now the "in_downtime" field holds a boolean value
         if tree[0]["in_downtime"] == 2:
-            icon_name = "downtime"
+            icon_name = StaticIcon(IconNames.downtime)
             icon_title = _("This element is currently in a scheduled downtime.")
 
         elif tree[0]["in_downtime"] == 1:
             # only display host downtime if the service has no own downtime
-            icon_name = "downtime"
+            icon_name = StaticIcon(IconNames.downtime)
             icon_title = _("One of the subelements is in a scheduled downtime.")
 
         if tree[0]["acknowledged"]:
-            icon_name = "ack"
+            icon_name = StaticIcon(IconNames.ack)
             icon_title = _("This problem has been acknowledged.")
 
         if not tree[0]["in_service_period"]:
-            icon_name = "outof_serviceperiod"
+            icon_name = StaticIcon(IconNames.outof_serviceperiod)
             icon_title = _("This element is currently not in its service period.")
 
+        changed_title, changed_details = "", ""
+        if frozen_marker := tree[2].get("frozen_marker"):
+            if frozen_marker.status == "parent":
+                icon_name = StaticIcon(IconNames.warning)
+                icon_title = _("This node has nested aggregation differences.")
+            elif frozen_marker.status == "changed":
+                changed_title = _("This node is configured differently in the frozen aggregation")
+                changed_details = frozen_marker.details or _("configuration changed")
+                if not frozen_marker_rendered:
+                    # The root branch never passes through _show_child, so this is the
+                    # only place its own marker can be shown.
+                    icon_name = StaticIcon(IconNames.warning)
+                    icon_title = changed_title
+
         if icon_name and icon_title:
-            html.icon(icon_name, title=icon_title, class_=["icon", "bi"])
+            html.static_icon(icon_name, title=icon_title, css_classes=["icon", "bi"])
         try:
             yield
         finally:
+            if changed_title:
+                # Spelled out next to the label so the difference is readable without
+                # hovering; the tooltip repeats the full explanation.
+                html.write_text_permissive("&nbsp;")
+                html.i(f"({changed_details})", class_="frozen_hint", title=changed_title)
             if mousecode:
                 if str(effective_state["state"]) in tree[2].get("state_messages", {}):
                     html.b(HTML.without_escaping("&diams;"), class_="bullet")
@@ -388,10 +462,13 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
 
                 html.close_span()
 
+            # self._row is not a real livestatus row...
+            # According to my printf debugging this seems to come from cmk/bi/trees.py:convert_result_to_legacy_format
             output: HTML = cmk.gui.view_utils.format_plugin_output(
                 effective_state["output"],
                 request=request,
-                shall_escape=active_config.escape_plugin_output,
+                must_escape=True,
+                shall_escape=self._escape_plugin_output,
             )
 
             if output:
@@ -406,12 +483,15 @@ class FoldableTreeRendererTree(ABCFoldableTreeRenderer):
 
 
 class FoldableTreeRendererBoxes(ABCFoldableTreeRenderer):
+    @override
     def css_class(self) -> str:
         return "aggrtree_box"
 
-    def _toggle_js_function(self) -> str:
-        return "cmk.bi.toggle_box"
+    @override
+    def _toggle_click_action(self) -> Literal["bi_toggle_box", "bi_toggle_subtree"]:
+        return "bi_toggle_box"
 
+    @override
     def _show_subtree(
         self,
         tree: BIAggrTreeState | BILeafTreeState,
@@ -447,7 +527,7 @@ class FoldableTreeRendererBoxes(ABCFoldableTreeRenderer):
             html.open_span(
                 id_="%d:%s" % (self._expansion_level or 0, self._path_id(path)),
                 class_=classes,
-                onclick=mc,
+                **(mc.data_attributes() if mc else {}),
             )
 
             if is_leaf(tree):
@@ -468,16 +548,26 @@ class FoldableTreeRendererBoxes(ABCFoldableTreeRenderer):
             html.close_span()
 
     @contextmanager
-    def _show_node(self, tree, show_host, mousecode=None, img_class=None):
+    @override
+    def _show_node(  # type: ignore[misc]
+        self,
+        tree: BIAggrTreeState | BILeafTreeState,
+        show_host: bool,
+        mousecode: ClickAction | None = None,
+        img_class: str | None = None,
+        frozen_marker_rendered: bool = False,
+    ) -> Iterator[None]:
         yield
 
-    def _assume_icon(self, site, host, service):
+    @override
+    def _assume_icon(self, site: str, host: str, service: str | None) -> None:
         return  # No assume icon with boxes
 
 
 class ABCFoldableTreeRendererTable(FoldableTreeRendererTree):
     _mirror = False
 
+    @override
     def _show_tree(self) -> None:
         td_style = None if self._wrap_texts == "wrap" else "white-space: nowrap;"
 

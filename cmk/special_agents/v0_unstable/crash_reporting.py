@@ -4,15 +4,16 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 import traceback
-from typing import Literal
+from typing import Literal, override
 
-import cmk.ccc.version as cmk_version
+import cmk.ccc.version_info as cmk_version_info
 import cmk.utils.paths
-from cmk.ccc.crash_reporting import ABCCrashReport, CrashReportStore, make_crash_report_base_path
+from cmk.crash import ABCCrashReport, CrashReportStore, make_crash_report_base_path
 
 
 class AgentCrashReport(ABCCrashReport[None]):
     @classmethod
+    @override
     def type(cls) -> Literal["agent"]:
         return "agent"
 
@@ -22,7 +23,7 @@ def create_agent_crash_dump() -> str:
         crash = AgentCrashReport(
             crash_report_base_path=make_crash_report_base_path(cmk.utils.paths.omd_root),
             crash_info=AgentCrashReport.make_crash_info(
-                cmk_version.get_general_version_infos(cmk.utils.paths.omd_root), None
+                cmk_version_info.get_general_version_infos(cmk.utils.paths.omd_root), None
             ),
         )
         CrashReportStore().save(crash)

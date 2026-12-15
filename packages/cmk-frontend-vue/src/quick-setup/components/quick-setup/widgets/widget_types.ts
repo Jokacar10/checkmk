@@ -4,8 +4,7 @@
  * conditions defined in the file COPYING, which is part of this source code package.
  */
 import type { FormSpec } from 'cmk-shared-typing/typescript/vue_formspec_components'
-
-import type { TranslatedString } from '@/lib/i18nString'
+import type { TranslatedString } from 'cmk-ui-library/lib/i18nString'
 
 import type { ValidationMessages } from '@/form'
 
@@ -52,6 +51,16 @@ export interface NoteTextWidgetProps {
 export interface DialogWidgetProps {
   /** @property {TranslatedString}  text - Text to be displayed */
   text: TranslatedString
+  /** @property {'info' | 'warning'}  variant - Severity of the alert box */
+  variant?: 'info' | 'warning'
+  /** @property {FormKeyCondition | null}  condition - Show the dialog only while it is met */
+  condition?: FormKeyCondition | null
+}
+
+/** The value of the form spec `form_spec_id` contains the key `key` */
+export interface FormKeyCondition {
+  form_spec_id: string
+  key: string
 }
 
 export interface TextWidgetProps {
@@ -60,6 +69,12 @@ export interface TextWidgetProps {
 
   /** @property {TranslatedString}  tooltip - Text used as tooltip */
   tooltip?: TranslatedString | null
+}
+
+export interface CodeWidgetProps {
+  code: string
+  title: TranslatedString
+  download_filename?: string | null
 }
 
 export interface CompositeWidgetProps {
@@ -90,13 +105,13 @@ export interface ConditionalNotificationStageWidgetProps extends CompositeWidget
 
 type ConditionalNotificationDialogWidgetTarget = 'svc_filter' | 'recipient'
 
-export interface ConditionalNotificationDialogWidgetProps
-  extends ConditionalNotificationStageWidgetProps {
+export interface ConditionalNotificationDialogWidgetProps extends ConditionalNotificationStageWidgetProps {
   target: ConditionalNotificationDialogWidgetTarget
 }
 
 type SingleWidgetSpec =
   | TextWidgetProps
+  | CodeWidgetProps
   | NoteTextWidgetProps
   | DialogWidgetProps
   | ListWidgetProps
@@ -104,7 +119,13 @@ type SingleWidgetSpec =
   | FormSpecRecapWidgetProps
 type CompositeWidgetSpec = CollapsibleWidgetProps | ConditionalNotificationStageWidgetProps
 
-type SingleWidgetType = 'text' | 'note_text' | 'list_of_widgets' | 'form_spec' | 'form_spec_recap'
+type SingleWidgetType =
+  | 'text'
+  | 'code'
+  | 'note_text'
+  | 'list_of_widgets'
+  | 'form_spec'
+  | 'form_spec_recap'
 type CompositeWidgetType =
   | 'collapsible'
   | 'conditional_notification_host_event_stage_widget'

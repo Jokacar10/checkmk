@@ -2,38 +2,36 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 """Mode for activating pending changes. Does also replication with
 remote sites in distributed Setup."""
 
-import ast
 import enum
-import json
-import os
-import tarfile
 from collections.abc import Collection, Iterator, Sequence
-from typing import Literal
+from pathlib import Path
+from typing import Literal, NamedTuple, override
 
-from livestatus import SiteConfiguration, SiteConfigurations
-
-import cmk.gui.watolib.changes as _changes
+from cmk.ccc import tar_archive
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
-from cmk.ccc.site import SiteId
-from cmk.ccc.version import Edition, edition, edition_has_enforced_licensing
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition, edition_has_enforced_licensing
 from cmk.gui import forms
+from cmk.gui.background_job.job import JobStatusStates
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import active_config, Config
-from cmk.gui.display_options import display_options
 from cmk.gui.exceptions import HTTPRedirect, MKUserError
-from cmk.gui.htmllib.generator import HTMLWriter
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import Request, request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.page_menu import (
     make_checkbox_selection_topic,
-    make_javascript_action,
-    make_javascript_link,
+    make_click_action_link,
     make_simple_link,
     PageMenu,
     PageMenuDropdown,
@@ -41,37 +39,61 @@ from cmk.gui.page_menu import (
     PageMenuTopic,
     show_confirm_cancel_dialog,
 )
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
-from cmk.gui.site_config import is_distributed_setup_remote_site
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.search import index as search_index
 from cmk.gui.sites import SiteStatus
 from cmk.gui.table import Foldable, init_rowselect, table_element
-from cmk.gui.type_defs import ActionResult, PermissionName, ReadOnlySpec
+from cmk.gui.type_defs import ActionResult, ReadOnlySpec
 from cmk.gui.user_sites import activation_sites
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.roles import UserPermissionSerializableConfig
 from cmk.gui.utils.selection_id import SelectionId
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import makeactionuri, makeuri_contextless
 from cmk.gui.valuespec import Checkbox, Dictionary, DictionaryEntry, TextAreaUnicode
 from cmk.gui.watolib import activate_changes, backup_snapshots, read_only
 from cmk.gui.watolib.activate_changes import (
     affects_all_sites,
     ConfigWarnings,
+    deserialize_domain_requests,
+    get_status_for_site,
     has_been_activated,
     is_foreign_change,
     prevent_discard_changes,
+    RemoteActivationBackgroundJob,
+    RemoteActivationStatus,
     verify_remote_site_config,
 )
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.automation_commands import AutomationCommand, AutomationCommandRegistry
-from cmk.gui.watolib.automations import MKAutomationException
-from cmk.gui.watolib.config_domain_name import ABCConfigDomain, DomainRequest, DomainRequests
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link, folder_tree, Host
+from cmk.gui.watolib.backup_snapshots import get_last_wato_snapshot_file
+from cmk.gui.watolib.config_domain_name import ABCConfigDomain, DomainRequests
+from cmk.gui.watolib.hosts_and_folders import (
+    FolderTree,
+    make_folder_tree,
+)
 from cmk.gui.watolib.mode import ModeRegistry, WatoMode
 from cmk.gui.watolib.objref import ObjectRef, ObjectRefType
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
+from cmk.gui.watolib.site_changes import ChangeSpec
+from cmk.gui.watolib.sites import site_management_registry
+from cmk.licensing.helper import init_logging_if_missing
+from cmk.licensing.registry import get_licensing_user_effect
+from cmk.licensing.usage import get_license_usage_report_validity, LicenseUsageReportValidity
+from cmk.livestatus_client import SiteConfiguration, SiteConfigurations
 from cmk.utils import paths, render
-from cmk.utils.licensing.registry import get_licensing_user_effect
-from cmk.utils.licensing.usage import get_license_usage_report_validity, LicenseUsageReportValidity
-from cmk.utils.setup_search_index import request_index_rebuild
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeactionuri, makeuri_contextless
 
 from .sites import sort_sites
 
@@ -81,11 +103,13 @@ def register(
     mode_registry: ModeRegistry,
     automation_command_registry: AutomationCommandRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("ajax_start_activation", PageAjaxStartActivation))
-    page_registry.register(PageEndpoint("ajax_activation_state", PageAjaxActivationState))
+    page_registry.register(PageEndpoint("ajax_start_activation", PageAjaxStartActivation()))
+    page_registry.register(PageEndpoint("ajax_activation_state", PageAjaxActivationState()))
     mode_registry.register(ModeActivateChanges)
     mode_registry.register(ModeRevertChanges)
     automation_command_registry.register(AutomationActivateChanges)
+    automation_command_registry.register(AutomationActivateChangesStart)
+    automation_command_registry.register(AutomationActivateChangesGetStatus)
 
 
 class ActivationState(enum.Enum):
@@ -100,9 +124,9 @@ def _show_activation_state_messages(title: str, message: str, state: ActivationS
     html.open_span()
     match state:
         case ActivationState.WARNING:
-            html.icon("host_svc_problems_dark")
+            html.static_icon(StaticIcon(IconNames.host_svc_problems_dark))
         case ActivationState.ERROR:
-            html.icon("host_svc_problems")
+            html.static_icon(StaticIcon(IconNames.host_svc_problems))
     html.close_span()
     html.close_div()  # activation_state
 
@@ -116,60 +140,35 @@ def _show_activation_state_messages(title: str, message: str, state: ActivationS
     html.close_div()  # activation_state_message_container
 
 
-def _extract_from_file(filename: str, elements: dict[str, backup_snapshots.DomainSpec]) -> None:
-    if not isinstance(elements, dict):
-        raise NotImplementedError()
-
-    with tarfile.open(filename, "r") as opened_file:
-        backup_snapshots.extract_snapshot(opened_file, elements)
-
-
-def _extract_snapshot(snapshot_file):
-    _extract_from_file(
-        backup_snapshots.snapshot_dir + snapshot_file, backup_snapshots.backup_domains
-    )
-
-
-def _get_snapshots() -> list[str]:
-    snapshots: list[str] = []
-    try:
-        for f in os.listdir(backup_snapshots.snapshot_dir):
-            if os.path.isfile(backup_snapshots.snapshot_dir + f):
-                snapshots.append(f)
-        snapshots.sort(reverse=True)
-    except OSError:
-        pass
-    return snapshots
-
-
-def _get_last_wato_snapshot_file(*, debug: bool) -> None | str:
-    for snapshot_file in _get_snapshots():
-        status = backup_snapshots.get_snapshot_status(
-            snapshot=snapshot_file,
-            debug=debug,
-        )
-        if status["type"] == "automatic" and not status["broken"]:
-            return snapshot_file
-    return None
+def _extract_snapshot(snapshot_file: str) -> None:
+    filepath = Path(backup_snapshots.snapshot_dir + snapshot_file)
+    if not isinstance(backup_snapshots.backup_domains, dict):
+        raise NotImplementedError
+    with tar_archive.open_path_indexed(filepath, compression="*") as opened_file:
+        backup_snapshots.extract_snapshot(opened_file, backup_snapshots.backup_domains)
 
 
 class ModeRevertChanges(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "revert_changes"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["discard"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._changes = activate_changes.ActivateChanges()
-        self._changes.load(list(active_config.sites))
+        self._changes.load(list(activation_sites(active_config.sites)))
 
+    @override
     def title(self) -> str:
         return _("Revert changes")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -191,7 +190,7 @@ class ModeRevertChanges(WatoMode):
         if user.may("wato.sites"):
             yield PageMenuEntry(
                 title=_("Sites"),
-                icon_name="sites",
+                icon_name=StaticIcon(IconNames.sites),
                 item=make_simple_link(
                     makeuri_contextless(
                         request,
@@ -203,88 +202,106 @@ class ModeRevertChanges(WatoMode):
         if user.may("wato.auditlog"):
             yield PageMenuEntry(
                 title=_("Audit log"),
-                icon_name="auditlog",
-                item=make_simple_link(folder_preserving_link([("mode", "auditlog")])),
+                icon_name=StaticIcon(IconNames.auditlog),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "auditlog")], filename="wato.py")
+                ),
             )
 
-    def _may_discard_changes(self, read_only_config: ReadOnlySpec, *, debug: bool) -> bool:
-        if not user.may("wato.activate"):
-            return False
+    def _may_discard_changes(
+        self, read_only_config: ReadOnlySpec, *, file_to_restore: str | None
+    ) -> bool:
+        return (
+            user.may("wato.activate")
+            and user.may("wato.discard")
+            and not read_only.blocks_changes(read_only_config)
+            and bool(file_to_restore)
+        )
 
-        if not user.may("wato.discard"):
-            return False
-
-        if read_only.is_enabled(read_only_config) and not read_only.may_override(read_only_config):
-            return False
-
-        if not _get_last_wato_snapshot_file(debug=debug):
-            return False
-
-        return True
-
+    @override
     def action(self, config: Config) -> ActionResult:
         if request.var("_action") != "discard":
             return None
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
-        if not self._may_discard_changes(config.wato_read_only, debug=config.debug):
+        activation_site_ids = list(activation_sites(config.sites))
+
+        file_to_restore = get_last_wato_snapshot_file(debug=config.debug)
+
+        if not self._may_discard_changes(config.wato_read_only, file_to_restore=file_to_restore):
             return None
 
         if not self._changes.has_changes():
             return None
 
-        # Now remove all currently pending changes by simply restoring the last automatically
-        # taken snapshot. Then activate the configuration. This should revert all pending changes.
-        file_to_restore = _get_last_wato_snapshot_file(debug=config.debug)
-
+        # Revert all pending changes by restoring the last automatically taken snapshot, then
+        # activate the restored configuration to make it effective again.
         if not file_to_restore:
             raise MKUserError(None, _("There is no Setup snapshot to be restored."))
 
-        msg = _("Discarded pending changes (restored %s)") % file_to_restore
+        msg = _("Discarded pending changes (restored %(file_to_restore)s)") % {
+            "file_to_restore": file_to_restore
+        }
 
         # All sites and domains can be affected by a restore: Better restart everything.
-        _changes.add_change(
-            action_name="changes-discarded",
-            text=msg,
-            user_id=user.id,
-            domains=ABCConfigDomain.enabled_domains(),
-            need_restart=True,
-            use_git=config.wato_use_git,
+        _pending_changes(config, omd_site(), user.id).add(
+            Change(
+                action_name="changes-discarded",
+                text=msg,
+                domains=[d.ident() for d in ABCConfigDomain.enabled_domains()],
+                force_restart=True,
+            ),
+            ChangeScope.all_activation_sites(),
         )
 
         _extract_snapshot(file_to_restore)
-        activate_changes.execute_activate_changes(
-            [d.get_domain_request([]) for d in ABCConfigDomain.enabled_domains()],
-            is_remote_site=is_distributed_setup_remote_site(config.sites),
+        search_index.request_rebuild()
+
+        active_config.sites = site_management_registry["site_management"].load_sites()
+        reverted_site_ids = list(activation_sites(active_config.sites))
+        local_site = omd_site()
+
+        # Activate the local site since its files were just rewritten
+        manager = activate_changes.ActivateChangesManager()
+        manager.changes.load(reverted_site_ids)
+        manager.start(
+            sites=[local_site],
+            source="GUI",
+            # A tree of its own, read after the snapshot restored the folders
+            tree=make_folder_tree(config),
+            all_site_configs=active_config.sites,
+            user_permission_config=UserPermissionSerializableConfig.from_global_config(config),
+            max_snapshots=config.wato_max_snapshots,
+            use_git=config.wato_use_git,
+            debug=config.debug,
+            comment=msg,
+            activate_foreign=True,
         )
 
-        for site_id in activation_sites(config.sites):
-            self._changes.confirm_site_changes(site_id)
+        # No snapshot restored on the remote sites, just clear the obsolete change log entries
+        for site_id in activation_site_ids:
+            if site_id != local_site:
+                self._changes.confirm_site_changes(site_id)
 
-        request_index_rebuild()
-
-        make_header(
-            html,
-            self.title(),
-            breadcrumb=self.breadcrumb(),
-            show_body_start=display_options.enabled(display_options.H),
-            show_top_heading=display_options.enabled(display_options.T),
-        )
-        html.open_div(class_="wato")
-        html.show_message(_("Successfully discarded all pending changes."))
-        html.footer()
+        # TODO: Show the live progress of the revert activation on the target page. Reverting OMD
+        # settings restarts the site's apache (the change is added with force_restart=True), and
+        # that restart truncates/races any progress monitor we render in this flow.
+        # For now the activation runs in the background and the user has to reload the page to see
+        # the result
+        flash(_("Reverting pending changes. Reload this page to see the current status."))
         return HTTPRedirect(makeuri_contextless(request, [("mode", ModeActivateChanges.name())]))
 
+    @override
     def page(self, config: Config) -> None:
         if not self._changes.has_changes():
             html.open_div(class_="wato")
             html.show_message(_("No pending changes."))
-            html.footer()
+            html.close_div()
             return
 
-        confirm_url = makeactionuri(request, transactions, [("_action", "discard")])
+        confirm_url = makeactionuri(request, transactions.get(), [("_action", "discard")])
         cancel_url = makeuri_contextless(
             request,
             [("mode", ModeActivateChanges.name())],
@@ -296,7 +313,7 @@ class ModeRevertChanges(WatoMode):
                     " This also includes any changes made since the last activation that did not "
                     "require manual activation (marked with "
                 )
-                + html.render_icon("info_circle")
+                + html.render_static_icon(StaticIcon(IconNames.info_circle))
                 + ")"
             ),
             class_="confirm_info",
@@ -308,15 +325,22 @@ class ModeRevertChanges(WatoMode):
             cancel_url,
             message,
             confirm_text=_("Revert changes"),
+            post_confirm_waiting_text=_("Reverting pending changes."),
         )
 
         _change_table(
-            list(activation_sites(config.sites)), self._changes.changes, _("Revert changes")
+            make_folder_tree(config),
+            list(activation_sites(config.sites)),
+            self._changes.changes,
+            _("Revert changes"),
         )
 
 
 def _change_table(
-    activation_site_ids: Sequence[SiteId], changes: list[tuple[str, dict]], title: str
+    tree: FolderTree,
+    activation_site_ids: Sequence[SiteId],
+    changes: list[tuple[str, ChangeSpec]],
+    title: str,
 ) -> None:
     with table_element(
         "changes",
@@ -324,7 +348,7 @@ def _change_table(
         sortable=False,
         searchable=False,
         css="changes",
-        limit=None,
+        limit=0,
         empty_text=_("Currently there are no changes to activate."),
         foldable=Foldable.FOLDABLE_STATELESS,
     ) as table:
@@ -338,23 +362,28 @@ def _change_table(
             table.row(css=[" ".join(css)])
 
             table.cell("", css=["buttons"])
-            rendered = render_object_ref_as_icon(change["object"])
+            rendered = render_object_ref_as_icon(tree, change["object"])
             if rendered:
                 html.write_html(rendered)
 
             if has_been_activated(change):
-                html.icon("info_circle", _("This change is already activated"))
+                html.static_icon(
+                    StaticIcon(IconNames.info_circle), title=_("This change is already activated")
+                )
 
             table.cell(_("Time"), render.date_and_time(change["time"]), css=["narrow nobr"])
             table.cell(_("User"), css=["narrow nobr"])
             html.write_text_permissive(change["user_id"] if change["user_id"] else "")
             if is_foreign_change(change):
-                html.icon("foreign_changes", _("This change has been made by another user"))
+                html.static_icon(
+                    StaticIcon(IconNames.foreign_changes),
+                    title=_("This change has been made by another user"),
+                )
 
             icon_code = (
-                html.render_icon(
-                    "no_revert",
-                    _(
+                html.render_static_icon(
+                    StaticIcon(IconNames.no_revert),
+                    title=_(
                         "Change is not revertible. Activate this change to unblock the reverting of pending changes."
                     ),
                 )
@@ -362,9 +391,9 @@ def _change_table(
                 else HTML.empty()
             )
 
-            # Text is already escaped (see ActivateChangesWriter._add_change_to_site). We have
-            # to handle this in a special way because of the SiteChanges file format. Would be
-            # cleaner to transport the text type (like AuditLogStore is doing it).
+            # Text is already escaped (see PendingChanges.add). We have to handle this in a
+            # special way because of the SiteChanges file format. Would be cleaner to
+            # transport the text type (like AuditLogStore is doing it).
             table.cell(_("Change"), icon_code + HTML.without_escaping(change["text"]))
 
             table.cell(_("Affected sites"), css=["affected_sites"])
@@ -379,23 +408,30 @@ class ModeActivateChanges(WatoMode):
     VAR_SPECIAL_AGENT_NAME = "special_agent_name"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "changelog"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return []
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._changes = activate_changes.ActivateChanges()
-        self._changes.load(list(active_config.sites))
-        self._license_usage_report_validity = get_license_usage_report_validity()
+        self._changes.load(list(activation_sites(active_config.sites)))
+        self._license_usage_report_validity = get_license_usage_report_validity(
+            omd_root=paths.omd_root,
+            logger=init_logging_if_missing(paths.omd_root),
+        )
         self._quick_setup_origin = request.get_ascii_input(self.VAR_ORIGIN) == "quick_setup"
 
+    @override
     def title(self) -> str:
         return _("Activate pending changes")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         self._select_sites_with_pending_changes(config.sites)
         return PageMenu(
@@ -408,9 +444,7 @@ class ModeActivateChanges(WatoMode):
                             title=_("On all sites"),
                             entries=list(
                                 self._page_menu_entries_all_sites(
-                                    activation_site_ids := list(
-                                        activation_sites(active_config.sites)
-                                    ),
+                                    activation_site_ids := list(activation_sites(config.sites)),
                                     config.wato_read_only,
                                     debug=config.debug,
                                 )
@@ -448,7 +482,7 @@ class ModeActivateChanges(WatoMode):
         if user.may("wato.sites"):
             yield PageMenuEntry(
                 title=_("Sites"),
-                icon_name="sites",
+                icon_name=StaticIcon(IconNames.sites),
                 item=make_simple_link(
                     makeuri_contextless(
                         request,
@@ -460,8 +494,10 @@ class ModeActivateChanges(WatoMode):
         if user.may("wato.auditlog"):
             yield PageMenuEntry(
                 title=_("Audit log"),
-                icon_name="auditlog",
-                item=make_simple_link(folder_preserving_link([("mode", "auditlog")])),
+                icon_name=StaticIcon(IconNames.auditlog),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "auditlog")], filename="wato.py")
+                ),
             )
 
     def _page_menu_entries_all_sites(
@@ -473,7 +509,7 @@ class ModeActivateChanges(WatoMode):
         enabled = False
         disabled_tooltip: str | None = None
         if self._changes.has_changes():
-            if not _get_last_wato_snapshot_file(debug=debug):
+            if not get_last_wato_snapshot_file(debug=debug):
                 enabled = False
                 disabled_tooltip = _("No snapshot to restore available.")
             elif self._changes.discard_changes_forbidden(activation_site_ids):
@@ -491,7 +527,7 @@ class ModeActivateChanges(WatoMode):
 
         yield PageMenuEntry(
             title=_("Revert changes"),
-            icon_name="revert",
+            icon_name=StaticIcon(IconNames.revert),
             item=make_simple_link(
                 makeuri_contextless(
                     request,
@@ -511,11 +547,13 @@ class ModeActivateChanges(WatoMode):
 
         yield PageMenuEntry(
             title=_("Activate on selected sites"),
-            icon_name={
-                "icon": "save",
-                "emblem": "refresh",
-            },
-            item=make_javascript_link('cmk.activation.activate_changes("selected")'),
+            icon_name=StaticIcon(
+                IconNames.save,
+                emblem="refresh",
+            ),
+            item=make_click_action_link(
+                ClickAction(action="activate_changes", arguments={"mode": "selected"})
+            ),
             name="activate_selected",
             is_shortcut=True,
             is_suggested=True,
@@ -525,30 +563,25 @@ class ModeActivateChanges(WatoMode):
     def _may_discard_changes(
         self, read_only_config: ReadOnlySpec, activation_site_ids: Sequence[SiteId], *, debug: bool
     ) -> bool:
-        if not user.may("wato.discard"):
-            return False
+        return (
+            user.may("wato.discard")
+            and (
+                user.may("wato.discardforeign")
+                or not self._changes.has_foreign_changes_on_any_site(activation_site_ids)
+            )
+            and self._may_activate_changes(read_only_config, activation_site_ids)
+            and bool(get_last_wato_snapshot_file(debug=debug))
+        )
 
-        if not user.may("wato.discardforeign") and self._changes.has_foreign_changes_on_any_site(
-            activation_site_ids
-        ):
-            return False
-
-        if not self._may_activate_changes(read_only_config, activation_site_ids):
-            return False
-
-        if not _get_last_wato_snapshot_file(debug=debug):
-            return False
-
-        return True
-
-    def _license_allows_activation(self):
-        if edition(paths.omd_root) in (Edition.CME, Edition.CCE):
-            # TODO: move to CCE handler to avoid is_cloud_edition check
+    def _license_allows_activation(self) -> bool:
+        if self._edition in (Edition.ULTIMATEMT, Edition.ULTIMATE):
+            # TODO: move to CCE handler to avoid is_ultimate_edition check
             license_usage_report_valid = (
                 self._license_usage_report_validity
-                != LicenseUsageReportValidity.older_than_five_days
+                != LicenseUsageReportValidity.older_than_sixty_days
             )
             block_effect = get_licensing_user_effect(
+                paths.omd_root,
                 licensing_settings_link=makeuri_contextless(
                     request, [("mode", "licensing")], filename="wato.py"
                 ),
@@ -559,19 +592,17 @@ class ModeActivateChanges(WatoMode):
     def _may_activate_changes(
         self, read_only_config: ReadOnlySpec, activation_site_ids: Sequence[SiteId]
     ) -> bool:
-        if not user.may("wato.activate"):
-            return False
+        return (
+            user.may("wato.activate")
+            and (
+                user.may("wato.activateforeign")
+                or not self._changes.has_foreign_changes_on_any_site(activation_site_ids)
+            )
+            and not read_only.blocks_changes(read_only_config)
+            and self._license_allows_activation()
+        )
 
-        if not user.may("wato.activateforeign") and self._changes.has_foreign_changes_on_any_site(
-            activation_site_ids
-        ):
-            return False
-
-        if read_only.is_enabled(read_only_config) and not read_only.may_override(read_only_config):
-            return False
-
-        return self._license_allows_activation()
-
+    @override
     def page(self, config: Config) -> None:
         self._quick_setup_activation_msg()
         self._activation_msg()
@@ -582,42 +613,42 @@ class ModeActivateChanges(WatoMode):
 
         self._show_license_validity()
 
-        self._activation_status(activation_site_configs := activation_sites(config.sites))
+        self._activation_status(
+            activation_site_configs := activation_sites(config.sites),
+            table_row_limit=config.table_row_limit,
+        )
 
         if self._changes.has_pending_changes():
             _change_table(
+                make_folder_tree(config),
                 list(activation_site_configs),
                 self._changes.pending_changes,
                 _("Pending changes"),
             )
 
-    def _quick_setup_activation_msg(self):
+    def _quick_setup_activation_msg(self) -> None:
         if not (self._quick_setup_origin and self._changes.has_pending_changes()):
             return
 
         message = html.render_div(
             (
                 html.render_div(
-                    _("Activate the changes by clicking the Activate on selected sites button.")
+                    _('Activate the changes by clicking the "Activate on selected sites" button.')
                 )
                 + html.render_div(_("This action will affect all pending changes you have made."))
             ),
             class_="confirm_info",
         )
 
-        confirm_url = "javascript:" + make_javascript_action(
-            'cmk.activation.activate_changes("selected")'
-        )
-
         show_confirm_cancel_dialog(
             title=_("Activate pending changes"),
-            confirm_url=confirm_url,
+            confirm_url=ClickAction(action="activate_changes", arguments={"mode": "selected"}),
             confirm_text=_("Activate on selected sites"),
             message=message,
             show_cancel_button=False,
         )
 
-    def _activation_msg(self):
+    def _activation_msg(self) -> None:
         html.open_div(id_="async_progress_msg")
         if message := self._get_initial_message():
             html.show_message(message)
@@ -667,20 +698,13 @@ class ModeActivateChanges(WatoMode):
                 if user.may("wato.activateforeign"):
                     html.show_warning(
                         _(
-                            "There are some changes made by your colleagues that you will "
-                            "activate if you proceed. You need to enable the checkbox above "
-                            "to confirm the activation of these changes."
+                            "There are some changes made by your colleagues that you will activate if you proceed. You need to enable the checkbox above to confirm the activation of these changes."
                         )
                     )
                 else:
                     html.show_warning(
                         _(
-                            "There are some changes made by your colleagues that you can not "
-                            "activate because you are not permitted to. You can only activate "
-                            "the changes on the sites that are not affected by these changes. "
-                            "<br>"
-                            "If you need to activate your changes on all sites, please contact "
-                            "a permitted user to do it for you."
+                            "There are some changes made by your colleagues that you cannot activate because you are not permitted to. You can only activate your changes on the sites that are not affected by these changes. <br>If you need to activate your changes on all sites, please contact a permitted user to do it for you."
                         )
                     )
 
@@ -691,6 +715,7 @@ class ModeActivateChanges(WatoMode):
 
     def _show_license_validity(self) -> None:
         if block_effect := get_licensing_user_effect(
+            paths.omd_root,
             licensing_settings_link=makeuri_contextless(
                 request, [("mode", "licensing")], filename="wato.py"
             ),
@@ -702,22 +727,20 @@ class ModeActivateChanges(WatoMode):
             )
             return
 
-        if edition_has_enforced_licensing(edition(paths.omd_root)):
-            # TODO move to CCE handler to avoid is_cloud_edition check
+        if edition_has_enforced_licensing(self._edition):
             if (
                 self._license_usage_report_validity
-                == LicenseUsageReportValidity.older_than_five_days
+                == LicenseUsageReportValidity.older_than_sixty_days
             ):
                 _show_activation_state_messages(
-                    "",
+                    _("Activation not possible because of the following licensing issues:"),
                     _(
-                        "The license usage history is older than five days. In order to have a"
-                        " reliable average of the number of services the license usage report must"
-                        " contain a significant number of license usage samples. Please execute"
-                        " the following command as site user 'cmk-update-license-usage --force' in"
-                        " order to solve this situation."
+                        "The license usage history is older than 60 days, so activating changes"
+                        " is blocked. Something is wrong on this site: please contact Checkmk"
+                        " support. As a temporary fix, run 'cmk-update-license-usage --force' as"
+                        " site user."
                     ),
-                    ActivationState.WARNING,
+                    ActivationState.ERROR,
                 )
             elif (
                 self._license_usage_report_validity
@@ -725,11 +748,18 @@ class ModeActivateChanges(WatoMode):
             ):
                 _show_activation_state_messages(
                     "",
-                    _("The license usage history was updated at least three days ago."),
+                    _(
+                        "The license usage history is older than three days, and activating"
+                        " changes will be blocked once it is older than 60 days. Something is"
+                        " wrong on this site: please contact Checkmk support. As a temporary fix,"
+                        " run 'cmk-update-license-usage --force' as site user."
+                    ),
                     ActivationState.WARNING,
                 )
 
-    def _activation_status(self, activation_sites: SiteConfigurations) -> None:
+    def _activation_status(
+        self, activation_sites: SiteConfigurations, *, table_row_limit: int
+    ) -> None:
         with table_element(
             "site-status",
             title=_("Activation status"),
@@ -737,11 +767,13 @@ class ModeActivateChanges(WatoMode):
             sortable=False,
             css="activation",
             foldable=Foldable.FOLDABLE_STATELESS,
+            limit=table_row_limit,
         ) as table:
             for site_id, site in sort_sites(activation_sites):
                 table.row()
 
-                site_status, status = self._changes.get_site_status(site_id, site)
+                site_status = get_status_for_site(site_id, site)
+                status = site_status.get("state", "unknown")
 
                 is_online = self._changes.site_is_online(status)
                 is_logged_in = self._changes.site_is_logged_in(site_id, site)
@@ -755,11 +787,11 @@ class ModeActivateChanges(WatoMode):
                 need_sync = self._changes.is_sync_needed(site_id, site)
                 need_action = need_restart or need_sync
                 nr_changes = len(
-                    list(
+                    [
                         change
                         for change in self._changes.changes_of_site(site_id)
                         if not has_been_activated(change)
-                    )
+                    ]
                 )
 
                 # Activation checkbox
@@ -771,41 +803,53 @@ class ModeActivateChanges(WatoMode):
                 table.cell(_("Actions"), css=["buttons"])
 
                 if user.may("wato.sites"):
-                    edit_url = folder_preserving_link([("mode", "edit_site"), ("site", site_id)])
-                    html.icon_button(edit_url, _("Edit the properties of this site"), "edit")
+                    edit_url = makeuri_contextless(
+                        request, [("mode", "edit_site"), ("site", site_id)], filename="wato.py"
+                    )
+                    html.icon_button(
+                        edit_url, _("Edit the properties of this site"), StaticIcon(IconNames.edit)
+                    )
 
                 # State
                 if can_activate_all and need_sync:
                     html.icon_button(
-                        url="javascript:void(0)",
+                        url=None,
                         id_="activate_%s" % site_id,
                         cssclass="activate_site",
                         title=_("This site is not update and needs a replication. Start it now."),
-                        icon="need_replicate",
-                        onclick='cmk.activation.activate_changes("site", "%s")' % site_id,
+                        icon=StaticIcon(IconNames.need_replicate),
+                        click_action=ClickAction(
+                            action="activate_changes",
+                            arguments={"mode": "site", "site_id": site_id},
+                        ),
                     )
 
                 if can_activate_all and need_restart:
                     html.icon_button(
-                        url="javascript:void(0)",
+                        url=None,
                         id_="activate_%s" % site_id,
                         cssclass="activate_site",
                         title=_(
                             "This site needs a restart for activating the changes. Start it now."
                         ),
-                        icon="need_restart",
-                        onclick='cmk.activation.activate_changes("site", "%s")' % site_id,
+                        icon=StaticIcon(IconNames.need_restart),
+                        click_action=ClickAction(
+                            action="activate_changes",
+                            arguments={"mode": "site", "site_id": site_id},
+                        ),
                     )
 
                 if can_activate_all and not need_action:
-                    html.icon("checkmark", _("This site is up-to-date."))
+                    html.static_icon(
+                        StaticIcon(IconNames.checkmark), title=_("This site is up-to-date.")
+                    )
 
                 site_url = site.get("multisiteurl")
                 if site_url:
                     html.icon_button(
                         site_url,
                         _("Open this site's local web user interface"),
-                        "url",
+                        StaticIcon(IconNames.url),
                         target="_blank",
                     )
 
@@ -814,7 +858,9 @@ class ModeActivateChanges(WatoMode):
                 # Livestatus
                 table.cell(_("Status"), css=["narrow nobr"])
                 html.status_label(
-                    content=status, status=status, title=_("This site is %s") % status
+                    content=status,
+                    status=status,
+                    title=_("This site is %(status)s") % {"status": status},
                 )
 
                 # Livestatus-/Checkmk-Version
@@ -857,12 +903,13 @@ class ModeActivateChanges(WatoMode):
             html.write_text_permissive(_("Is not logged in.") + " ")
 
         if not last_state:
-            html.write_text_permissive(_("Has never been activated"))
+            html.write_text_permissive(_("Has never been activated"))  # type: ignore[unreachable]
         elif need_action and last_state["_state"] == activate_changes.STATE_SUCCESS:
             html.write_text_permissive(_("Activation needed"))
         else:
-            html.javascript(
-                "cmk.activation.update_site_activation_state(%s);" % json.dumps(last_state)
+            html.call_ts_function(
+                function_name="update_site_activation_state",
+                arguments={"site_state": last_state},
             )
 
     def _can_activate_all(self, site_id: SiteId) -> bool:
@@ -879,7 +926,7 @@ class ModeActivateChanges(WatoMode):
             and self._is_active_site(
                 site_id=site_id,
                 site=site,
-                status=self._changes.get_site_status(site_id, site)[1],
+                status=get_status_for_site(site_id, site).get("state", "unknown"),
             )
         ]
 
@@ -893,33 +940,33 @@ class ModeActivateChanges(WatoMode):
         )
 
 
-def render_object_ref_as_icon(object_ref: ObjectRef | None) -> HTML | None:
+def render_object_ref_as_icon(tree: FolderTree, object_ref: ObjectRef | None) -> HTML | None:
     if object_ref is None:
         return None
 
-    url, title = _get_object_reference(object_ref)
+    url, title = _get_object_reference(tree, object_ref)
     if not url:
         return None
 
     icons = {
-        ObjectRefType.Host: "host",
-        ObjectRefType.Folder: "folder",
-        ObjectRefType.User: "users",
-        ObjectRefType.Rule: "rule",
-        ObjectRefType.Ruleset: "rulesets",
+        ObjectRefType.Host: StaticIcon(IconNames.host),
+        ObjectRefType.Folder: StaticIcon(IconNames.folder),
+        ObjectRefType.User: StaticIcon(IconNames.users),
+        ObjectRefType.Rule: StaticIcon(IconNames.rule),
+        ObjectRefType.Ruleset: StaticIcon(IconNames.rulesets),
     }
 
     return HTMLWriter.render_a(
-        content=html.render_icon(
-            icons.get(object_ref.object_type, "link"),
+        content=html.render_static_icon(
+            icons.get(object_ref.object_type, StaticIcon(IconNames.link)),
             title=f"{object_ref.object_type.name}: {title}" if title else None,
         ),
         href=url,
     )
 
 
-def render_object_ref(object_ref: ObjectRef | None) -> str | HTML | None:
-    url, title = _get_object_reference(object_ref)
+def render_object_ref(tree: FolderTree, object_ref: ObjectRef | None) -> str | HTML | None:
+    url, title = _get_object_reference(tree, object_ref)
     if title and not url:
         return title
     if not title:
@@ -928,18 +975,19 @@ def render_object_ref(object_ref: ObjectRef | None) -> str | HTML | None:
 
 
 # TODO: Move this to some generic place
-def _get_object_reference(object_ref: ObjectRef | None) -> tuple[str | None, str | None]:
+def _get_object_reference(
+    tree: FolderTree, object_ref: ObjectRef | None
+) -> tuple[str | None, str | None]:
     if object_ref is None:
         return None, None
 
     if object_ref.object_type is ObjectRefType.Host:
-        host = Host.host(HostName(object_ref.ident))
+        host = tree.host(HostName(object_ref.ident))
         if host:
             return host.edit_url(), host.name()
         return None, object_ref.ident
 
     if object_ref.object_type is ObjectRefType.Folder:
-        tree = folder_tree()
         if tree.folder_exists(object_ref.ident):
             folder = tree.folder(object_ref.ident)
             return folder.url(), folder.title()
@@ -979,7 +1027,7 @@ def _get_object_reference(object_ref: ObjectRef | None) -> tuple[str | None, str
         )
         return url, object_ref.ident
 
-    return None, object_ref.ident
+    return None, object_ref.ident  # type: ignore[unreachable]
 
 
 def _vs_activation(
@@ -1030,21 +1078,25 @@ def _vs_activation(
 
 
 class PageAjaxStartActivation(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(session, request, i18n=_)
         user.need_permission("wato.activate")
 
-        api_request = self.webapi_request()
+        api_request = ctx.request.get_request()
         activate_until = api_request.get("activate_until")
         if not activate_until:
-            raise MKUserError("activate_until", _('Missing parameter "%s".') % "activate_until")
+            raise MKUserError(
+                "activate_until",
+                _('Missing parameter "%(parameter)s".') % {"parameter": "activate_until"},
+            )
 
         manager = activate_changes.ActivateChangesManager()
-        manager.changes.load(list(config.sites))
+        manager.changes.load(list(ctx.config.sites))
         affected_sites_request = api_request.get("sites", "").strip()
         if not affected_sites_request:
             affected_sites = manager.changes.dirty_and_active_activation_sites(
-                activation_sites(config.sites)
+                activation_sites(ctx.config.sites)
             )
         else:
             affected_sites = [SiteId(s) for s in affected_sites_request.split(",")]
@@ -1054,7 +1106,7 @@ class PageAjaxStartActivation(AjaxPage):
         activate_foreign = api_request.get("activate_foreign", "0") == "1"
 
         valuespec = _vs_activation(
-            "", config.wato_activate_changes_comment_mode, manager.changes.has_foreign_changes()
+            "", ctx.config.wato_activate_changes_comment_mode, manager.changes.has_foreign_changes()
         )
         if valuespec:
             valuespec.validate_value(
@@ -1070,14 +1122,16 @@ class PageAjaxStartActivation(AjaxPage):
 
         activation_id = manager.start(
             sites=affected_sites,
-            all_site_configs=config.sites,
+            tree=make_folder_tree(ctx.config),
+            all_site_configs=ctx.config.sites,
             activate_until=activate_until,
             comment=comment,
             activate_foreign=activate_foreign,
+            user_permission_config=UserPermissionSerializableConfig.from_global_config(ctx.config),
             source="GUI",
-            max_snapshots=config.wato_max_snapshots,
-            use_git=config.wato_use_git,
-            debug=config.debug,
+            max_snapshots=ctx.config.wato_max_snapshots,
+            use_git=ctx.config.wato_use_git,
+            debug=ctx.config.debug,
         )
 
         return {
@@ -1086,35 +1140,118 @@ class PageAjaxStartActivation(AjaxPage):
 
 
 class PageAjaxActivationState(AjaxPage):
-    def page(self, config: Config) -> PageResult:
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
         user.need_permission("wato.activate")
 
-        api_request = self.webapi_request()
+        api_request = ctx.request.get_request()
 
         activation_id = api_request.get("activation_id")
         if not activation_id:
-            raise MKUserError("activation_id", _('Missing parameter "%s".') % "activation_id")
+            raise MKUserError(
+                "activation_id",
+                _('Missing parameter "%(parameter)s".') % {"parameter": "activation_id"},
+            )
 
         manager = activate_changes.ActivateChangesManager()
-        manager.changes.load(list(config.sites))
+        manager.changes.load(list(ctx.config.sites))
         manager.load_activation(activation_id)
 
         return manager.get_state()
 
 
-class AutomationActivateChanges(AutomationCommand[DomainRequests]):
-    def command_name(self) -> str:
-        return "activate-changes"
+class _ActivateChangesRequest(NamedTuple):
+    domain_requests: DomainRequests
+    tree: FolderTree
+    user_permission_config: UserPermissionSerializableConfig
 
-    def get_request(self, config: Config, request: Request) -> DomainRequests:
+
+class _ABCAutomationActivateChanges(AutomationCommand[_ActivateChangesRequest]):
+    @override
+    def needs_configuration_lock(self) -> bool:
+        # The activation job holds the configuration lock while it runs.
+        return False
+
+    @override
+    def get_request(self, config: Config, request: Request) -> _ActivateChangesRequest:
         verify_remote_site_config(
             config.sites, SiteId(request.get_ascii_input_mandatory("site_id"))
         )
-        domains = request.get_ascii_input_mandatory("domains")
-        try:
-            return [DomainRequest(**x) for x in ast.literal_eval(domains)]
-        except SyntaxError:
-            raise MKAutomationException(_("Invalid request: %r") % domains)
+        return _ActivateChangesRequest(
+            deserialize_domain_requests(request.get_ascii_input_mandatory("domains")),
+            make_folder_tree(config),
+            UserPermissionSerializableConfig.from_global_config(config),
+        )
 
-    def execute(self, api_request: DomainRequests) -> ConfigWarnings:
-        return activate_changes.execute_activate_changes(api_request, is_remote_site=True)
+    def _start(self, api_request: _ActivateChangesRequest) -> RemoteActivationBackgroundJob:
+        return RemoteActivationBackgroundJob.start_activation(
+            api_request.tree, api_request.domain_requests, api_request.user_permission_config
+        )
+
+
+class AutomationActivateChangesStart(_ABCAutomationActivateChanges):
+    """Starts the activation job and returns its ID for polling with activate-changes-get-status"""
+
+    @override
+    def command_name(self) -> str:
+        return "activate-changes-start"
+
+    @override
+    def execute(self, api_request: _ActivateChangesRequest) -> str:
+        return self._start(api_request).get_job_id()
+
+
+class AutomationActivateChanges(_ABCAutomationActivateChanges):
+    """Activates the changes and responds with the result
+
+    Central sites of the previous major version use this command. The activation runs in a job
+    which continues when this request is cancelled due to a timeout. Remove this command with
+    the next major version."""
+
+    @override
+    def command_name(self) -> str:
+        return "activate-changes"
+
+    @override
+    def execute(self, api_request: _ActivateChangesRequest) -> ConfigWarnings:
+        job = self._start(api_request)
+        job.wait_for_completion()
+        status = job.activation_status()
+        if status["state"] != JobStatusStates.FINISHED:
+            raise MKGeneralException(
+                _("Activation failed: %(error)s") % {"error": "\n".join(status["exception"])}
+            )
+        return status["warnings"]
+
+
+class AutomationActivateChangesGetStatus(AutomationCommand[str]):
+    @override
+    def command_name(self) -> str:
+        return "activate-changes-get-status"
+
+    @override
+    def needs_configuration_lock(self) -> bool:
+        # The activation job holds the configuration lock while it runs.
+        return False
+
+    @override
+    def get_request(self, config: Config, request: Request) -> str:
+        return request.get_ascii_input_mandatory("job_id")
+
+    @override
+    def execute(self, api_request: str) -> RemoteActivationStatus:
+        return RemoteActivationBackgroundJob.from_job_id(api_request).activation_status()
+
+
+def _pending_changes(config: Config, local_site: SiteId, user_id: UserId | None) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(config.sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=config.wato_use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

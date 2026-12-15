@@ -13,18 +13,18 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, ListChoice
 
 
-def _parameter_valuespec_bluecat_command_server():
+def _parameter_valuespec_bluecat_command_server() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "oper_states",
                 Dictionary(
-                    title=_("Operations States"),
+                    title=_("Operations states"),
                     elements=[
                         (
                             "warning",
                             ListChoice(
-                                title=_("States treated as warning"),
+                                title=_("States treated as WARNING"),
                                 choices=bluecat_operstates,
                                 default_value=[2, 3, 4],
                             ),
@@ -52,6 +52,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_bluecat_command_server,
-        title=lambda: _("Bluecat Command Server Settings"),
+        title=lambda: _("BlueCat command server settings"),
     )
 )

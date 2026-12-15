@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_hw_psu():
+def _parameter_valuespec_hw_psu() -> Dictionary:
     return Dictionary(
         elements=[
             (

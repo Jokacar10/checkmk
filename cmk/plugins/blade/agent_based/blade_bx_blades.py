@@ -19,7 +19,7 @@ from cmk.agent_based.v2 import (
 from .detection import DETECT_BLADE_BX
 
 
-def inventory_blade_bx_blades(section: StringTable) -> DiscoveryResult:
+def discover_blade_bx_blades(section: StringTable) -> DiscoveryResult:
     for id_, status, _serial, _name in section:
         if status != "3":  # blade not present
             yield Service(item=id_)
@@ -38,10 +38,7 @@ def check_blade_bx_blades(item: str, section: StringTable) -> CheckResult:
     for id_, status, serial, name in section:
         if id_ == item:
             state, state_readable = status_codes[status]
-            if name:
-                name_info = f"[{name}, Serial: {serial}]"
-            else:
-                name_info = "[Serial: %s]" % serial
+            name_info = f"[{name}, Serial: {serial}]" if name else "[Serial: %s]" % serial
             yield Result(state=state, summary=f"{name_info} Status: {state_readable}")
             return
 
@@ -62,6 +59,6 @@ snmp_section_blade_bx_blades = SimpleSNMPSection(
 check_plugin_blade_bx_blades = CheckPlugin(
     name="blade_bx_blades",
     service_name="Blade %s",
-    discovery_function=inventory_blade_bx_blades,
+    discovery_function=discover_blade_bx_blades,
     check_function=check_blade_bx_blades,
 )

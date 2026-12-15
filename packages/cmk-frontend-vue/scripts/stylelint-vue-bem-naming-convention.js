@@ -23,7 +23,8 @@ const ruleName = 'checkmk/vue-bem-naming-convention'
 const messages = ruleMessages(ruleName, {
   start: (selector, selectorPrefix) =>
     `Class selector "${selector}" should start with block name "${selectorPrefix}"`,
-  first: () => `Block name should be followed by either "--" for modifiers or "__" for elements`,
+  first: (blockName) =>
+    `Block name "${blockName}" should be followed by either "--" for modifiers or "__" for elements`,
   modifier: (modifier) =>
     `Modifier should only contain lower case alphanumerical characters and single dashes, got "${modifier}"`,
   element: (element) =>
@@ -37,9 +38,6 @@ function convertCamelToKebabCase(str) {
 }
 
 function shortPrefix(str, longName, shortName) {
-  if (longName === 'dashboard-wip') {
-    longName = 'dashboard'
-  }
   if (str.startsWith(longName)) {
     return str.replace(new RegExp(`^${longName}`), shortName)
   }
@@ -50,17 +48,32 @@ const projectRoot = path.join(import.meta.dirname, '../')
 
 const patternMap = {
   // make sure the thing we map to is unique:
-  demo: 'demo/',
+  ucl: 'ui-component-library/',
   '': 'src/assets/',
   cmk: 'src/components/',
-  db: 'src/dashboard-wip/',
+  db: 'src/dashboard/',
   qs: 'src/quick-setup/',
-  gd: 'src/graph-designer/',
+  tmcq: 'src/telemetry-metrics-custom-query/',
   mm: 'src/main-menu/',
-  mh: 'src/mode-host/'
+  mh: 'src/mode-host/',
+  maps: 'src/maps/'
+}
+
+function normalize(relativePath) {
+  // Extracted Vue packages map onto the legacy src/ layout for naming purposes,
+  // so the established block names (.cmk-*, .lib-*, .profiling-*) stay valid.
+  return relativePath
+    .replace(/^\.\.\/cmk-ui-library\/tests\//, 'tests/')
+    .replace(/^\.\.\/cmk-ui-library\//, 'src/')
+    .replace(/^\.\.\/cmk-profiling\/frontend\//, 'src/profiling/')
+    .replace(
+      /^\.\.\/\.\.\/non-free\/packages\/cmk-support-service-webapp\/src\//,
+      'src/support-service/'
+    )
 }
 
 function getPrefix(relativePath) {
+  relativePath = relativePath.replace('src/nonfree/', 'src/')
   const folderName = relativePath.split('/')[1]
   for (let [key, value] of Object.entries(patternMap)) {
     if (relativePath.startsWith(value)) {
@@ -81,9 +94,9 @@ const ruleFunction = (primary, secondaryOptions, context) => {
     if (!validOptions) return
 
     root.walkRules((ruleNode) => {
-      const relativeFilePath = path.relative(projectRoot, ruleNode.source.input.file)
+      const relativeFilePath = normalize(path.relative(projectRoot, ruleNode.source.input.file))
 
-      const [componentNane, prefix] = getPrefix(relativeFilePath)
+      const [componentName, prefix] = getPrefix(relativeFilePath)
 
       const filePathParsed = path.parse(ruleNode.source.input.file)
       if (filePathParsed.ext !== '.vue') {
@@ -92,10 +105,10 @@ const ruleFunction = (primary, secondaryOptions, context) => {
 
       let selectorName = shortPrefix(
         convertCamelToKebabCase(filePathParsed.name),
-        componentNane,
+        componentName,
         prefix
       )
-      if (!selectorName.startsWith(prefix)) {
+      if (!(selectorName.startsWith(`${prefix}-`) | (selectorName === prefix))) {
         selectorName = `${prefix}-${selectorName}`
       }
       const expectedSelector = `.${selectorName}`
@@ -148,7 +161,7 @@ const ruleFunction = (primary, secondaryOptions, context) => {
           report({
             result,
             ruleName,
-            message: messages.first(),
+            message: messages.first(expectedSelector),
             node: ruleNode,
             word: selector
           })

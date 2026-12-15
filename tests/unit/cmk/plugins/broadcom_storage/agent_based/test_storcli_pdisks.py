@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import re
 
 from cmk.agent_based.v2 import Result, State, StringTable
@@ -104,7 +105,7 @@ NS-Namespace|LU-Logical Unit|LUN-Logical Unit Number|NSID-Namespace ID|Alt-EID-A
 
 
 # SUP-23147
-SECTION_V3 = """CLI Version = 007.3205.0000.0000 Oct 09, 2024
+SECTION_V1_01 = """CLI Version = 007.3205.0000.0000 Oct 09, 2024
 Operating system = Windows Server 2019
 Controller = 0
 Status = Success
@@ -143,7 +144,7 @@ def _to_string_table(raw: str) -> StringTable:
     return [list(re.split(" +", line.strip())) for line in raw.strip().split("\n") if line]
 
 
-def test_parse_v1():
+def test_parse_v1() -> None:
     assert parse_storcli_pdisks(_to_string_table(SECTION_V1)) == {
         "C0.8:0-15": StorcliPDisk(size=(953.343, "GB"), state="Onln"),
         "C0.8:1-23": StorcliPDisk(size=(953.343, "GB"), state="Onln"),
@@ -157,19 +158,19 @@ def test_parse_v1():
     }
 
 
-def test_parse_v2():
+def test_parse_v2() -> None:
     assert parse_storcli_pdisks(_to_string_table(SECTION_V2)) == {
-        "C0.308:0-283": StorcliPDisk(state="Conf", size=(223.062, "GiB")),
-        "C0.308:4-287": StorcliPDisk(state="Conf", size=(223.062, "GiB")),
-        "C0.308:8-291": StorcliPDisk(state="Conf", size=(6.985, "TiB")),
-        "C0.308:12-292": StorcliPDisk(state="Conf", size=(6.985, "TiB")),
-        "C0.308:16-293": StorcliPDisk(state="Conf", size=(6.985, "TiB")),
-        "C0.308:20-294": StorcliPDisk(state="Conf", size=(6.985, "TiB")),
+        "C0.308:0-283": StorcliPDisk(state="Online", size=(223.062, "GiB")),
+        "C0.308:4-287": StorcliPDisk(state="Online", size=(223.062, "GiB")),
+        "C0.308:8-291": StorcliPDisk(state="Online", size=(6.985, "TiB")),
+        "C0.308:12-292": StorcliPDisk(state="Online", size=(6.985, "TiB")),
+        "C0.308:16-293": StorcliPDisk(state="Online", size=(6.985, "TiB")),
+        "C0.308:20-294": StorcliPDisk(state="Online", size=(6.985, "TiB")),
     }
 
 
-def test_parse_v3():
-    assert parse_storcli_pdisks(_to_string_table(SECTION_V3)) == {
+def test_parse_v1_01() -> None:
+    assert parse_storcli_pdisks(_to_string_table(SECTION_V1_01)) == {
         "C0.8:0-10": StorcliPDisk(size=(10.914, "TB"), state="JBOD"),
         "C0.8:1-15": StorcliPDisk(size=(10.914, "TB"), state="JBOD"),
         "C0.8:2-11": StorcliPDisk(size=(10.914, "TB"), state="JBOD"),
@@ -200,10 +201,23 @@ def test_check_jbod() -> None:
             item="C0.8:0-10",
             params=megaraid.PDISKS_DEFAULTS,
             section=parse_storcli_pdisks(
-                _to_string_table(SECTION_V3),
+                _to_string_table(SECTION_V1_01),
             ),
         )
     )
     assert result == [
         Result(state=State.OK, summary="Size: 10.914 TB, Disk State: JBOD"),
+    ]
+
+
+def test_check_v2_simple() -> None:
+    result = list(
+        check_storcli_pdisks(
+            item="C0.308:16-293",
+            params=megaraid.PDISKS_DEFAULTS,
+            section=parse_storcli_pdisks(_to_string_table(SECTION_V2)),
+        )
+    )
+    assert result == [
+        Result(state=State.OK, summary="Size: 6.985 TiB, Disk State: Online"),
     ]

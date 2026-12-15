@@ -3,47 +3,34 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import copy
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, make_dataclass
 from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
-import cmk.ccc.version as cmk_version
-import cmk.utils.tags
+import cmk.ruleset_matcher.tags
 from cmk import trace
-from cmk.gui import log, utils
+from cmk.ccc.site import SiteId
+from cmk.gui import log
 from cmk.gui.ctx_stack import request_local_attr, set_global_var
 from cmk.gui.exceptions import MKConfigError
+from cmk.gui.general_config import GeneralConfig
 from cmk.gui.i18n import _
-from cmk.gui.plugins.config.base import CREConfig  # pylint: disable=cmk-module-layer-violation
-from cmk.gui.type_defs import Key, RoleName
-from cmk.utils import paths
-from cmk.utils.experimental_config import load_experimental_config
-
-if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-    from cmk.gui.cee.plugins.config.cee import (  # type: ignore[import-not-found, import-untyped, unused-ignore] # pylint: disable=cmk-module-layer-violation
-        CEEConfig,
-    )
-else:
-    # Stub needed for non enterprise edition
-    class CEEConfig:  # type: ignore[no-redef]
-        pass
-
-
-if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
-    from cmk.gui.cme.config import (  # type: ignore[import-not-found, import-untyped, unused-ignore] # pylint: disable=cmk-module-layer-violation
-        CMEConfig,
-    )
-else:
-    # Stub needed for non managed services edition
-    class CMEConfig:  # type: ignore[no-redef]
-        pass
-
+from cmk.gui.legacy_plugins import load_web_plugins
+from cmk.gui.role_types import BuiltInUserRole, CustomUserRole
+from cmk.gui.type_defs import CustomHostAttrSpec, RoleName, UserSpec
+from cmk.livestatus_client import SiteConfigurations
+from cmk.utils.keypair_store import KeypairStore
 
 tracer = trace.get_tracer()
 
@@ -70,19 +57,52 @@ builtin_role_ids: Final[list[RoleName]] = [
 ]
 
 
-@dataclass
-class Config(CREConfig, CEEConfig, CMEConfig):  # type: ignore[misc, unused-ignore]
-    """Holds the loaded configuration during GUI processing
+class RequestCacheConfig(Protocol):
+    """The config a request cache is built from
 
-    The loaded configuration is then accessible through `from cmk.gui.globals import config`.
-    For built-in config variables type checking and code completion works.
+    Config and the ApiConfig of the REST API satisfy it, so pages and endpoints build the caches
+    the plugins read. It names what the values of the caches are built from.
+    """
+
+    @property
+    def wato_hide_folders_without_read_permissions(self) -> bool: ...
+
+    @property
+    def wato_host_attrs(self) -> Sequence[CustomHostAttrSpec]: ...
+
+    @property
+    def tags(self) -> cmk.ruleset_matcher.tags.TagConfig: ...
+
+    @property
+    def sites(self) -> SiteConfigurations: ...
+
+    @property
+    def roles(self) -> Mapping[str, BuiltInUserRole | CustomUserRole]: ...
+
+    @property
+    def multisite_users(self) -> Mapping[str, UserSpec]: ...
+
+    @property
+    def default_user_profile(self) -> UserSpec: ...
+
+
+@dataclass
+class Config(GeneralConfig):
+    """Holds the loaded configuration during GUI processing
 
     This class is extended by `load_config` to support custom config variables which may
     be introduced by 3rd party extensions. For these variables we don't have the features
     mentioned above. But that's fine for now.
     """
 
-    tags: cmk.utils.tags.TagConfig = cmk.utils.tags.TagConfig()
+    tags: cmk.ruleset_matcher.tags.TagConfig = cmk.ruleset_matcher.tags.TagConfig()
+
+    def __post_init__(self) -> None:
+        self._raw_config: Mapping[str, Any] = {}
+
+    @property
+    def raw(self) -> Mapping[str, Any]:
+        return self._raw_config
 
 
 active_config = request_local_attr("config", Config)
@@ -105,7 +125,7 @@ def _determine_pysaml2_log_level(log_levels: Mapping[str, int]) -> Mapping[str, 
     """Note this sets the log level for the pysaml2 client, an external
     dependency used by SAML.
 
-    The SAML log level is missing in the CRE editions, and at the time when
+    The SAML log level is missing in Checkmk Community, and at the time when
     cmk-update-config is run after an update from Checmk version 2.1.
 
     The log level of the pysaml2 package should be set to debug if the
@@ -143,7 +163,6 @@ def initialize() -> Config:
         **_determine_pysaml2_log_level(config.log_levels),
     }
     log.set_log_levels(log_levels)
-    cmk.gui.i18n.set_user_localizations(config.user_localizations)
 
     return config
 
@@ -152,11 +171,14 @@ def _load_config_file_to(path: str, raw_config: dict[str, Any]) -> None:
     """Load the given GUI configuration file"""
     try:
         with Path(path).open("rb") as f:
-            exec(compile(f.read(), path, "exec"), {}, raw_config)  # nosec B102 # BNS:aee528
+            exec(compile(f.read(), path, "exec"), {}, raw_config)  # noqa: S102
     except FileNotFoundError:
         pass
     except Exception as e:
-        raise MKConfigError(_("Cannot read configuration file %s: %s:") % (path, e))
+        raise MKConfigError(
+            _("Cannot read configuration file %(path)s: %(exception)s:")
+            % {"path": path, "exception": e}
+        )
 
 
 def load_config() -> Config:
@@ -167,9 +189,6 @@ def load_config() -> Config:
     """
     # Set default values for all user-changable configuration settings
     raw_config = get_default_config()
-
-    # Load assorted experimental parameters if any
-    raw_config.update(load_experimental_config(cmk.utils.paths.default_config_dir))
 
     # First load main file
     _load_config_file_to(str(cmk.utils.paths.default_config_dir / "multisite.mk"), raw_config)
@@ -187,15 +206,12 @@ def load_config() -> Config:
     for p in filelist:
         _load_config_file_to(p, raw_config)
 
-    raw_config["tags"] = cmk.utils.tags.get_effective_tag_config(raw_config["wato_tags"])
+    raw_config["tags"] = cmk.ruleset_matcher.tags.get_effective_tag_config(raw_config["wato_tags"])
 
     # TODO: Temporary local hack to transform the values to the correct type. This needs
     # to be done in make_config_object() in the next step.
     if "agent_signature_keys" in raw_config:
-        raw_config["agent_signature_keys"] = {
-            key_id: Key.model_validate(raw_key)
-            for key_id, raw_key in raw_config["agent_signature_keys"].items()
-        }
+        raw_config["agent_signature_keys"] = KeypairStore.parse(raw_config["agent_signature_keys"])
 
     # Make sure, built-in roles are present, even if not modified and saved with Setup.
     for br in builtin_role_ids:
@@ -205,12 +221,12 @@ def load_config() -> Config:
     return config
 
 
-def make_config_object(raw_config: dict[str, Any]) -> Config:
+def make_config_object(raw_config: Mapping[str, Any]) -> Config:
     """Create the runtime config object
 
     In case there are some custom extensions installed which introduce new config variables, we make
     us compatible by creating a dynamic class which makes the Config class accept the required
-    values. Since it is dynamic, pylint / mypy will complain about call sites accessing these config
+    values. Since it is dynamic, mypy will complain about call sites accessing these config
     variables.
     """
     default_keys = {f.name for f in fields(Config())}
@@ -228,7 +244,9 @@ def make_config_object(raw_config: dict[str, Any]) -> Config:
             bases=(Config,),
         )
 
-    return cls(**raw_config)  # type: ignore[no-any-return]
+    config = cls(**raw_config)
+    config._raw_config = raw_config
+    return config
 
 
 def execute_post_config_load_hooks(config: Config) -> None:
@@ -243,8 +261,22 @@ def register_post_config_load_hook(func: Callable[[Config], None]) -> None:
     _post_config_load_hooks.append(func)
 
 
+_feature_config_defaults: dict[str, Any] = {}
+
+
+def register_feature_config_defaults(defaults: dict[str, Any]) -> None:
+    """Register default values for feature config variables.
+
+    These defaults are needed so that .mk config files can reference the
+    variables (e.g. via .update()) during exec-based config loading in
+    _load_config_file_to.
+    """
+    _feature_config_defaults.update(defaults)
+
+
 def get_default_config() -> dict[str, Any]:
     default_config = asdict(Config())  # First apply the built-in config
+    default_config.update(copy.deepcopy(_feature_config_defaults))
     default_config.update(_get_default_config_from_legacy_plugins())
     default_config.update(_get_default_config_from_module_plugins())
     return default_config
@@ -253,15 +285,15 @@ def get_default_config() -> dict[str, Any]:
 def _get_default_config_from_legacy_plugins() -> dict[str, Any]:
     """Plug-ins from local/share/check_mk/web/plugins/config are loaded here"""
     default_config: dict[str, Any] = {}
-    utils.load_web_plugins("config", default_config)
+    load_web_plugins("config", default_config)
     return default_config
 
 
 def _get_default_config_from_module_plugins() -> dict[str, Any]:
     """Plug-ins from the config plug-in package are loaded here
 
-    These are `cmk.gui.plugins.config`, `cmk.gui.cee.plugins.config` and
-    `cmk.gui.cme.plugins.config`.
+    These are `cmk.gui.plugins.config`, `cmk.gui.nonfree.pro.plugins.config` and
+    `cmk.gui.nonfree.ultimatemt.plugins.config`.
     """
     config_plugin_vars: dict = {}
     for module in _config_plugin_modules():
@@ -269,7 +301,7 @@ def _get_default_config_from_module_plugins() -> dict[str, Any]:
 
     default_config: dict[str, Any] = {}
     for k, v in config_plugin_vars.items():
-        if k[0] == "_" or k in ("CREConfig", "CEEConfig", "CMEConfig"):
+        if k[0] == "_" or k in ("GeneralConfig",):
             continue
 
         if isinstance(v, dict | list):
@@ -283,16 +315,11 @@ def _config_plugin_modules() -> list[ModuleType]:
     return [
         module
         for name, module in list(sys.modules.items())
-        if (
-            name.startswith("cmk.gui.plugins.config.")
-            or name.startswith("cmk.gui.cee.plugins.config.")
-            or name.startswith("cmk.gui.cme.plugins.config.")
-        )
-        and name
-        not in (
-            "cmk.gui.plugins.config.base",
-            "cmk.gui.cee.plugins.config.cee",
-            "cmk.gui.cme.plugins.config.cme",
-        )
-        and module is not None
+        if name.startswith("cmk.gui.plugins.config.") and module is not None
     ]
+
+
+def get_page_heading(config: Config, site_id: SiteId) -> str:
+    if "%s" in config.page_heading:
+        return config.page_heading % (config.sites[site_id]["alias"])
+    return config.page_heading

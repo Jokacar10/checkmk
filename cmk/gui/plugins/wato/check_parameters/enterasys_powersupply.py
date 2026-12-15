@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, ListChoice, TextInput
 
 
-def _parameter_valuespec_enterasys_powersupply():
+def _parameter_valuespec_enterasys_powersupply() -> Dictionary:
     return Dictionary(
         elements=[
             (

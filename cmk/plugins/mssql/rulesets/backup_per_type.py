@@ -8,7 +8,7 @@ from cmk.rulesets.v1 import form_specs, Help, rule_specs, Title
 from cmk.rulesets.v1.form_specs import validators
 
 
-def _parameter_form_mssql_backup_per_type():
+def _parameter_form_mssql_backup_per_type() -> form_specs.Dictionary:
     return form_specs.Dictionary(
         elements={
             "levels": fs_mssql_backup_age(Title("Upper levels for the backup age")),
@@ -30,7 +30,7 @@ rule_spec_mssql_backup_per_type = rule_specs.CheckParameters(
     name="mssql_backup_per_type",
     topic=rule_specs.Topic.APPLICATIONS,
     parameter_form=_parameter_form_mssql_backup_per_type,
-    title=Title("MSSQL Backup"),
+    title=Title("MSSQL backup"),
     condition=rule_specs.HostAndItemCondition(
         item_title=Title("Instance, tablespace & backup type"), item_form=_item_spec()
     ),

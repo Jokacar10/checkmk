@@ -4,9 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 """Public and private key types for asymmetric cryptography"""
 
-from __future__ import annotations
-
-from typing import assert_never, get_args, NewType, overload, override, TypeAlias, TypeGuard
+from typing import assert_never, get_args, NewType, overload, override, TypeGuard
 
 import cryptography.exceptions
 from cryptography.hazmat.primitives import serialization
@@ -15,29 +13,29 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, paddin
 from . import MKCryptoException
 from .hash import HashAlgorithm
 from .password import Password
-from .pem import _PEMData, PEMDecodingError
+from .pem import PEMData, PEMDecodingError
 
 
 class InvalidSignatureError(MKCryptoException):
     """A signature could not be verified"""
 
 
-class PlaintextPrivateKeyPEM(_PEMData):
+class PlaintextPrivateKeyPEM(PEMData):
     """A unencrypted private key in pem format"""
 
 
-class EncryptedPrivateKeyPEM(_PEMData):
+class EncryptedPrivateKeyPEM(PEMData):
     """A encrypted private key in pem format"""
 
 
-class PublicKeyPEM(_PEMData):
+class PublicKeyPEM(PEMData):
     """A public key in pem format"""
 
 
 Signature = NewType("Signature", bytes)
 
 
-PublicKeyType: TypeAlias = (
+PublicKeyType = (
     ed25519.Ed25519PublicKey | ed448.Ed448PublicKey | rsa.RSAPublicKey | ec.EllipticCurvePublicKey
 )
 
@@ -47,7 +45,7 @@ def is_supported_public_key_type(key: types.PublicKeyTypes) -> TypeGuard[PublicK
     return isinstance(key, get_args(PublicKeyType))
 
 
-PrivateKeyType: TypeAlias = (
+PrivateKeyType = (
     ed25519.Ed25519PrivateKey
     | ed448.Ed448PrivateKey
     | rsa.RSAPrivateKey
@@ -82,6 +80,12 @@ class PrivateKey:
 
     @classmethod
     def generate_rsa(cls, key_size: int) -> PrivateKey:
+        """
+        Generate an RSA private key.
+
+        Where possible, prefer elliptic curve keys over RSA keys.
+        Refer to the Cryptography Policy for acceptable key sizes.
+        """
         return cls(rsa.generate_private_key(public_exponent=65537, key_size=key_size))
 
     @classmethod

@@ -10,11 +10,12 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, ListOf, TextInput, Tuple
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_discovery_rules_vnx_quotas():
+def _valuespec_discovery_rules_vnx_quotas() -> Dictionary:
     return Dictionary(
-        title=_("VNX quotas and filesystems discovery"),
+        title=_("VNX quotas and file systems discovery"),
         elements=[
             (
                 "dms_names",
@@ -27,7 +28,7 @@ def _valuespec_discovery_rules_vnx_quotas():
                     ),
                     title=_("Map RWVDMS names"),
                     help=_(
-                        "Here you are able to substitute the RWVDMS name. Either you "
+                        "Here, you are able to substitute the RWVDMS name. Either you "
                         "determine an exact name and the related subsitution or you "
                         "enter a regex beginning with '~'. The regexes must include "
                         "groups marked by '(...)' which will be substituted."
@@ -45,10 +46,7 @@ def _valuespec_discovery_rules_vnx_quotas():
                     ),
                     title=_("Map mount point names"),
                     help=_(
-                        "Here you are able to substitute the filesystem name. Either you "
-                        "determine an exact name and the related subsitution or you "
-                        "enter a regex beginning with '~'. The regexes must include "
-                        "groups marked by '(...)' which will be substituted."
+                        "Here, you are able to substitute the file system name. Either you determine an exact name and the related substitution or you enter a regex beginning with '~'. The regexes must include groups marked by '(...)' which will be substituted."
                     ),
                 ),
             ),
@@ -61,7 +59,8 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="discovery_rules_vnx_quotas",
+        name=RuleGroup.DiscoveryParameters("discovery_rules_vnx_quotas"),
         valuespec=_valuespec_discovery_rules_vnx_quotas,
+        is_deprecated=True,
     )
 )

@@ -1,11 +1,7 @@
 {
-    "homepage": "https://clickhouse.com/",
-    "maintainers": [],
-    "repository": [
-        "github:ClickHouse/ClickHouse"
-    ],
-    "version": [
-        "v25.6.5.41-stable"
-    ],
-    "yanked_versions": {}
+  "homepage": "https://altinity.com",
+  "maintainers": [],
+  "repository": ["github:Altinity/ClickHouse"],
+  "versions": ["26.3.16.10001.altinitystable.cmk.1"],
+  "yanked_versions": {}
 }

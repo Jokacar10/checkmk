@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState
 
 
-def _parameter_valuespec_quantum_storage_status():
+def _parameter_valuespec_quantum_storage_status() -> Dictionary:
     return Dictionary(
         elements=[
             (

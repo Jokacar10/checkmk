@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -63,9 +66,10 @@ Section = dict[str, tuple[str, str]]
 # .1.3.6.1.4.1.9148.3.3.1.2.1.1.5.14 2 --> ACMEPACKET-ENVMON-MIB::apEnvMonVoltageState.14
 
 
-def inventory_acme_voltage(section: StringTable) -> DiscoveryResult:
-    if section:
-        yield from [Service(item=descr) for descr, _value_str, state in section if state != "7"]
+def discover_acme_voltage(section: Section) -> DiscoveryResult:
+    yield from [
+        Service(item=descr) for descr, (_value_str, state) in section.items() if state != "7"
+    ]
 
 
 def check_acme_voltage(item: str, params: Mapping[str, Any], section: Section) -> CheckResult:
@@ -102,7 +106,7 @@ snmp_section_acme_voltage = SimpleSNMPSection(
 check_plugin_acme_voltage = CheckPlugin(
     name="acme_voltage",
     service_name="Voltage %s",
-    discovery_function=inventory_acme_voltage,
+    discovery_function=discover_acme_voltage,
     check_function=check_acme_voltage,
     check_ruleset_name="el_inphase",
     check_default_parameters={},

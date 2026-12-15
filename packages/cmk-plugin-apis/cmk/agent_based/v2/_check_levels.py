@@ -125,7 +125,6 @@ def _check_levels[NumberT: (int, float)](
             return CheckLevelsResult(Type.NO_LEVELS, State.OK)
 
         case "fixed", (warn, crit):
-            assert isinstance(warn, float | int) and isinstance(crit, float | int)
             return _check_fixed_levels(value, (warn, crit), levels_direction, render_func)
 
         case "predictive", (metric, prediction, p_levels):
@@ -221,7 +220,12 @@ def check_levels[NumberT: (int, float)](
         result_upper, result_lower, render_func
     )
 
-    messages = [info_text, prediction_text, result_upper.levels_text, result_lower.levels_text]
+    messages = [
+        info_text,
+        prediction_text,
+        result_upper.levels_text,
+        result_lower.levels_text,
+    ]
     summary = " ".join(m for m in messages if m)
 
     if notice_only:

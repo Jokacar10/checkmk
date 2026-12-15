@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+from collections.abc import Mapping
+
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
@@ -13,7 +15,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, ListOf, TextInput, Tuple
 
 
-def _parameter_valuespec_prometheus_custom():
+def _parameter_valuespec_prometheus_custom() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -67,15 +69,15 @@ def _parameter_valuespec_prometheus_custom():
                     add_label=_("Add metric level"),
                     help=_(
                         "Specify upper and/or lower levels for a queried PromQL value. The matching happens "
-                        "on a 2-level basis: First on the service name level where the regular "
+                        "on a 2-level basis: First on the service name level, where the regular "
                         "expression allows to target multiple services at once. Specify the regular "
-                        "expression in the Conditions section below. A service can consist of multiple "
+                        "expression in the conditions section below. A service can consist of multiple "
                         "metrics and you can add levels to each queried metric value. For the relevant "
                         "service, levels to the metric value will only apply if the metric label matches "
                         "the label specified in the custom Prometheus service definition. Levels for the "
-                        "Prometheus custom check can be defined at two places: in the Prometheus Datasource "
-                        "rule and here. The ruleset here always has priority over the levels defined in the "
-                        "Datasource rule."
+                        "Prometheus custom check can be defined at two places: in the Prometheus data source "
+                        "rule and here. The rule set here always has priority over the levels defined in the "
+                        "data source rule."
                     ),
                 ),
             ),
@@ -89,14 +91,14 @@ def _parameter_valuespec_prometheus_custom():
     )
 
 
-def _item_spec_custom_service():
+def _item_spec_custom_service() -> TextInput:
     return TextInput(
         title=_("Prometheus custom service"),
         help=_("Name of the custom service"),
     )
 
 
-def _verify_empty(value, varprefix):
+def _verify_empty(value: Mapping[str, object], varprefix: str) -> None:
     if not value:
         raise MKUserError(varprefix, _("Please specify at least one type of levels"))
 

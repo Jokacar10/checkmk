@@ -3,13 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Iterable
-from typing import Any, Literal, NewType
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+
+from collections.abc import Iterable, Mapping
+from http import HTTPStatus
+from typing import Any, Literal, NewType, override
 from wsgiref.types import StartResponse, WSGIEnvironment
 
-import docstring_parser
 from werkzeug.exceptions import HTTPException
 
+from cmk.gui.exceptions import MKAuthException, MKInsufficientScope
 from cmk.gui.http import Response
 from cmk.gui.openapi.restful_objects.type_defs import Serializable
 from cmk.utils.encoding import json_encode
@@ -19,7 +23,7 @@ EXT = NewType("EXT", dict[str, Any])
 
 
 def problem(
-    status: int = 400,
+    status: int = HTTPStatus.BAD_REQUEST,
     title: str = "A problem occurred.",
     detail: str = "",
     type_: str | None = None,
@@ -55,42 +59,56 @@ class GeneralRestAPIException(HTTPException):
         detail: str,
         fields: FIELDS | None = None,
         ext: EXT | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
-        self.code: int = status
-        self.description: str = title
+        self.code: int = status  # type: ignore[mutable-override]
+        self.description: str = title  # type: ignore[mutable-override]
         self.detail = detail
         self.fields = fields
         self.ext = ext
+        self.headers = headers or {}
         super().__init__(description=title)
 
+    @override
     def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
         return self.to_problem()(environ, start_response)
 
     def to_problem(self) -> Response:
-        return problem(
+        response = problem(
             status=self.code,
             title=self.description,
             detail=self.detail,
             fields=self.fields,
             ext=self.ext,
         )
+        response.headers.update(self.headers)
+        return response
 
 
 # ==================================================== REQUEST exceptions
 class RestAPIRequestGeneralException(GeneralRestAPIException):
     def __init__(
         self,
-        status: Literal[400, 401, 403, 404, 406, 409, 415],
+        status: Literal[
+            HTTPStatus.BAD_REQUEST,
+            HTTPStatus.UNAUTHORIZED,
+            HTTPStatus.FORBIDDEN,
+            HTTPStatus.NOT_FOUND,
+            HTTPStatus.NOT_ACCEPTABLE,
+            HTTPStatus.CONFLICT,
+            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+        ],
         title: str,
         detail: str,
         fields: FIELDS | None = None,
         ext: EXT | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
-        super().__init__(status, title, detail, fields, ext)
+        super().__init__(status, title, detail, fields, ext, headers)
 
 
 class RestAPIRequestContentTypeException(RestAPIRequestGeneralException):
-    status: Literal[415] = 415
+    status: Literal[HTTPStatus.UNSUPPORTED_MEDIA_TYPE] = HTTPStatus.UNSUPPORTED_MEDIA_TYPE
 
     def __init__(
         self,
@@ -104,7 +122,7 @@ class RestAPIRequestContentTypeException(RestAPIRequestGeneralException):
 
 
 class RestAPIPathValidationException(RestAPIRequestGeneralException):
-    status: Literal[404] = 404
+    status: Literal[HTTPStatus.NOT_FOUND] = HTTPStatus.NOT_FOUND
 
     def __init__(
         self,
@@ -118,7 +136,7 @@ class RestAPIPathValidationException(RestAPIRequestGeneralException):
 
 
 class RestAPIHeaderSchemaValidationException(RestAPIRequestGeneralException):
-    status: Literal[400] = 400
+    status: Literal[HTTPStatus.BAD_REQUEST] = HTTPStatus.BAD_REQUEST
 
     def __init__(
         self,
@@ -132,7 +150,7 @@ class RestAPIHeaderSchemaValidationException(RestAPIRequestGeneralException):
 
 
 class RestAPIHeaderValidationException(RestAPIRequestGeneralException):
-    status: Literal[406] = 406
+    status: Literal[HTTPStatus.NOT_ACCEPTABLE] = HTTPStatus.NOT_ACCEPTABLE
 
     def __init__(
         self,
@@ -146,7 +164,7 @@ class RestAPIHeaderValidationException(RestAPIRequestGeneralException):
 
 
 class RestAPIQueryPathValidationException(RestAPIRequestGeneralException):
-    status: Literal[400] = 400
+    status: Literal[HTTPStatus.BAD_REQUEST] = HTTPStatus.BAD_REQUEST
 
     def __init__(
         self,
@@ -160,7 +178,7 @@ class RestAPIQueryPathValidationException(RestAPIRequestGeneralException):
 
 
 class RestAPIRequestDataValidationException(RestAPIRequestGeneralException):
-    status: Literal[400] = 400
+    status: Literal[HTTPStatus.BAD_REQUEST] = HTTPStatus.BAD_REQUEST
 
     def __init__(
         self,
@@ -174,7 +192,7 @@ class RestAPIRequestDataValidationException(RestAPIRequestGeneralException):
 
 
 class RestAPIWatoDisabledException(RestAPIRequestGeneralException):
-    status: Literal[403] = 403
+    status: Literal[HTTPStatus.FORBIDDEN] = HTTPStatus.FORBIDDEN
 
     def __init__(
         self,
@@ -189,7 +207,7 @@ class RestAPIWatoDisabledException(RestAPIRequestGeneralException):
 
 # ==================================================== PERMISSION Exceptions
 class RestAPIForbiddenException(RestAPIRequestGeneralException):
-    status: Literal[403] = 403
+    status: Literal[HTTPStatus.FORBIDDEN] = HTTPStatus.FORBIDDEN
 
     def __init__(
         self,
@@ -198,12 +216,26 @@ class RestAPIForbiddenException(RestAPIRequestGeneralException):
         *,
         fields: FIELDS | None = None,
         ext: EXT | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
-        super().__init__(RestAPIForbiddenException.status, title, detail, fields, ext)
+        super().__init__(RestAPIForbiddenException.status, title, detail, fields, ext, headers)
+
+
+def forbidden_from_auth_exception(exc: MKAuthException) -> RestAPIForbiddenException:
+    return RestAPIForbiddenException(
+        title=HTTPStatus.FORBIDDEN.phrase,
+        detail=str(exc),
+        # The RFC 6750 section 3.1 challenge.
+        headers=(
+            {"WWW-Authenticate": 'Bearer error="insufficient_scope"'}
+            if isinstance(exc, MKInsufficientScope)
+            else None
+        ),
+    )
 
 
 class RestAPIPermissionException(GeneralRestAPIException):
-    status: Literal[500] = 500
+    status: Literal[HTTPStatus.INTERNAL_SERVER_ERROR] = HTTPStatus.INTERNAL_SERVER_ERROR
 
     def __init__(
         self,
@@ -220,7 +252,7 @@ class RestAPIPermissionException(GeneralRestAPIException):
 class RestAPIResponseGeneralException(GeneralRestAPIException):
     def __init__(
         self,
-        status: Literal[400, 500],
+        status: Literal[HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR],
         title: str,
         detail: str,
         fields: FIELDS | None = None,
@@ -230,7 +262,7 @@ class RestAPIResponseGeneralException(GeneralRestAPIException):
 
 
 class RestAPIResponseException(RestAPIResponseGeneralException):
-    status: Literal[500] = 500
+    status: Literal[HTTPStatus.INTERNAL_SERVER_ERROR] = HTTPStatus.INTERNAL_SERVER_ERROR
 
     def __init__(
         self,
@@ -246,7 +278,7 @@ class RestAPIResponseException(RestAPIResponseGeneralException):
 class ProblemException(HTTPException):
     def __init__(
         self,
-        status: int = 400,
+        status: int = HTTPStatus.BAD_REQUEST,
         title: str = "A problem occurred.",
         detail: str = "",
         type_: str | None = None,
@@ -259,14 +291,15 @@ class ProblemException(HTTPException):
         """
         super().__init__(description=title)
         # These two are named as such for HTTPException compatibility.
-        self.code: int = status
-        self.description: str = title
+        self.code: int = status  # type: ignore[mutable-override]
+        self.description: str = title  # type: ignore[mutable-override]
 
         self.detail = detail
         self.type = type_
         self.ext = ext
         self.fields = fields
 
+    @override
     def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
         return self.to_problem()(environ, start_response)
 
@@ -281,72 +314,10 @@ class ProblemException(HTTPException):
         )
 
 
-def param_description(
-    string: str | None,
-    param_name: str,
-    errors: Literal["raise", "ignore"] = "raise",
-) -> str | None:
-    """Get a param description of a docstring.
-
-    Args:
-        string:
-            The docstring from which to extract the parameter description.
-
-        param_name:
-            The name of the parameter.
-
-        errors:
-            Either 'raise' or 'ignore'.
-
-    Examples:
-
-        If a docstring is given, there are a few possibilities.
-
-            >>> from cmk.gui.watolib.activate_changes import activate_changes_start
-            >>> param_description(activate_changes_start.__doc__, 'force_foreign_changes')
-            'Will activate changes even if the user who made those changes is not the currently logged in user.'
-
-            >>> param_description(param_description.__doc__, 'string')
-            'The docstring from which to extract the parameter description.'
-
-            >>> param_description(param_description.__doc__, 'foo', errors='ignore')
-
-            >>> param_description(param_description.__doc__, 'foo', errors='raise')
-            Traceback (most recent call last):
-            ...
-            ValueError: Parameter 'foo' not found in docstring.
-
-        There are cases, when no docstring is assigned to a function.
-
-            >>> param_description(None, 'foo', errors='ignore')
-
-            >>> param_description(None, 'foo', errors='raise')
-            Traceback (most recent call last):
-            ...
-            ValueError: No docstring was given.
-
-    Returns:
-        The description of the parameter, if possible.
-
-    """
-    if string is None:
-        if errors == "raise":
-            raise ValueError("No docstring was given.")
-        return None
-
-    docstring = docstring_parser.parse(string)
-    for param in docstring.params:
-        if param.arg_name == param_name and param.description is not None:
-            return param.description.replace("\n", " ")
-    if errors == "raise":
-        raise ValueError(f"Parameter {param_name!r} not found in docstring.")
-    return None
-
-
 def serve_json(
     data: Serializable,
     content_type: str = "application/json",
-    status: int = 200,
+    status: int = HTTPStatus.OK,
     profile: dict[str, str] | None = None,
 ) -> Response:
     if profile is not None:

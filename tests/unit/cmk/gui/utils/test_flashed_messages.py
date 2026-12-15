@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+
 from datetime import datetime
 
 import pytest
@@ -11,19 +13,20 @@ from cmk.ccc.user import UserId
 from cmk.gui import login
 from cmk.gui.session import session
 from cmk.gui.userdb.session import on_succeeded_login
-from cmk.gui.utils.flashed_messages import (
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.wsgi.app import (
+    application_and_request_context,
+    request_context,
+    session_wsgi_app,
+)
+from cmk.web.utils.flashed_messages import (
     flash,
     FlashedMessage,
     FlashedMessageWithCategory,
     get_flashed_messages,
     get_flashed_messages_with_categories,
 )
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.script_helpers import (
-    application_and_request_context,
-    request_context,
-    session_wsgi_app,
-)
+from cmk.web.utils.html import HTML
 
 
 @pytest.fixture(name="user_id")
@@ -36,7 +39,10 @@ def test_flash(user_id: UserId) -> None:
     app = session_wsgi_app(testing=True)
     app.testing = True
     with app.app_context():
-        with request_context(app), login.TransactionIdContext(user_id):
+        with (
+            request_context(app),
+            login.TransactionIdContext(user_id, UserPermissions({}, {}, {}, [])),
+        ):
             assert session is not None
 
             flash("abc")
@@ -44,7 +50,10 @@ def test_flash(user_id: UserId) -> None:
             assert get_flashed_messages() == [FlashedMessage(msg=HTML.without_escaping("abc"))]
 
         # Now create the second request to get the previously flashed message
-        with request_context(app), login.TransactionIdContext(user_id):
+        with (
+            request_context(app),
+            login.TransactionIdContext(user_id, UserPermissions({}, {}, {}, [])),
+        ):
             assert session is not None
             assert session.session_info.flashes == []
             assert not get_flashed_messages()
@@ -58,7 +67,10 @@ def test_flash(user_id: UserId) -> None:
 
         # Now create the third request that should not have access to the flashed messages since the
         # second one consumed them.
-        with request_context(app), login.TransactionIdContext(user_id):
+        with (
+            request_context(app),
+            login.TransactionIdContext(user_id, UserPermissions({}, {}, {}, [])),
+        ):
             assert session is not None
             assert session.session_info.flashes == []
             assert not get_flashed_messages()
@@ -66,7 +78,10 @@ def test_flash(user_id: UserId) -> None:
 
 def test_flash_escape_html_in_str(user_id: UserId) -> None:
     now = datetime.now()
-    with application_and_request_context(), login.TransactionIdContext(user_id):
+    with (
+        application_and_request_context(),
+        login.TransactionIdContext(user_id, UserPermissions({}, {}, {}, [])),
+    ):
         on_succeeded_login(user_id, now)  # Create and activate session
 
         flash("<script>aaa</script>", msg_type="warning")
@@ -82,7 +97,10 @@ def test_flash_escape_html_in_str(user_id: UserId) -> None:
 
 def test_flash_dont_escape_html(user_id: UserId) -> None:
     now = datetime.now()
-    with application_and_request_context(), login.TransactionIdContext(user_id):
+    with (
+        application_and_request_context(),
+        login.TransactionIdContext(user_id, UserPermissions({}, {}, {}, [])),
+    ):
         on_succeeded_login(user_id, now)  # Create and activate session
 
         flash(HTML.without_escaping("<script>aaa</script>"), msg_type="error")

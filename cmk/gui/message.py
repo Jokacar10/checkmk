@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
 from datetime import datetime, timedelta
@@ -11,19 +13,20 @@ from email.mime.text import MIMEText
 from functools import partial
 from pathlib import Path
 from time import time as time_time
-from typing import Any, Final, Literal, NotRequired, TypedDict
+from typing import Any, Final, Literal, NamedTuple, NotRequired, TypedDict
 
 from pydantic import TypeAdapter
 
 import cmk.utils.paths
-from cmk.ccc.store import DimSerializer, ObjectStore
+from cmk.ccc.fileio import DimSerializer, ObjectStore
 from cmk.ccc.user import UserId
-from cmk.gui import userdb, utils
+from cmk.gui import userdb
 from cmk.gui.breadcrumb import Breadcrumb, make_simple_page_breadcrumb
 from cmk.gui.config import active_config, Config
 from cmk.gui.cron import CronJob, CronJobRegistry
 from cmk.gui.default_permissions import PERMISSION_SECTION_GENERAL
 from cmk.gui.exceptions import MKAuthException, MKInternalError, MKUserError
+from cmk.gui.form_specs import DEFAULT_VALUE, parse_data_from_field_id, render_form_spec
 from cmk.gui.form_specs.generators.cascading_choice_utils import (
     CascadingDataConversion,
     enable_deprecated_cascading_elements,
@@ -31,10 +34,9 @@ from cmk.gui.form_specs.generators.cascading_choice_utils import (
 from cmk.gui.form_specs.generators.dict_to_catalog import (
     create_flat_catalog_from_dictionary,
 )
-from cmk.gui.form_specs.private import LegacyValueSpec, OptionalChoice
-from cmk.gui.form_specs.vue import DEFAULT_VALUE, parse_data_from_field_id, render_form_spec
+from cmk.gui.form_specs.unstable import LegacyValueSpec, OptionalChoice
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.generator import HTMLWriter
-from cmk.gui.htmllib.header import make_header
 from cmk.gui.htmllib.html import html
 from cmk.gui.i18n import _, _l
 from cmk.gui.log import logger
@@ -48,12 +50,13 @@ from cmk.gui.page_menu import (
     PageMenuEntry,
     PageMenuTopic,
 )
-from cmk.gui.pages import PageEndpoint, PageRegistry
+from cmk.gui.pages import PageContext, PageEndpoint, PageRegistry
 from cmk.gui.permissions import Permission, permission_registry
 from cmk.gui.type_defs import AnnotatedUserId
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.misc import gen_id
 from cmk.gui.utils.transaction_manager import transactions
 from cmk.gui.valuespec import AbsoluteDate
+from cmk.rulesets.internal.form_specs import MultipleChoiceElementExtended, MultipleChoiceExtended
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1 import Message as FSMessage
 from cmk.rulesets.v1.form_specs import (
@@ -70,6 +73,8 @@ from cmk.rulesets.v1.form_specs import (
 )
 from cmk.rulesets.v1.form_specs.validators import ValidationError
 from cmk.utils.mail import default_from_address, MailString, send_mail_sendmail, set_mail_headers
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
 
 type MessageMethod = Literal["gui_hint", "gui_popup", "mail", "dashlet"]
 type MessageDestination = (
@@ -108,7 +113,7 @@ def create_message(
         dest=dest,
         methods=methods,
         valid_till=valid_till,
-        id=utils.gen_id(),
+        id=gen_id(),
         time=int(time_time()) if time is None else time,
         security=security,
         acknowledged=False,
@@ -121,7 +126,7 @@ def register(
 ) -> None:
     page_registry.register(PageEndpoint("message", page_message))
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_user_messages_spool_job",
             callable=_execute_user_messages_spool_job,
             # Usually there are no spooled messages, and the job is very fast then.
@@ -151,7 +156,7 @@ def _modify_gui_messages(
 ) -> list[Message]:
     store = ObjectStore[list[Message]](_messages_path(user_id), serializer=DimSerializer())
     with store.locked():
-        messages = store.read_obj(default=[])
+        messages = store.read_obj(default=[], debug=False)
         updated_messages = transform(_remove_expired(_update_validity(messages)))
         if messages != updated_messages:
             store.write_obj(updated_messages)
@@ -209,20 +214,26 @@ def delete_gui_message(msg_id: str) -> None:
     )
 
 
-def acknowledge_gui_message(msg_id: str | None) -> None:
+def acknowledge_gui_message(msg_id: str) -> None:
     _modify_gui_messages(
         lambda messages: [
-            ({**message, "acknowledged": True} if msg_id in (message["id"], None) else message)
+            ({**message, "acknowledged": True} if message["id"] == msg_id else message)
             for message in messages
         ]
+    )
+
+
+def acknowledge_all_gui_messages() -> None:
+    _modify_gui_messages(
+        lambda messages: [{**message, "acknowledged": True} for message in messages]
     )
 
 
 def _messaging_methods() -> dict[MessageMethod, dict[str, Any]]:
     return {
         "gui_popup": {
-            "title": _("Show popup message"),
-            "confirmation_title": _("as a popup message"),
+            "title": _("Show pop-up message"),
+            "confirmation_title": _("as a pop-up message"),
             "handler": _message_gui,
         },
         "gui_hint": {
@@ -257,24 +268,47 @@ permission_registry.register(
 )
 
 
-def page_message(config: Config) -> None:
+class _MessageRecipient(NamedTuple):
+    user_id: UserId
+    alias: str
+
+
+def _get_users_from_multisite_config(config: Config) -> Sequence[_MessageRecipient]:
+    # This function is here to contain the UserSpec as much as possible until we get rid of it.
+    return [
+        _MessageRecipient(user_id=UserId(uid), alias=userspec.get("alias", uid))
+        for uid, userspec in config.multisite_users.items()
+    ]
+
+
+def page_message(ctx: PageContext) -> None:
     if not user.may("general.message"):
         raise MKAuthException(_("You are not allowed to use the message module."))
 
     title = _("Send user message")
     breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_setup(), title)
     menu = _page_menu(breadcrumb)
-    make_header(html, title, breadcrumb, menu)
-
-    spec = _message_spec(
-        userdb.UserData.from_userspec({"user_id": UserId(uid), **attrs})
-        for uid, attrs in config.multisite_users.items()
+    make_header(
+        html,
+        title=title,
+        breadcrumb=breadcrumb,
+        page_menu=menu,
+        debug=ctx.config.debug,
+        lang=user.language,
+        inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+        load_frontend_vue=ctx.config.load_frontend_vue,
+        custom_style_sheet=ctx.config.custom_style_sheet,
+        screenshotmode=ctx.config.screenshotmode,
+        inline_help_as_text=user.inline_help_as_text,
+        hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+        user_role_ids=user.role_ids,
     )
 
-    flat_catalog = create_flat_catalog_from_dictionary(spec)
+    recipients = _get_users_from_multisite_config(ctx.config)
+    flat_catalog = create_flat_catalog_from_dictionary(_message_spec(recipients))
 
     catalog_field_id = "_message_id"
-    if transactions.check_transaction():
+    if transactions.check_transaction(ctx.request):
         try:
             msg = parse_data_from_field_id(flat_catalog, catalog_field_id)
             assert isinstance(msg, dict)
@@ -285,7 +319,7 @@ def page_message(config: Config) -> None:
                     methods=msg["methods"],
                     valid_till=msg["valid_till"],
                 ),
-                multisite_user_ids=config.multisite_users.keys(),
+                multisite_user_ids={r.user_id for r in recipients},
             )
         except MKUserError as e:
             html.user_error(e)
@@ -316,7 +350,7 @@ def _page_menu(breadcrumb: Breadcrumb) -> PageMenu:
                     entries=[
                         PageMenuEntry(
                             title=_("Users"),
-                            icon_name="users",
+                            icon_name=StaticIcon(IconNames.users),
                             item=make_simple_link("wato.py?mode=users"),
                         )
                     ],
@@ -328,7 +362,7 @@ def _page_menu(breadcrumb: Breadcrumb) -> PageMenu:
     return menu
 
 
-def _message_spec(users: Iterable[userdb.UserData]) -> Dictionary:
+def _message_spec(users: Sequence[_MessageRecipient]) -> Dictionary:
     return Dictionary(
         custom_validate=[partial(_validate_msg, all_users=users)],
         elements={
@@ -336,7 +370,7 @@ def _message_spec(users: Iterable[userdb.UserData]) -> Dictionary:
                 required=True,
                 parameter_form=MultilineText(
                     title=Title("Message"),
-                    help_text=Help("Insert the text to be sent to all reciepents."),
+                    help_text=Help("Insert the text to be sent to all recipients."),
                     custom_validate=[
                         validators.LengthInRange(
                             min_value=1, error_msg=FSMessage("You need to provide a text.")
@@ -362,12 +396,17 @@ def _message_spec(users: Iterable[userdb.UserData]) -> Dictionary:
                             CascadingSingleChoiceElement(
                                 name="list",
                                 title=Title("A list of specific users"),
-                                parameter_form=MultipleChoice(
+                                parameter_form=MultipleChoiceExtended(
                                     elements=[
-                                        MultipleChoiceElement(name=key, title=Title(value))  # pylint: disable=localization-of-non-literal-string
-                                        for key, value in sorted(
-                                            [(u.user_id, u.alias) for u in users],
-                                            key=lambda x: x[1].lower(),
+                                        MultipleChoiceElementExtended(
+                                            name=recipient.user_id,
+                                            title=Title(  # astrein: disable=localization
+                                                recipient.alias
+                                            ),
+                                        )
+                                        for recipient in sorted(
+                                            users,
+                                            key=lambda u: u.alias.lower(),
                                         )
                                     ],
                                     custom_validate=[validators.LengthInRange(min_value=1)],
@@ -397,7 +436,10 @@ def _message_spec(users: Iterable[userdb.UserData]) -> Dictionary:
                 parameter_form=MultipleChoice(
                     title=Title("Messaging methods"),
                     elements=[
-                        MultipleChoiceElement(name=k, title=Title(v["title"]))  # pylint: disable=localization-of-non-literal-string
+                        MultipleChoiceElement(
+                            name=k,
+                            title=Title(v["title"]),  # astrein: disable=localization
+                        )
                         for k, v in _messaging_methods().items()
                     ],
                     prefill=DefaultValue(["gui_popup"]),
@@ -424,7 +466,11 @@ def _message_spec(users: Iterable[userdb.UserData]) -> Dictionary:
     )
 
 
-def _validate_msg(msg: Mapping[str, Any], all_users: Iterable[userdb.UserData]) -> None:
+def _validate_msg(
+    msg_with_topic: Mapping[str, Any], all_users: Sequence[_MessageRecipient]
+) -> None:
+    msg = msg_with_topic["topic0"]
+    assert isinstance(msg, dict)
     if not msg.get("methods"):
         raise ValidationError(FSMessage("Please select at least one messaging method."))
 
@@ -459,19 +505,24 @@ def _process_message(msg: Message, multisite_user_ids: Set[str]) -> None:
                 + (
                     _(" for all recipients.")
                     if num_success[method] == num_recipients
-                    else _(" for %d of %d recipients.") % (num_success[method], num_recipients)
+                    else _(" for %(num_success)d of %(num_recipients)d recipients.")
+                    % {"num_success": num_success[method], "num_recipients": num_recipients}
                 )
             )
         )
 
     message += HTMLWriter.render_ul(HTML.empty().join(parts))
-    message += HTMLWriter.render_p(_("Recipients: %s") % ", ".join(recipients))
+    message += HTMLWriter.render_p(
+        _("Recipients: %(recipients)s") % {"recipients": ", ".join(recipients)}
+    )
     html.show_message(message)
 
     if errors:
         error_message = HTML.empty()
         for method, method_errors in errors.items():
-            error_message += _("Failed to send %s messages to the following users:") % method
+            error_message += _("Failed to send %(method)s messages to the following users:") % {
+                "method": method
+            }
             table_rows = HTML.empty()
             for user_id, exception in method_errors:
                 table_rows += HTMLWriter.render_tr(
@@ -490,7 +541,7 @@ def send_message(
     Mapping[MessageMethod, Collection[tuple[UserId, Exception]]],
 ]:
     recipients = _recipients_for(msg["dest"], multisite_user_ids)
-    num_success = {method: 0 for method in msg["methods"]}
+    num_success = dict.fromkeys(msg["methods"], 0)
     errors = dict[MessageMethod, list[tuple[UserId, Exception]]]()
     for user_id in recipients:
         for method in msg["methods"]:
@@ -560,17 +611,21 @@ def _message_mail(user_id: UserId, msg: Message) -> bool:
     if not (sender_name := users[user.id].get("alias")):
         sender_name = user_id
 
-    body = _("""Greetings %s,\n\n%s sent you a message: \n\n---\n%s\n---""") % (
-        recipient_name,
-        sender_name,
-        msg["text"]["content"],
-    )
+    body = _(
+        """Greetings %(recipient_name)s,\n\n%(sender_name)s sent you a message: \n\n---\n%(content)s\n---"""
+    ) % {
+        "recipient_name": recipient_name,
+        "sender_name": sender_name,
+        "content": msg["text"]["content"],
+    }
 
     if valid_till := msg["valid_till"]:
-        body += _("This message has been created at %s and is valid till %s.") % (
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(msg["time"])),
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(valid_till)),
-        )
+        body += _(
+            "This message has been created at %(created_at)s and is valid till %(valid_till)s."
+        ) % {
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(msg["time"])),
+            "valid_till": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(valid_till)),
+        }
 
     mail = MIMEMultipart(_charset="utf-8")
     mail.attach(MIMEText(body.replace("\n", "\r\n"), "plain", _charset="utf-8"))
@@ -588,7 +643,7 @@ def _message_mail(user_id: UserId, msg: Message) -> bool:
             from_address=MailString(default_from_address()),
         )
     except Exception as exc:
-        raise MKInternalError(_("Mail could not be delivered: '%s'") % exc) from exc
+        raise MKInternalError(_("Mail could not be delivered: '%(exc)s'") % {"exc": exc}) from exc
 
     return True
 
@@ -627,10 +682,13 @@ def _execute_user_messages_spool_job(config: Config) -> None:
     ):
         try:
             message = to_message(_SPOOLED_MESSAGE_ADAPTER.validate_json(path.read_text()))
-            logger.debug("unspooled user message from %s: %s", path, message)
+            logger.debug(
+                "unspooled user message from %(path)s: %(message)s",
+                {"path": path, "message": message},
+            )
             send_message(message, config.multisite_users.keys())
         except Exception as exc:
             logger.warning(f"ignoring spooled user message at {path}: {exc}")
         finally:
-            logger.debug("removing spooled user message at %s", path)
+            logger.debug("removing spooled user message at %(path)s", {"path": path})
             path.unlink()

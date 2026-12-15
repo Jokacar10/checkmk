@@ -3,9 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Generator
+# mypy: disable-error-code="no-any-return"
+
 from pathlib import Path
-from typing import Final, TypeVar
+from typing import Final
 
 import pytest
 import yaml
@@ -13,16 +14,13 @@ import yaml
 from .utils import (
     AGENT_EXE_NAME,
     check_os,
-    create_legacy_pull_file,
-    create_protocol_file,
     get_path_from_env,
     INTEGRATION_PORT,
+    patch_venv_config,
+    postinstall_module,
+    unpack_modules,
     YamlDict,
 )
-
-T = TypeVar("T")
-YieldFixture = Generator[T, None, None]
-
 
 check_os()
 
@@ -78,8 +76,10 @@ def default_yaml_config_fixture() -> YamlDict:
     return yaml.safe_load(_DEFAULT_CONFIG.format(INTEGRATION_PORT))
 
 
-@pytest.fixture(autouse=True, scope="session")
-def setup_all(data_dir: Path) -> YieldFixture[None]:
-    create_protocol_file(data_dir)
-    create_legacy_pull_file(data_dir)
-    yield
+@pytest.fixture(name="cab_python", scope="module")
+def cab_python_fixture(root_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    module_dir = tmp_path_factory.mktemp("python-3")
+    assert unpack_modules(root_dir, module_dir=module_dir) == 0
+    assert postinstall_module(module_dir) == 0
+    patch_venv_config(module_dir)
+    return module_dir / ".venv" / "Scripts" / "python.exe"

@@ -3,7 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import abc
+import dataclasses
 import glob
 import json
 import os
@@ -13,31 +18,33 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
-
-import livestatus
+from typing import Any, Literal, override, Self
 
 import cmk.ccc.plugin_registry
 import cmk.gui.visuals
+import cmk.livestatus_client as livestatus
 import cmk.utils.paths
 from cmk.ccc import store
+from cmk.ccc.fileio import locked
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
-from cmk.ccc.store import locked
 from cmk.ccc.user import UserId
-from cmk.gui import sites
+from cmk.gui import sites, visuals
 from cmk.gui.breadcrumb import make_current_page_breadcrumb_item, make_topic_breadcrumb
-from cmk.gui.config import Config
+from cmk.gui.config import active_config, Config, RequestCacheConfig
 from cmk.gui.cron import CronJob, CronJobRegistry
-from cmk.gui.dashboard import get_topology_context_and_filters
+from cmk.gui.data_source import data_source_registry
+from cmk.gui.display_options import display_options
+from cmk.gui.exceptions import MKUserError
+from cmk.gui.header import make_header
 from cmk.gui.hooks import request_memoize
-from cmk.gui.htmllib.header import make_header
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
+from cmk.gui.http import Request, request, response
 from cmk.gui.i18n import _, _l
 from cmk.gui.log import logger
 from cmk.gui.logged_in import user
 from cmk.gui.main_menu import main_menu_registry
+from cmk.gui.main_menu_pages import MainMenuPage, MainMenuPageRegistry
 from cmk.gui.nodevis import frontend_texts
 from cmk.gui.nodevis.filters import FilterTopologyMaxNodes, FilterTopologyMeshDepth
 from cmk.gui.nodevis.type_defs import (
@@ -74,19 +81,26 @@ from cmk.gui.page_menu import (
     PageMenuSidePopup,
     PageMenuTopic,
 )
-from cmk.gui.pages import AjaxPage, Page, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.pages import AjaxPage, Page, PageContext, PageEndpoint, PageRegistry, PageResult
 from cmk.gui.pagetypes import PagetypeTopics
-from cmk.gui.permissions import permission_registry
+from cmk.gui.painter import PainterConfig, PainterContext
+from cmk.gui.painter.helpers import RenderLink
+from cmk.gui.painter_options import PainterOptions
+from cmk.gui.permissions import all_permissions
 from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import ColumnSpec, PainterParameters, Row, Visual, VisualLinkSpec
 from cmk.gui.utils.roles import UserPermissions
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.gui.views.icon import Icon, IconRegistry
+from cmk.gui.view import View
+from cmk.gui.views.icon import Icon, IconConfig, IconRegistry
 from cmk.gui.views.page_ajax_filters import ABCAjaxInitialFilters
-from cmk.gui.views.store import multisite_builtin_views
+from cmk.gui.views.page_show_view import get_all_active_filters
+from cmk.gui.views.store import get_all_views, get_permitted_views, multisite_builtin_views
 from cmk.gui.visuals import get_livestatus_filter_headers
-from cmk.gui.visuals.filter import FilterRegistry
-from cmk.utils.tags import TagID
+from cmk.gui.visuals.filter import Filter, FilterRegistry
+from cmk.ruleset_matcher.tags import TagID
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.urls import makeuri_contextless
 
 
 @request_memoize()
@@ -99,16 +113,24 @@ def register(
     filter_registry: FilterRegistry,
     icon_and_action_registry: IconRegistry,
     cron_job_registry: CronJobRegistry,
+    main_menu_page_registry: MainMenuPageRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("parent_child_topology", ParentChildTopologyPage))
-    page_registry.register(PageEndpoint("network_topology", NetworkTopologyPage))
-    page_registry.register(
-        PageEndpoint("ajax_initial_topology_filters", AjaxInitialTopologyFilters)
+    page_registry.register(PageEndpoint("parent_child_topology", ParentChildTopologyPage()))
+    main_menu_page_registry.register(
+        MainMenuPage(
+            "parent_child_topology",
+            ParentChildTopologyPage.visual_spec,
+            is_permitted=lambda may: may("general.parent_child_topology"),
+        )
     )
-    page_registry.register(PageEndpoint("ajax_fetch_topology", AjaxFetchTopology))
+    page_registry.register(PageEndpoint("network_topology", NetworkTopologyPage()))
+    page_registry.register(
+        PageEndpoint("ajax_initial_topology_filters", AjaxInitialTopologyFilters())
+    )
+    page_registry.register(PageEndpoint("ajax_fetch_topology", AjaxFetchTopology()))
     icon_and_action_registry.register(NetworkTopologyIcon)
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="cleanup_topology_layouts",
             callable=cleanup_topology_layouts,
             interval=timedelta(days=1),
@@ -122,22 +144,25 @@ def register(
 
 
 def _render_network_topology_icon(
-    what: Literal["host", "service"],
+    what: Literal["host", "service"],  # noqa: ARG001
     row: Row,
-    tags: Sequence[TagID],
-    custom_vars: Mapping[str, str],
-) -> tuple[str, str, str] | None:
+    tags: Sequence[TagID],  # noqa: ARG001
+    custom_vars: Mapping[str, str],  # noqa: ARG001
+    user_permissions: UserPermissions,  # noqa: ARG001
+    icon_config: IconConfig,  # noqa: ARG001
+) -> tuple[StaticIcon | DynamicIcon, str, str] | None:
     # Only show this icon if topology data is available
     files = glob.glob("data_*.json", root_dir=topology_data_dir / "default")
     if not files:
         return None
 
+    # TODO: not sure how to avoid using the global request in this case.
     url = makeuri_contextless(
         request,
         [("host_regex", f"{row['host_name']}$")],
         filename="network_topology.py",
     )
-    return "aggr", _("Network topology"), url
+    return StaticIcon(IconNames.aggr), _("Network topology"), url
 
 
 NetworkTopologyIcon = Icon(
@@ -207,54 +232,145 @@ def _save_topology_configuration(topology_configuration: TopologyConfiguration) 
     store.save_text_to_file(_layout_path(topology_hash), json.dumps(config))
 
 
-class ABCTopologyPage(Page):
-    _instance_name = "node_instance"
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _RequestVars:
+    site_id: SiteId | None
+    layout: str | None
+    query_hash: str | None
+    topology_type: str | None
+    topology_frontend_configuration: str | None
+    delete_topology_configuration: bool
+    save_topology_configuration: bool
 
     @classmethod
+    def from_request(cls, request: Request) -> Self:
+        return cls(
+            site_id=SiteId(request.get_str_input_mandatory("site"))
+            if request.get_str_input("site")
+            else None,
+            layout=request.get_str_input("layout"),
+            query_hash=request.get_str_input("query_hash"),
+            topology_type=request.get_str_input("topology_type"),
+            topology_frontend_configuration=request.get_str_input(
+                "topology_frontend_configuration"
+            ),
+            delete_topology_configuration=request.has_var("delete_topology_configuration"),
+            save_topology_configuration=request.has_var("save_topology_configuration"),
+        )
+
+
+class ABCTopologyPage(Page):
+    @classmethod
     @abc.abstractmethod
-    def visual_spec(cls):
+    def visual_spec(cls) -> Visual:
         raise NotImplementedError
 
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         """Determines the hosts to be shown"""
         user.need_permission("general.parent_child_topology")
-        self.show_topology(UserPermissions.from_config(config, permission_registry))
+        reqvars = _RequestVars.from_request(ctx.request)
+        request_cache = RequestCache(ctx.config)
 
-    def show_topology(self, user_permissions: UserPermissions) -> None:
+        self.make_ui_components(
+            ctx.user_permissions,
+            ctx.config,
+            request_cache,
+        )
+        self.show_topology(
+            config=ctx.config,
+            request_cache=request_cache,
+            site_id=reqvars.site_id,
+            layout=reqvars.layout,
+            query_hash=reqvars.query_hash,
+            topology_frontend_configuration=reqvars.topology_frontend_configuration,
+        )
+        html.footer()
+
+    def make_ui_components(
+        self,
+        user_permissions: UserPermissions,
+        config: Config,
+        request_cache: RequestCache[RequestCacheConfig],
+    ) -> None:
         visual_spec = self.visual_spec()
+        title = str(visual_spec["title"])
         breadcrumb = make_topic_breadcrumb(
-            main_menu_registry.menu_monitoring(),
-            PagetypeTopics.get_topic(visual_spec["topic"], user_permissions).title(),
+            menu=main_menu_registry.menu_monitoring(),
+            topic_title=PagetypeTopics.get_topic(visual_spec["topic"], user_permissions).title(),
         )
         breadcrumb.append(make_current_page_breadcrumb_item(str(visual_spec["title"])))
         page_menu = PageMenu(breadcrumb=breadcrumb)
-        self._extend_display_dropdown(page_menu, visual_spec["name"])
-        make_header(html, str(visual_spec["title"]), breadcrumb, page_menu)
-        self.show_topology_content()
+        self._extend_display_dropdown(
+            menu=page_menu,
+            page_name=visual_spec["name"],
+            config=config,
+            request_cache=request_cache,
+        )
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=page_menu,
+            debug=config.debug,
+            lang=user.language,
+            inject_js_profiling_code=config.inject_js_profiling_code,
+            load_frontend_vue=config.load_frontend_vue,
+            custom_style_sheet=config.custom_style_sheet,
+            screenshotmode=config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-    def show_topology_content(self) -> None:
+    def show_topology(
+        self,
+        *,
+        config: Config,
+        request_cache: RequestCache[RequestCacheConfig],
+        site_id: SiteId | None,
+        layout: str | None,
+        query_hash: str | None,
+        topology_frontend_configuration: str | None,
+    ) -> None:
         div_id = "node_visualization"
         html.div("", id_=div_id)
         topology_configuration = get_topology_configuration(
-            self.visual_spec()["name"], self.get_default_overlays_config()
+            config=config,
+            request_cache=request_cache,
+            topology_type=self.visual_spec()["name"],
+            topology_frontend_configuration=topology_frontend_configuration,
+            layout=layout,
+            default_overlays=self.get_default_overlays_config(),
         )
-        result = _compute_topology_response(topology_configuration)
-        html.javascript(
-            f"{self._instance_name} = new cmk.nodevis.TopologyVisualization({json.dumps(div_id)},"
-            f"{json.dumps(topology_configuration.type)},"
-            f"{json.dumps(frontend_texts.get_texts())}"
-            f");"
+        result = _compute_topology_response(
+            topology_configuration,
+            site_id=site_id,
+            query_hash=query_hash,
         )
-
-        html.javascript(f"{self._instance_name}.show_topology({json.dumps(result)})")
+        html.call_ts_function(
+            function_name="show_topology",
+            arguments={
+                "div_id": div_id,
+                "topology_type": topology_configuration.type,
+                "translations": frontend_texts.get_texts(),
+                "data": result,
+            },
+        )
 
     @classmethod
     @abc.abstractmethod
     def get_default_overlays_config(cls) -> OverlaysConfig:
         pass
 
-    def _extend_display_dropdown(self, menu: PageMenu, page_name: str) -> None:
-        context, _show_filters = get_topology_context_and_filters()
+    def _extend_display_dropdown(
+        self,
+        menu: PageMenu,
+        page_name: str,
+        config: Config,
+        request_cache: RequestCache[RequestCacheConfig],
+    ) -> None:
+        context, _show_filters = _get_topology_context_and_filters(config, request_cache)
         display_dropdown = menu.get_dropdown_by_name("display", make_display_options_dropdown())
 
         display_dropdown.topics.insert(
@@ -264,13 +380,14 @@ class ABCTopologyPage(Page):
                 entries=[
                     PageMenuEntry(
                         title=_("Filter"),
-                        icon_name="filter",
+                        icon_name=StaticIcon(IconNames.filter),
                         item=PageMenuSidePopup(
                             cmk.gui.visuals.render_filter_form(
                                 info_list=["host", "service"],
                                 context=context,
                                 page_name=page_name,
                                 reset_ajax_page="ajax_initial_topology_filters",
+                                request_cache=request_cache,
                             )
                         ),
                         name="filters",
@@ -289,6 +406,7 @@ class ABCTopologyPage(Page):
 
 class ParentChildTopologyPage(ABCTopologyPage):
     @classmethod
+    @override
     def visual_spec(cls) -> Visual:
         return {
             "owner": UserId.builtin(),
@@ -300,7 +418,7 @@ class ParentChildTopologyPage(ABCTopologyPage):
             "name": "parent_child_topology",
             "sort_index": 50,
             "is_show_more": False,
-            "icon": "network_topology",
+            "icon": DynamicIconName("network_topology"),
             "hidden": False,
             "single_infos": [],
             "context": {},
@@ -311,6 +429,7 @@ class ParentChildTopologyPage(ABCTopologyPage):
         }
 
     @classmethod
+    @override
     def get_default_overlays_config(cls) -> OverlaysConfig:
         return OverlaysConfig(
             available_layers=[ParentChildDataGenerator.ident],
@@ -323,6 +442,7 @@ class ParentChildTopologyPage(ABCTopologyPage):
         )
 
     @classmethod
+    @override
     def _get_page_menu_entries(cls) -> list[PageMenuEntry]:
         return [
             get_toggle_layout_designer_page_menu_entry(),
@@ -331,6 +451,7 @@ class ParentChildTopologyPage(ABCTopologyPage):
 
 class NetworkTopologyPage(ABCTopologyPage):
     @classmethod
+    @override
     def visual_spec(cls) -> Visual:
         return {
             "owner": UserId.builtin(),
@@ -342,7 +463,7 @@ class NetworkTopologyPage(ABCTopologyPage):
             "name": "network_topology",
             "sort_index": 50,
             "is_show_more": False,
-            "icon": "network_topology",
+            "icon": DynamicIconName("network_topology"),
             "hidden": False,
             "single_infos": [],
             "context": {},
@@ -353,6 +474,7 @@ class NetworkTopologyPage(ABCTopologyPage):
         }
 
     @classmethod
+    @override
     def get_default_overlays_config(cls) -> OverlaysConfig:
         layer_ids = _get_dynamic_layer_ids()
         return OverlaysConfig(
@@ -361,6 +483,7 @@ class NetworkTopologyPage(ABCTopologyPage):
         )
 
     @classmethod
+    @override
     def _get_page_menu_entries(cls) -> list[PageMenuEntry]:
         return [
             get_toggle_layout_designer_page_menu_entry(),
@@ -369,27 +492,46 @@ class NetworkTopologyPage(ABCTopologyPage):
 
 
 class AjaxInitialTopologyFilters(ABCAjaxInitialFilters):
-    def _get_context(self, page_name: str) -> dict:
-        _view, show_filters = get_topology_context_and_filters()
+    @override
+    def _get_context(self, page_name: str, request_cache: RequestCache[RequestCacheConfig]) -> dict:
+        _view, show_filters = _get_topology_context_and_filters(active_config, request_cache)
         return {f.ident: {} for f in show_filters if f.available()}
 
 
 class AjaxFetchTopology(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        topology_type = request.get_str_input_mandatory("topology_type")
-        if topology_type == "network_topology":
-            default_overlays = NetworkTopologyPage.get_default_overlays_config()
-        else:
-            default_overlays = ParentChildTopologyPage.get_default_overlays_config()
-        topology_configuration = get_topology_configuration(topology_type, default_overlays)
-        if request.has_var("delete_topology_configuration"):
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        reqvars = _RequestVars.from_request(ctx.request)
+
+        match reqvars.topology_type:
+            case None:
+                raise MKUserError("topology_type", _('The parameter "topology_type" is missing.'))
+            case "network_topology":
+                default_overlays = NetworkTopologyPage.get_default_overlays_config()
+            case _:
+                default_overlays = ParentChildTopologyPage.get_default_overlays_config()
+
+        topology_configuration = get_topology_configuration(
+            config=ctx.config,
+            request_cache=RequestCache(ctx.config),
+            topology_type=reqvars.topology_type,
+            topology_frontend_configuration=reqvars.topology_frontend_configuration,
+            layout=reqvars.layout,
+            default_overlays=default_overlays,
+        )
+
+        if reqvars.delete_topology_configuration:
             _delete_topology_configuration(topology_configuration)
             topology_configuration.layout = _get_default_layout()
-        if request.has_var("save_topology_configuration"):
+        if reqvars.save_topology_configuration:
             _save_topology_configuration(topology_configuration)
 
         try:
-            return _compute_topology_response(topology_configuration)
+            return _compute_topology_response(
+                topology_configuration,
+                site_id=reqvars.site_id,
+                query_hash=reqvars.query_hash,
+            )
         except Exception as e:
             logger.warning("".join(traceback.format_exception(e)))
         return None
@@ -467,7 +609,7 @@ class ABCTopologyNodeDataGenerator:
             self._current_mesh_depth += 1
         return previous_border_nodes
 
-    def _grow_continue_nodes(self, border_nodes: set[str]) -> None:
+    def _grow_continue_nodes(self, border_nodes: set[str]) -> None:  # noqa: ARG002
         growth_continue_nodes = set(self._topology_configuration.frontend.growth_continue_nodes)
         while growth_continue_nodes:
             adjacent_nodes = set()
@@ -509,16 +651,19 @@ class ABCTopologyNodeDataGenerator:
         total_nodes = len(self._topology_nodes)
         if total_nodes > self._topology_configuration.filter.max_nodes:
             raise MKGrowthExceeded(
-                _("Maximum number of nodes exceeded %d/%d")
-                % (total_nodes, self._topology_configuration.filter.max_nodes)
+                _("Maximum number of nodes exceeded %(total_nodes)d/%(max_nodes)d")
+                % {
+                    "total_nodes": total_nodes,
+                    "max_nodes": self._topology_configuration.filter.max_nodes,
+                }
             )
         if total_nodes > self._topology_configuration.filter.growth_auto_max_nodes:
             raise MKGrowthInterruption(
-                _("Growth interrupted %d/%d")
-                % (
-                    total_nodes,
-                    self._topology_configuration.filter.growth_auto_max_nodes,
-                )
+                _("Growth interrupted %(total_nodes)d/%(growth_auto_max_nodes)d")
+                % {
+                    "total_nodes": total_nodes,
+                    "growth_auto_max_nodes": self._topology_configuration.filter.growth_auto_max_nodes,
+                }
             )
 
     @abc.abstractmethod
@@ -530,12 +675,15 @@ class ParentChildDataGenerator(ABCTopologyNodeDataGenerator):
     ident = "parent_child"
     _node_extra_info: dict[str, Any] = {}
 
+    @override
     def unique_id(self) -> str:
         return "parent_child"
 
-    def name(self):
+    @override
+    def name(self) -> str:
         return _("Parent / Child")
 
+    @override
     def get_node_specific_info(self, node: TopologyNode) -> dict[str, Any]:
         extra_info = self._node_extra_info.get(node.id)
         if extra_info is None:
@@ -562,6 +710,7 @@ class ParentChildDataGenerator(ABCTopologyNodeDataGenerator):
         }
         return state_map.get(extra_info["state"], 3)
 
+    @override
     def _create_mesh(self, root_nodes: set[str]) -> None:
         mesh_depth_border_nodes = self._grow_to_mesh_depth(root_nodes)
         parent_border_nodes = self._growth_to_parents()
@@ -581,6 +730,7 @@ class ParentChildDataGenerator(ABCTopologyNodeDataGenerator):
             parent_border_nodes.update(self._process_nodes(missing_parents))
         return parent_border_nodes
 
+    @override
     def _fetch_data(self, node_ids: set[str]) -> TopologyNodes:
         response: TopologyNodes = {}
         hostname_filters = []
@@ -635,6 +785,7 @@ class ParentChildDataGenerator(ABCTopologyNodeDataGenerator):
             )
         return response
 
+    @override
     def _postprocess_mesh(self) -> None:
         """The depth of parent/child nodes is specified by the parent/child relationship,
         instead of the growth depth"""
@@ -681,7 +832,7 @@ class ParentChildDataGenerator(ABCTopologyNodeDataGenerator):
                 continue
             self._topology_nodes[internal_site_id] = TopologyNode(
                 id=internal_site_id,
-                name=_("Site %s") % site_id,
+                name=_("Site %(site_id)s") % {"site_id": site_id},
                 mesh_depth=0,
                 type=NodeType.TOPOLOGY_SITE,
             )
@@ -769,12 +920,15 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
         )
         super().__init__(network_data_ids, topology_configuration, data_folder, add_data_root_node)
 
+    @override
     def unique_id(self) -> str:
         return _dynamic_network_data_id(self._data_type)
 
-    def name(self):
+    @override
+    def name(self) -> str:
         return self._data_type.title()
 
+    @override
     def get_node_specific_info(self, node: TopologyNode) -> dict[str, Any]:
         extra_info = self._node_extra_info.get(node.id)
         result: dict[str, Any] = {}
@@ -826,6 +980,7 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
     ) -> None:
         self._link_metadata.setdefault((source_id, target_id), {}).update(metadata)
 
+    @override
     def _fetch_data(self, node_ids: set[str]) -> TopologyNodes:
         response: TopologyNodes = {}
         for node_id in node_ids:
@@ -847,6 +1002,7 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
                 response[node_id] = topology_node
         return response
 
+    @override
     def _postprocess_mesh(self) -> None:
         if not self._topology_nodes:
             return
@@ -856,7 +1012,7 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
 
         start_node_ids = sorted((x for x, y in self._topology_nodes.items() if y.mesh_depth == 0))
         _resolve_circular_mesh_depths(
-            list(self._topology_nodes[x] for x in start_node_ids), self._topology_nodes
+            [self._topology_nodes[x] for x in start_node_ids], self._topology_nodes
         )
 
         if self._add_data_root_node:
@@ -874,7 +1030,7 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
             for node in self._topology_nodes.values():
                 node.mesh_depth = node.mesh_depth - 1
 
-    def _apply_service_visibility(self):
+    def _apply_service_visibility(self) -> None:
         general_service_visibility = (
             self._topology_configuration.frontend.overlays_config.computation_options.show_services
         )
@@ -925,7 +1081,7 @@ class GenericNetworkDataGenerator(ABCTopologyNodeDataGenerator):
             if visibility == "none" or self._node_extra_info.get(node_id, {}).get("state") == 0:
                 remove_service(node)
 
-    def _enrich_nodes_with_core_data(self):
+    def _enrich_nodes_with_core_data(self) -> None:
         # Enrich with data from core and adjust node_type
         core_hostnames = set()
         core_services = set()
@@ -1002,7 +1158,7 @@ def _resolve_circular_mesh_depths(
     nodes_by_num_connections.sort(key=lambda x: x[0], reverse=True)
 
     traversed_nodes = set()
-    for start_node in explicit_start_nodes + list(x[1] for x in nodes_by_num_connections):
+    for start_node in explicit_start_nodes + [x[1] for x in nodes_by_num_connections]:
         mesh_depth = 1
         if start_node.id in traversed_nodes:
             continue
@@ -1031,10 +1187,15 @@ class Topology:
     def __init__(
         self,
         topology_configuration: TopologyConfiguration,
+        *,
+        site_id: SiteId | None,
         enforce_datasource: str | None = None,
     ) -> None:
         self._topology_configuration = topology_configuration
-        self._root_hostnames_from_core = _get_hostnames_from_core(self._topology_configuration)
+        self._root_hostnames_from_core = _get_hostnames_from_core(
+            self._topology_configuration,
+            site_id=site_id,
+        )
         self._growth_root_nodes = self._topology_configuration.frontend.growth_root_nodes_set.union(
             self._root_hostnames_from_core
         )
@@ -1048,7 +1209,7 @@ class Topology:
         )
 
     @property
-    def growth_root_nodes(self):
+    def growth_root_nodes(self) -> set[str]:
         return self._growth_root_nodes
 
     @property
@@ -1093,7 +1254,7 @@ class Topology:
             if layer:
                 computed_layers[layer_id] = layer
             else:
-                logger.warning("Found no layer class for %s", layer_id)
+                logger.warning("Found no layer class for %(layer_id)s", {"layer_id": layer_id})
         return computed_layers
 
     def _combine_results(
@@ -1277,15 +1438,15 @@ def _build_children_hierarchy(
         parent_node.children.append(child_node)
         assigned_node_ids.add(processed_id)
         if len(assigned_node_ids) > max_nodes:
-            raise MKGrowthExceeded()
+            raise MKGrowthExceeded
 
     # Depth 0 nodes are always automatically assigned to the topology_central node
     assigned_node_ids.update(list(nodes_by_depth[0].keys()))
     try:
-        for i in range(0, max(nodes_by_depth.keys()) + 1):
+        for i in range(max(nodes_by_depth.keys()) + 1):
             # logger.warning(f"CHECKING LEVEL {i}")
             nodes_of_depth = nodes_by_depth[i]
-            for node_id, node_result in sorted(list(nodes_of_depth.items())):
+            for node_id, node_result in sorted(nodes_of_depth.items()):
                 all_other_ids = {
                     x
                     for x in node_result.incoming.union(node_result.outgoing)
@@ -1406,6 +1567,7 @@ def _compute_mesh_links(topology: Topology) -> list[TopologyLink]:
 
 
 class TopologyLayerRegistry(cmk.ccc.plugin_registry.Registry[type[ABCTopologyNodeDataGenerator]]):
+    @override
     def plugin_name(self, instance: type[ABCTopologyNodeDataGenerator]) -> str:
         return instance.ident
 
@@ -1413,7 +1575,7 @@ class TopologyLayerRegistry(cmk.ccc.plugin_registry.Registry[type[ABCTopologyNod
 topology_layer_registry = TopologyLayerRegistry()
 
 
-def _register_builtin_views():
+def _register_builtin_views() -> None:
     multisite_builtin_views.update(
         {
             "topology_filters": {
@@ -1548,7 +1710,7 @@ def _register_builtin_views():
     )
 
 
-def cleanup_topology_layouts(config: Config) -> None:
+def cleanup_topology_layouts(config: Config) -> None:  # noqa: ARG001
     """Topology layouts are currently restricted to a maximum number of 10000"""
     topology_configs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1585,44 +1747,34 @@ def cleanup_topology_layouts(config: Config) -> None:
         store.save_object_to_file(topology_settings_lookup, topology_settings)
 
 
-def _create_filter_configuration_from_hash(
-    hash_value: str,
-) -> TopologyFilterConfiguration | None:
-    # Try to create filter- and frontend configuration from this hash
-    # This is quite ugly and will vanish once we have a better mechanism to save layouts
-    all_query_ids_by_hash = {y: x for x, y in _all_settings().items()}
-    query_spec = all_query_ids_by_hash.get(hash_value)
-    if query_spec is None:
-        return None
-
-    _topology_type, max_nodes, mesh_depth, auto_nodes, query_string = query_spec
-    return TopologyFilterConfiguration(
-        mesh_depth=int(mesh_depth),
-        max_nodes=int(max_nodes),
-        growth_auto_max_nodes=int(auto_nodes),
-        query=str(query_string),
-    )
-
-
 def get_topology_configuration(
-    topology_type: str, default_overlays: OverlaysConfig
+    *,
+    config: Config,
+    request_cache: RequestCache[RequestCacheConfig],
+    topology_type: str,
+    topology_frontend_configuration: str | None,
+    layout: str | None,
+    default_overlays: OverlaysConfig,
 ) -> TopologyConfiguration:
-    # Get parameters from request
-    topology_filters = _get_topology_settings_from_filters()
+    topology_filters = _get_topology_settings_from_filters(request_cache)
     mesh_depth = int(topology_filters["topology_mesh_depth"])
     max_nodes = int(topology_filters["topology_max_nodes"])
     filter_configuration = TopologyFilterConfiguration(
-        mesh_depth=mesh_depth, max_nodes=max_nodes, query=_get_query_string()
+        mesh_depth=mesh_depth, max_nodes=max_nodes, query=_get_query_string(config, request_cache)
     )
     # Check if the request includes a frontend_configuration -> AJAX request
-    frontend_configuration = _get_frontend_configuration_from_request()
-    if frontend_configuration:
-        layout = Layout(**json.loads(request.get_str_input_mandatory("layout")))
+    frontend_configuration = (
+        FrontendConfiguration.parse(json.loads(topology_frontend_configuration))
+        if topology_frontend_configuration
+        else None
+    )
+
+    if frontend_configuration and layout:
         return TopologyConfiguration(
             type=topology_type,
             frontend=frontend_configuration,
             filter=filter_configuration,
-            layout=layout,
+            layout=Layout(**json.loads(layout)),
         )
 
     # Check if there is a saved topology for this filter
@@ -1689,20 +1841,24 @@ def _get_default_layout(style: Literal["hierarchy", "radial"] = "hierarchy") -> 
     return default_layout
 
 
-def _get_topology_settings_from_filters() -> dict[str, str]:
+def _get_topology_settings_from_filters(
+    request_cache: RequestCache[RequestCacheConfig],
+) -> dict[str, str]:
     topology_values: dict[str, str] = {}
     for filter_class in (FilterTopologyMaxNodes, FilterTopologyMeshDepth):
         filter_instance = filter_class()
-        value = filter_instance.value()
+        value = filter_instance.value(request_cache)
         if not value[filter_instance.ident].isdigit():
             value = {filter_instance.ident: filter_instance.range_config.default}
         topology_values.update(value)
     return topology_values
 
 
-def _get_query_string() -> str:
+def _get_query_string(config: Config, request_cache: RequestCache[RequestCacheConfig]) -> str:
     # Determine hosts from filters
-    filter_headers = "".join(get_livestatus_filter_headers(*get_topology_context_and_filters()))
+    filter_headers = "".join(
+        get_livestatus_filter_headers(*_get_topology_context_and_filters(config, request_cache))
+    )
     query = "GET hosts\nColumns: name"
     if filter_headers:
         query += "\n%s" % filter_headers
@@ -1747,12 +1903,6 @@ def _all_settings() -> dict[tuple[str, ...], str]:
     )
 
 
-def _get_frontend_configuration_from_request() -> None | FrontendConfiguration:
-    if frontend_config := request.get_str_input("topology_frontend_configuration"):
-        return FrontendConfiguration.parse(json.loads(frontend_config))
-    return None
-
-
 def _dynamic_network_data_id(layer_id: str) -> str:
     return f"network@{layer_id}"
 
@@ -1760,7 +1910,7 @@ def _dynamic_network_data_id(layer_id: str) -> str:
 def _get_dynamic_layer_ids(
     topology_configuration: TopologyConfiguration | None = None,
 ) -> list[str]:
-    check_folders = {"default"}
+    check_folders = {str(path) for path in Path(topology_data_dir).glob("*") if Path(path).is_dir()}
     if topology_configuration:
         check_folders.add(topology_configuration.frontend.datasource_configuration.reference)
         check_folders.add(topology_configuration.frontend.datasource_configuration.compare_to)
@@ -1774,25 +1924,33 @@ def _get_dynamic_layer_ids(
 
 
 def _get_hostnames_from_core(
-    topology_configuration: TopologyConfiguration,
+    topology_configuration: TopologyConfiguration, *, site_id: SiteId | None
 ) -> set[HostName]:
-    site_id = (
-        SiteId(request.get_str_input_mandatory("site")) if request.get_str_input("site") else None
-    )
     with sites.only_sites(site_id), sites.set_limit(topology_configuration.filter.max_nodes):
         return {x[0] for x in sites.live().query(topology_configuration.filter.query)}
 
 
 def _compute_topology_response(
     topology_configuration: TopologyConfiguration,
+    *,
+    site_id: SiteId | None,
+    query_hash: str | None,
 ) -> dict[str, Any]:
     # logger.warning(f"Initial topology {pprint.pformat(topology_configuration.frontend)}")
     ds_config = topology_configuration.frontend.datasource_configuration
-    reference = Topology(topology_configuration, ds_config.reference)
+    reference = Topology(
+        topology_configuration,
+        site_id=site_id,
+        enforce_datasource=ds_config.reference,
+    )
 
     link_config_comparison: dict[TopologyLink, dict[str, Any]] = {}
     if ds_config.reference != ds_config.compare_to:
-        compare_to = Topology(topology_configuration, ds_config.compare_to)
+        compare_to = Topology(
+            topology_configuration,
+            site_id=site_id,
+            enforce_datasource=ds_config.compare_to,
+        )
         # Compute link_config, will be used later on
         ref_mesh_links = _compute_mesh_links(reference)
         compare_mesh_links = _compute_mesh_links(compare_to)
@@ -1810,8 +1968,9 @@ def _compute_topology_response(
 
     result = _compute_topology_result(
         topology_configuration,
-        reference,
-        link_config_comparison,
+        topology=reference,
+        link_config_comparison=link_config_comparison,
+        query_hash=query_hash,
     )
 
     # import pprint
@@ -1823,8 +1982,8 @@ def _compute_link_config_for_comparison(
     reference_mesh_links: list[TopologyLink],
     compare_to_mesh_links: list[TopologyLink],
 ) -> dict[TopologyLink, dict[str, Any]]:
-    ref_by_id = {x: "" for x in reference_mesh_links}
-    compare_to_by_id = {x: "" for x in compare_to_mesh_links}
+    ref_by_id = dict.fromkeys(reference_mesh_links, "")
+    compare_to_by_id = dict.fromkeys(compare_to_mesh_links, "")
 
     extra_in_ref = set(ref_by_id) - set(compare_to_by_id)
     extra_in_com = set(compare_to_by_id) - set(ref_by_id)
@@ -1839,8 +1998,10 @@ def _compute_link_config_for_comparison(
 
 def _compute_topology_result(
     topology_configuration: TopologyConfiguration,
+    *,
     topology: Topology,
     link_config_comparison: dict[TopologyLink, dict[str, Any]],
+    query_hash: str | None,
 ) -> TopologyResponse:
     active_layers: dict[str, ABCTopologyNodeDataGenerator] = topology.computed_layers
     merged_results: TopologyNodes = topology.merged_results
@@ -1850,7 +2011,7 @@ def _compute_topology_result(
     headline = _("Topology for ") + ", ".join(layer.name() for layer in active_layers.values())
 
     if len(merged_results) > topology_configuration.filter.max_nodes:
-        headline += _(" (Data incomplete, maximum number of nodes reached)")
+        headline += _(" (data incomplete, maximum number of nodes reached)")
 
     topology_center, assigned_node_ids = compute_node_config(
         merged_results,
@@ -1875,15 +2036,15 @@ def _compute_topology_result(
             }
         link.config.update(comparison_config)
 
-    frontend_config = NodeConfig(topology_center, shown_mesh_links)
+    frontend_config = NodeConfig(hierarchy=topology_center, links=shown_mesh_links)
 
     return TopologyResponse(
-        frontend_config,
-        topology_configuration.frontend,
-        topology_configuration.layout,
-        headline,
-        [],
-        query_hash=request.get_str_input("query_hash"),
+        node_config=frontend_config,
+        frontend_configuration=topology_configuration.frontend,
+        layout=topology_configuration.layout,
+        headline=headline,
+        errors=[],
+        query_hash=query_hash,
     )
 
 
@@ -1925,3 +2086,36 @@ def _convert_to_sort_tuple(name: str) -> tuple:
             return value
 
     return tuple(map(try_int, re.split(r"(\d+)", name)))
+
+
+def _get_topology_context_and_filters(
+    config: Config, request_cache: RequestCache[RequestCacheConfig]
+) -> tuple[Mapping[str, Mapping[str, str]], list[Filter]]:
+    view_name = "topology_filters"
+    view_spec = visuals.get_permissioned_visual(
+        view_name,
+        request.get_validated_type_input(UserId, "owner"),
+        "view",
+        get_permitted_views(),
+        get_all_views(),
+    )
+
+    datasource = data_source_registry[view_spec["datasource"]]()
+    context = visuals.active_context_from_request(
+        datasource.infos, view_spec["context"], request_cache
+    )
+    view = View(
+        view_name,
+        view_spec,
+        context,
+        PainterContext(
+            config=PainterConfig.from_config(config),
+            request=request,
+            painter_options=PainterOptions.get_instance(),
+            theme=theme,
+            url_renderer=RenderLink(request, response, display_options),
+            user_permissions=UserPermissions.from_config(config, all_permissions()),
+        ),
+        request_cache,
+    )
+    return context, visuals.visible_filters_of_visual(view.spec, get_all_active_filters(view))

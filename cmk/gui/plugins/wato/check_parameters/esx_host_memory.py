@@ -3,16 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
     rulespec_registry,
     RulespecGroupCheckParametersOperatingSystem,
 )
-from cmk.gui.valuespec import Dictionary, Integer, ListOf, Percentage, Tuple
+from cmk.gui.valuespec import Dictionary, DictionaryEntry, Integer, ListOf, Percentage, Tuple
 
 
-def _esx_host_memory_elements():
+def _esx_host_memory_elements() -> list[DictionaryEntry]:
     return [
         (
             "levels_upper",
@@ -47,7 +48,7 @@ def _parameter_valuespec_esx_host_memory() -> Dictionary:
                             Dictionary(elements=_esx_host_memory_elements()),
                         ],
                     ),
-                    title=_("Clusters: node specific memory utilization"),
+                    title=_("Clusters: node-specific memory utilization"),
                     help=_(
                         "Configure thresholds that apply to clusters based on how many nodes "
                         "they have."

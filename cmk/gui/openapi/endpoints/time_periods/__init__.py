@@ -2,6 +2,9 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Time periods
 
 With time periods the monitoring with Checkmk can be adapted to recurring conditions, for
@@ -11,11 +14,12 @@ You can find an introduction to time periods in the
 [Checkmk guide](https://docs.checkmk.com/latest/en/timeperiods.html).
 """
 
-import datetime as dt
-import http.client
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any, cast
 
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
 from cmk.gui.config import active_config
 from cmk.gui.http import Response
 from cmk.gui.logged_in import user
@@ -32,7 +36,13 @@ from cmk.gui.openapi.restful_objects.parameters import TIMEPERIOD_NAME_FIELD
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.restful_objects.type_defs import DomainObject
 from cmk.gui.openapi.utils import FIELDS, problem, ProblemException, serve_json
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
 from cmk.gui.watolib.timeperiods import create_timeperiod as do_create_timeperiod
 from cmk.gui.watolib.timeperiods import (
     delete_timeperiod,
@@ -43,8 +53,10 @@ from cmk.gui.watolib.timeperiods import (
     TimePeriodInUseError,
     TimePeriodNotFoundError,
 )
+from cmk.livestatus_client import SiteConfigurations
 from cmk.utils import dateutils
 from cmk.utils.timeperiod import TimeperiodSpec
+from cmk.web.utils import permission_verification as permissions
 
 TIME_RANGE = tuple[str, str]
 
@@ -61,7 +73,7 @@ RW_PERMISSIONS = permissions.AllPerm(
 
 def time_period_not_found_problem(time_period_id: str) -> Response:
     return problem(
-        status=404,
+        status=HTTPStatus.NOT_FOUND,
         title="The requested time period was not found",
         detail=f"Could not find a time period with id {time_period_id}.",
     )
@@ -104,9 +116,13 @@ def create_timeperiod(params: Mapping[str, Any]) -> Response:
     do_create_timeperiod(
         name,
         time_period,
-        user_id=user.id,
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     return _serve_time_period(_get_time_period_domain_object(name, time_period))
 
@@ -117,7 +133,7 @@ def create_timeperiod(params: Mapping[str, Any]) -> Response:
     method="put",
     path_params=[TIMEPERIOD_NAME_FIELD],
     etag="both",
-    additional_status_codes=[405],
+    additional_status_codes=[HTTPStatus.METHOD_NOT_ALLOWED],
     request_schema=UpdateTimePeriod,
     response_schema=TimePeriodResponse,
     permissions_required=RW_PERMISSIONS,
@@ -130,12 +146,14 @@ def update_timeperiod(params: Mapping[str, Any]) -> Response:
     name = params["name"]
     if name == "24X7":
         raise ProblemException(
-            405, http.client.responses[405], "You cannot change the built-in time period"
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            HTTPStatus.METHOD_NOT_ALLOWED.phrase,
+            "You cannot change the built-in time period",
         )
 
     if _is_alias_in_use(body.get("alias"), name):
         return problem(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title="Bad Request",
             detail="These fields have problems: alias",
             fields=FIELDS({"alias": f"Timeperiod alias '{body['alias']}' already exists"}),
@@ -159,9 +177,13 @@ def update_timeperiod(params: Mapping[str, Any]) -> Response:
     modify_timeperiod(
         name,
         updated_time_period,
-        user_id=user.id,
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     return _serve_time_period(_get_time_period_domain_object(name, updated_time_period))
 
@@ -174,7 +196,7 @@ def update_timeperiod(params: Mapping[str, Any]) -> Response:
     etag="input",
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[405, 409],
+    additional_status_codes=[HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.CONFLICT],
 )
 def delete(params: Mapping[str, Any]) -> Response:
     """Delete a time period"""
@@ -184,26 +206,31 @@ def delete(params: Mapping[str, Any]) -> Response:
     try:
         delete_timeperiod(
             name,
-            user_id=user.id,
+            config=active_config,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
     except TimePeriodNotFoundError:
         return time_period_not_found_problem(name)
     except TimePeriodBuiltInError:
         return problem(
-            status=405,
+            status=HTTPStatus.METHOD_NOT_ALLOWED,
             title="Built-in time periods can not be deleted",
             detail=f"The built-in time period '{name}' cannot be deleted.",
         )
     except TimePeriodInUseError as e:
         return problem(
-            status=409,
+            status=HTTPStatus.CONFLICT,
             title="The time period is still in use",
             detail=f"The time period is still in use ({', '.join(u[0] for u in e.usages)}).",
         )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -235,7 +262,7 @@ def show_time_period(params: Mapping[str, Any]) -> Response:
     response_schema=TimePeriodResponseCollection,
     permissions_required=PERMISSIONS,
 )
-def list_time_periods(params: Mapping[str, Any]) -> Response:
+def list_time_periods(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show all time periods"""
     user.need_permission("wato.timeperiods")
     return serve_json(
@@ -386,11 +413,6 @@ def _exceptions_readable(mk_exceptions: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-def _time_readable(mk_time: str) -> str:
-    minutes = "00" if mk_time[1] == "0" else mk_time[1]
-    return f"{mk_time[0]}:{minutes}"
-
-
 def _format_time_range(time_range: dict[str, str]) -> TIME_RANGE:
     """Convert time iso format to Checkmk format"""
     return _mk_time_format(time_range["start"]), _mk_time_format(time_range["end"])
@@ -412,21 +434,6 @@ def _mk_time_format(time_string: str) -> str:
     hours = time_components[0]
     minutes = time_components[1]
     return f"{hours}:{minutes}"
-
-
-def _mk_date_format(exception_date: dt.date) -> str:
-    """
-
-    Examples:
-
-        >>> _mk_date_format(dt.date(2021, 12, 21))
-        '2021-12-21'
-
-        >>> _mk_date_format(dt.date(2021, 1, 1))
-        '2021-01-01'
-
-    """
-    return exception_date.strftime("%Y-%m-%d")
 
 
 def _to_checkmk_format(
@@ -454,11 +461,28 @@ def _is_alias_in_use(alias: str | None, name: str) -> bool:
 
 def register(
     endpoint_registry: EndpointRegistry,
-    *,
-    ignore_duplicates: bool,
 ) -> None:
-    endpoint_registry.register(create_timeperiod, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(update_timeperiod, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show_time_period, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(list_time_periods, ignore_duplicates=ignore_duplicates)
+    endpoint_registry.register(create_timeperiod)
+    endpoint_registry.register(update_timeperiod)
+    endpoint_registry.register(delete)
+    endpoint_registry.register(show_time_period)
+    endpoint_registry.register(list_time_periods)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            index_update_change_hook,
+        ),
+    )

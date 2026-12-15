@@ -3,13 +3,14 @@
  * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
  * conditions defined in the file COPYING, which is part of this source code package.
  */
-import { fireEvent, render, screen } from '@testing-library/vue'
+import userEvent from '@testing-library/user-event'
+import { fireEvent, render, screen, waitFor } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormEdit from '@/form/components/FormEdit.vue'
-import FormCascadingSingleChoice from '@/form/components/forms/FormCascadingSingleChoice.vue'
+import FormEdit from '@/form/FormEdit.vue'
+import FormCascadingSingleChoice from '@/form/private/forms/FormCascadingSingleChoice.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const stringValidators: FormSpec.Validator[] = [
   {
@@ -27,7 +28,7 @@ const stringFormSpec: FormSpec.String = {
   help: 'nestedStringHelp',
   validators: stringValidators,
   input_hint: 'nestedStringInputHint',
-  field_size: 'SMALL',
+  field_size: 'small',
   autocompleter: null
 }
 
@@ -46,6 +47,7 @@ const spec: FormSpec.CascadingSingleChoice = {
   title: 'fooTitle',
   label: 'fooLabel',
   layout: 'horizontal',
+  button_group_size: 'medium',
   help: 'fooHelp',
   validators: [],
   input_hint: '',
@@ -67,7 +69,7 @@ const spec: FormSpec.CascadingSingleChoice = {
 }
 
 test('FormCascadingSingleChoice displays data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: ['stringChoice', 'some_value'],
     backendValidation: []
@@ -84,7 +86,7 @@ test('FormCascadingSingleChoice displays data', async () => {
 })
 
 test('FormDictionary updates data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: ['stringChoice', 'some_value'],
     backendValidation: []
@@ -97,7 +99,7 @@ test('FormDictionary updates data', async () => {
 })
 
 test('FormCascadingSingleChoice sets default on switch', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: ['stringChoice', 'some_value'],
     backendValidation: []
@@ -116,7 +118,7 @@ test('FormCascadingSingleChoice sets default on switch', async () => {
 })
 
 test('FormCascadingSingleChoice keeps previously inserted data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: ['stringChoice', 'bar'],
     backendValidation: []
@@ -144,6 +146,85 @@ test('FormCascadingSingleChoice keeps previously inserted data', async () => {
 
   // now the other value should still be there, not the default value
   expect(getCurrentData()).toMatch('["stringChoice","other_value"]')
+})
+
+test('FormCascadingSingleChoice shows required tag of revealed element without label', async () => {
+  const labelLessStringFormSpec: FormSpec.String = { ...stringFormSpec, label: null }
+  const specWithLabelLessString: FormSpec.CascadingSingleChoice = {
+    ...spec,
+    elements: [
+      {
+        name: 'stringChoice',
+        title: 'stringChoiceTitle',
+        default_value: 'bar',
+        parameter_form: labelLessStringFormSpec
+      },
+      {
+        name: 'integerChoice',
+        title: 'integerChoiceTitle',
+        default_value: 5,
+        parameter_form: integerFormSpec
+      }
+    ]
+  }
+  await renderForm({
+    spec: specWithLabelLessString,
+    data: ['integerChoice', 5],
+    backendValidation: []
+  })
+
+  await waitFor(() => expect(screen.queryByText('(required)')).toBeNull())
+
+  const element = screen.getByRole<HTMLInputElement>('combobox', { name: 'fooLabel' })
+  await fireEvent.click(element)
+  await fireEvent.click(await screen.findByText('stringChoiceTitle'))
+
+  await waitFor(() => expect(screen.getAllByText('(required)')).toHaveLength(1))
+})
+
+test('FormCascadingSingleChoice shows required tag for revealed file upload', async () => {
+  const fileUploadFormSpec: FormSpec.FileUpload = {
+    type: 'file_upload',
+    title: 'nestedFileUploadTitle',
+    help: 'nestedFileUploadHelp',
+    validators: [],
+    i18n: { replace_file: 'Replace file' }
+  }
+  const emptyFileUploadData = {
+    input_uuid: 'some-uuid',
+    file_name: null,
+    file_type: null,
+    file_content_encrypted: null
+  }
+  const specWithFileUpload: FormSpec.CascadingSingleChoice = {
+    ...spec,
+    elements: [
+      {
+        name: 'fileChoice',
+        title: 'fileChoiceTitle',
+        default_value: emptyFileUploadData,
+        parameter_form: fileUploadFormSpec
+      }
+    ]
+  }
+
+  await renderForm({
+    spec: specWithFileUpload,
+    data: ['fileChoice', emptyFileUploadData],
+    backendValidation: []
+  })
+
+  await waitFor(() => expect(screen.getAllByText('(required)')).toHaveLength(1))
+})
+
+test('FormCascadingSingleChoice renders required tag only once for element with label', async () => {
+  await renderForm({
+    spec,
+    data: ['stringChoice', 'some_value'],
+    backendValidation: []
+  })
+
+  await waitFor(() => expect(screen.getAllByText('(required)')).toHaveLength(1))
 })
 
 test('FormCascadingSingleChoice checks validators', async () => {
@@ -212,6 +293,7 @@ test('FormCascadingSingleChoice does not poisen the template value', async () =>
     title: 'fooTitle',
     label: 'fooLabel',
     layout: 'horizontal',
+    button_group_size: 'medium',
     help: 'fooHelp',
     validators: [],
     input_hint: '',
@@ -247,4 +329,57 @@ test('FormCascadingSingleChoice does not poisen the template value', async () =>
 
   // but we expect that our local defaultValue is not affected by this change:
   expect(defaultValue).toEqual({ value: 'something' })
+})
+
+const specWithoutNestedHelp: FormSpec.CascadingSingleChoice = {
+  ...spec,
+  elements: [
+    {
+      name: 'stringChoice',
+      title: 'stringChoiceTitle',
+      default_value: 'bar',
+      parameter_form: { ...stringFormSpec, help: '' }
+    }
+  ]
+}
+
+test('FormCascadingSingleChoice shows its help at the label above the choice', async () => {
+  await renderForm({
+    spec: specWithoutNestedHelp,
+    data: ['stringChoice', 'some_value'],
+    backendValidation: []
+  })
+
+  await userEvent.click(screen.getByRole('button', { name: '?' }))
+
+  expect(await screen.findByRole('tooltip')).toHaveTextContent('fooHelp')
+})
+
+test('FormCascadingSingleChoice as dictionary element renders help only once', async () => {
+  const dictionarySpec: FormSpec.Dictionary = {
+    type: 'dictionary',
+    title: 'dictionary title',
+    help: '',
+    validators: [],
+    groups: [],
+    additional_static_elements: null,
+    no_elements_text: '',
+    elements: [
+      {
+        name: 'choice',
+        render_only: false,
+        required: true,
+        default_value: ['stringChoice', 'bar'],
+        parameter_form: specWithoutNestedHelp,
+        group: null
+      }
+    ]
+  }
+  await renderForm({
+    spec: dictionarySpec,
+    data: { choice: ['stringChoice', 'some_value'] },
+    backendValidation: []
+  })
+
+  expect(screen.getAllByRole('button', { name: '?' })).toHaveLength(1)
 })

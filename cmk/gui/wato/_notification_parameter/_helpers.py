@@ -3,12 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import socket
+from collections.abc import Callable
 from typing import Any
 
 from cmk.ccc.site import url_prefix
-from cmk.gui.form_specs.private.dictionary_extended import DictGroupExtended
 from cmk.gui.i18n import _
+from cmk.rulesets.internal.form_specs import DictGroupExtended, DictionaryGroupLayout
 from cmk.rulesets.v1 import Help, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoice,
@@ -20,7 +23,22 @@ from cmk.rulesets.v1.form_specs import (
     String,
 )
 from cmk.rulesets.v1.form_specs.validators import Url, UrlProtocol
-from cmk.shared_typing.vue_formspec_components import DictionaryGroupLayout
+
+
+def validate_password_text(validator: Callable[[str], object]) -> Callable[[object], object]:
+    """Apply a validator of strings to the text of an explicit password
+
+    The validators of a password are called with its text (PasswordVisitor._validate) and again
+    with its stored value (stage 3 of FormSpecVisitor.validate). Only the text is a string, so
+    the validator is not applied to the stored value.
+    """
+
+    def _validate(value: object) -> object:
+        if isinstance(value, str):
+            return validator(value)
+        return None
+
+    return _validate
 
 
 def notification_macro_help() -> str:
@@ -29,13 +47,13 @@ def notification_macro_help() -> str:
         "notification context.<br>"
         "The most important are:"
         "<ul>"
-        "<li><tt>$HOSTNAME$</li>"
-        "<li><tt>$SERVICEDESC$</li>"
-        "<li><tt>$SERVICESHORTSTATE$</li>"
-        "<li><tt>$SERVICEOUTPUT$</li>"
-        "<li><tt>$LONGSERVICEOUTPUT$</li>"
-        "<li><tt>$SERVICEPERFDATA$</li>"
-        "<li><tt>$EVENT_TXT$</li>"
+        "<li><tt>$HOSTNAME$</tt></li>"
+        "<li><tt>$SERVICEDESC$</tt></li>"
+        "<li><tt>$SERVICESHORTSTATE$</tt></li>"
+        "<li><tt>$SERVICEOUTPUT$</tt></li>"
+        "<li><tt>$LONGSERVICEOUTPUT$</tt></li>"
+        "<li><tt>$SERVICEPERFDATA$</tt></li>"
+        "<li><tt>$EVENT_TXT$</tt></li>"
         "</ul>"
     )
 
@@ -47,13 +65,13 @@ def notification_macro_help_fs() -> Help:
         "notification context.<br>"
         "The most important are:"
         "<ul>"
-        "<li><tt>$HOSTNAME$</li>"
-        "<li><tt>$SERVICEDESC$</li>"
-        "<li><tt>$SERVICESHORTSTATE$</li>"
-        "<li><tt>$SERVICEOUTPUT$</li>"
-        "<li><tt>$LONGSERVICEOUTPUT$</li>"
-        "<li><tt>$SERVICEPERFDATA$</li>"
-        "<li><tt>$EVENT_TXT$</li>"
+        "<li><tt>$HOSTNAME$</tt></li>"
+        "<li><tt>$SERVICEDESC$</tt></li>"
+        "<li><tt>$SERVICESHORTSTATE$</tt></li>"
+        "<li><tt>$SERVICEOUTPUT$</tt></li>"
+        "<li><tt>$LONGSERVICEOUTPUT$</tt></li>"
+        "<li><tt>$SERVICEPERFDATA$</tt></li>"
+        "<li><tt>$EVENT_TXT$</tt></li>"
         "</ul>"
     )
 
@@ -62,35 +80,14 @@ def local_site_url() -> str:
     return "http://" + socket.gethostname() + url_prefix() + "check_mk/"
 
 
-# We have to transform because 'add_to_event_context'
-# in modules/events.py can't handle complex data structures
-def _transform_from_valuespec_html_mail_url_prefix(p):
-    if isinstance(p, tuple):
-        return {p[0]: p[1]}
-    if p == "automatic_http":
-        return {"automatic": "http"}
-    if p == "automatic_https":
-        return {"automatic": "https"}
-    return {"manual": p}
-
-
-def _transform_to_valuespec_html_mail_url_prefix(p):
-    if not isinstance(p, dict):
-        return ("manual", p)
-
-    k, v = list(p.items())[0]
-    if k == "automatic":
-        return f"{k}_{v}"
-
-    return ("manual", v)
-
-
-def _get_url_prefix_setting(
-    is_cse: bool = False, default_value: str = "automatic_https", group_title: str | None = None
+def get_url_prefix_setting(
+    is_cloud: bool = False, default_value: str = "automatic_https", group_title: str | None = None
 ) -> DictElement[Any]:
     return DictElement(
         group=DictGroupExtended(
-            title=Title(group_title) if group_title else None,  # pylint: disable=localization-of-non-literal-string
+            title=Title(group_title)  # astrein: disable=localization
+            if group_title
+            else None,
             layout=DictionaryGroupLayout.vertical,
         ),
         parameter_form=CascadingSingleChoice(
@@ -133,7 +130,7 @@ def _get_url_prefix_setting(
             migrate=_migrate_url_prefix,
             prefill=DefaultValue(default_value),
         ),
-        render_only=is_cse,
+        render_only=is_cloud,
     )
 
 

@@ -27,12 +27,12 @@ rulespec_registry.register(
 
 
 def _deprecation_message() -> str:
-    return _('This ruleset is deprecated. Please use the ruleset <i>"%s"</i> instead.') % _(
-        "Aggregation options for clustered services"
-    )
+    return _(
+        'This rule set is deprecated. Please use the rule set <i>"%(ruleset)s"</i> instead.'
+    ) % {"ruleset": _("Aggregation options for clustered services")}
 
 
-def _parameter_valuespec_local():
+def _parameter_valuespec_local() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -44,7 +44,7 @@ def _parameter_valuespec_local():
                     ],
                     title="%s - %s %s"
                     % (
-                        _("Clusters: Preferred check result of local checks"),
+                        _("Clusters: preferred check result of local checks"),
                         _deprecation_message(),
                         _("Old setting"),
                     ),

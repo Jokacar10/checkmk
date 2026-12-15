@@ -2,15 +2,18 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 import re
-from typing import Any
+from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import override
 
 from cmk import fields
+from cmk.ccc.regex import REGEX_ID
 from cmk.gui.fields import AuxTagIDField
 from cmk.gui.fields.utils import BaseSchema
 from cmk.gui.watolib.tags import load_all_tag_config_read_only, tag_group_exists
-from cmk.utils.regex import REGEX_ID
-from cmk.utils.tags import TAG_GROUP_NAME_PATTERN, TagID
+from cmk.ruleset_matcher.tags import TAG_GROUP_NAME_PATTERN, TagGroupID, TagID
 
 
 class Tags(fields.List):
@@ -24,12 +27,12 @@ class Tags(fields.List):
 
     def __init__(
         self,
-        cls,
-        example,
-        required=True,
-        validate=None,
-        **kwargs,
-    ):
+        cls: fields.Field,
+        example: object,
+        required: bool = True,
+        validate: Callable[[object], bool] | Collection[Callable[[object], bool]] | None = None,
+        **kwargs: object,
+    ) -> None:
         super().__init__(
             cls_or_instance=cls,
             example=example,
@@ -38,13 +41,14 @@ class Tags(fields.List):
             **kwargs,
         )
 
-    def _validate(self, value):
+    @override
+    def _validate(self, value: Sequence[Mapping[str, object]]) -> None:
         super()._validate(value)
 
         self._unique_ids(value)
         self._valid_none_tag(value)
 
-    def _valid_none_tag(self, value):
+    def _valid_none_tag(self, value: Sequence[Mapping[str, object]]) -> None:
         none_tag_exists = False
         for tag in value:
             tag_id = tag.get("id")
@@ -57,7 +61,7 @@ class Tags(fields.List):
 
                 none_tag_exists = True
 
-    def _unique_ids(self, tags):
+    def _unique_ids(self, tags: Sequence[Mapping[str, object]]) -> None:
         seen_ids = set()
         for tag in tags:
             tag_id = tag.get("id")
@@ -74,14 +78,15 @@ class HostTagGroupId(fields.String):
         "pattern": "Invalid tag ID: {value!r}. Only the characters a-z, A-Z, 0-9, _ and - are allowed.",
     }
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
 
-    def _validate(self, value):
+    @override
+    def _validate(self, value: str) -> None:
         super()._validate(value)
         if not (re.match(TAG_GROUP_NAME_PATTERN, value) and re.match(REGEX_ID, value)):
             raise self.make_error("pattern", value=value)
-        group_exists = tag_group_exists(value, builtin_included=True)
+        group_exists = tag_group_exists(TagGroupID(value), builtin_included=True)
         if group_exists:
             raise self.make_error("used", name=value)
 

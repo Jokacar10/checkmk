@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+# Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+
+import logging
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import expect
+
+from tests.testlib.common.utils import wait_until
+from tests.testlib.playwright.plugin import PageGetter
+from tests.testlib.playwright.pom.email import EmailPage
+from tests.testlib.playwright.pom.monitor.dashboard import MainDashboard
+from tests.testlib.playwright.pom.setup.notification_configuration import (
+    NotificationConfiguration,
+)
+from tests.testlib.playwright.pom.setup.notification_rules import EditNotificationRule
+from tests.testlib.system.emails import EmailManager
+from tests.testlib.system.notifications import NotificationTarget
+from tests.testlib.system.site import Site
+
+logger = logging.getLogger(__name__)
+
+
+def _sent_notifications_last_seven_days(site: Site) -> int:
+    """Count the notification results the core logged, as the notification overview does."""
+    from_timestamp = int(time.time()) - 7 * 24 * 60 * 60
+    count: int = site.live.query_value(
+        "GET log\n"
+        "Filter: class = 3\n"
+        f"Filter: log_time >= {from_timestamp}\n"
+        "Filter: log_type = HOST NOTIFICATION RESULT\n"
+        "Filter: log_type = SERVICE NOTIFICATION RESULT\n"
+        "Or: 2\n"
+        "Filter: log_command_name != check-mk-notify\n"
+        "Stats: class = 3\n"
+    )
+    return count
+
+
+@pytest.fixture(name="restore_notification_rules", scope="function")
+def _restore_notification_rules(site: Site) -> Iterator[Path]:
+    """Restore the notification rule file after the test execution, even if the test failed."""
+    notification_rule_path = site.path("etc/check_mk/conf.d/wato/notifications.mk")
+    original_content = site.read_file(notification_rule_path)
+
+    try:
+        yield notification_rule_path
+
+    finally:
+        site.write_file(notification_rule_path, original_content)
+
+
+@pytest.fixture(name="modify_notification_rule", scope="function")
+def _modify_notification_rule(
+    site: Site, configured_host: str, restore_notification_rules: Path
+) -> str:
+    """Modify existing email notification rule to match a specific host."""
+    content = site.read_file(restore_notification_rules)
+    new_content = content[:-3] + f", 'match_hosts': ['{configured_host}']" + content[-3:]
+    site.write_file(restore_notification_rules, new_content)
+    return configured_host
+
+
+@pytest.mark.usefixtures("restore_notification_rules")
+def test_email_notification_matches_configuration(
+    dashboard_page: MainDashboard,
+    notification_host: NotificationTarget,
+    notification_user: tuple[str, str],
+    email_manager: EmailManager,
+    site: Site,
+    tmp_path: Path,
+    get_new_page: PageGetter,
+) -> None:
+    """Test that email notification is sent and contain expected data.
+
+    Test that when email notifications are set up and the status of a monitored service
+    changes, the email notification is sent and contains the expected data.
+    """
+    email_manager.temp_folder = tmp_path
+    username, email = notification_user
+    host_name = notification_host.host_name
+    service_name = notification_host.service_name
+    expected_event = "OK -> WARN"
+    expected_notification_subject = f"Checkmk: {host_name}/{service_name} {expected_event}"
+    service_summary = "FAKE WARN"
+    notification_description = "Test rule for email notifications"
+
+    logger.info("Clone the existing default notification rule")
+    notification_configuration_page = NotificationConfiguration(dashboard_page.page)
+    notification_configuration_page.collapse_notification_overview(False)
+    total_sent = notification_configuration_page.get_total_sent_notifications_count()
+    total_failures = notification_configuration_page.get_failed_notifications_count()
+    logger.info("Current notification stats: sent=%s, failed=%s", total_sent, total_failures)
+    # The scrollbar interrupts the interaction with rule edit button -> collapse overview
+    notification_configuration_page.collapse_notification_overview(True)
+    notification_configuration_page.notification_rule_copy_button(0).click()
+    notification_configuration_page.clone_and_edit_button.click()
+
+    try:
+        logger.info("Modify the cloned rule")
+        cloned_notification_rule_page = EditNotificationRule(
+            notification_configuration_page.page,
+            rule_position=1,
+            navigate_to_page=False,
+        )
+        cloned_notification_rule_page.modify_notification_rule(
+            username, f"{service_name}$", notification_description
+        )
+
+        logger.info("Disable the default notification rule")
+        default_notification_rule_page = EditNotificationRule(
+            notification_configuration_page.page, rule_position=0
+        )
+        default_notification_rule_page.check_disable_rule(True)
+        default_notification_rule_page.apply()
+
+        logger.info("Set '%s' to WARN to trigger the notification", service_name)
+        site.send_service_check_result(
+            host_name, service_name, 1, service_summary, expected_state=1
+        )
+
+        email_file_path = email_manager.wait_for_email(expected_notification_subject)
+        expected_fields = {"To": email}
+        expected_content = {
+            "Host": host_name,
+            "Service": service_name,
+            "Event": expected_event,
+            "Summary": service_summary,
+        }
+        email_manager.check_email_content(email_file_path, expected_fields, expected_content)
+
+        html_file_path = email_manager.copy_html_content_into_file(email_file_path)
+        expected_content["Event"] = "OK–›WARN"
+
+        # The mail is spooled before the core logs its result, so the count can lag behind.
+        wait_until(
+            lambda: _sent_notifications_last_seven_days(site) != total_sent,
+            timeout=30,
+            interval=1,
+            condition_name="core logged the notification result",
+        )
+        notification_configuration_page.navigate()
+        # The notifications stats need to be read -> open overview
+        notification_configuration_page.collapse_notification_overview(False)
+        notification_configuration_page.check_total_sent_notifications_has_changed(total_sent)
+        notification_configuration_page.check_failed_notifications_has_not_changed(total_failures)
+
+        new_page = get_new_page(dashboard_page.page.context)
+        email_page = EmailPage(new_page, html_file_path)
+        email_page.check_table_content(expected_content)
+        new_page.close()
+
+    finally:
+        email_manager.clean_emails(expected_notification_subject)
+
+
+def test_email_notifications_host_filters(
+    modify_notification_rule: str,
+    dashboard_page: MainDashboard,
+) -> None:
+    """Test to verify that the host filter is working as expected.
+
+    * Modify existing notification rule located in ~/etc/check_mk/conf.d/wato/notifications.mk
+      so that to match the rule for a specific host
+    * Verify the match host is displayed under "Conditions" in
+      Setup > Events > Notifications > Events > Test notifications
+    * Verify the match host is displayed when modifying the existing rule under "Host filters"
+    * Restore the notification rule to its original state
+    """
+    host_name = modify_notification_rule
+    notification_configuration_page = NotificationConfiguration(dashboard_page.page)
+
+    # pre-condition for this test to be successful
+    expect(
+        notification_configuration_page.notification_rule_rows,
+        message="Only one notification rule expected",
+    ).to_have_count(1)
+
+    notification_configuration_page.expand_conditions()
+
+    expect(
+        notification_configuration_page.notification_rule_condition(
+            rule_number=0, condition_name="Match hosts:"
+        ),
+        message=f"Expected host '{host_name}' in rule conditions",
+    ).to_have_text(host_name)
+
+    edit_notification_rule_page = EditNotificationRule(
+        notification_configuration_page.page,
+        rule_position=0,
+        navigate_to_notification_configuration=False,
+    )
+    edit_notification_rule_page.expand_host_filters()
+    edit_notification_rule_page.hosts_dropdown_list().click()
+    expect(
+        edit_notification_rule_page.hosts_dropdown_list(),
+        message=f"Expected rule to be filtered by host: '{host_name}'",
+    ).to_contain_text(host_name)

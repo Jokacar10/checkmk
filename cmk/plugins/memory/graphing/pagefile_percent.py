@@ -5,20 +5,27 @@
 
 from cmk.graphing.v1 import Title
 from cmk.graphing.v1.graphs import Graph, MinimalRange
-from cmk.graphing.v1.metrics import Color, CriticalOf, DecimalNotation, Metric, Unit, WarningOf
+from cmk.graphing.v1.metrics import (
+    Color,
+    CriticalOf,
+    DecimalNotation,
+    Metric,
+    Unit,
+    WarningOf,
+)
 from cmk.graphing.v1.perfometers import Closed, FocusRange, Perfometer
 
 UNIT_PERCENTAGE = Unit(DecimalNotation("%"))
 
 metric_pagefile_used_percent = Metric(
     name="pagefile_used_percent",
-    title=Title("Used virtual memory"),
+    title=Title("Used virtual memory percentage"),
     unit=UNIT_PERCENTAGE,
     color=Color.BLUE,
 )
 metric_pagefile_used_percent_avg = Metric(
     name="pagefile_used_percent_avg",
-    title=Title("Used virtual memory (averaged)"),
+    title=Title("Used virtual memory percentage (averaged)"),
     unit=UNIT_PERCENTAGE,
     color=Color.PINK,
 )
@@ -31,7 +38,7 @@ perfometer_pagefile_used_percent = Perfometer(
 
 graph_pagefile_percent = Graph(
     name="pagefile_percent",
-    title=Title("Commit charge"),
+    title=Title("Virtual memory"),
     minimal_range=MinimalRange(0, 100),
     simple_lines=(
         "pagefile_used_percent",

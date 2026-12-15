@@ -2,11 +2,16 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 """Basic functions for cmk_figures"""
 
-# mypy: disable-error-code="no-untyped-call, no-untyped-def"
-
 from typing import Any
+
+from cmk.web.utils.urls import is_allowed_url
 
 FigureResponse = dict[str, Any]
 
@@ -17,6 +22,12 @@ def create_figures_response(data: object) -> FigureResponse:
     """Any data for a figure is always wrapped into a dictionary
     This makes future extensions (meta_data, etc.) easier, preventing
     intermingling of dictionary keys"""
+    if isinstance(data, dict) and "title_url" in data:
+        title_url = data["title_url"]
+        if title_url is not None and not is_allowed_url(
+            title_url, cross_domain=True, schemes=["http", "https"]
+        ):
+            data["title_url"] = None
     return {"figure_response": data}
 
 

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Sequence
 from typing import override
 
@@ -54,8 +56,8 @@ class GenericUserAttribute(UserAttribute):
     def domain(self) -> str:
         return self._domain
 
-    @override
     @classmethod
+    @override
     def is_custom(cls) -> bool:
         return False
 
@@ -66,7 +68,7 @@ def config_based_custom_user_attributes(
     custom_attributes: list[tuple[str, type[GenericUserAttribute]]] = []
     for attr in attributes:
         if attr["type"] != "TextAscii":
-            raise NotImplementedError()
+            raise NotImplementedError
 
         class CustomUserAttribute(GenericUserAttribute):
             # Play safe: Grab all necessary data at class construction time,
@@ -78,8 +80,8 @@ def config_based_custom_user_attributes(
             _show_in_table = attr.get("show_in_table") or False
             _add_custom_macro = attr.get("add_custom_macro") or False
 
-            @override
             @classmethod
+            @override
             def name(cls) -> str:
                 return cls._name
 
@@ -101,8 +103,8 @@ def config_based_custom_user_attributes(
                     from_config=True,
                 )
 
-            @override
             @classmethod
+            @override
             def is_custom(cls) -> bool:
                 return True
 

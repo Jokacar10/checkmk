@@ -3,15 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-# pylint: disable=cmk-module-layer-violation
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+# mypy: disable-error-code="type-arg"
+
 import json
 import logging
 import os
 import pprint
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import override
 
 import cmk.ccc.resulttype as result
+import cmk.utils.paths
 from cmk.base.checkers import (
     CMKParser,
     CMKSummarizer,
@@ -19,24 +24,23 @@ from cmk.base.checkers import (
     HostLabelPluginMapper,
     SectionPluginMapper,
 )
-from cmk.base.sources import ParserConfig
+from cmk.ccc.cpu_tracking import Snapshot
 from cmk.ccc.exceptions import OnError
-from cmk.ccc.hostaddress import HostName
+from cmk.ccc.hostaddress import HostName, RealHost
 from cmk.ccc.resulttype import OK
 from cmk.checkengine.checkerplugin import ConfiguredService
-from cmk.checkengine.discovery import ABCDiscoveryConfig, commandline_discovery
-from cmk.checkengine.discovery._autochecks import AutochecksStore
-from cmk.checkengine.parameters import TimespecificParameters, TimespecificParameterSet
-from cmk.checkengine.parser import NO_SELECTION
+from cmk.checkengine.discovery import ABCDiscoveryConfig, AutochecksStore, commandline_discovery
+from cmk.checkengine.fetcher_abc import FetchResult, Mode
+from cmk.checkengine.filecache import AgentFileCache, FileCacheMode, MaxAge
+from cmk.checkengine.helper_interface import SourceInfo
+from cmk.checkengine.parser import NO_SELECTION, ParserConfig
 from cmk.checkengine.plugins import AgentBasedPlugins, CheckPluginName
+from cmk.checkengine.specs.parameters import TimespecificParameters, TimespecificParameterSet
 from cmk.checkengine.submitters import FormattedSubmittee, Submitter
 from cmk.checkengine.summarize import SummaryConfig
-from cmk.fetchers import Mode
-from cmk.fetchers.filecache import AgentFileCache, FileCacheMode, MaxAge
-from cmk.helper_interface import SourceInfo
 from cmk.piggyback.backend import Config as PiggybackConfig
+from cmk.ruleset_matcher.matcher import RulesetMatcher
 from cmk.utils.everythingtype import EVERYTHING
-from cmk.utils.rulesets.ruleset_matcher import RulesetMatcher
 from tests.testlib.common.repo import qa_test_data_path
 
 LOGGER = logging.getLogger(__name__)
@@ -55,23 +59,25 @@ class BasicSubmitter(Submitter):
         super().__init__(hostname_, perfdata_format="standard", show_perfdata=True)
         self.results: list[FormattedSubmittee] = []
 
+    @override
     def _submit(self, formatted_submittees: Iterable[FormattedSubmittee]) -> None:
         self.results.extend(formatted_submittees)
 
 
 def get_raw_data(dump_path: Path) -> OK:
     agent_cache = AgentFileCache(
-        path_template=str(dump_path),
+        base_path=Path("/"),
+        relative_path_template=str(dump_path),
         max_age=MaxAge.unlimited(),
         simulation=False,
         use_only_cache=True,
         file_cache_mode=FileCacheMode.READ,
     )
 
-    fetched_data = agent_cache.read(Mode.CHECKING)
-    assert fetched_data
-    LOGGER.debug("fetched_data: %s\n\n", fetched_data)
-    return result.OK(fetched_data)
+    cached = agent_cache.read(Mode.CHECKING)
+    assert cached
+    LOGGER.debug("fetched_data: %s\n\n", cached.raw_data)
+    return result.OK(cached.raw_data)
 
 
 def parser(config: ParserConfig) -> CMKParser:
@@ -79,12 +85,12 @@ def parser(config: ParserConfig) -> CMKParser:
         config=config,
         selected_sections=NO_SELECTION,
         keep_outdated=False,
-        logger=logging.getLogger("cmk.base.checking"),
+        debug=False,
     )
 
 
 def summarizer(hostname_: HostName) -> CMKSummarizer:
-    def _summary_config(host_name: HostName, source_id: str) -> SummaryConfig:
+    def _summary_config(host_name: HostName, source_id: str) -> SummaryConfig:  # noqa: ARG001
         return SummaryConfig(
             exit_spec={},
             piggyback_config=PiggybackConfig(host_name, ()),
@@ -144,10 +150,40 @@ def compare_services_states(
 
 
 class _EmptyDiscoveryConfig(ABCDiscoveryConfig):
+    @override
     def __call__(
         self, host_name: object, rule_set_name: object, rule_set_type: str
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         return [] if rule_set_type == "all" else {}
+
+
+class _SitelessAutochecksConfig:
+    """Minimal AutochecksConfig for the siteless discovery: no disabled-services rules, no
+    clustering and no service labels are configured in this context."""
+
+    def __init__(
+        self,
+        check_plugin_ignored: Callable[[HostName, CheckPluginName], bool],
+        check_plugins,
+    ) -> None:
+        self._check_plugin_ignored = check_plugin_ignored
+        self._check_plugins = check_plugins
+
+    def ignore_plugin(self, host_name: HostName, plugin_name: CheckPluginName) -> bool:
+        return self._check_plugin_ignored(host_name, plugin_name)
+
+    def ignore_service(self, host_name, entry) -> bool:  # noqa: ARG002
+        return False
+
+    def effective_host(self, host_name: HostName, entry) -> HostName:  # noqa: ARG002
+        return host_name
+
+    def service_description(self, host_name, entry):  # noqa: ARG002
+        service_name = self._check_plugins[entry.check_plugin_name].service_name
+        return service_name if entry.item is None else service_name % entry.item
+
+    def service_labels(self, host_name, entry) -> Mapping[str, str]:  # noqa: ARG002
+        return {}
 
 
 def discover_services(
@@ -160,17 +196,21 @@ def discover_services(
     source_info: SourceInfo,
 ) -> Sequence[ConfiguredService]:
     def _fetcher():
-        return lambda *a, **ka: [(source_info, get_raw_data(DUMPS_DIR / agent_data_filename))]
+        return lambda *a, **ka: [  # noqa: ARG005
+            FetchResult(
+                source_info, get_raw_data(DUMPS_DIR / agent_data_filename), Snapshot.null(), None
+            )
+        ]
 
     commandline_discovery(
-        hostname,
+        RealHost(hostname),
         clear_ruleset_matcher_caches=ruleset_matcher.clear_caches,
         parser=parser(parser_config),
         fetcher=_fetcher(),
         section_plugins=SectionPluginMapper(
             {**agent_based_plugins.agent_sections, **agent_based_plugins.snmp_sections}
         ),
-        section_error_handling=lambda *a: "",
+        section_error_handling=lambda *a: "",  # noqa: ARG005
         host_label_plugins=HostLabelPluginMapper(
             discovery_config=_EmptyDiscoveryConfig(),
             sections={
@@ -183,14 +223,22 @@ def discover_services(
             check_plugins=agent_based_plugins.check_plugins,
         ),
         run_plugin_names=EVERYTHING,
-        ignore_plugin=check_plugin_ignored,
+        autochecks_config=_SitelessAutochecksConfig(
+            check_plugin_ignored, agent_based_plugins.check_plugins
+        ),
+        enforced_services=frozenset(),
         arg_only_new=False,
         only_host_labels=False,
         on_error=OnError.RAISE,
+        omd_root=cmk.utils.paths.omd_root,
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        inventorized_host_labels_dir=cmk.utils.paths.inventorized_host_labels_dir,
+        debug=False,
     )
 
-    autochecks_store = AutochecksStore(hostname)
-    autochecks = autochecks_store.read()
+    autochecks_store = AutochecksStore(hostname, cmk.utils.paths.autochecks_dir)
+    autochecks = autochecks_store.read(debug=False)
 
     discovered_services = [
         ConfiguredService(

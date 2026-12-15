@@ -12,8 +12,8 @@ from cmk.ccc.version import Edition
 from cmk.gui.fields.utils import edition_field_description
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
 from cmk.gui.openapi.framework.model.converter import PasswordConverter
-from cmk.gui.openapi.framework.model.restrict_editions import RestrictEditions
-from cmk.utils.password_store import Password
+from cmk.gui.openapi.framework.model.restrict_editions import after_validator_for_customer_field
+from cmk.utils.password_store import PasswordConfig
 
 
 @api_model
@@ -44,62 +44,57 @@ class CreatePassword:
         example="password",
         description="The password string",
     )
-    # TODO: DEPRECATED(17274) - remove in 2.5
-    owned_by: str | ApiOmitted = api_field(
-        example="admin",
-        description="Deprecated - use `editable_by` instead. Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
-        serialization_alias="owner",
-        default_factory=ApiOmitted,
-        deprecated=True,
+    editable_by: Annotated[str, AfterValidator(PasswordConverter.editable_by)] | ApiOmitted = (
+        api_field(
+            example="admin",
+            description="Each password is owned by a group of users which are able to edit, delete and use existing passwords. By default, the admin group is the owner of a password. Users without the permission to edit all passwords have to specify one of their contact groups.",
+            default_factory=ApiOmitted,
+        )
     )
-    editable_by: str | ApiOmitted = api_field(
-        example="admin",
-        description="Each password is owned by a group of users which are able to edit, delete and use existing passwords. By default, the admin group is the owner of a password.",
-        default_factory=ApiOmitted,
-    )
-    shared_with: list[str] | ApiOmitted = api_field(
+    shared_with: (
+        Annotated[list[str], AfterValidator(PasswordConverter.shareable_with)] | ApiOmitted
+    ) = api_field(
         example=["all"],
         description="Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
         serialization_alias="shared",
         default_factory=ApiOmitted,
     )
-    customer: Annotated[
-        str | ApiOmitted,
-        RestrictEditions(supported_editions={Edition.CME}, required_if_supported=True),
-    ] = api_field(
+    customer: str | ApiOmitted = api_field(
         example="provider",
         description=edition_field_description(
             "By specifying a customer, you configure on which sites the user object will be "
             "available. 'global' will make the object available on all sites.",
-            supported_editions={Edition.CME},
+            supported_editions={Edition.ULTIMATEMT},
             field_required=True,
         ),
         default_factory=ApiOmitted,
     )
 
     @model_validator(mode="after")
-    def validate_mutually_exclusive_fields(self) -> Self:
-        if not isinstance(self.owned_by, ApiOmitted) and not isinstance(
-            self.editable_by, ApiOmitted
-        ):
-            raise ValueError(
-                "Only one of the fields 'owned_by' or 'editable_by' is allowed, but multiple were provided."
-            )
+    def validate_customer(self) -> Self:
+        after_validator_for_customer_field(
+            customer=self.customer,
+            required_if_supported=True,
+        )
         return self
 
-    def to_internal(self) -> Password:
-        if isinstance(self.editable_by, str):
-            owned_by = self.editable_by
-        elif isinstance(self.owned_by, str):
-            owned_by = self.owned_by
-        else:
-            owned_by = "admin"
-        password = Password(
+    @model_validator(mode="after")
+    def validate_default_editable_by(self) -> Self:
+        if isinstance(self.editable_by, ApiOmitted):
+            PasswordConverter.default_editable_by()
+        return self
+
+    def to_internal(self) -> PasswordConfig:
+        password = PasswordConfig(
             title=self.title,
             comment=self.comment,
             docu_url=self.documentation_url,
             password=self.password,
-            owned_by=owned_by,
+            owned_by=(
+                self.editable_by
+                if isinstance(self.editable_by, str)
+                else PasswordConverter.default_editable_by()
+            ),
             shared_with=self.shared_with if isinstance(self.shared_with, list) else [],
         )
         if isinstance(self.customer, str):
@@ -129,50 +124,37 @@ class UpdatePassword:
         description="The password string",
         default_factory=ApiOmitted,
     )
-    # TODO: DEPRECATED(17274) - remove in 2.5
-    owned_by: str | ApiOmitted = api_field(
-        example="admin",
-        description="Deprecated - use `editable_by` instead. Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
-        serialization_alias="owner",
-        default_factory=ApiOmitted,
-        deprecated=True,
+    editable_by: Annotated[str, AfterValidator(PasswordConverter.editable_by)] | ApiOmitted = (
+        api_field(
+            example="admin",
+            description="Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
+            default_factory=ApiOmitted,
+        )
     )
-    editable_by: str | ApiOmitted = api_field(
-        example="admin",
-        description="Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
-        default_factory=ApiOmitted,
-    )
-    shared_with: list[str] | ApiOmitted = api_field(
+    shared_with: (
+        Annotated[list[str], AfterValidator(PasswordConverter.shareable_with)] | ApiOmitted
+    ) = api_field(
         example=["all"],
         description="Each password is owned by a group of users which are able to edit, delete and use existing passwords.",
         serialization_alias="shared",
         default_factory=ApiOmitted,
     )
-    customer: Annotated[
-        str | ApiOmitted,
-        RestrictEditions(supported_editions={Edition.CME}, required_if_supported=True),
-    ] = api_field(
+    customer: str | ApiOmitted = api_field(
         example="provider",
         description=edition_field_description(
             "By specifying a customer, you configure on which sites the user object will be "
             "available. 'global' will make the object available on all sites.",
-            supported_editions={Edition.CME},
-            field_required=True,
+            supported_editions={Edition.ULTIMATEMT},
         ),
         default_factory=ApiOmitted,
     )
 
     @model_validator(mode="after")
-    def validate_mutually_exclusive_fields(self) -> Self:
-        if not isinstance(self.owned_by, ApiOmitted) and not isinstance(
-            self.editable_by, ApiOmitted
-        ):
-            raise ValueError(
-                "Only one of the fields 'owned_by' or 'editable_by' is allowed, but multiple were provided."
-            )
+    def validate_customer(self) -> Self:
+        after_validator_for_customer_field(customer=self.customer)
         return self
 
-    def update(self, old: Password) -> Password:
+    def update(self, old: PasswordConfig) -> PasswordConfig:
         """Update the old password with the new values."""
 
         if not isinstance(self.title, ApiOmitted):

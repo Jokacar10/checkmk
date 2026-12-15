@@ -11,10 +11,9 @@ They almost all require a Git repository to be present.
 
 import logging
 import os
+import re
 import subprocess
-import sys
 from collections.abc import Callable
-from contextlib import suppress
 from functools import cache
 from pathlib import Path
 
@@ -30,39 +29,24 @@ def repo_path() -> Path:
     return Path(__file__).resolve().parent.parent.parent.parent
 
 
-def is_enterprise_repo() -> bool:
-    return (repo_path() / "omd" / "packages" / "enterprise").exists()
+def is_non_free_repo() -> bool:
+    return (repo_path() / "non-free").exists()
 
 
-def is_managed_repo() -> bool:
-    return (repo_path() / "omd" / "packages" / "managed").exists()
+def is_pro_repo() -> bool:
+    return is_non_free_repo()
+
+
+def is_ultimatemt_repo() -> bool:
+    return is_non_free_repo()
+
+
+def is_ultimate_repo() -> bool:
+    return is_non_free_repo()
 
 
 def is_cloud_repo() -> bool:
-    return (repo_path() / "omd" / "packages" / "cloud").exists()
-
-
-def is_saas_repo() -> bool:
-    return (repo_path() / "omd" / "packages" / "saas").exists()
-
-
-def add_python_paths() -> None:
-    sys.path.insert(0, str(repo_path()))
-    if is_enterprise_repo():
-        sys.path.insert(0, os.path.join(repo_path(), "non-free", "packages", "cmk-update-agent"))
-    sys.path.insert(0, os.path.join(repo_path(), "omd/packages/omd"))
-
-
-def add_protocols_path():
-    sys.path.insert(0, str(repo_path()))
-    if is_enterprise_repo():
-        sys.path.insert(0, os.path.join(repo_path(), "non-free", "packages", "cmc-protocols"))
-
-
-def add_otel_collector_path() -> None:
-    sys.path.insert(0, str(repo_path()))
-    if is_cloud_repo() or is_managed_repo():
-        sys.path.insert(0, os.path.join(repo_path(), "non-free", "packages", "cmk-otel-collector"))
+    return is_non_free_repo()
 
 
 @cache
@@ -91,6 +75,32 @@ def current_branch_version() -> str:
         ],
         encoding="utf-8",
     ).strip()
+
+
+@cache
+def current_next_version() -> str:
+    """VERSION of defines.make, the next semantic version, e.g. "3.0.2" or "3.0.0-beta.2"
+
+    Keep in sync with get_cmk_version() in buildscripts/scripts/utils/versioning.groovy
+    """
+    return subprocess.check_output(
+        [
+            "make",
+            "--no-print-directory",
+            "-f",
+            str(repo_path() / "defines.make"),
+            "print-VERSION",
+        ],
+        encoding="utf-8",
+    ).strip()
+
+
+def sandbox_version_identifier(branch: str) -> str:
+    """Sandbox branch name as semver pre-release identifier, e.g. "sandbox/tb/foo_1.2" -> "tb-foo-1-2"
+
+    Keep in sync with sandbox_version_identifier() in buildscripts/scripts/utils/versioning.groovy
+    """
+    return re.sub(r"[^0-9A-Za-z-]+", "-", re.sub(r"^sandbox[/-]?", "", branch)) or "sandbox"
 
 
 @cache
@@ -163,15 +173,6 @@ def git_essential_directories(checkout_dir: Path) -> list[str]:
 
     if not common_dir.is_relative_to(checkout_dir):
         essential_dirs.append(common_dir.as_posix())
-
-    # In case of reference clones we also need to access them.
-    # Not sure if 'objects/info/alternates' can contain more than one line and if we really need
-    # the parent, but at least this one is working for us
-    with suppress(FileNotFoundError):
-        with (common_dir / "objects/info/alternates").open() as alternates:
-            for alternate in (Path(line).parent for line in alternates):
-                if not alternate.is_relative_to(checkout_dir):
-                    essential_dirs.append(alternate.as_posix())
 
     return essential_dirs
 

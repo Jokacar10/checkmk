@@ -3,25 +3,24 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from livestatus import lqencode
-
 from cmk.ccc.hostaddress import HostName
+from cmk.ccc.regex import regex
 from cmk.ccc.site import SiteId
 from cmk.gui.data_source import data_source_registry
-from cmk.gui.painter.v0 import columns_of_cells, JoinCell
+from cmk.gui.painter import columns_of_cells, JoinCell
 from cmk.gui.type_defs import ColumnName, LivestatusQuery, Row, Rows
 from cmk.gui.view import View
 from cmk.gui.views.sorter import SorterEntry
 from cmk.gui.views.store import get_permitted_views
 from cmk.gui.visuals import get_livestatus_filter_headers
 from cmk.gui.visuals.filter import Filter
-from cmk.utils.regex import regex
+from cmk.livestatus_client import lqencode
 
 
 def _parents(rows: Rows) -> Mapping[tuple[SiteId, HostName], Sequence[HostName]]:
@@ -41,13 +40,13 @@ def join_service_row_post_processor(
         return
 
     if not (isinstance(join := view.datasource.join, tuple) and len(join) == 2):
-        raise ValueError()
+        raise ValueError
 
     join_table, join_master_column = join
     slave_ds = data_source_registry[join_table]()
 
     if slave_ds.join_key is None:
-        raise ValueError()
+        raise ValueError
 
     inventory_join_macros = dict(view.spec.get("inventory_join_macros", {}).get("macros", []))
     parents: Mapping[tuple[SiteId, HostName], Sequence[HostName]] = (
@@ -128,6 +127,8 @@ def _get_needed_join_columns(
     join_cells: Sequence[JoinCell], sorters: Sequence[SorterEntry]
 ) -> list[ColumnName]:
     join_columns = columns_of_cells(join_cells, get_permitted_views())
+    for join_cell in join_cells:
+        join_columns.update(join_cell.joined_columns())
 
     # Columns needed for sorters
     # TODO: Move sorter parsing and logic to something like Cells()
@@ -135,10 +136,8 @@ def _get_needed_join_columns(
         join_columns.update(entry.sorter.columns)
 
     # Remove (implicit) site column
-    try:
+    with contextlib.suppress(KeyError):
         join_columns.remove("site")
-    except KeyError:
-        pass
 
     return list(join_columns)
 
@@ -250,10 +249,7 @@ def _livestatus_filter_from_macros(
     for host_name, filters in filters_by_hostname.items():
         join_filters.append(
             f"Filter: host_name = {host_name}"
-            + "\n"
-            + "\n".join(filters)
-            + f"\nOr: {len(filters)}"
-            + "\nAnd: 2"
+            "\n" + "\n".join(filters) + f"\nOr: {len(filters)}" + "\nAnd: 2"
         )
 
     joined_filters = "\n".join(join_filters)

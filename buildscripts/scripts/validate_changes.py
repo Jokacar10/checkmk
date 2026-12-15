@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: T201  # It's OK for scripts to print()
+
+# mypy: disable-error-code="type-arg"
+
 """What would Gerrit do?
 
 This script evaluates a YAML file containing dynamic information about Jenkins pipeline stages
@@ -43,7 +47,6 @@ class StageInfo(TypedDict, total=False):
     SEC_VAR_LIST: Sequence[str]
     GIT_FETCH_TAGS: bool
     GIT_FETCH_NOTES: bool
-    BAZEL_LOCKS_AMOUNT: int
     COMMAND: str
     TEXT_ON_SKIP: str
     SKIPPED: str
@@ -109,7 +112,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def to_stage_info(raw_stage: Mapping[Any, Any]) -> StageInfo:
+def to_stage_info(raw_stage: Mapping[Any, Any]) -> StageInfo:  # type: ignore[explicit-any]
     """Return StageInfo created from validated @raw_stage"""
     return StageInfo(
         NAME=str(raw_stage["NAME"]),
@@ -119,8 +122,9 @@ def to_stage_info(raw_stage: Mapping[Any, Any]) -> StageInfo:
         SEC_VAR_LIST=list(raw_stage.get("SEC_VAR_LIST", [])),
         GIT_FETCH_TAGS=bool(raw_stage.get("GIT_FETCH_TAGS", False)),
         GIT_FETCH_NOTES=bool(raw_stage.get("GIT_FETCH_NOTES", False)),
-        BAZEL_LOCKS_AMOUNT=int(raw_stage.get("BAZEL_LOCKS_AMOUNT", -1)),
-        COMMAND=str(raw_stage["COMMAND"]).replace("\n", ";"),
+        COMMAND=re.sub(
+            r"\s+", " ", str(raw_stage["COMMAND"]).replace("\\\n", "").replace("\n", ";")
+        ),
         TEXT_ON_SKIP=str(raw_stage.get("TEXT_ON_SKIP", "")),
         RESULT_CHECK_TYPE=str(raw_stage.get("RESULT_CHECK_TYPE", "")),
         RESULT_CHECK_FILE_PATTERN=str(raw_stage.get("RESULT_CHECK_FILE_PATTERN", "")),
@@ -167,7 +171,6 @@ def apply_variables(in_data: StageInfo, env_vars: Vars) -> StageInfo:
         SEC_VAR_LIST=list(in_data["SEC_VAR_LIST"]),
         GIT_FETCH_TAGS=in_data.get("GIT_FETCH_TAGS", False),
         GIT_FETCH_NOTES=in_data.get("GIT_FETCH_NOTES", False),
-        BAZEL_LOCKS_AMOUNT=int(replace_variables(str(in_data["BAZEL_LOCKS_AMOUNT"]), env_vars)),
         COMMAND=replace_variables(in_data["COMMAND"], env_vars),
         TEXT_ON_SKIP=replace_variables(in_data["TEXT_ON_SKIP"], env_vars),
         RESULT_CHECK_TYPE=replace_variables(in_data["RESULT_CHECK_TYPE"], env_vars),
@@ -188,7 +191,6 @@ def finalize_stage(stage: StageInfo, env_vars: Vars, no_skip: bool) -> StageInfo
             SEC_VAR_LIST=list(stage.get("SEC_VAR_LIST", [])),
             GIT_FETCH_TAGS=stage.get("GIT_FETCH_TAGS", False),
             GIT_FETCH_NOTES=stage.get("GIT_FETCH_NOTES", False),
-            BAZEL_LOCKS_AMOUNT=int(stage.get("BAZEL_LOCKS_AMOUNT", -1)),
             COMMAND=stage["COMMAND"],
             RESULT_CHECK_TYPE=stage["RESULT_CHECK_TYPE"],
             RESULT_CHECK_FILE_PATTERN=stage["RESULT_CHECK_FILE_PATTERN"],
@@ -245,7 +247,7 @@ def evaluate_vars(raw_vars: Sequence[Vars], env_vars: Vars) -> Vars:
     result: dict[str, str] = dict(env_vars)
     for e in raw_vars:
         if e["NAME"] in result:
-            LOG.info("Trying to set existing variable %r", e["NAME"])
+            LOG.info("Trying to set existing variable %(name)r", {"name": e["NAME"]})
             continue
 
         cmd = replace_variables(e["SH"], result)
@@ -255,10 +257,10 @@ def evaluate_vars(raw_vars: Sequence[Vars], env_vars: Vars) -> Vars:
                 " Did you forget to provide them with --env?"
             )
 
-        LOG.debug("evaluate %r run command %r", e["NAME"], cmd)
+        LOG.debug("evaluate %(name)r run command %(cmd)r", {"name": e["NAME"], "cmd": cmd})
         replace_newlines = convert_newline_entry_to_bool(e.get("REPLACE_NEWLINES", False))
         cmd_result = run_shell_command(cmd, replace_newlines)
-        LOG.debug("set to %r", cmd_result)
+        LOG.debug("set to %(cmd_result)r", {"cmd_result": cmd_result})
         result[e["NAME"]] = cmd_result
 
     return result
@@ -332,7 +334,7 @@ async def run_cmd(
         # This is to make Python scripts behave, i.e. not buffer stdout.
         # this works only for Python of course but a general solution would be nice of course.
         # If someone knows a better way to deactivate buffering, drop me a line please.
-        env={**os.environ, **{"PYTHONUNBUFFERED": "1"}, **env},
+        env={**os.environ, "PYTHONUNBUFFERED": "1", **env},
     )
 
     assert process.stdout and process.stderr
@@ -372,7 +374,7 @@ async def run_locally(
         print(f"RUN stage ======== {col['bold']}{name}{col['reset']} ============")
 
         for key, value in stage.items():
-            LOG.debug("%s: %s", key, value)
+            LOG.debug("%(key)s: %(value)s", {"key": key, "value": value})
 
         output: list[str] = []
         t_before = time.time()
@@ -425,18 +427,21 @@ async def run_locally(
 def main() -> None:
     """Generate and either process or write a static list of stages"""
     args = parse_args()
-    logging.basicConfig(
+    logging.basicConfig(  # astrein: disable=logging-formatter
         format="%(levelname)s %(name)s %(asctime)s: %(message)s",
         datefmt="%H:%M:%S",
         level=getattr(logging, {0: "WARNING", 1: "INFO", 2: "DEBUG"}.get(args.verbose, "WARNING")),
     )
-    LOG.debug("Python: %s %s", ".".join(map(str, sys.version_info)), sys.executable)
-    LOG.debug("Args: %s", args.__dict__)
-    LOG.debug("CWD: %s", os.getcwd())
+    LOG.debug(
+        "Python: %(version)s %(executable)s",
+        {"version": ".".join(map(str, sys.version_info)), "executable": sys.executable},
+    )
+    LOG.debug("Args: %(args)s", {"args": args.__dict__})
+    LOG.debug("CWD: %(cwd)s", {"cwd": os.getcwd()})
     env_vars = {key: value for var in args.env for key, value in (var.split("=", 1),)}
-    LOG.debug("Variables provided via command: %s", env_vars)
+    LOG.debug("Variables provided via command: %(env_vars)s", {"env_vars": env_vars})
     for key, value in os.environ.items():
-        LOG.debug("ENV: %s: %s", key, value)
+        LOG.debug("ENV: %(key)s: %(value)s", {"key": key, "value": value})
 
     if not args.write_file:
         print(f"Read and process {args.input}")
@@ -453,7 +458,7 @@ def main() -> None:
         if args.write_file == "-":
             json.dump(obj=obj, fp=sys.stdout, indent=2)
         else:
-            with open(Path(args.write_file), "w", encoding="UTF-8") as f:
+            with open(Path(args.write_file), "w") as f:
                 json.dump(obj=obj, fp=f, indent=2)
     else:
         print(f"Found {len(stages)} stage commands to run locally")

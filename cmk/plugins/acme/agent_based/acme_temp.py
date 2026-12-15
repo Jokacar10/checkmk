@@ -43,26 +43,27 @@ Section = dict[str, tuple[str, str]]
 # .1.3.6.1.4.1.9148.3.3.1.3.1.1.5.6 2 --> ACMEPACKET-ENVMON-MIB::apEnvMonTemperatureState.6
 
 
-def inventory_acme_temp(section: Section) -> DiscoveryResult:
+def discover_acme_temp(section: Section) -> DiscoveryResult:
     if section:
         yield from [
             Service(item=descr) for descr, (_value_str, state) in section.items() if state != "7"
         ]
 
 
-def check_acme_temp(item: str, params: TempParamType, section: StringTable) -> CheckResult:
-    for descr, value_str, state in section:
-        if item == descr:
-            dev_state, dev_state_readable = ACME_ENVIRONMENT_STATES[state]
+def check_acme_temp(item: str, params: TempParamType, section: Section) -> CheckResult:
+    if (entry := section.get(item)) is None:
+        return
+    value_str, state = entry
+    dev_state, dev_state_readable = ACME_ENVIRONMENT_STATES[state]
 
-            yield from check_temperature(
-                float(value_str),
-                params,
-                unique_name="acme_temp.%s" % item,
-                value_store=get_value_store(),
-                dev_status=int(dev_state),
-                dev_status_name=dev_state_readable,
-            )
+    yield from check_temperature(
+        float(value_str),
+        params,
+        unique_name="acme_temp.%s" % item,
+        value_store=get_value_store(),
+        dev_status=int(dev_state),
+        dev_status_name=dev_state_readable,
+    )
 
 
 def parse_acme_temp(string_table: StringTable) -> Section | None:
@@ -85,7 +86,7 @@ snmp_section_acme_temp = SimpleSNMPSection(
 check_plugin_acme_temp = CheckPlugin(
     name="acme_temp",
     service_name="Temperature %s",
-    discovery_function=inventory_acme_temp,
+    discovery_function=discover_acme_temp,
     check_function=check_acme_temp,
     check_ruleset_name="temperature",
     check_default_parameters={},

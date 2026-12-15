@@ -1,34 +1,37 @@
-load("@bazel_skylib//rules:copy_directory.bzl", "copy_directory")
+load("@aspect_bazel_lib//lib:copy_directory.bzl", "copy_directory")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_filegroup", "pkg_files", "pkg_mkdirs", "pkg_mklink", "strip_prefix")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//bazel/rules:package_wheel.bzl", "package_wheel")
+load("//bazel/rules:patchelf.bzl", "set_runpath", "set_runpath_tree", "set_runpath_whl")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
-rrd_cli_tools = [
-    "rrdtool",
-    "rrdcached",
-    "rrdupdate",
-]
+exports_files(["skel.permissions"])
 
 rrd_cli_symlinks = [
     "rrdcreate",
     "rrdinfo",
 ]
 
-[genrule(
-    name = "%s_deployable" % binary,
-    srcs = ["@rrdtool_native//:%s" % binary],
-    outs = [binary],
-    cmd = """
-           cp -L $< $@
-           chmod u+w $@
-           patchelf $@ --force-rpath --set-rpath "\\$$ORIGIN/../lib"
-       """,
+set_runpath(
+    name = "rrdtool_bin_runpath",
+    srcs = [
+        "@rrdtool",
+        "@rrdtool//:rrdcached",
+        "@rrdtool//:rrdupdate",
+    ],
+    rpaths = ["$ORIGIN/../lib"],
     tags = ["manual"],
-) for binary in rrd_cli_tools]
+)
+
+set_runpath(
+    name = "rrdtool_lib_runpath",
+    srcs = ["@rrdtool//:rrd_shared"],
+    rpaths = ["$ORIGIN"],
+    tags = ["manual"],
+)
 
 pkg_files(
     name = "rrdtool_bin",
-    srcs = rrd_cli_tools,
+    srcs = [":rrdtool_bin_runpath"],
     attributes = pkg_attributes(
         mode = "0755",
     ),
@@ -38,9 +41,7 @@ pkg_files(
 
 pkg_files(
     name = "rrdtool_lib",
-    srcs = [
-        "@rrdtool_native//:rrd_shared",
-    ],
+    srcs = [":rrdtool_lib_runpath"],
     attributes = pkg_attributes(
         mode = "0644",
     ),
@@ -82,14 +83,22 @@ pkg_tar(
     name = "rrdtool_tar",
     srcs = [":rrdtool_pkg"],
     package_file_name = "rrdtool.tar",
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//visibility:public"],
+)
+
+# Patch the bundled rrdtool.so so it finds librrd in the OMD site's lib/.
+set_runpath_whl(
+    name = "rrdtool_python_wheel_patched",
+    rpath = "$ORIGIN/../..",
+    whl = "@rrdtool//:rrdtool_python_wheel",
 )
 
 package_wheel(
     name = "rrdtool_python_tar",
     visibility = ["//visibility:public"],
-    whl = "@rrdtool_native//:rrdtool_python_wheel",
+    whl = ":rrdtool_python_wheel_patched",
 )
 
 # 'rrdtool' prefix cannot be stripped from filegroup
@@ -101,10 +110,17 @@ copy_directory(
     tags = ["manual"],
 )
 
+set_runpath_tree(
+    name = "rrdtool_perl_bindings_runpath",
+    src = ":rrdtool_bindings_workaround",
+    rpath = "$ORIGIN",
+    tags = ["manual"],
+)
+
 pkg_files(
     name = "rrdtool_perl_bindings_files",
-    srcs = [":rrdtool_bindings_workaround"],
-    strip_prefix = strip_prefix.from_pkg("perl_bindings_dir"),
+    srcs = [":rrdtool_perl_bindings_runpath"],
+    strip_prefix = strip_prefix.from_pkg("rrdtool_perl_bindings_runpath"),
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
@@ -112,6 +128,7 @@ pkg_files(
 pkg_tar(
     name = "rrdtool_perl_bindings",
     srcs = ["rrdtool_perl_bindings_files"],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
@@ -167,5 +184,13 @@ pkg_filegroup(
 pkg_tar(
     name = "rrdtool_skel_tar",
     srcs = [":rrdtool_skel_pkg"],
+    stamp = 1,
     tags = ["manual"],
+)
+
+sh_library(
+    name = "omd_packages_rrdtool_sh",
+    srcs = [
+        "skel/etc/init.d/rrdcached",
+    ],
 )

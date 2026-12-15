@@ -2,10 +2,25 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from collections.abc import Mapping
-from typing import cast
+
+
+from collections.abc import Mapping, Sequence
+from typing import cast, Final, get_args
 from uuid import uuid4
 
+from cmk.events.notify_types import (
+    AlwaysBulkParameters,
+    ConditionEventConsoleAlertsType,
+    EventRule,
+    GroupBy,
+    HostEventType,
+    is_non_state_change_event_type,
+    NonStateChangeEventType,
+    NotificationParameterID,
+    NotificationRuleID,
+    ServiceEventType,
+    TimeperiodBulkParameters,
+)
 from cmk.gui.wato.pages.notifications.quick_setup_types import (
     AlwaysBulk,
     AlwaysBulkTuple,
@@ -38,20 +53,27 @@ from cmk.gui.wato.pages.notifications.quick_setup_types import (
     TimeperiodBulkTuple,
     TriggeringEvents,
 )
-from cmk.utils.notify_types import (
-    AlwaysBulkParameters,
-    ConditionEventConsoleAlertsType,
-    EventRule,
-    GroupBy,
-    HostEventType,
-    is_non_state_change_event_type,
-    NonStateChangeEventType,
-    NotificationParameterID,
-    NotificationRuleID,
-    ServiceEventType,
-    TimeperiodBulkParameters,
-)
 from cmk.utils.timeperiod import TimeperiodName
+
+_ANY_FROM_STATE: Final = "?"
+
+_ALL_HOST_EVENTS: Final[Sequence[HostEventType]] = [
+    *(
+        state_change
+        for state_change in get_args(get_args(HostEventType)[0])
+        if state_change.startswith(_ANY_FROM_STATE)
+    ),
+    *get_args(NonStateChangeEventType),
+]
+
+_ALL_SERVICE_EVENTS: Final[Sequence[ServiceEventType]] = [
+    *(
+        state_change
+        for state_change in get_args(get_args(ServiceEventType)[0])
+        if state_change.startswith(_ANY_FROM_STATE)
+    ),
+    *get_args(NonStateChangeEventType),
+]
 
 
 def host_event_mapper(
@@ -118,32 +140,37 @@ def _get_triggering_events(event_rule: EventRule) -> TriggeringEvents:
         )
         return state_change_service
 
-    if (
-        "match_host_event" not in event_rule
-        and "match_service_event" not in event_rule
-        and "match_ec" not in event_rule
-    ):
-        return "all_events", None
+    match_ec = event_rule.get("match_ec")
+    host_events = event_rule.get("match_host_event")
+    service_events = event_rule.get("match_service_event")
+
+    if host_events is None and service_events is None:
+        if match_ec is None:
+            return "all_events", None
+        if match_ec is False:
+            # Quick Setup has no "all events except Event Console alerts".
+            host_events = _ALL_HOST_EVENTS
+            service_events = _ALL_SERVICE_EVENTS
 
     specific_events = SpecificEvents()
 
-    if "match_host_event" in event_rule:
+    if host_events is not None:
         specific_events["host_events"] = [
             _non_state_change_events(ev)
             if is_non_state_change_event_type(ev)
             else _migrate_host_event(ev)
-            for ev in event_rule["match_host_event"]
+            for ev in host_events
         ]
 
-    if "match_service_event" in event_rule:
+    if service_events is not None:
         specific_events["service_events"] = [
             _non_state_change_events(ev)
             if is_non_state_change_event_type(ev)
             else _migrate_service_event(ev)
-            for ev in event_rule["match_service_event"]
+            for ev in service_events
         ]
 
-    if "match_ec" in event_rule and event_rule["match_ec"] is not False:
+    if match_ec is not None and match_ec is not False:
         specific_events["ec_alerts"] = True
 
     return "specific_events", specific_events
@@ -236,7 +263,7 @@ def _get_notification_method(event_rule: EventRule) -> NotificationMethod:
                 combine=float(always_bulk_params["interval"]),
                 bulking_parameters=cast(
                     BulkingParameters,
-                    {k: None for k in always_bulk_params["groupby"]},
+                    dict.fromkeys(always_bulk_params["groupby"]),
                 ),
                 max_notifications=always_bulk_params["count"],
             )
@@ -253,7 +280,7 @@ def _get_notification_method(event_rule: EventRule) -> NotificationMethod:
             timeperiod_bulk = TimeperiodBulk(
                 bulking_parameters=cast(
                     BulkingParameters,
-                    {k: None for k in timeperiod_bulk_params["groupby"]},
+                    dict.fromkeys(timeperiod_bulk_params["groupby"]),
                 ),
                 max_notifications=timeperiod_bulk_params["count"],
             )
@@ -270,6 +297,8 @@ def _get_notification_method(event_rule: EventRule) -> NotificationMethod:
 
             return timeperiod_bulk
 
+        if isinstance(notifybulk, dict):
+            return "always", _get_always_bulk(notifybulk)  # type: ignore[unreachable]
         if notifybulk[0] == "always":
             return "always", _get_always_bulk(notifybulk[1])
         return "timeperiod", (
@@ -329,7 +358,7 @@ def _get_recipients(event_rule: EventRule) -> Recipient:
 def _get_sending_conditions(event_rule: EventRule) -> SendingConditions:
     frequency_and_timing = FrequencyAndTiming()
     if "match_timeperiod" in event_rule:
-        frequency_and_timing["restrict_timeperiod"] = event_rule["match_timeperiod"]
+        frequency_and_timing["restrict_timeperiod"] = TimeperiodName(event_rule["match_timeperiod"])
 
     if "match_escalation" in event_rule:
         frequency_and_timing["limit_by_count"] = event_rule["match_escalation"]
@@ -398,6 +427,7 @@ def migrate_to_notification_quick_setup_spec(event_rule: EventRule) -> Notificat
             "match_services",
             "match_exclude_services",
             "match_exclude_servicegroups_regex",
+            "match_checktype",
         ]
     ):
         spec["service_filters"] = _get_service_filters(event_rule)
@@ -609,10 +639,10 @@ def _set_notification_effect_parameters(
 def _set_recipients(event_rule: EventRule, notification: NotificationQuickSetupSpec) -> None:
     for recipient in notification["recipient"]["receive"]:
         match recipient:
-            case ("all_contacts_affected", None):
+            case ("all_contacts_affected", _):
                 event_rule["contact_object"] = True
 
-            case ("all_email_users", None):
+            case ("all_email_users", _):
                 event_rule["contact_all_with_email"] = True
 
             case ("contact_group", list() as contact_groups):
@@ -624,7 +654,7 @@ def _set_recipients(event_rule: EventRule, notification: NotificationQuickSetupS
             case ("specific_users", list() as users):
                 event_rule["contact_users"] = users
 
-            case ("all_users", None):
+            case ("all_users", _):
                 event_rule["contact_all"] = True
 
             case _:

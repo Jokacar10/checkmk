@@ -3,7 +3,7 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-@use "_mixins" as *;
+@use '_mixins' as *;
 
 /*-------------------------------------------------------------------------.
 |                     __        ___  _____ ___                             |
@@ -60,6 +60,26 @@
     width: 100%;
   }
 
+  &.data tr.data > td {
+    vertical-align: top;
+  }
+
+  td.object,
+  td.summary {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  td.object {
+    min-width: 120px;
+    max-width: 300px;
+  }
+
+  td.summary {
+    min-width: 200px;
+    max-width: 600px;
+  }
+
   img {
     float: none;
     width: 14px;
@@ -72,6 +92,9 @@
 
 .wato div.inherited {
   color: $font-color-dimmed;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
 
   a {
     color: $font-color-dimmed;
@@ -203,8 +226,24 @@ div#service_container {
     }
   }
 
-  div.message_container > h2 {
-    margin: 0 25px 0px;
+  div.message_container {
+    h2 {
+      margin: 0 25px 0;
+    }
+
+    table {
+      width: 100%;
+      table-layout: fixed;
+
+      td:first-child {
+        width: 35px;
+        text-align: left;
+      }
+
+      td:nth-child(2) {
+        width: auto;
+      }
+    }
   }
 }
 
@@ -241,7 +280,7 @@ div.warning_container {
   &::before {
     display: inline-block;
     padding: 5px;
-    content: url("images/icon_problem.svg");
+    content: url('../facelift/images/icon_problem.svg');
   }
 }
 
@@ -259,6 +298,12 @@ div#notification_analysis_container {
 div#datasources_container {
   @include message-container-mixin;
 
+  background-color: $ux-theme-4; // same as the .flashed messages
+
+  div.state_bar {
+    width: 22px; // same width as the .flashed messages
+  }
+
   div.message_container {
     &:first-child h2 {
       margin: 0;
@@ -266,14 +311,35 @@ div#datasources_container {
 
     table {
       margin: 5px 25px 0px;
+      /* Shrink to the longest row, so the agent hint column opens right of all rows */
+      width: auto;
+      table-layout: auto;
 
       td {
         padding-right: 5px;
         padding-bottom: 2px;
+        overflow-wrap: anywhere;
 
         b {
           margin: 0;
         }
+
+        &:first-child {
+          white-space: nowrap;
+        }
+      }
+
+      td.agent_hint {
+        padding: 0;
+      }
+
+      &:has(td.agent_hint [data-agent-hint='open']) {
+        max-width: calc(200% / 3);
+      }
+
+      /* Band from the agent row to the hint's arrow, so the hint is tied to its row */
+      tr:has(td.agent_hint [data-agent-hint='open']) td:not(.agent_hint) {
+        background-color: var(--cmk-alert-box-info-bg-color);
       }
     }
   }
@@ -297,29 +363,25 @@ div#activation_state_message_container {
 }
 
 div#fixall_container {
-  background-color: $headline-color;
-  border-radius: 2px;
-  overflow: hidden;
-
-  img {
-    margin-left: $spacing;
-  }
-
   ul {
     display: inline-block;
     list-style: none;
-    margin: 15px 0 15px 0;
-    padding-left: $spacing;
+    margin: 0;
+    padding: 0;
   }
 
   li {
     display: inline-block;
     padding: 0 $spacing;
     border-right: 1px solid $font-color;
-  }
 
-  li:last-child {
-    border-right: none;
+    &:first-child {
+      padding-left: 0;
+    }
+
+    &:last-child {
+      border-right: none;
+    }
   }
 
   a {
@@ -383,7 +445,7 @@ table.data tr.data > td.bulksearch {
 }
 
 .wato td.bulksearch {
-  input[type="text"] {
+  input[type='text'] {
     width: 150px;
     margin-right: 5px;
   }
@@ -414,7 +476,7 @@ body.main .popup_menu table.data tr.data > td.bulksearch div.togglebutton.checkb
   float: left;
   width: 180px;
   height: 140px;
-  background-image: url("images/folder_closed.png");
+  background-image: url('../facelift/images/folder_closed.png');
   background-position: top left;
   background-repeat: no-repeat;
 
@@ -468,7 +530,7 @@ body.main .popup_menu table.data tr.data > td.bulksearch div.togglebutton.checkb
   }
 
   &.open {
-    background-image: url("images/folder_open.png");
+    background-image: url('../facelift/images/folder_open.png');
 
     .infos {
       height: 50px;
@@ -830,9 +892,9 @@ div.filter_buttons {
   align-items: center;
 
   &::before {
-    content: "";
+    content: '';
     display: inline-block;
-    background-image: url("images/icon_manual_active.svg");
+    background-image: url('../facelift/images/icon_manual_active.svg');
     background-repeat: no-repeat;
     background-size: 16px;
     width: 16px;
@@ -868,62 +930,6 @@ div.filter_buttons {
     border: 1px solid $default-button-border-color;
     border-radius: $theme-border-radius;
     padding: 12px 16px;
-  }
-}
-
-/* page "global settings*/
-.wato div.globalvars {
-  a {
-    text-decoration: none;
-
-    &:hover {
-      text-decoration: underline;
-    }
-  }
-
-  td.simple a.modified,
-  td.simple div.toggle_switch_container.modified,
-  td.content a.modified > table {
-    padding: 2px;
-    margin-left: -2px;
-    border: 1px solid $font-color-dimmed;
-    border-radius: $spacing;
-
-    &.on {
-      border: 1px solid $success;
-    }
-  }
-
-  td.simple div.toggle_switch_container {
-    width: $toggle-switch-width-large;
-    height: $toggle-switch-height;
-
-    img.iconbutton {
-      height: $toggle-switch-height;
-    }
-
-    &.modified {
-      padding: 1px 2px;
-    }
-
-    a.modified {
-      border: none;
-      padding: 0;
-    }
-  }
-
-  div.title a.modified {
-    border: none;
-    box-shadow: none;
-  }
-
-  td.legend {
-    width: 400px;
-    padding-top: 0;
-
-    div.title {
-      max-width: 390px;
-    }
   }
 }
 
@@ -1257,7 +1263,7 @@ table.nform.rulesettings td.legend {
     text-overflow: ellipsis;
     background: $bg-color-secondary;
     border: 1px solid $color-table-border;
-    border-radius: 6px;
+    border-radius: $theme-border-radius;
     box-shadow: none;
 
     div,
@@ -1273,31 +1279,31 @@ table.nform.rulesettings td.legend {
     }
 
     &.repl_locked {
-      background-image: url("images/icon_repl_locked.png");
+      background-image: url('../facelift/images/icon_repl_locked.png');
     }
 
     &.repl_pending {
-      background-image: url("images/icon_repl_pending.png");
+      background-image: url('../facelift/images/icon_repl_pending.png');
     }
 
     &.repl_failed {
-      background-image: url("images/icon_repl_failed.png");
+      background-image: url('../facelift/images/icon_repl_failed.png');
     }
 
     &.repl_25 {
-      background-image: url("images/icon_repl_25.png");
+      background-image: url('../facelift/images/icon_repl_25.png');
     }
 
     &.repl_50 {
-      background-image: url("images/icon_repl_50.png");
+      background-image: url('../facelift/images/icon_repl_50.png');
     }
 
     &.repl_75 {
-      background-image: url("images/icon_repl_75.png");
+      background-image: url('../facelift/images/icon_repl_75.png');
     }
 
     &.repl_success {
-      background-image: url("images/icon_success.png");
+      background-image: url('../facelift/images/icon_success.png');
     }
   }
 }
@@ -1389,7 +1395,7 @@ form.biaggr div.label_groups,
 form.birule div.label_groups {
   @include label-groups-mixin; // from _main.scss
 
-  tr[id*="label_groups_entry"] > td.vlof_buttons a.delete_button img {
+  tr[id*='label_groups_entry'] > td.vlof_buttons a.delete_button img {
     width: 12px;
     height: 12px;
     opacity: 1;
@@ -1448,7 +1454,11 @@ div.user_messages {
 
 #form_edit_host table#monitoring_agents {
   div#attr_default_tag_agent,
-  div#attr_entry_tag_agent {
+  div#attr_entry_tag_agent,
+  div#attr_default_tag_snmp_ds,
+  div#attr_entry_tag_snmp_ds {
+    display: flex; /* move port field to the top */
+    align-items: flex-start; /* make sure select2 dropdown does not break */
     div.cmk-vue-app {
       display: contents;
     }

@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# Agent plugins still need to support Python 3.4
+# ruff: noqa: UP007  # PEP 604 (Allow writing union types as X | Y) is a Python 3.10 feature
+# ruff: noqa: UP035  # PEP 585 (Type Hinting Generics In Standard Collections) is a Python 3.9 feature
+
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 # fmt: off
 
-from __future__ import print_function
 
 import locale
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence, Tuple, Union
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
 
-if sys.version_info[0] == 2:
-    import agents.plugins.mk_logwatch_2 as lw
-else:
-    import agents.plugins.mk_logwatch as lw
+import agents.plugins.mk_logwatch as lw
 
-    unicode = str
+unicode = str
 
 _SEP = os.sep.encode()
 _SEP_U = _SEP.decode("utf-8")
@@ -46,12 +49,12 @@ if os.name == "nt":
     _OH_NO_BYTES = _OH_NO.encode()
     _WAT_BAD_BYTES = _WAT_BAD.encode()
 else:
-    _OH_NO_STR = u"oh-no-\\x89"  # backslash replace
-    _WAT_BAD_STR = u"wat\u203D"  # actual interrobang
+    _OH_NO_STR = "oh-no-\\x89"  # backslash replace
+    _WAT_BAD_STR = "wat\u203D"  # actual interrobang
     _OH_NO_BYTES = _OH_NO
     _WAT_BAD_BYTES = _WAT_BAD
 
-_TEST_CONFIG = u"""
+_TEST_CONFIG = """
 
 GLOBAL OPTIONS
  ignore invalid options
@@ -188,8 +191,8 @@ def test_options_setter_regex(
     assert opt.regex.flags == expected_flags
 
 
-def test_get_config_files(tmpdir: Union[str, bytes]) -> None:
-    fake_config_dir = os.path.join(str(tmpdir), "test")
+def test_get_config_files(tmp_path: Path) -> None:
+    fake_config_dir = os.path.join(str(tmp_path), "test")
     os.mkdir(fake_config_dir)
 
     logwatch_d_dir = os.path.join(fake_config_dir, "logwatch.d")
@@ -247,42 +250,86 @@ def test_read_config_logfiles(parsed_config):
     assert len(l_config) == 6
     assert all(isinstance(lf, lw.PatternConfigBlock) for lf in l_config)
 
-    assert l_config[0].files == [u'not', u'a', u'cluster', u'line']
+    assert l_config[0].files == ['not', 'a', 'cluster', 'line']
     assert not l_config[0].patterns
 
-    assert l_config[1].files == [u'{}'.format(os.path.join(os.sep, "var", "log", "messages"))]
+    assert l_config[1].files == ['{}'.format(os.path.join(os.sep, "var", "log", "messages"))]
     assert l_config[1].patterns == [
-        (u'C', u'Fail event detected on md device', [], []),
-        (u'I', u'mdadm.*: Rebuild.*event detected', [], []),
-        (u'W', u'mdadm\\[', [], []),
-        (u'W', u'ata.*hard resetting link', [], []),
-        (u'W', u'ata.*soft reset failed (.*FIS failed)', [], []),
-        (u'W', u'device-mapper: thin:.*reached low water mark', [], []),
-        (u'C', u'device-mapper: thin:.*no free space', [], []),
-        (u'C', u'Error: (.*)', [], []),
+        ('C', 'Fail event detected on md device', [], []),
+        ('I', 'mdadm.*: Rebuild.*event detected', [], []),
+        ('W', 'mdadm\\[', [], []),
+        ('W', 'ata.*hard resetting link', [], []),
+        ('W', 'ata.*soft reset failed (.*FIS failed)', [], []),
+        ('W', 'device-mapper: thin:.*reached low water mark', [], []),
+        ('C', 'device-mapper: thin:.*no free space', [], []),
+        ('C', 'Error: (.*)', [], []),
     ]
 
-    assert l_config[2].files == [u'{}'.format(os.path.join(os.sep, "var", "log", "auth.log"))]
-    assert l_config[2].patterns == [(u'W', u'sshd.*Corrupted MAC on input', [], [])]
+    assert l_config[2].files == ['{}'.format(os.path.join(os.sep, "var", "log", "auth.log"))]
+    assert l_config[2].patterns == [('W', 'sshd.*Corrupted MAC on input', [], [])]
 
-    assert l_config[3].files == [u'c:\\a path\\with spaces', u'd:\\another path\\with spaces']
+    assert l_config[3].files == ['c:\\a path\\with spaces', 'd:\\another path\\with spaces']
     assert l_config[3].patterns == [
-        (u'I', u'registered panic notifier', [], []),
-        (u'C', u'panic', [], []),
-        (u'C', u'Oops', [], []),
-        (u'W', u'generic protection rip', [], []),
-        (u'W', u'.*Unrecovered read error - auto reallocate failed', [], []),
+        ('I', 'registered panic notifier', [], []),
+        ('C', 'panic', [], []),
+        ('C', 'Oops', [], []),
+        ('W', 'generic protection rip', [], []),
+        ('W', '.*Unrecovered read error - auto reallocate failed', [], []),
     ]
 
-    assert l_config[4].files == [u'{}'.format(os.path.join(_SEP_U, u"var", u"log", u"äumlaut.log"))]
-    assert l_config[4].patterns == [(u'W', u'sshd.*Corrupted MAC on input', [], [])]
+    assert l_config[4].files == ['{}'.format(os.path.join(_SEP_U, "var", "log", "äumlaut.log"))]
+    assert l_config[4].patterns == [('W', 'sshd.*Corrupted MAC on input', [], [])]
 
     assert l_config[5].files == [
-        u'{}'.format(os.path.join(os.sep, "var", "log", "test_append.log"))
+        '{}'.format(os.path.join(os.sep, "var", "log", "test_append.log"))
     ]
     assert l_config[5].patterns == [
-        (u'C', u'.*Error.*', [u'.*more information.*', u'.*also important.*'], [])
+        ('C', '.*Error.*', ['.*more information.*', '.*also important.*'], [])
     ]
+
+
+@pytest.mark.parametrize(
+    "line, expected_files",
+    [
+        (r"\\server\share\a.log", [r"\\server\share\a.log"]),
+        (r'"\\server\share\a.log"', [r"\\server\share\a.log"]),
+        (r"'\\server\share\a.log'", [r"\\server\share\a.log"]),
+        (r'"\\server\share\a log.log"', [r"\\server\share\a log.log"]),
+        (
+            r"c:\a.log \\server\share\b.log",
+            [r"c:\a.log", r"\\server\share\b.log"],
+        ),
+        (
+            r"\\server\share\a.log \\server\share\b.log",
+            [r"\\server\share\a.log", r"\\server\share\b.log"],
+        ),
+        (r"c:\logs\*.log", [r"c:\logs\*.log"]),
+        (r"c:/logs/a.log", [r"c:\logs\a.log"]),
+        (r'"c:\Program Files\a.log"', [r"c:\Program Files\a.log"]),
+        (r"c:\logs\..\a.log", [r"c:\a.log"]),
+    ],
+)
+def test_parse_windows_filenames(line, expected_files):
+    # type: (str, Sequence[str]) -> None
+    """A path survives quoting and any position on the line."""
+    assert lw._parse_windows_filenames(line) == expected_files  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "line, expected_tokens",
+    [
+        (
+            r'"c:\logs\*.log" encoding=utf-8 maxlines=100',
+            [r"c:\logs\*.log", "encoding=utf-8", "maxlines=100"],
+        ),
+        (r"c:\logs\*.log regex='\d+'", [r"c:\logs\*.log", r"regex=\d+"]),
+        (r"c:\logs\*.log regex=.*/foo", [r"c:\logs\*.log", "regex=.*/foo"]),
+    ],
+)
+def test_parse_windows_filenames_keeps_options(line, expected_tokens):
+    # type: (str, Sequence[str]) -> None
+    """An option is passed on unchanged, its value is no path."""
+    assert lw._parse_windows_filenames(line) == expected_tokens  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
@@ -329,9 +376,9 @@ def test_get_status_filename(
     [
         (
             (
-                u"/var/log/messages|7767698|32455445\n"
-                u"/var/foo|42\n"
-                u"/var/test/x12134.log|12345"
+                "/var/log/messages|7767698|32455445\n"
+                "/var/foo|42\n"
+                "/var/test/x12134.log|12345"
             ),
             {
                 '/var/log/messages': {
@@ -353,9 +400,9 @@ def test_get_status_filename(
         ),
         (
             (
-                u"{'file': '/var/log/messages', 'offset': 7767698, 'inode': 32455445}\n"
-                u"{'file': '/var/foo', 'offset': 42, 'inode': -1}\n"
-                u"{'file': '/var/test/x12134.log', 'offset': 12345, 'inode': -1}\n"
+                "{'file': '/var/log/messages', 'offset': 7767698, 'inode': 32455445}\n"
+                "{'file': '/var/foo', 'offset': 42, 'inode': -1}\n"
+                "{'file': '/var/test/x12134.log', 'offset': 12345, 'inode': -1}\n"
             ),
             {
                 '/var/log/messages': {
@@ -376,7 +423,7 @@ def test_get_status_filename(
             },
         ),
         (
-            u"{'file': 'I/am/a/byte/\\x89', 'offset': 23, 'inode': 42}\n",
+            "{'file': 'I/am/a/byte/\\x89', 'offset': 23, 'inode': 42}\n",
             {
                 'I/am/a/byte/\x89': {
                     "file": "I/am/a/byte/\x89",
@@ -386,10 +433,10 @@ def test_get_status_filename(
             },
         ),
         (
-            u"{'file': u'I/am/unicode\\u203d', 'offset': 23, 'inode': 42}\n",
+            "{'file': u'I/am/unicode\\u203d', 'offset': 23, 'inode': 42}\n",
             {
-                u'I/am/unicode\u203d': {
-                    "file": u"I/am/unicode‽",
+                'I/am/unicode\u203d': {
+                    "file": "I/am/unicode‽",
                     "offset": 23,
                     "inode": 42,
                 },
@@ -398,21 +445,21 @@ def test_get_status_filename(
     ],
 )
 def test_state_load(
-    tmpdir: Union[str, bytes], state_data: str, state_dict: Mapping[str, Mapping[str, object]]
+    tmp_path: Path, state_data: str, state_dict: Mapping[str, Mapping[str, object]]
 ) -> None:
     # setup for reading
-    file_path = os.path.join(str(tmpdir), "logwatch.state.testcase")
+    file_path = os.path.join(str(tmp_path), "logwatch.state.testcase")
 
     # In case the file is not created yet, read should not raise
     state = lw.State(file_path).read()
-    assert state._data == {}
+    assert state._data == {}  # noqa: SLF001
 
     with open(file_path, "wb") as f:
         f.write(state_data.encode("utf-8"))
 
     # loading and __getitem__
     state = lw.State(file_path).read()
-    assert state._data == state_dict
+    assert state._data == state_dict  # noqa: SLF001
     for expected_data in state_dict.values():
         key = expected_data['file']
         assert isinstance(key, (unicode, str))
@@ -442,12 +489,12 @@ def test_state_load(
     ],
 )
 def test_state_write(
-    tmpdir: Union[str, bytes], state_dict: Mapping[str, Mapping[str, object]]
+    tmp_path: Path, state_dict: Mapping[str, Mapping[str, object]]
 ) -> None:
     # setup for writing
-    file_path = os.path.join(str(tmpdir), "logwatch.state.testcase")
+    file_path = os.path.join(str(tmp_path), "logwatch.state.testcase")
     state = lw.State(file_path)
-    assert not state._data
+    assert not state._data  # noqa: SLF001
 
     # writing
     for data in state_dict.values():
@@ -460,15 +507,15 @@ def test_state_write(
     state.write()
 
     read_state = lw.State(file_path).read()
-    assert read_state._data == state_dict
+    assert read_state._data == state_dict  # noqa: SLF001
 
 
 STAR_FILES = [
-    (b"file.log", u"file.log"),
-    (b"hard_link_to_file.log", u"hard_link_to_file.log"),
-    (b"hard_linked_file.log", u"hard_linked_file.log"),
+    (b"file.log", "file.log"),
+    (b"hard_link_to_file.log", "hard_link_to_file.log"),
+    (b"hard_linked_file.log", "hard_linked_file.log"),
     (_OH_NO_BYTES, _OH_NO_STR),
-    (b"symlink_to_file.log", u"symlink_to_file.log"),
+    (b"symlink_to_file.log", "symlink_to_file.log"),
     (_WAT_BAD_BYTES, _WAT_BAD_STR),
 ]
 
@@ -488,8 +535,8 @@ def _cvt(path):
 # NOTE: helper for mypy
 def _end_with(actual: Union[str, bytes], *, expected: bytes) -> bool:
     if isinstance(actual, str):
-        assert isinstance(expected, str)
-        return actual.endswith(expected)
+        assert isinstance(expected, str)  # type: ignore[unreachable]
+        return actual.endswith(expected)  # type: ignore[unreachable]
     assert isinstance(expected, bytes)
     return actual.endswith(expected)
 
@@ -497,17 +544,17 @@ def _end_with(actual: Union[str, bytes], *, expected: bytes) -> bool:
 @pytest.mark.parametrize(
     "pattern_suffix, file_suffixes",
     [
-        (u"/*", _fix_for_os(STAR_FILES)),
-        (u"/**", _fix_for_os(STAR_FILES)),
-        (u"/subdir/*", [(b"/subdir/symlink_to_file.log", u"/subdir/symlink_to_file.log")]),
+        ("/*", _fix_for_os(STAR_FILES)),
+        ("/**", _fix_for_os(STAR_FILES)),
+        ("/subdir/*", [(b"/subdir/symlink_to_file.log", "/subdir/symlink_to_file.log")]),
         (
-            u"/symlink_to_dir/*",
-            [(b"/symlink_to_dir/yet_another_file.log", u"/symlink_to_dir/yet_another_file.log")],
+            "/symlink_to_dir/*",
+            [(b"/symlink_to_dir/yet_another_file.log", "/symlink_to_dir/yet_another_file.log")],
         ),
     ],
 )
 def test_find_matching_logfiles(
-    fake_filesystem: str, pattern_suffix: unicode, file_suffixes: Iterable[Tuple[bytes, unicode]]
+    fake_filesystem: str, pattern_suffix: unicode, file_suffixes: Iterable[Tuple[bytes, unicode]]  # noqa: UP006  # PEP 585 (Type Hinting Generics In Standard Collections) is a Python 3.9 feature
 ) -> None:
     fake_fs_path_u = ensure_text(fake_filesystem)
     fake_fs_path_b = bytes(fake_filesystem, "utf-8")
@@ -553,7 +600,7 @@ def test_log_lines_iter_encoding(
     monkeypatch.setattr(os, 'read', lambda *_args: buff)
     monkeypatch.setattr(os, 'lseek', lambda *_args: len(buff))
     with lw.LogLinesIter('void', None) as log_iter:
-        assert log_iter._enc == encoding
+        assert log_iter._enc == encoding  # noqa: SLF001
         assert log_iter.get_position() == position
 
 
@@ -571,9 +618,9 @@ def test_log_lines_iter() -> None:
         )
         assert log_iter.get_position() == 184
 
-        log_iter.push_back_line(u'Täke this!')
+        log_iter.push_back_line('Täke this!')
         assert log_iter.get_position() == 173
-        assert log_iter.next_line() == u'Täke this!'
+        assert log_iter.next_line() == 'Täke this!'
 
         log_iter.skip_remaining()
         assert log_iter.next_line() is None
@@ -592,13 +639,13 @@ def _latin_1_encoding():
             "utf-8" if os.name == "nt" else None,
             [
                 b"abc1",
-                u"äbc2".encode("utf-8"),
+                "äbc2".encode(),
                 b"abc3",
             ],
             [
-                u"abc1\n",
-                u"äbc2\n",
-                u"abc3\n",
+                "abc1\n",
+                "äbc2\n",
+                "abc3\n",
             ],
         ),
         # Replace characters that can not be decoded
@@ -606,13 +653,13 @@ def _latin_1_encoding():
             "utf-8" if os.name == "nt" else None,
             [
                 b"abc1",
-                u"äbc2".encode(_latin_1_encoding()),
+                "äbc2".encode(_latin_1_encoding()),
                 b"abc3",
             ],
             [
-                u"abc1\n",
-                u"\ufffdbc2\n",
-                u"abc3\n",
+                "abc1\n",
+                "\ufffdbc2\n",
+                "abc3\n",
             ],
         ),
         # Set custom encoding
@@ -620,29 +667,30 @@ def _latin_1_encoding():
             _latin_1_encoding(),
             [
                 b"abc1",
-                u"äbc2".encode(_latin_1_encoding()),
+                "äbc2".encode(_latin_1_encoding()),
                 b"abc3",
             ],
             [
-                u"abc1\n",
-                u"äbc2\n",
-                u"abc3\n",
+                "abc1\n",
+                "äbc2\n",
+                "abc3\n",
             ],
         ),
     ],
 )
-def test_non_ascii_line_processing(
-    tmpdir, monkeypatch, use_specific_encoding, lines, expected_result
+@pytest.mark.usefixtures("monkeypatch")
+def test_non_ascii_line_processing(  # type: ignore[misc]
+    tmp_path, use_specific_encoding, lines, expected_result
 ):
     # Write test logfile first
-    log_path = os.path.join(str(tmpdir), "testlog")
+    log_path = os.path.join(str(tmp_path), "testlog")
     with open(log_path, "wb") as f:
         f.write(b"\n".join(lines) + b"\n")
 
     # Now test processing
     with lw.LogLinesIter(log_path, None) as log_iter:
         if use_specific_encoding:
-            log_iter._enc = use_specific_encoding
+            log_iter._enc = use_specific_encoding  # noqa: SLF001
 
         result = []
         while True:
@@ -669,7 +717,7 @@ def _path_to_testfile(filename):
     return _linux_dataset_path(filename)
 
 
-class MockStdout(object):
+class MockStdout:
     def isatty(self):
         return False
 
@@ -680,67 +728,67 @@ class MockStdout(object):
         (
             __file__,
             [
-                ('W', re.compile(u'^[^u]*W.*I mätch önly mysélf 🧚', re.UNICODE), [], []),
-                ('I', re.compile(u'.*', re.UNICODE), [], []),
+                ('W', re.compile('^[^u]*W.*I mätch önly mysélf 🧚', re.UNICODE), [], []),
+                ('I', re.compile('.*', re.UNICODE), [], []),
             ],
             {'nocontext': True},
             {
                 'offset': 0,
             },
             [
-                u"[[[%s]]]\n" % __file__,
-                u"W                 ('W', re.compile(u'^[^u]*W.*I m\xe4tch \xf6nly mys\xe9lf \U0001f9da', re.UNICODE), [], []),\n",
+                "[[[%s]]]\n" % __file__,
+                "W                 ('W', re.compile('^[^u]*W.*I m\xe4tch \xf6nly mys\xe9lf \U0001f9da', re.UNICODE), [], []),\n",
             ],
         ),
         (
             __file__,
             [
-                ('W', re.compile(u'I don\'t match anything at all!', re.UNICODE), [], []),
+                ('W', re.compile('I don\'t match anything at all!', re.UNICODE), [], []),
             ],
             {},
             {
                 'offset': 0,
             },
             [
-                u"[[[%s]]]\n" % __file__,
+                "[[[%s]]]\n" % __file__,
             ],
         ),
         (
             __file__,
             [
-                ('W', re.compile(u'.*', re.UNICODE), [], []),
+                ('W', re.compile('.*', re.UNICODE), [], []),
             ],
             {},
             {},
             [  # nothing for new files
-                u"[[[%s]]]\n" % __file__,
+                "[[[%s]]]\n" % __file__,
             ],
         ),
         (
             __file__,
             [
-                ('C', re.compile(u'🐉', re.UNICODE), [], []),
-                ('I', re.compile(u'.*', re.UNICODE), [], []),
+                ('C', re.compile('🐉', re.UNICODE), [], []),
+                ('I', re.compile('.*', re.UNICODE), [], []),
             ],
             {'nocontext': True},
             {
                 'offset': 0,
             },
             [
-                u"[[[%s]]]\n" % __file__,
-                u"C                 ('C', re.compile(u'\U0001f409', re.UNICODE), [], []),\n",
+                "[[[%s]]]\n" % __file__,
+                "C                 ('C', re.compile('\U0001f409', re.UNICODE), [], []),\n",
             ],
         ),
-        ('locked door', [], {}, {}, [u"[[[locked door:cannotopen]]]\n"]),
+        ('locked door', [], {}, {}, ["[[[locked door:cannotopen]]]\n"]),
         (
             _path_to_testfile("test_append.log"),
             [
                 (
-                    u'C',
-                    re.compile(u'.*Error.*'),
+                    'C',
+                    re.compile('.*Error.*'),
                     [
-                        re.compile(u'.*more information.*'),
-                        re.compile(u'.*also important.*'),
+                        re.compile('.*more information.*'),
+                        re.compile('.*also important.*'),
                     ],
                     [],
                 ),
@@ -750,13 +798,13 @@ class MockStdout(object):
                 'offset': 0,
             },
             [
-                u'[[[%s]]]\n' % _path_to_testfile("test_append.log"),
-                u'C Error: Everything down!\x01more information: very useful\x01also important: please inform admins\n',
+                '[[[%s]]]\n' % _path_to_testfile("test_append.log"),
+                'C Error: Everything down!\x01more information: very useful\x01also important: please inform admins\n',
             ],
         ),
     ],
 )
-def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expected_output):
+def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expected_output):  # type: ignore[misc]
 
     section = lw.LogfileSection((logfile, logfile))
     section.options.values.update(opt_raw)
@@ -764,7 +812,7 @@ def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expecte
     # we want to test utf-8 file, so please
     if os.name == "nt":
         section.options.values.update({"encoding": "utf-8"})
-    section._compiled_patterns = patterns
+    section._compiled_patterns = patterns  # noqa: SLF001
 
     monkeypatch.setattr(sys, 'stdout', MockStdout())
     header, warning_and_errors = lw.process_logfile(section, state, False)
@@ -792,7 +840,7 @@ def test_process_logfile(monkeypatch, logfile, patterns, opt_raw, state, expecte
 def test_filter_maxcontextlines(
     input_lines: Sequence[str], before: int, after: int, expected_output: Sequence[str]
 ) -> None:
-    assert expected_output == list(lw._filter_maxcontextlines(input_lines, before, after))
+    assert expected_output == list(lw._filter_maxcontextlines(input_lines, before, after))  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
@@ -818,13 +866,13 @@ def test_filter_maxcontextlines(
     ],
 )
 def test_filter_consecutive_duplicates(
-    input_lines: Sequence[str], nocontext: Optional[bool], expected_output: Sequence[str]
+    input_lines: Sequence[str], nocontext: Optional[bool], expected_output: Sequence[str]  # noqa: UP045  # PEP 604 (Allow writing union types as X | Y) is a Python 3.10 feature
 ) -> None:
-    assert expected_output == list(lw._filter_consecutive_duplicates(input_lines, nocontext))
+    assert expected_output == list(lw._filter_consecutive_duplicates(input_lines, nocontext))  # noqa: SLF001
 
 
 @pytest.fixture
-def fake_filesystem(tmpdir):
+def fake_filesystem(tmp_path):
     root = [
         # name     | type  | content/target
         ("file.log", "file", None),
@@ -878,13 +926,13 @@ def fake_filesystem(tmpdir):
         else:
             os.link(source, obj_path)
 
-    create_recursively(str(tmpdir), "root", "dir", root)
+    create_recursively(str(tmp_path), "root", "dir", root)
 
-    return os.path.join(str(tmpdir), "root")
+    return os.path.join(str(tmp_path), "root")
 
 
-def test_process_batches(tmpdir, mocker):
-    mocker.patch.object(lw, "MK_VARDIR", str(tmpdir))
+def test_process_batches(tmp_path, mocker):
+    mocker.patch.object(lw, "MK_VARDIR", str(tmp_path))
     lw.process_batches(
         [lw.ensure_text_type(l) for l in ["line1", "line2"]],
         "batch_id",
@@ -894,7 +942,7 @@ def test_process_batches(tmpdir, mocker):
     )
     assert os.path.isfile(
         os.path.join(
-            str(tmpdir),
+            str(tmp_path),
             "logwatch-batches",
             "__remote" if os.name == "nt" else "::remote",
             "logwatch-batch-file-batch_id",
@@ -906,16 +954,18 @@ def _get_file_info(tmp_path, file_name):
     return lw.get_file_info(os.path.join(str(tmp_path), "root", file_name))
 
 
-def test_get_uniq_id_one_file(fake_filesystem, tmpdir):
-    file_id, sz = _get_file_info(tmpdir, "file.log")
+@pytest.mark.usefixtures("fake_filesystem")
+def test_get_uniq_id_one_file(tmp_path):  # type: ignore[misc]
+    file_id, sz = _get_file_info(tmp_path, "file.log")
     assert file_id > 1
     assert sz == 0
-    assert (file_id, sz) == _get_file_info(tmpdir, "file.log")
+    assert (file_id, sz) == _get_file_info(tmp_path, "file.log")
 
 
-def test_get_uniq_id_with_hard_link(fake_filesystem, tmpdir):
+@pytest.mark.usefixtures("fake_filesystem")
+def test_get_uniq_id_with_hard_link(tmp_path):  # type: ignore[misc]
     info = [
-        _get_file_info(tmpdir, f)
+        _get_file_info(tmp_path, f)
         for f in ("file.log", "hard_linked_file.log", "hard_link_to_file.log")
     ]
     assert {s for (_, s) in info} == {0}
@@ -924,6 +974,6 @@ def test_get_uniq_id_with_hard_link(fake_filesystem, tmpdir):
     assert info[1][0] == info[2][0]
 
 
-def test_main(tmpdir, mocker):
-    mocker.patch.object(lw, "MK_VARDIR", str(tmpdir))
-    lw.main()
+def test_main(tmp_path, mocker):
+    mocker.patch.object(lw, "MK_VARDIR", str(tmp_path))
+    lw.main(argv=[])

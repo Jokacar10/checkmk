@@ -4,24 +4,38 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 import pytest
 from pytest import MonkeyPatch
 from pytest_mock import MockerFixture
 
-from cmk.gui.config import active_config
-from cmk.gui.utils.html import HTML
-from cmk.gui.wato.pages.rulesets import RuleConditionRenderer
-from cmk.gui.watolib.hosts_and_folders import FolderLookupCache, Host
-from cmk.utils.rulesets.conditions import HostOrServiceConditions
-from cmk.utils.rulesets.ruleset_matcher import TagConditionNE
-from cmk.utils.tags import TagConfig, TagGroupID, TagID
+from cmk.ccc.version import Edition
+from cmk.gui.config import active_config, Config
+from cmk.gui.rule_specs.loader import LoadedRuleSpec
+from cmk.gui.rule_specs.registering import register_plugin
+from cmk.gui.wato.pages.rulesets import ModeNewRule, RuleConditionRenderer
+from cmk.gui.watolib.hosts_and_folders import FolderTree, make_folder_tree
+from cmk.gui.watolib.rulesets import RuleConditions
+from cmk.gui.watolib.rulespecs import rulespec_group_registry, rulespec_registry
+from cmk.ruleset_matcher.conditions import HostOrServiceConditions, ServiceIDConditions
+from cmk.ruleset_matcher.matcher import TagConditionNE
+from cmk.ruleset_matcher.tags import TagConfig, TagGroupID, TagID
+from cmk.rulesets.v1 import Help, Title
+from cmk.rulesets.v1.form_specs import Dictionary
+from cmk.rulesets.v1.rule_specs import SpecialAgent, Topic
+from cmk.web.utils.html import HTML
+from tests.testlib.common.utils import reset_registries
+from tests.unit.cmk.gui.helpers.setup_mode_test_helper import (
+    page_context,
+    render_page,
+    set_request_vars,
+)
 
 
 @pytest.fixture(name="tag_config")
-def fixture_tag_config():
-    tag_config = TagConfig.from_config(
+def fixture_tag_config() -> TagConfig:
+    return TagConfig.from_config(
         {
             "aux_tags": [
                 {
@@ -80,28 +94,35 @@ def fixture_tag_config():
             ],
         }
     )
-    return tag_config
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
 def patch_tag_config(
-    request_context: None, monkeypatch: MonkeyPatch, tag_config: TagConfig
+    request_context: None,  # noqa: ARG001  # Unused fixtures are needed for setup side effects
+    monkeypatch: MonkeyPatch,
+    tag_config: TagConfig,
 ) -> Iterable[None]:
     with monkeypatch.context() as m:
         m.setattr(active_config, "tags", tag_config)
         yield
 
 
+@pytest.fixture(name="tree")
+def fixture_tree() -> FolderTree:
+    return make_folder_tree(Config())
+
+
 @pytest.fixture(name="folder_lookup")
 def fixture_folder_lookup(mocker: MockerFixture) -> None:
-    folder_cache = {"cached_host": "cached_host_value"}
-    mocker.patch.object(FolderLookupCache, "get_cache", return_value=folder_cache)
-
     class MockHost:
-        def edit_url(self):
+        def edit_url(self) -> str:
             return "cached_host_url"
 
-    mocker.patch.object(Host, "host", return_value=MockHost())
+    mocker.patch.object(
+        FolderTree,
+        "host_cached",
+        side_effect=lambda host_name: MockHost() if host_name == "cached_host" else None,
+    )
 
 
 class TestRuleConditionRenderer:
@@ -151,18 +172,19 @@ class TestRuleConditionRenderer:
         taggroup_id: TagGroupID,
         tag_spec: TagID | None | TagConditionNE,
         rendered_condition: HTML,
+        tree: FolderTree,
     ) -> None:
         assert (
-            RuleConditionRenderer()._single_tag_condition(
+            RuleConditionRenderer(tree)._single_tag_condition(  # noqa: SLF001
                 taggroup_id,
                 tag_spec,
             )
             == rendered_condition
         )
 
-    def test_tag_condition(self) -> None:
+    def test_tag_condition(self, tree: FolderTree) -> None:
         assert list(
-            RuleConditionRenderer()._tag_conditions(
+            RuleConditionRenderer(tree)._tag_conditions(  # noqa: SLF001
                 {
                     TagGroupID("tag_grp_1"): {
                         "$or": [
@@ -274,9 +296,9 @@ class TestRuleConditionRenderer:
     )
     @pytest.mark.usefixtures("folder_lookup")
     def test_render_host_condition_text(
-        self, conditions: HostOrServiceConditions, expected: str
+        self, conditions: HostOrServiceConditions, expected: str, tree: FolderTree
     ) -> None:
-        assert RuleConditionRenderer()._render_host_condition_text(
+        assert RuleConditionRenderer(tree)._render_host_condition_text(  # noqa: SLF001
             conditions
         ) == HTML.without_escaping(expected)
 
@@ -302,10 +324,17 @@ class TestRuleConditionRenderer:
     )
     @pytest.mark.usefixtures("folder_lookup")
     def test_render_host_condition_text_raises(
-        self, conditions: HostOrServiceConditions, exception: type[Exception]
+        self, conditions: HostOrServiceConditions, exception: type[Exception], tree: FolderTree
     ) -> None:
         with pytest.raises(exception):
-            assert RuleConditionRenderer()._render_host_condition_text(conditions)
+            assert RuleConditionRenderer(tree)._render_host_condition_text(conditions)  # noqa: SLF001
+
+    @pytest.mark.usefixtures("folder_lookup")
+    def test_render_host_condition_text_wildcard_host_spec(self, tree: FolderTree) -> None:
+        # Host specs in rule conditions can contain wildcards (e.g. "AP-SEDE-TCOTILLAS*"),
+        # but HostName() rejects them. Ensure this is rendered gracefully instead of crashing.
+        result = RuleConditionRenderer(tree)._render_host_condition_text(["AP-SEDE-TCOTILLAS*"])  # noqa: SLF001
+        assert result == HTML.without_escaping("Host name is <b>AP-SEDE-TCOTILLAS*</b>")
 
     @pytest.mark.parametrize(
         "item_type, item_name, conditions, expected",
@@ -416,6 +445,52 @@ class TestRuleConditionRenderer:
                 [HTML.without_escaping("foo does not begin with <b>f.*o</b> or <b>b?z</b>")],
                 id="negated item with two regexes",
             ),
+            pytest.param(
+                "service",
+                "foo",
+                [{"$regex": r"^foo.*$"}],
+                [HTML.without_escaping("Service name is <b>^foo.*</b>")],
+                id="service regex with plain end anchor",
+            ),
+            pytest.param(
+                "service",
+                "foo",
+                [{"$regex": r"^File permissions.*\$$"}],
+                [HTML.without_escaping(r"Service name is <b>^File permissions.*\$</b>")],
+                id="service regex with escaped dollar before end anchor",
+            ),
+            pytest.param(
+                "service",
+                "foo",
+                [{"$regex": r"^File permissions.*\$"}],
+                [HTML.without_escaping(r"Service name begins with <b>^File permissions.*\$</b>")],
+                id="service regex with escaped dollar and no end anchor",
+            ),
+            pytest.param(
+                "service",
+                "foo",
+                [{"$regex": "^foo$"}, {"$regex": "^bar$"}],
+                [HTML.without_escaping("Service name is <b>^foo</b> or <b>^bar</b>")],
+                id="service with two anchored regexes",
+            ),
+            pytest.param(
+                "service",
+                "foo",
+                [{"$regex": "^foo$"}, {"$regex": "^bar"}],
+                [HTML.without_escaping("Service name is <b>^foo</b> or begins with <b>^bar</b>")],
+                id="service with mixed anchored and unanchored regexes",
+            ),
+            pytest.param(
+                "service",
+                "foo",
+                {"$nor": [{"$regex": "^foo$"}, {"$regex": "^bar"}]},
+                [
+                    HTML.without_escaping(
+                        "Service name is not <b>^foo</b> or begins not with <b>^bar</b>"
+                    )
+                ],
+                id="negated service with mixed anchored and unanchored regexes",
+            ),
         ],
     )
     def test_service_conditions(
@@ -424,8 +499,133 @@ class TestRuleConditionRenderer:
         item_name: str | None,
         conditions: HostOrServiceConditions | None,
         expected: list[HTML],
+        tree: FolderTree,
     ) -> None:
         assert (
-            list(RuleConditionRenderer()._service_conditions(item_type, item_name, conditions))
+            list(RuleConditionRenderer(tree)._service_conditions(item_type, item_name, conditions))  # noqa: SLF001
             == expected
         )
+
+    @pytest.mark.parametrize(
+        "pattern, expected",
+        [
+            pytest.param("foo$", True, id="plain end anchor"),
+            pytest.param("^foo.*$", True, id="regex with end anchor"),
+            pytest.param("foo", False, id="no dollar"),
+            pytest.param("", False, id="empty string"),
+            pytest.param("$", True, id="only dollar"),
+            pytest.param(r"foo\$", False, id="escaped dollar"),
+            pytest.param(r"foo\\$", True, id="double backslash then anchor"),
+            pytest.param(r"foo\\\$", False, id="triple backslash then escaped dollar"),
+            pytest.param(r"\$$", True, id="escaped dollar followed by anchor"),
+        ],
+    )
+    def test_has_regex_end_anchor(self, pattern: str, expected: bool) -> None:
+        assert RuleConditionRenderer._has_regex_end_anchor(pattern) == expected  # noqa: SLF001
+
+    @pytest.mark.parametrize(
+        "pattern, expected",
+        [
+            pytest.param("foo$", "foo", id="strips plain end anchor"),
+            pytest.param("^foo.*$", "^foo.*", id="strips anchor from full regex"),
+            pytest.param("foo", "foo", id="no dollar unchanged"),
+            pytest.param("", "", id="empty string unchanged"),
+            pytest.param("$", "", id="only dollar stripped"),
+            pytest.param(r"foo\$", r"foo\$", id="escaped dollar not stripped"),
+            pytest.param(r"foo\\$", r"foo\\", id="double backslash then anchor stripped"),
+            pytest.param(r"foo\\\$", r"foo\\\$", id="triple backslash escaped dollar not stripped"),
+            pytest.param(r"\$$", r"\$", id="escaped dollar before anchor: only anchor stripped"),
+        ],
+    )
+    def test_strip_regex_end_anchor(self, pattern: str, expected: str) -> None:
+        assert RuleConditionRenderer._strip_regex_end_anchor(pattern) == expected  # noqa: SLF001
+
+    @pytest.mark.parametrize(
+        "conditions, expected",
+        [
+            pytest.param(None, [], id="no identity condition"),
+            pytest.param([], [], id="empty list names no identity"),
+            pytest.param({"$nor": []}, [], id="negated empty list names no identity"),
+            pytest.param(
+                [{"check_plugin_name": "df", "item": ("exact", "/var")}],
+                [HTML.without_escaping("Service identity is <b>df</b> with item <b>/var</b>")],
+                id="one identity with an item",
+            ),
+            pytest.param(
+                [{"check_plugin_name": "uptime", "item": ("any", None)}],
+                [HTML.without_escaping("Service identity is <b>uptime</b> with any item")],
+                id="one identity naming any item",
+            ),
+            pytest.param(
+                [
+                    {"check_plugin_name": "df", "item": ("exact", "/var")},
+                    {"check_plugin_name": "df", "item": ("exact", "/home")},
+                    {"check_plugin_name": "uptime", "item": ("any", None)},
+                ],
+                [
+                    HTML.without_escaping(
+                        "Service identity is <b>df</b> with item <b>/var</b>,"
+                        " <b>df</b> with item <b>/home</b>"
+                        " or <b>uptime</b> with any item"
+                    )
+                ],
+                id="three identities",
+            ),
+            pytest.param(
+                {"$nor": [{"check_plugin_name": "df", "item": ("exact", "/var")}]},
+                [HTML.without_escaping("Service identity is not <b>df</b> with item <b>/var</b>")],
+                id="negated identity",
+            ),
+        ],
+    )
+    def test_service_id_conditions(
+        self,
+        conditions: ServiceIDConditions | None,
+        expected: list[HTML],
+        tree: FolderTree,
+    ) -> None:
+        assert list(RuleConditionRenderer(tree)._service_id_conditions(conditions)) == expected  # noqa: SLF001
+
+    def test_disabled_services_renders_its_identity_conditions(self, tree: FolderTree) -> None:
+        assert list(
+            RuleConditionRenderer(tree).render(
+                rulespec_registry["ignored_services"],
+                RuleConditions(
+                    host_folder="",
+                    service_id=[{"check_plugin_name": "uptime", "item": ("any", None)}],
+                ),
+            )
+        ) == [HTML.without_escaping("Service identity is <b>uptime</b> with any item")]
+
+
+@pytest.fixture(name="special_agent_with_form_help")
+def fixture_special_agent_with_form_help() -> Iterator[str]:
+    with reset_registries([rulespec_registry]), reset_registries([rulespec_group_registry]):
+        register_plugin(
+            rulespec_registry,
+            LoadedRuleSpec(
+                rule_spec=SpecialAgent(
+                    name="form_help_test",
+                    title=Title("Form help test"),
+                    topic=Topic.GENERAL,
+                    parameter_form=lambda: Dictionary(
+                        elements={}, help_text=Help("Help of the rule set value")
+                    ),
+                ),
+                edition_only=Edition.COMMUNITY,
+            ),
+            debug=True,
+        )
+        yield "special_agents:form_help_test"
+
+
+@pytest.mark.usefixtures("with_admin_login", "frontend_vue_manifest", "patch_theme")
+def test_new_rule_page_shows_the_help_of_the_value_only_once(
+    test_edition: Edition, special_agent_with_form_help: str
+) -> None:
+    set_request_vars(varname=special_agent_with_form_help, _new_dflt_rule="SET")
+    mode = ModeNewRule(test_edition, page_context(active_config))
+
+    page = render_page(mode, active_config)
+
+    assert page.count("Help of the rule set value") == 1

@@ -3,22 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from cmk.gui.config import active_config
-from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.html import html
-from cmk.gui.i18n import _
-from cmk.gui.inventory import load_tree
-from cmk.gui.painter.v0 import Cell, JoinCell
+from cmk.gui.inventory import load_tree_of_host, report_corrupted_trees
+from cmk.gui.painter import Cell, JoinCell
 from cmk.gui.type_defs import Row, Rows, ViewSpec
-from cmk.gui.utils.user_errors import user_errors
 from cmk.gui.view import View
 from cmk.gui.visuals.filter import Filter
-from cmk.inventory.structured_data import ImmutableTree, SDKey, SDPath, SDValue
+from cmk.inventory.trees import ImmutableTree, SDKey, SDPath, SDValue
 
 from ..sorter import SorterEntry
 
@@ -47,9 +42,8 @@ def _is_inventory_data_needed(view: View, all_active_filters: Sequence[Filter]) 
     sorters: list[SorterEntry] = view.sorters
 
     for cell in cells:
-        if cell.has_tooltip():
-            if cell.tooltip_painter_name().startswith("inv_"):
-                return True
+        if cell.has_tooltip() and cell.tooltip_painter_name().startswith("inv_"):
+            return True
 
     for entry in sorters:
         if entry.sorter.load_inv:
@@ -59,11 +53,7 @@ def _is_inventory_data_needed(view: View, all_active_filters: Sequence[Filter]) 
         if cell.painter().load_inv:
             return True
 
-    for filt in all_active_filters:
-        if filt.need_inventory(view.context.get(filt.ident, {})):
-            return True
-
-    return False
+    return any(filt.need_inventory(view.context.get(filt.ident, {})) for filt in all_active_filters)
 
 
 def _get_view_macros(view_spec: ViewSpec) -> Sequence[tuple[str, str]] | None:
@@ -76,30 +66,20 @@ def _add_inventory_data(rows: Rows) -> None:
         if "host_name" not in row:
             continue
 
-        try:
-            row["host_inventory"] = load_tree(
-                host_name=row["host_name"],
+        if (
+            tree := load_tree_of_host(
+                raw_host_name=row["host_name"],
                 raw_status_data_tree=row.get("host_structured_status", b""),
+                debug=active_config.debug,
             )
-        except Exception as e:
-            if active_config.debug:
-                html.show_warning("%s" % e)
-            # The inventory row may be joined with other rows (perf-o-meter, ...).
-            # Therefore we initialize the corrupt inventory tree with an empty tree
-            # in order to display all other rows.
+        ) is None:
             row["host_inventory"] = ImmutableTree()
             hosts_with_corrupted_trees.add(row["host_name"])
+        else:
+            row["host_inventory"] = tree
 
     if hosts_with_corrupted_trees:
-        user_errors.add(
-            MKUserError(
-                "load_structured_data_tree",
-                _(
-                    "Cannot load HW/SW Inventory of %s. Please remove corrupted inventory or status data tree files."
-                )
-                % ", ".join(sorted(hosts_with_corrupted_trees)),
-            )
-        )
+        report_corrupted_trees(hosts_with_corrupted_trees)
 
 
 def _join_inventory_rows(
@@ -141,18 +121,19 @@ def _join_inventory_rows(
 def _extract_table_rows(
     join_cells: Sequence[JoinCell], rows: Rows
 ) -> Mapping[_MasterKey, Sequence[_FoundTableRow]]:
-    painter_macros_by_path_and_ident: dict[tuple[SDPath, str], list[tuple[str, str]]] = {}
+    painter_macros_by_column: dict[tuple[SDPath, str, SDKey], list[tuple[str, str]]] = {}
     for join_cell in join_cells:
         if (
             (params := join_cell.painter_parameters()) is None
             or not (cols_to_match := params.get("columns_to_match"))
             or not (path := params.get("path_to_table"))
+            or not (column_to_display := params.get("column_to_display"))
         ):
             continue
 
         for macro_column_name, macro in cols_to_match:
-            painter_macros_by_path_and_ident.setdefault(
-                (path, join_cell.painter_name()), []
+            painter_macros_by_column.setdefault(
+                (path, join_cell.painter_name(), SDKey(column_to_display)), []
             ).append((macro_column_name, macro))
 
     table_rows_by_master_key: dict[_MasterKey, list[_FoundTableRow]] = {}
@@ -160,10 +141,10 @@ def _extract_table_rows(
         if (master_key := _MasterKey.make(row)) in table_rows_by_master_key:
             continue
 
-        for (path, ident), painter_macros in painter_macros_by_path_and_ident.items():
+        for (path, ident, column), painter_macros in painter_macros_by_column.items():
             if tree := row["host_inventory"].get_tree(path):
                 table_rows_by_master_key.setdefault(master_key, []).extend(
-                    list(_find_table_rows(ident, painter_macros, tree.table.rows))
+                    list(_find_table_rows(ident, column, painter_macros, tree.table.rows))
                 )
 
     return table_rows_by_master_key
@@ -183,37 +164,30 @@ class _MasterKey:
 class _FoundTableRow:
     ident: str
     column_value: str | int | float
-    macros: Mapping[str, str | int | float]
+    macros: Mapping[str, SDValue]
 
     def matches(self, row_values_by_macro: Mapping[str, str | int | float]) -> bool:
-        return any(
-            self.macros.get(macro) == row_value for macro, row_value in row_values_by_macro.items()
+        return all(
+            value is not None and row_values_by_macro.get(macro) == value
+            for macro, value in self.macros.items()
         )
 
 
 def _find_table_rows(
     ident: str,
+    column: SDKey,
     painter_macros: Sequence[tuple[str, str]],
     table_rows: Sequence[Mapping[SDKey, SDValue]],
 ) -> Iterator[_FoundTableRow]:
-    def _find_column_value_of_ident(
-        ident: str, table_row: Mapping[SDKey, SDValue]
-    ) -> str | int | float | None:
-        for key, value in table_row.items():
-            if ident.endswith(key):
-                return value
-        return None
-
     for table_row in table_rows:
-        if (column_value := _find_column_value_of_ident(ident, table_row)) is None:
+        if (column_value := table_row.get(column)) is None:
             continue
 
         yield _FoundTableRow(
             ident=ident,
             column_value=column_value,
             macros={
-                macro: macro_table_value
+                macro: table_row.get(SDKey(macro_column_name))
                 for macro_column_name, macro in painter_macros
-                if (macro_table_value := table_row.get(SDKey(macro_column_name))) is not None
             },
         )

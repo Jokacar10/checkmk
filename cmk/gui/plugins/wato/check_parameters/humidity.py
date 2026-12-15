@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_humidity():
+def _item_spec_humidity() -> TextInput:
     return TextInput(
         title=_("Sensor name"),
         help=_("The identifier of the sensor."),
@@ -21,7 +21,7 @@ def _item_spec_humidity():
 
 def _parameter_valuespec_humidity() -> Dictionary:
     return Dictionary(
-        help=_("This Ruleset sets the threshold limits for humidity sensors"),
+        help=_("This rule set sets the threshold limits for humidity sensors"),
         elements=[
             (
                 "levels",

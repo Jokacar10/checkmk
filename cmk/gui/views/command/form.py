@@ -3,11 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Sequence
 from typing import Literal
 
 from cmk.ccc.site import SiteId
-from cmk.gui.config import active_config
+from cmk.gui import hooks
 from cmk.gui.data_source import ABCDataSource
 from cmk.gui.display_options import display_options
 from cmk.gui.exceptions import MKUserError
@@ -18,6 +19,7 @@ from cmk.gui.logged_in import user
 from cmk.gui.type_defs import InfoName, Row, Rows, ViewSpec
 from cmk.gui.utils.confirm_with_preview import command_confirm_dialog
 from cmk.gui.utils.selection_id import SelectionId
+from cmk.livestatus_client import Command as LivestatusCommand
 
 from .base import Command, CommandConfirmDialogOptions, CommandExecutor, CommandSpec
 from .group import CommandGroup
@@ -51,7 +53,7 @@ def core_command(
         spec = str(row[what + "_id"])
         cmdtag = "SVC" if descr else "HOST"
 
-    commands: Sequence[CommandSpec] | None = None
+    commands: LivestatusCommand | Sequence[CommandSpec] | None = None
     # Call all command actions. The first one that detects
     # itself to be executed (by examining the HTML variables)
     # will return a command to execute and confirm dialog options for the
@@ -70,10 +72,10 @@ def core_command(
 
     # Some commands return lists of commands, others
     # just return one basic command. Convert those
-    if isinstance(commands, str):
+    if isinstance(commands, LivestatusCommand):
         commands = [commands]
 
-    return commands, confirm_options, confirm_dialog_options, executor
+    return commands, confirm_options, confirm_dialog_options, executor  # type: ignore[possibly-undefined]
 
 
 def should_show_command_form(
@@ -106,6 +108,8 @@ def get_command_groups(info_name: InfoName) -> dict[type[CommandGroup], list[Com
     by_group: dict[type[CommandGroup], list[Command]] = {}
 
     for command in command_registry.values():
+        if not command.enabled():
+            continue
         if info_name in command.tables and user.may(command.permission.name):
             # Some special commands can be shown on special views using this option.  It is
             # currently only used by custom commands, not shipped with Checkmk.
@@ -120,10 +124,12 @@ def get_command_groups(info_name: InfoName) -> dict[type[CommandGroup], list[Com
 # True -> Actions have been done
 # False -> No actions done because now rows selected
 def do_actions(
-    view: ViewSpec,
+    view: ViewSpec,  # noqa: ARG001
     what: InfoName,
     action_rows: Rows,
     backurl: str,
+    *,
+    debug: bool,
 ) -> bool:
     if not user.may("general.act"):
         html.show_error(
@@ -162,7 +168,7 @@ def do_actions(
         confirm_dialog_options.confirm_button,
         confirm_dialog_options.cancel_button,
         confirm_dialog_options.deny_button,
-        confirm_dialog_options.deny_js_function,
+        confirm_dialog_options.deny_popup_id,
     ):
         return False
 
@@ -193,11 +199,14 @@ def do_actions(
                 already_executed.add((site, command_entry))
                 count += 1
 
+    if count:
+        hooks.call("commands-executed")
+
     message = None
     if command:
-        message = _("Successfully sent %d commands.") % count
-        if active_config.debug:
-            message += _("The last one was: <pre>%s</pre>") % command
+        message = _("Successfully sent %(count)d commands.") % {"count": count}
+        if debug:
+            message += _("The last one was: <pre>%(command)s</pre>") % {"command": command}
     elif count == 0:
         message = _("No matching data row. No command sent.")
 

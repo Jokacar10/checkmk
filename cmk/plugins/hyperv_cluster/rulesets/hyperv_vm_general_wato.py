@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.rulesets.v1 import Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
@@ -62,11 +64,11 @@ def create_power_state_element() -> DictElement:
 def create_vm_generation_element() -> DictElement:
     return DictElement(
         parameter_form=Dictionary(
-            title=Title("VM Generation"),
+            title=Title("VM generation"),
             elements={
                 "expected_generation": DictElement(
                     parameter_form=SingleChoice(
-                        title=Title("Expected VM Generation"),
+                        title=Title("Expected VM generation"),
                         elements=[
                             SingleChoiceElement(
                                 name="generation_1",
@@ -90,7 +92,7 @@ def create_vm_generation_element() -> DictElement:
     )
 
 
-def _parameter_valuespec_hyperv_vm_general():
+def _parameter_valuespec_hyperv_vm_general() -> Dictionary:
     return Dictionary(
         elements={
             "power_state": create_power_state_element(),

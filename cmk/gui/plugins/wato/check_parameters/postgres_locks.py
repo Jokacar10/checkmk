@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_postgres_locks():
+def _parameter_valuespec_postgres_locks() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule allows you to configure the limits for the SharedAccess and Exclusive Locks "
@@ -32,7 +33,7 @@ def _parameter_valuespec_postgres_locks():
             (
                 "levels_exclusive",
                 Tuple(
-                    title=_("Exclusive Locks"),
+                    title=_("Exclusive locks"),
                     elements=[
                         Integer(title=_("Warning at"), minvalue=0),
                         Integer(title=_("Critical at"), minvalue=0),

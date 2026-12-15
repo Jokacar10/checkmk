@@ -2,20 +2,24 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-import logging
+
+
+import logging  # noqa: I001, RUF100 # needed for docker vs. tests/docker confusion
 from collections.abc import Iterator
 from random import randint
 
-import docker  # type: ignore[import-untyped]
-import docker.models  # type: ignore[import-untyped]
-import docker.models.containers  # type: ignore[import-untyped]
-import docker.models.images  # type: ignore[import-untyped]
+import docker
 import pytest
 
-from tests.testlib.docker import CheckmkApp
-from tests.testlib.version import version_from_env
+from tests.testlib.common.version import version_from_env
+from tests.testlib.pytest_helpers import diagnostics, registration
+from tests.testlib.system.docker import CheckmkApp
 
 logger = logging.getLogger()
+
+
+def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginManager) -> None:  # noqa: ARG001
+    registration.register_pytest_plugins(pluginmanager, diagnostics)
 
 
 @pytest.fixture(name="client", scope="session")

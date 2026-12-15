@@ -1,0 +1,37 @@
+# BUILD file injected into the @wix3 repository.
+
+filegroup(
+    name = "binaries",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "candle",
+    srcs = ["candle.exe"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "light",
+    srcs = ["light.exe"],
+    visibility = ["//visibility:public"],
+)
+
+# WiX's tools directory, without the docs and the SDK: what an installed WiX
+# runs smoke.exe, its MSI validator, with. Real Windows only
+# (//agents/wnx:msi-install-qemu): Wine's msi.dll cannot run the ICE custom
+# actions.
+filegroup(
+    name = "tools",
+    srcs = glob([
+        "*.config",
+        "*.cub",
+        "*.dll",
+        "*.exe",
+    ]),
+    visibility = ["//visibility:public"],
+)

@@ -19,7 +19,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostAndItemCondition, Topic
 
 
-def _parameter_form_redis_info():
+def _parameter_form_redis_info() -> Dictionary:
     return Dictionary(
         elements={
             "expected_mode": DictElement(

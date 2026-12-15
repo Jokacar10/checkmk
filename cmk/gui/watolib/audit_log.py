@@ -3,24 +3,27 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="comparison-overlap"
+
 
 import copy
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple, TypedDict
+from typing import NamedTuple, override, TypedDict
 
 import cmk.gui.watolib.git
 from cmk.ccc.user import UserId
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.speaklater import LazyString
 from cmk.gui.watolib.appendstore import ABCAppendStore
 from cmk.gui.watolib.objref import ObjectRef
 from cmk.gui.watolib.paths import wato_var_dir
+from cmk.web.utils import escaping
+from cmk.web.utils.html import HTML
+from cmk.web.utils.speaklater import LazyString
+
+from .pending_changes import ChangeEvent
 
 LogMessage = str | HTML | LazyString
 
@@ -74,7 +77,7 @@ class AuditLogStore(ABCAppendStore["AuditLogStore.Entry"]):
             return AuditLogStore.Entry(**raw)
 
         @staticmethod
-        def serialize(entry: AuditLogStore.Entry) -> dict[str, Any]:
+        def serialize(entry: AuditLogStore.Entry) -> dict[str, object]:
             raw = entry._asdict()
             raw["text"] = (
                 ("html", str(entry.text)) if isinstance(entry.text, HTML) else ("str", entry.text)
@@ -83,10 +86,12 @@ class AuditLogStore(ABCAppendStore["AuditLogStore.Entry"]):
             return raw
 
     @staticmethod
+    @override
     def _serialize(entry: AuditLogStore.Entry) -> object:
         return AuditLogStore.Entry.serialize(entry)
 
     @staticmethod
+    @override
     def _deserialize(raw: object) -> AuditLogStore.Entry:
         return AuditLogStore.Entry.deserialize(raw)
 
@@ -107,6 +112,7 @@ class AuditLogStore(ABCAppendStore["AuditLogStore.Entry"]):
 
         self._path.rename(newpath)
 
+    @override
     def read(self, options: AuditLogFilter | None = None) -> Sequence[AuditLogStore.Entry]:
         entries = super().read()
 
@@ -135,11 +141,11 @@ class AuditLogStore(ABCAppendStore["AuditLogStore.Entry"]):
             if entry.object_ref and entry.object_ref.ident != options["object_ident"]:
                 return False
 
-        if "user_id" in options and options["user_id"] is not None:
+        if "user_id" in options and options["user_id"] is not None:  # noqa: SIM102
             if entry.user_id != options["user_id"]:
                 return False
 
-        filter_regex: str | None = options["filter_regex"] if "filter_regex" in options else None
+        filter_regex: str | None = options.get("filter_regex", None)
         if filter_regex:
             return any(
                 re.search(filter_regex, val)
@@ -196,6 +202,20 @@ def _log_entry(
         diff_text=diff_text,
     )
     AuditLogStore().append(entry)
+
+
+def make_audit_log_change_hook(*, use_git: bool) -> Callable[[ChangeEvent], None]:
+    def hook(event: ChangeEvent) -> None:
+        log_audit(
+            action=event.request.action_name,
+            message=event.request.text,
+            object_ref=event.request.object_ref,
+            user_id=event.user_id,
+            use_git=use_git,
+            diff_text=event.request.diff_text,
+        )
+
+    return hook
 
 
 def build_audit_log_filter(options: AuditLogFilterRaw) -> AuditLogFilter:

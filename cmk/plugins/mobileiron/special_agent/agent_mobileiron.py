@@ -2,38 +2,42 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
+"""agent_mobileiron
+
+Checkmk special agent for monitoring MobileIron devices.
 """
-Special agent for monitoring MobileIron devices with Checkmk. The data
-is fetched from the MobileIron Cloud. Documentation:
-https://help.ivanti.com/mi/help/en_us/cld/76/api/Content/MobileIronCloudCustomerIntegrationAPIGuide/Device%20API%20Calls.htm#_Toc507757059
 
-api call url parameters: "https://" + $tenantURL + "/api/v1/device?q=&rows=" + $interval + "&start=" + $start + "&dmPartitionId=" + $spaceId + "&fq=" + $filterCriteria + ""
-"""
-
-from __future__ import annotations
-
+import argparse
 import enum
 import itertools
+import json
 import logging
 import re
 import sys
 from collections import defaultdict, UserDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from typing import Any, Final
+from typing import Any, Final, override
 from urllib.parse import urljoin
 
 import requests
 
-from cmk.special_agents.v0_unstable.agent_common import (
-    ConditionalPiggybackSection,
-    SectionWriter,
-    special_agent_main,
-)
-from cmk.special_agents.v0_unstable.argument_parsing import Args, create_default_argument_parser
-from cmk.utils.http_proxy_config import deserialize_http_proxy_config
-from cmk.utils.regex import regex, REGEX_HOST_NAME_CHARS
+from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option
+from cmk.server_side_programs.v1 import report_agent_crashes, vcrtrace
 
-LOGGER = logging.getLogger("agent_mobileiron")
+__version__ = "3.0.0-beta.1"
+
+AGENT = "mobileiron"
+
+PASSWORD_OPTION = "password"
+
+LOGGER = logging.getLogger(f"agent_{AGENT}")
+
+REGEX_INVALID_HOST_NAME_CHARS: Final = re.compile(r"[^-0-9a-zA-Z_.]")
 
 
 class PlatformType(enum.Enum):
@@ -77,6 +81,7 @@ class HostnameDict(UserDict):
         self._keys_seen: dict[str, itertools.count] = defaultdict(itertools.count)
         super().__init__()
 
+    @override
     def __setitem__(self, key: str, value: Mapping) -> None:
         key = _sanitize_hostname(key)
         if (current_count := next(self._keys_seen[key])) >= 1:
@@ -84,14 +89,47 @@ class HostnameDict(UserDict):
         super().__setitem__(key, value)
 
 
+def deserialize_http_proxy_config(serialized_config: str | None) -> dict[str, str] | None:
+    match serialized_config:
+        case None | "FROM_ENVIRONMENT":
+            return None
+        case "NO_PROXY":
+            return {"http": "", "https": ""}
+        case str() as url:
+            return {"http": url, "https": url}
+    raise ValueError(f"Invalid serialized proxy config: {serialized_config!r}")
+
+
 def _get_partition_list(opt_string: str) -> list[str]:
     return opt_string.split(",")
 
 
-def parse_arguments(argv: Sequence[str] | None) -> Args:
-    parser = create_default_argument_parser(description=__doc__)
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = argparse.ArgumentParser(
+        prog=prog, description=description, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug mode (keep some exceptions unhandled)",
+    )
+    parser.add_argument("--verbose", "-v", action="count", default=0)
+    parser.add_argument(
+        "--vcrtrace",
+        "--tracefile",
+        default=False,
+        action=vcrtrace(
+            # This is the result of a refactoring.
+            # I did not check if it makes sense for this special agent.
+            filter_headers=[("authorization", "****")],
+        ),
+    )
     parser.add_argument("--username", "-u", type=str, help="username for connection")
-    parser.add_argument("--password", "-p", type=str, help="password for connection")
+    parser_add_secret_option(
+        parser, long=f"--{PASSWORD_OPTION}", help="password for connection", required=True
+    )
     parser.add_argument("--key-fields", action="append", help="field for host name generation")
     parser.add_argument(
         "--partition",
@@ -122,7 +160,7 @@ def _sanitize_hostname(raw_hostname: str) -> str:
     Remove the part with @..., so the "foo@bar" becomes "foo"
     Then apply the standard hostname allowed characters.
     """
-    return regex(f"[^{REGEX_HOST_NAME_CHARS}]").sub("_", raw_hostname.partition("@")[0])
+    return REGEX_INVALID_HOST_NAME_CHARS.sub("_", raw_hostname.partition("@")[0])
 
 
 class MobileironAPI:
@@ -144,8 +182,7 @@ class MobileironAPI:
         self._all_devices: HostnameDict = HostnameDict()
         self._devices_per_request = 200
         self.regex_patterns = regex_patterns
-        self._proxy = deserialize_http_proxy_config(proxy)
-        if _requests_proxy := self._proxy.to_requests_proxies():
+        if _requests_proxy := deserialize_http_proxy_config(proxy):
             self._session.proxies = _requests_proxy
 
     def __enter__(self) -> MobileironAPI:
@@ -174,13 +211,15 @@ class MobileironAPI:
         try:
             response = self._session.get(self._api_url, params=params, timeout=50)
         except requests.Timeout:
-            LOGGER.exception("The request timed out: %s, %s", self._api_url, params)
+            LOGGER.exception(
+                "The request timed out: %(api_url)s, %(params)s",
+                {"api_url": self._api_url, "params": params},
+            )
             raise
         except requests.exceptions.SSLError:
             LOGGER.exception(
-                "Certificate verify failed. Please add the ssl certificate to the Trusted certificate authorities for SSL storage. Or disable certificate check. %s, %s.",
-                self._api_url,
-                params,
+                "Certificate verify failed. Please add the ssl certificate to the Trusted certificate authorities for SSL storage. Or disable certificate check. %(api_url)s, %(params)s.",
+                {"api_url": self._api_url, "params": params},
             )
             raise
 
@@ -188,10 +227,8 @@ class MobileironAPI:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
             LOGGER.exception(
-                "HTTPError %s occurred: %s, %s.",
-                e,
-                self._api_url,
-                params,
+                "HTTPError %(error)s occurred: %(api_url)s, %(params)s.",
+                {"error": e, "api_url": self._api_url, "params": params},
             )
             raise
 
@@ -199,10 +236,8 @@ class MobileironAPI:
             response_json = response.json()
         except requests.exceptions.JSONDecodeError:
             LOGGER.exception(
-                "No json in reply to: %s, %s. Got this instead %s",
-                self._api_url,
-                params,
-                response.text,
+                "No json in reply to: %(api_url)s, %(params)s. Got this instead %(response_text)s",
+                {"api_url": self._api_url, "params": params, "response_text": response.text},
             )
             raise
 
@@ -254,7 +289,7 @@ class MobileironAPI:
         return self._all_devices
 
 
-def agent_mobileiron_main(args: Args) -> int:
+def agent_mobileiron_main(args: argparse.Namespace) -> int:
     """Fetches and writes selected information formatted as agent output to stdout.
     Standard out with sections and piggyback example:
     <<<mobileiron_statistics>>>
@@ -277,37 +312,43 @@ def agent_mobileiron_main(args: Args) -> int:
             api_host=args.hostname,
             key_fields=args.key_fields,
             regex_patterns=Regexes(args.android_regex, args.ios_regex, args.other_regex),
-            auth=(args.username, args.password),
+            auth=(args.username, resolve_secret_option(args, PASSWORD_OPTION).reveal()),
             proxy=args.proxy,
         ) as mobileiron_api:
             all_devices = mobileiron_api.get_all_devices(partitions=args.partition)
 
         if args.debug:
-            LOGGER.debug("Received the following devices: %s", all_devices)
+            LOGGER.debug("Received the following devices: %(devices)s", {"devices": all_devices})
 
         LOGGER.info("Write agent output..")
         for device in all_devices:
             if "total_count" in all_devices[device]:
-                with SectionWriter("mobileiron_statistics") as writer:
-                    writer.append_json(all_devices[device])
-            else:
-                with (
-                    ConditionalPiggybackSection(device),
-                    SectionWriter("mobileiron_section") as writer,
-                ):
-                    writer.append_json(all_devices[device])
-                if uptime := all_devices[device]["uptime"]:
-                    with ConditionalPiggybackSection(device), SectionWriter("uptime") as writer:
-                        writer.append_json(uptime)
-                with ConditionalPiggybackSection(device), SectionWriter("mobileiron_df") as writer:
-                    writer.append_json(
-                        {
-                            "totalCapacity": all_devices[device].get("totalCapacity"),
-                            "availableCapacity": all_devices[device].get("availableCapacity"),
-                        }
-                    )
+                sys.stdout.write("<<<mobileiron_statistics:sep(0)>>>\n")
+                sys.stdout.write(json.dumps(all_devices[device]) + "\n")
+                continue
+
+            sys.stdout.write(
+                f"<<<<{device}>>>>\n"
+                f"<<<mobileiron_section:sep(0)>>>\n"
+                f"{json.dumps(all_devices[device])}\n"
+            )
+
+            if uptime := all_devices[device]["uptime"]:
+                sys.stdout.write(f"<<<uptime:sep(0)>>>\n{json.dumps(uptime)}\n")
+
+            sys.stdout.write("<<<mobileiron_df:sep(0)>>>\n")
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "totalCapacity": all_devices[device].get("totalCapacity"),
+                        "availableCapacity": all_devices[device].get("availableCapacity"),
+                    }
+                )
+                + "\n"
+            )
     except (
         requests.Timeout,
+        requests.exceptions.ConnectionError,
         requests.exceptions.SSLError,
         requests.exceptions.HTTPError,
         requests.exceptions.JSONDecodeError,
@@ -317,9 +358,10 @@ def agent_mobileiron_main(args: Args) -> int:
     return 0
 
 
+@report_agent_crashes(AGENT, __version__)
 def main() -> int:
     """Main entry point to be used"""
-    return special_agent_main(parse_arguments, agent_mobileiron_main)
+    return agent_mobileiron_main(parse_arguments(sys.argv[1:]))
 
 
 if __name__ == "__main__":

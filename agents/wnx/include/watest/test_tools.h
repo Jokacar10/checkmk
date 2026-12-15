@@ -263,6 +263,15 @@ bool WaitForSuccessSilent(std::chrono::milliseconds ms,
 bool WaitForSuccessIndicate(std::chrono::milliseconds ms,
                             const std::function<bool()> &predicat);
 
+/// Source of the records that tests write to the real Application log.
+constexpr const wchar_t *kOwnEventSource = L"watest";
+
+/// Writes a record of type (EVENTLOG_*_TYPE) from kOwnEventSource to the
+/// Application log, recorded by the user with the given SID, or by no user if
+/// it is null. Returns ERROR_SUCCESS or the Win32 error.
+DWORD WriteApplicationLogRecord(WORD type, PSID sid,
+                                const std::wstring &message);
+
 /// Usage:
 ///     FirewallOpener fwo
 class FirewallOpener {
@@ -302,15 +311,6 @@ struct EventRecordData {
 
 const std::vector<EventRecordData> &SimpleLogData();
 
-constexpr std::array g_terminal_services_indexes = {
-    8154,   // windows 10, dev machine
-    2066,   // windows server, build machine
-    5090,   // windows 10, dev machine, late build
-    6324,   // windows 10, 20h2
-    8868,   // windows server build machine
-    14404,  // windows 10, dev machine after rebuild
-};
-
 }  // namespace tst
 
 namespace cma::evl {
@@ -338,6 +338,7 @@ public:
     }
 
     [[nodiscard]] std::wstring source() const override { return source_; }
+    [[nodiscard]] PSID sid() const override { return nullptr; }
 
     [[nodiscard]] Level eventLevel() const override { return event_level_; }
 

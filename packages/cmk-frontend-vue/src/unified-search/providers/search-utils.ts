@@ -4,24 +4,23 @@
  * conditions defined in the file COPYING, which is part of this source code package.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { type InjectionKey, inject, provide, ref } from 'vue'
+import type { ProviderName } from 'cmk-shared-typing/typescript/unified_search'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import { KeyShortcutService } from 'cmk-ui-library/lib/keyShortcuts'
+import { randomId } from 'cmk-ui-library/lib/randomId'
+import usePersistentRef from 'cmk-ui-library/lib/usePersistentRef'
+import { escapeHtml } from 'cmk-ui-library/lib/utils'
+import { type InjectionKey, type Ref, inject, provide, ref } from 'vue'
 
-import { KeyShortcutService } from '@/lib/keyShortcuts'
-import { randomId } from '@/lib/randomId'
-import type { UnifiedSearchProviderIdentifier } from '@/lib/unified-search/providers/unified'
-import type { SearchHistoryService } from '@/lib/unified-search/searchHistory'
-import type { UnifiedSearch } from '@/lib/unified-search/unified-search'
-
-import type { CmkIconProps } from '@/components/CmkIcon.vue'
+import type { SearchHistoryService } from '@/unified-search/lib/searchHistory'
+import type { UnifiedSearch } from '@/unified-search/lib/unified-search'
 
 import type {
   FilterOption,
   ProviderOption,
   QueryProvider,
-  SearchProviderKeys,
   UnifiedSearchQueryLike
 } from './search-utils.types'
-import { topicIconMapping } from './topic-icon-mapping'
 
 const queryInput = ref<string>('')
 const queryProvider = ref<QueryProvider>('all')
@@ -45,9 +44,12 @@ const query = {
   },
   sort: sort
 }
+const { _t } = usei18n()
 const shortcuts = new KeyShortcutService(window)
 const shortCutEventIds = ref<string[]>([])
-const callbacks: { [key: string]: { id: string; cb: (...args: any) => void }[] } = {}
+const callbacks: {
+  [key: string]: { id: string; cb: (...args: any) => void }[]
+} = {}
 
 function ensureKey(key: string) {
   if (!callbacks[key]) {
@@ -127,20 +129,20 @@ function onSetBlur(cb: typeof setBlur): string {
   return pushCallBack('setBlur', cb)
 }
 
-function emptyBackspace() {
-  dispatchCallback('setEmptyBackspace')
-}
-
-function onEmptyBackspace(cb: typeof emptyBackspace): string {
-  return pushCallBack('setEmptyBackspace', cb)
-}
-
 function hideSuggestions() {
   dispatchCallback('hideSuggestions')
 }
 
 function onHideSuggestions(cb: typeof hideSuggestions): string {
   return pushCallBack('hideSuggestions', cb)
+}
+
+function setResultGrouping(grouping: boolean) {
+  dispatchCallback('setResultGrouping', grouping)
+}
+
+function onSetResultGrouping(cb: typeof setResultGrouping): string {
+  return pushCallBack('setResultGrouping', cb)
 }
 
 function resetSearch() {
@@ -191,20 +193,20 @@ function onArrowRight(cb: typeof arrowRight): string {
   return pushCallBack('arrowRight', cb)
 }
 
-function ctrlArrowLeft() {
-  dispatchCallback('ctrlArrowLeft')
+function ctrlArrowUp() {
+  dispatchCallback('ctrlArrowUp')
 }
 
-function onCtrlArrowLeft(cb: typeof ctrlArrowLeft): string {
-  return pushCallBack('ctrlArrowLeft', cb)
+function onCtrlArrowUp(cb: typeof ctrlArrowUp): string {
+  return pushCallBack('ctrlArrowUp', cb)
 }
 
-function ctrlArrowRight() {
-  dispatchCallback('ctrlArrowRight')
+function ctrlArrowDown() {
+  dispatchCallback('ctrlArrowDown')
 }
 
-function onCtrlArrowRight(cb: typeof ctrlArrowRight): string {
-  return pushCallBack('ctrlArrowRight', cb)
+function onCtrlArrowDown(cb: typeof ctrlArrowDown): string {
+  return pushCallBack('ctrlArrowDown', cb)
 }
 
 function ctrlK() {
@@ -223,37 +225,65 @@ function onEscape(cb: typeof escape): string {
   return pushCallBack('escape', cb)
 }
 
-function ctrlEnter() {
-  dispatchCallback('ctrlEnter')
-}
-
-function onCtrlEnter(cb: typeof ctrlEnter): string {
-  return pushCallBack('ctrlEnter', cb)
-}
-
 function enableShortCuts() {
-  shortCutEventIds.value.push(shortcuts.on({ key: ['k'], ctrl: true, preventDefault: true }, ctrlK))
-
-  shortCutEventIds.value.push(shortcuts.on({ key: ['Escape'] }, escape))
-
-  shortCutEventIds.value.push(shortcuts.on({ key: ['Enter'], ctrl: true }, ctrlEnter))
-
-  shortCutEventIds.value.push(shortcuts.on({ key: ['ArrowDown'], preventDefault: true }, arrowDown))
-
-  shortCutEventIds.value.push(shortcuts.on({ key: ['ArrowUp'], preventDefault: true }, arrowUp))
-
-  shortCutEventIds.value.push(shortcuts.on({ key: ['ArrowLeft'], preventDefault: true }, arrowLeft))
-
+  const scope = _t('Search')
   shortCutEventIds.value.push(
-    shortcuts.on({ key: ['ArrowRight'], preventDefault: true }, arrowRight)
+    shortcuts.on(
+      { key: ['k'], ctrl: true, preventDefault: true, scope, description: _t('Open search') },
+      ctrlK
+    )
   )
 
   shortCutEventIds.value.push(
-    shortcuts.on({ key: ['ArrowLeft'], ctrl: true, preventDefault: true }, ctrlArrowLeft)
+    shortcuts.on({ key: ['Escape'], scope, description: _t('Close search') }, escape)
   )
 
   shortCutEventIds.value.push(
-    shortcuts.on({ key: ['ArrowRight'], ctrl: true, preventDefault: true }, ctrlArrowRight)
+    shortcuts.on({ key: ['ArrowDown'], scope, description: _t('Next result') }, arrowDown)
+  )
+
+  shortCutEventIds.value.push(
+    shortcuts.on({ key: ['ArrowUp'], scope, description: _t('Previous result') }, arrowUp)
+  )
+
+  shortCutEventIds.value.push(
+    shortcuts.on(
+      { key: ['ArrowLeft'], scope, description: _t('Previous action of the result') },
+      arrowLeft
+    )
+  )
+
+  shortCutEventIds.value.push(
+    shortcuts.on(
+      { key: ['ArrowRight'], scope, description: _t('Next action of the result') },
+      arrowRight
+    )
+  )
+
+  shortCutEventIds.value.push(
+    shortcuts.on(
+      {
+        key: ['ArrowUp'],
+        ctrl: true,
+        preventDefault: true,
+        scope,
+        description: _t('Previous result group')
+      },
+      ctrlArrowUp
+    )
+  )
+
+  shortCutEventIds.value.push(
+    shortcuts.on(
+      {
+        key: ['ArrowDown'],
+        ctrl: true,
+        preventDefault: true,
+        scope,
+        description: _t('Next result group')
+      },
+      ctrlArrowDown
+    )
   )
 }
 
@@ -263,10 +293,35 @@ function disableShortCuts() {
 }
 
 function highlightQuery(s: string): string {
-  return s.replace(new RegExp(query.input.value, 'ig'), `<span class="highlight-query">$&</span>`)
+  if (!query.input.value) {
+    return escapeHtml(s)
+  }
+  const sanitized = query.input.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trimEnd()
+  if (!sanitized) {
+    return escapeHtml(s)
+  }
+  const regex = new RegExp(sanitized, 'igu')
+
+  // Match against the original string so that query terms are never matched
+  // inside HTML entity sequences (e.g. searching "amp" must not match inside
+  // "&amp;" that arose from escaping a "&" in the title). Each segment is
+  // escaped individually before reassembly.
+  let result = ''
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(s)) !== null) {
+    result += escapeHtml(s.slice(lastIndex, match.index))
+    result += `<span class="highlight-query">${escapeHtml(match[0])}</span>`
+    lastIndex = match.index + match[0].length
+    if (match[0].length === 0) {
+      regex.lastIndex++ // guard against zero-length matches
+    }
+  }
+  result += escapeHtml(s.slice(lastIndex))
+  return result
 }
 
-function breadcrumb(provider: UnifiedSearchProviderIdentifier, topic: string): string[] {
+function breadcrumb(provider: ProviderName, topic: string): string[] {
   const breadcrumb: string[] = [provider]
   if (provider.toLowerCase() !== topic.toLowerCase()) {
     breadcrumb.push(topic)
@@ -274,25 +329,13 @@ function breadcrumb(provider: UnifiedSearchProviderIdentifier, topic: string): s
   return breadcrumb
 }
 
-function mapIcon(topic: string, provider: SearchProviderKeys): CmkIconProps {
-  topic = topic
-    .toLowerCase()
-    .replace(/ /g, '_')
-    .replace(/[^a-zA-Z0-9_]+/g, '')
-
-  let name = topicIconMapping[provider][topic]
-  if (!name) {
-    if (name !== null) {
-      console.error('topic', topic, 'not found for provider', provider) // keep in to easily find unmapped icons
-    }
-    name = `main-${provider}-active`
-  } else {
-    name = 'topic-'.concat(name)
-  }
-
-  return {
-    name
-  }
+function getGroupPersistentRef(searchId: string, groupId: string): Ref<boolean> {
+  return usePersistentRef<boolean>(
+    searchId.concat('-grouping-open-').concat(groupId),
+    true,
+    (v) => v as boolean,
+    'local'
+  )
 }
 
 export interface SearchShortCuts {
@@ -303,11 +346,10 @@ export interface SearchShortCuts {
   onArrowUp: typeof onArrowUp
   onArrowLeft: typeof onArrowLeft
   onArrowRight: typeof onArrowRight
-  onCtrlArrowLeft: typeof onCtrlArrowLeft
-  onCtrlArrowRight: typeof onCtrlArrowRight
+  onCtrlArrowUp: typeof onCtrlArrowUp
+  onCtrlArrowDown: typeof onCtrlArrowDown
   onCtrlK: typeof onCtrlK
   onEscape: typeof onEscape
-  onCtrlEnter: typeof onCtrlEnter
 }
 
 export interface SearchInputUtils {
@@ -323,8 +365,6 @@ export interface SearchInputUtils {
   onSetFocus: typeof onSetFocus
   setBlur: typeof setBlur
   onSetBlur: typeof onSetBlur
-  emptyBackspace: typeof emptyBackspace
-  onEmptyBackspace: typeof onEmptyBackspace
   hideSuggestions: typeof hideSuggestions
   onHideSuggestions: typeof onHideSuggestions
   suggestionsActive: typeof suggestionsActive
@@ -332,6 +372,12 @@ export interface SearchInputUtils {
   searchOperatorSelectActive: typeof searchOperatorSelectActive
 }
 
+export interface SearchResultOptions {
+  getGroupPersistentRef: typeof getGroupPersistentRef
+  setResultGrouping: typeof setResultGrouping
+  onSetResultGrouping: typeof onSetResultGrouping
+  grouping: Ref<boolean>
+}
 export interface InitSearchUtils {
   resetSearch: typeof resetSearch
   onResetSearch: typeof onResetSearch
@@ -340,20 +386,22 @@ export interface InitSearchUtils {
   shortCuts: SearchShortCuts
   query: typeof query
   input: SearchInputUtils
+  result: SearchResultOptions
 }
 
 export interface SearchUtils extends InitSearchUtils {
+  id: string
   highlightQuery: typeof highlightQuery
   breadcrumb: typeof breadcrumb
-  mapIcon: typeof mapIcon
   search?: UnifiedSearch
   history?: SearchHistoryService
 }
 
 export const searchUtilsProvider = Symbol() as InjectionKey<SearchUtils>
 
-export function initSearchUtils(): SearchUtils {
+export function initSearchUtils(id: string): SearchUtils {
   return {
+    id,
     resetSearch,
     onResetSearch,
     closeSearch,
@@ -366,15 +414,13 @@ export function initSearchUtils(): SearchUtils {
       onArrowUp,
       onArrowLeft,
       onArrowRight,
-      onCtrlArrowLeft,
-      onCtrlArrowRight,
+      onCtrlArrowUp,
+      onCtrlArrowDown,
       onCtrlK,
-      onEscape,
-      onCtrlEnter
+      onEscape
     },
     highlightQuery,
     breadcrumb,
-    mapIcon,
     query: query,
     input: {
       setQuery,
@@ -389,13 +435,22 @@ export function initSearchUtils(): SearchUtils {
       onSetFocus,
       setBlur,
       onSetBlur,
-      emptyBackspace,
-      onEmptyBackspace,
       hideSuggestions,
       onHideSuggestions,
       suggestionsActive,
       providerSelectActive,
       searchOperatorSelectActive
+    },
+    result: {
+      getGroupPersistentRef,
+      setResultGrouping,
+      onSetResultGrouping,
+      grouping: usePersistentRef<boolean>(
+        id.concat('-grouping'),
+        true,
+        (v) => v as boolean,
+        'local'
+      )
     }
   }
 }

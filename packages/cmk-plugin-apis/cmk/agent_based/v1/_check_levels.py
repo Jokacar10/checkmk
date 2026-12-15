@@ -17,12 +17,12 @@ from ._checking_classes import Metric, Result, State
 
 def _do_check_levels(
     value: float,
-    levels_upper: tuple[float, float] | None,
-    levels_lower: tuple[float, float] | None,
-    render_func: Callable[[float], str],
-) -> tuple[State, str]:
     # Typing says that levels are either None, or a Tuple of float.
     # However we also deal with (None, None) to avoid crashes of custom plug-ins.
+    levels_upper: tuple[float | None, float | None] | None,
+    levels_lower: tuple[float | None, float | None] | None,
+    render_func: Callable[[float], str],
+) -> tuple[State, str]:
     # CRIT ?
     if levels_upper and levels_upper[1] is not None and value >= levels_upper[1]:
         return State.CRIT, _levelsinfo_ty("at", levels_upper, render_func)
@@ -39,7 +39,7 @@ def _do_check_levels(
 
 
 def _levelsinfo_ty(
-    preposition: str, levels: tuple[float, float], render_func: Callable[[float], str]
+    preposition: str, levels: tuple[float | None, float | None], render_func: Callable[[float], str]
 ) -> str:
     # Again we are forgiving if we get passed 'None' in the levels.
     warn_str = "never" if levels[0] is None else render_func(levels[0])
@@ -62,7 +62,7 @@ def check_levels(
     label: str | None = None,
     boundaries: tuple[float | None, float | None] | None = None,
     notice_only: bool = False,
-) -> Generator[Result, None, None]:
+) -> Generator[Result]:
     pass
 
 
@@ -77,7 +77,7 @@ def check_levels(
     label: str | None = None,
     boundaries: tuple[float | None, float | None] | None = None,
     notice_only: bool = False,
-) -> Generator[Result | Metric, None, None]:
+) -> Generator[Result | Metric]:
     pass
 
 
@@ -91,7 +91,7 @@ def check_levels(
     label: str | None = None,
     boundaries: tuple[float | None, float | None] | None = None,
     notice_only: bool = False,
-) -> Generator[Result | Metric, None, None]:
+) -> Generator[Result | Metric]:
     """Generic function for checking a value against levels.
 
     Args:
@@ -151,7 +151,7 @@ def check_levels_predictive(
     render_func: Callable[[float], str] | None = None,
     label: str | None = None,
     boundaries: tuple[float | None, float | None] | None = None,
-) -> Generator[Result | Metric, None, None]:
+) -> Generator[Result | Metric]:
     """Generic function for checking a value against levels.
 
     Args:
@@ -208,7 +208,7 @@ def _get_prediction(
             metric_name,
             direction,
             PredictionParameters.model_validate(
-                {  # type: ignore[misc]
+                {
                     "horizon": levels["horizon"],
                     "period": levels["period"],
                     "levels": levels_spec,

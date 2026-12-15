@@ -2,65 +2,74 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-import enum
-from collections.abc import Callable, Mapping, Sequence
+
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Callable, Container, Mapping
+from http import HTTPStatus
+from typing import Final
 
 from apispec import APISpec
 from apispec.utils import dedent
 from werkzeug.utils import import_string
 
 from cmk.ccc.version import Edition
+from cmk.gui.fields.utils import get_multiple_edition_description
 from cmk.gui.openapi import endpoint_family_registry
 from cmk.gui.openapi.restful_objects.type_defs import (
-    EditionLabel,
+    ErrorStatusCodeInt,
     OpenAPITag,
+    RedirectStatusCodeInt,
+    SuccessStatusCodeInt,
     TagGroup,
 )
+from cmk.gui.openapi.versioned_endpoint_map import EndpointVersionChange
 from cmk.gui.permissions import permission_registry
-from cmk.gui.utils import permission_verification as permissions
+from cmk.licensing.basics.options import OptionName
+from cmk.web.utils import permission_verification as permissions
 
+ERROR_DESCRIPTIONS: Final[Mapping[ErrorStatusCodeInt, str]] = {
+    HTTPStatus.NOT_ACCEPTABLE: "The requests accept headers can not be satisfied.",
+    HTTPStatus.UNAUTHORIZED: (
+        "No authentication credentials were provided, or the provided credentials are invalid. "
+        "Retry with valid credentials."
+    ),
+    HTTPStatus.FORBIDDEN: (
+        "The user is authenticated but lacks a permission required for this request. "
+        "Retrying with the same user will not help."
+    ),
+    HTTPStatus.NOT_FOUND: "The requested object has not be found.",
+    HTTPStatus.METHOD_NOT_ALLOWED: (
+        "Method not allowed: This request is only allowed with other HTTP methods."
+    ),
+    HTTPStatus.CONFLICT: "The request is in conflict with the stored resource.",
+    HTTPStatus.BAD_REQUEST: "Parameter or validation failure.",
+    HTTPStatus.PRECONDITION_FAILED: (
+        "The value of the If-Match header doesn't match the object's ETag."
+    ),
+    HTTPStatus.UNSUPPORTED_MEDIA_TYPE: "The submitted content-type is not supported.",
+    HTTPStatus.UNPROCESSABLE_ENTITY: "The request could not be processed.",
+    HTTPStatus.LOCKED: "The resource is currently locked.",
+    HTTPStatus.PRECONDITION_REQUIRED: "The required If-Match header is missing.",
+    HTTPStatus.TOO_MANY_REQUESTS: "The client sent too many requests. Retry later.",
+    HTTPStatus.INTERNAL_SERVER_ERROR: "An unexpected error occurred on the server.",
+    HTTPStatus.SERVICE_UNAVAILABLE: (
+        "A service that the request needs is not available. Retry later."
+    ),
+    HTTPStatus.GATEWAY_TIMEOUT: "A service that the request needs did not answer in time.",
+}
 
-class DefaultStatusCodeDescription(enum.Enum):
-    Code406 = "The requests accept headers can not be satisfied."
-    Code401 = "The user is not authorized to do this request."
-    Code403 = "Configuration via Setup is disabled."
-    Code404 = "The requested object has not be found."
-    Code422 = "The request could not be processed."
-    Code423 = "The resource is currently locked."
-    Code405 = "Method not allowed: This request is only allowed with other HTTP methods."
-    Code409 = "The request is in conflict with the stored resource."
-    Code415 = "The submitted content-type is not supported."
-    Code302 = (
-        "Either the resource has moved or has not yet completed. "
-        "Please see this resource for further information."
-    )
-    Code400 = "Parameter or validation failure."
-    Code412 = "The value of the If-Match header doesn't match the object's ETag."
-    Code428 = "The required If-Match header is missing."
-    Code200 = "The operation was done successfully."
-    Code204 = "Operation done successfully. No further output."
+_REDIRECT_DESCRIPTION: Final = (
+    "Either the resource has moved or has not yet completed. "
+    "Please see this resource for further information."
+)
 
-
-def format_endpoint_supported_editions(editions: set[Edition]) -> Sequence[EditionLabel]:
-    colors: Mapping[Edition, str] = {
-        Edition.CEE: "#74ebdd",
-        Edition.CRE: "#afb9c2",
-        Edition.CCE: "#586aa2",
-        Edition.CSE: "#7e96f3",
-        Edition.CME: "#70a8db",
-    }
-    ordered_editions = (Edition.CRE, Edition.CEE, Edition.CCE, Edition.CME, Edition.CSE)
-    edition_labels: list[EditionLabel] = []
-    for edition in ordered_editions:
-        if edition in editions:
-            edition_labels.append(
-                {
-                    "name": edition.short.upper(),
-                    "position": "after",
-                    "color": colors[edition],
-                }
-            )
-    return edition_labels
+SUCCESS_DESCRIPTIONS: Final[Mapping[SuccessStatusCodeInt | RedirectStatusCodeInt, str]] = {
+    HTTPStatus.OK: "The operation was done successfully.",
+    HTTPStatus.NO_CONTENT: "Operation done successfully. No further output.",
+    HTTPStatus.FOUND: _REDIRECT_DESCRIPTION,
+    HTTPStatus.SEE_OTHER: _REDIRECT_DESCRIPTION,
+}
 
 
 def endpoint_title_and_description_from_docstring(
@@ -85,11 +94,20 @@ def endpoint_title_and_description_from_docstring(
 def build_spec_description(
     endpoint_description: str | None,
     werk_id: int | None,
+    editions: Container[Edition] | None,
     permissions_required: permissions.BasePerm | None,
     permissions_description: Mapping[str, str] | None,
+    version_change: EndpointVersionChange | None = None,
+    features_required: set[OptionName] | None = None,
 ) -> str:
     # The validator will complain on empty descriptions being set, even though it's valid.
-    spec_description = _build_description(endpoint_description, werk_id)
+    spec_description = _build_description(
+        endpoint_description,
+        werk_id,
+        editions,
+        version_change,
+        features_required,
+    )
 
     if permissions_required is not None:
         # Check that all the names are known to the system.
@@ -109,7 +127,7 @@ def build_spec_description(
         if permissions_spec_description := _permission_descriptions(
             permissions_required, permissions_description
         ):
-            if not spec_description:
+            if spec_description:
                 spec_description += "\n\n"
             spec_description += permissions_spec_description
 
@@ -127,7 +145,7 @@ def build_tag_obj_from_family(family_name: str) -> OpenAPITag:
 
 def add_tag(spec: APISpec, tag: OpenAPITag, tag_group: TagGroup | None = None) -> None:
     name = tag["name"]
-    if name in [t["name"] for t in spec._tags]:
+    if name in [t["name"] for t in spec._tags]:  # noqa: SLF001
         return
 
     spec.tag(dict(tag))
@@ -144,7 +162,13 @@ def _assign_to_tag_group(spec: APISpec, tag_group: TagGroup, name: str) -> None:
         raise ValueError(f"x-tagGroup {tag_group} not found. Please add it to specification.py")
 
 
-def _build_description(description_text: str | None, werk_id: int | None = None) -> str:
+def _build_description(
+    description_text: str | None,
+    werk_id: int | None = None,
+    editions: Container[Edition] | None = None,
+    version_change: EndpointVersionChange | None = None,
+    features_required: set[OptionName] | None = None,
+) -> str:
     r"""Build a OperationSpecType description.
 
     Examples:
@@ -155,11 +179,26 @@ def _build_description(description_text: str | None, werk_id: int | None = None)
         >>> _build_description("Foo")
         'Foo'
 
+        >>> _build_description("Foo", editions={Edition.COMMUNITY, Edition.PRO})
+        'Available in the following editions: Community, Pro\n\nFoo'
+
         >>> _build_description(None, 12345)
-        '`WARNING`: This URL is deprecated, see [Werk 12345](https://checkmk.com/werk/12345) for more details.\n\n'
+        '`WARNING`: This URL is deprecated, see [Werk 12345](https://checkmk.com/werk/12345) for more details.'
 
         >>> _build_description('Foo', 12345)
         '`WARNING`: This URL is deprecated, see [Werk 12345](https://checkmk.com/werk/12345) for more details.\n\nFoo'
+
+        >>> _build_description('Foo', 12345, {Edition.COMMUNITY})
+        '`WARNING`: This URL is deprecated, see [Werk 12345](https://checkmk.com/werk/12345) for more details.\n\nAvailable in the following editions: Community\n\nFoo'
+
+        >>> _build_description('Foo', version_change=EndpointVersionChange.NEW)
+        '`NEW`: This endpoint is new in this API version.\n\nFoo'
+
+        >>> _build_description('Foo', version_change=EndpointVersionChange.CHANGED)
+        '`CHANGED`: This endpoint has been modified in this API version.\n\nFoo'
+
+        >>> _build_description('Foo', werk_id=12345, version_change=EndpointVersionChange.CHANGED)
+        '`WARNING`: This URL is deprecated, see [Werk 12345](https://checkmk.com/werk/12345) for more details.\n\n`CHANGED`: This endpoint has been modified in this API version.\n\nFoo'
 
     Args:
         description_text:
@@ -168,90 +207,55 @@ def _build_description(description_text: str | None, werk_id: int | None = None)
         werk_id:
             A Werk ID for a deprecation warning. This may be None.
 
+        editions:
+            The editions this endpoint is available in. This may be None.
+
+        version_change:
+            The type of change this endpoint has compared to the previous version. This may be None.
+
+        features_required:
+            The features that are required to be licensed for this endpoint. This may be None.
+
     Returns:
         Either a complete description or None
 
     """
+    description = ""
     if werk_id:
         werk_link = f"https://checkmk.com/werk/{werk_id}"
-        description = (
+        description += (
             f"`WARNING`: This URL is deprecated, see [Werk {werk_id}]({werk_link}) for more "
             "details.\n\n"
         )
-    else:
-        description = ""
+
+    if version_change is not None:
+        if version_change == EndpointVersionChange.NEW:
+            description += "`NEW`: This endpoint is new in this API version.\n\n"
+        elif version_change == EndpointVersionChange.CHANGED:
+            description += "`CHANGED`: This endpoint has been modified in this API version.\n\n"
+
+    if editions is not None:
+        editions_description = get_multiple_edition_description(editions)
+        description += f"Available in the following editions: {editions_description}\n\n"
+
+    if features_required:
+        features_list = ", ".join(sorted(f.value.capitalize() for f in features_required))
+        description += f"Requires the following features to be licensed: {features_list}\n\n"
 
     if description_text is not None:
         description += description_text
 
-    return description
+    return description.strip()
 
 
 def _permission_descriptions(
     perms: permissions.BasePerm,
     descriptions: Mapping[str, str] | None = None,
 ) -> str:
-    r"""Describe permissions human-readable
-
-    Args:
-        perms:
-        descriptions:
-
-    Examples:
-
-        >>> _permission_descriptions(
-        ...     permissions.Perm("wato.edit_folders"),
-        ...     {'wato.edit_folders': 'Allowed to cook the books.'},
-        ... )
-        'This endpoint requires the following permissions: \n * Modify existing folders (`wato.edit_folders`): Allowed to cook the books.\n'
-
-        >>> _permission_descriptions(
-        ...     permissions.AllPerm([permissions.Perm("wato.edit_folders")]),
-        ...     {'wato.edit_folders': 'Allowed to cook the books.'},
-        ... )
-        'This endpoint requires the following permissions: \n * Modify existing folders (`wato.edit_folders`): Allowed to cook the books.\n'
-
-        >>> _permission_descriptions(
-        ...     permissions.AllPerm([permissions.Perm("wato.edit_folders"),
-        ...                          permissions.Undocumented(permissions.Perm("wato.edit"))]),
-        ...     {'wato.edit_folders': 'Allowed to cook the books.'},
-        ... )
-        'This endpoint requires the following permissions: \n * Modify existing folders (`wato.edit_folders`): Allowed to cook the books.\n'
-
-        >>> _permission_descriptions(
-        ...     permissions.AnyPerm([permissions.Perm("wato.edit_folders"), permissions.Perm("wato.edit_folders")]),
-        ...     {'wato.edit_folders': 'Allowed to cook the books.'},
-        ... )
-        'This endpoint requires the following permissions: \n * Any of:\n   * Modify existing folders (`wato.edit_folders`): Allowed to cook the books.\n   * Modify existing folders (`wato.edit_folders`): Allowed to cook the books.\n'
-
-        The description will have a structure like this:
-
-            * Any of:
-               * a
-               * All of:
-                  * b
-                  * c
-
-        >>> _permission_descriptions(
-        ...     permissions.AnyPerm([
-        ...         permissions.Perm("wato.edit"),
-        ...         permissions.AllPerm([
-        ...              permissions.Perm("wato.manage_hosts"),
-        ...              permissions.Perm("wato.edit_folders"),
-        ...         ]),
-        ...     ]),
-        ...     {'wato.edit': 'a', 'wato.manage_hosts': 'b', 'wato.edit_folders':  'c'}
-        ... )
-        'This endpoint requires the following permissions: \n * Any of:\n   * Make changes, perform actions (`wato.edit`): a\n   * All of:\n     * Add & remove hosts (`wato.manage_hosts`): b\n     * Modify existing folders (`wato.edit_folders`): c\n'
-
-    Returns:
-        The description as a string.
-
-    """
     description_map: Mapping[str, str] = descriptions if descriptions is not None else {}
     _description: list[str] = ["This endpoint requires the following permissions: "]
 
-    def _count_perms(_perms):
+    def _count_perms(_perms: list[permissions.BasePerm]) -> int:
         return len([p for p in _perms if not isinstance(p, permissions.Undocumented)])
 
     def _add_desc(permission: permissions.BasePerm, indent: int, desc_list: list[str]) -> None:
@@ -293,6 +297,8 @@ def _permission_descriptions(
         elif isinstance(permission, permissions.Optional):
             desc_list.append(f"{prefix} * Optionally:")
             _add_desc(permission.perm, indent + 1, desc_list)
+        elif isinstance(permission, permissions.DynamicRuntimePerm):
+            desc_list.append(f"{prefix} * {permission.description}")
         else:
             raise NotImplementedError(f"Printing of {permission!r} not yet implemented.")
 

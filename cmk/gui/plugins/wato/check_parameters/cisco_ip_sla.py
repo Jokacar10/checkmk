@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice, Integer, TextInput, Tuple
 
 
-def _item_spec_cisco_ip_sla():
+def _item_spec_cisco_ip_sla() -> TextInput:
     return TextInput(
         title=_("RTT row index of the service"),
         allow_empty=True,
     )
 
 
-def _parameter_valuespec_cisco_ip_sla():
+def _parameter_valuespec_cisco_ip_sla() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -44,8 +44,8 @@ def _parameter_valuespec_cisco_ip_sla():
                         ("ICMP jitter", _("ICMP jitter")),
                         ("LSP ping", _("LSP ping")),
                         ("LSP trace", _("LSP trace")),
-                        ("ethernet ping", _("ethernet ping")),
-                        ("ethernet jitter", _("ethernet jitter")),
+                        ("ethernet ping", _("Ethernet ping")),
+                        ("ethernet jitter", _("Ethernet jitter")),
                         ("LSP ping pseudowire", _("LSP ping pseudowire")),
                     ],
                     default_value="echo",

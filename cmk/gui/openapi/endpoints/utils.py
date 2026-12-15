@@ -2,13 +2,16 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+
 import contextlib
 import http.client
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from http import HTTPStatus
 from typing import Any, Literal
-
-from livestatus import MultiSiteConnection
 
 from cmk.ccc import version
 from cmk.ccc.site import SiteId
@@ -27,17 +30,19 @@ from cmk.gui.openapi.utils import (
 from cmk.gui.watolib.groups import edit_group
 from cmk.gui.watolib.groups_io import load_group_information
 from cmk.gui.watolib.hosts_and_folders import Folder
+from cmk.gui.watolib.pending_changes import PendingChanges
+from cmk.livestatus_client import MultiSiteConnection
+from cmk.livestatus_client.queries import detailed_connection, Query
+from cmk.livestatus_client.tables.hosts import Hosts
 from cmk.utils import paths
-from cmk.utils.livestatus_helpers.queries import detailed_connection, Query
-from cmk.utils.livestatus_helpers.tables.hosts import Hosts
 
 GroupDomainType = Literal[
     "host_group_config", "contact_group_config", "service_group_config", "agent"
 ]
 
 
-def complement_customer(details):
-    if edition(paths.omd_root) is not Edition.CME:
+def complement_customer(details: dict[str, Any]) -> dict[str, Any]:
+    if edition(paths.omd_root) is not Edition.ULTIMATEMT:
         return details
 
     if "customer" in details:
@@ -51,7 +56,7 @@ def complement_customer(details):
 def serve_group(group: GroupSpec, serializer: Callable[[GroupSpec], DomainObject]) -> Response:
     response = Response()
     response.set_data(json.dumps(serializer(group)))
-    if response.status_code != 204:
+    if response.status_code != HTTPStatus.NO_CONTENT:
         response.set_content_type("application/json")
     return constructors.response_with_etag_created_from_dict(response, group)
 
@@ -103,14 +108,20 @@ def update_groups(
     entries: list[dict[str, Any]],
     *,
     pprint_value: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> list[GroupSpec]:
     groups = []
     for details in entries:
         name = details["name"]
         group_details = details["attributes"]
         updated_details = updated_group_details(name, group_type, group_details)
-        edit_group(name, group_type, updated_details, pprint_value=pprint_value, use_git=use_git)
+        edit_group(
+            name,
+            group_type,
+            updated_details,
+            pprint_value=pprint_value,
+            pending_changes=pending_changes,
+        )
         groups.append(name)
 
     return fetch_specific_groups(groups, group_type)
@@ -126,13 +137,13 @@ def prepare_groups(group_type: GroupType, entries: list[dict[str, Any]]) -> Grou
             already_existing.append(name)
             continue
         group_details: GroupSpec = {"alias": details["alias"]}
-        if version.edition(paths.omd_root) is version.Edition.CME:
+        if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT:
             group_details = update_customer_info(group_details, details["customer"])
         groups[name] = group_details
 
     if already_existing:
         raise ProblemException(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title=f"Some {group_type} groups already exist",
             detail=f"The following {group_type} group names already exist: {', '.join(already_existing)}",
         )
@@ -143,7 +154,7 @@ def prepare_groups(group_type: GroupType, entries: list[dict[str, Any]]) -> Grou
 def fetch_group(
     ident: str,
     group_type: GroupType,
-    status: int = 404,
+    status: int = HTTPStatus.NOT_FOUND,
     message: str | None = None,
 ) -> GroupSpec:
     groups = load_group_information()[group_type]
@@ -155,7 +166,7 @@ def fetch_group(
 def fetch_specific_groups(
     idents: list[str],
     group_type: GroupType,
-    status: int = 404,
+    status: int = HTTPStatus.NOT_FOUND,
     message: str | None = None,
 ) -> list[GroupSpec]:
     groups = load_group_information()[group_type]
@@ -187,37 +198,7 @@ def may_fail(
     exc_type: type[Exception] | tuple[type[Exception], ...],
     status: int | None = None,
 ) -> Iterator[None]:
-    """Context manager to make Exceptions REST-API safe
-
-        Examples:
-            >>> try:
-            ...     with may_fail(ValueError, status=404):
-            ...          raise ValueError("Nothing to see here, move along.")
-            ... except ProblemException as _exc:
-            ...     _exc.to_problem().data
-            b'{"title": "The operation has failed.", "status": 404, \
-"detail": "Nothing to see here, move along."}'
-
-            >>> from cmk.gui.exceptions import MKUserError
-            >>> try:
-            ...     with may_fail(MKUserError):
-            ...        raise MKUserError(None, "There is an activation already running.",
-            ...                          status=409)
-            ... except ProblemException as _exc:
-            ...     _exc.to_problem().data
-            b'{"title": "The operation has failed.", "status": 409, \
-"detail": "There is an activation already running."}'
-
-            >>> from cmk.gui.exceptions import MKAuthException
-            >>> try:
-            ...     with may_fail(MKAuthException, status=401):
-            ...        raise MKAuthException("These are not the droids that you are looking for.")
-            ... except ProblemException as _exc:
-            ...     _exc.to_problem().data
-            b'{"title": "The operation has failed.", "status": 401, \
-"detail": "These are not the droids that you are looking for."}'
-
-    """
+    """Context manager to make Exceptions REST-API safe."""
 
     def _get_message(e: Exception) -> str:
         if hasattr(e, "message"):
@@ -231,7 +212,7 @@ def may_fail(
         if isinstance(exc, MKHTTPException):
             status = exc.status
         elif status is None:
-            status = 400
+            status = HTTPStatus.BAD_REQUEST
         raise ProblemException(
             status=status,
             title="The operation has failed.",
@@ -265,7 +246,7 @@ def update_customer_info(
 def group_edit_details(body: GroupSpec) -> GroupSpec:
     group_details: GroupSpec = {k: v for k, v in body.items() if k != "customer"}
 
-    if version.edition(paths.omd_root) is version.Edition.CME and "customer" in body:
+    if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT and "customer" in body:
         group_details = update_customer_info(group_details, body["customer"])
     return group_details
 
@@ -309,7 +290,17 @@ def folder_slug(folder: Folder) -> str:
 
 def get_site_id_for_host(connection: MultiSiteConnection, host_name: str) -> SiteId:
     with detailed_connection(connection) as conn:
-        return Query(columns=[Hosts.name], filter_expr=Hosts.name.op("=", host_name)).value(conn)
+        try:
+            return Query(columns=[Hosts.name], filter_expr=Hosts.name.op("=", host_name)).value(
+                conn
+            )
+        except ValueError:
+            raise ProblemException(
+                status=HTTPStatus.NOT_FOUND,
+                title="The requested host was not found",
+                detail=f"Could not find exactly one host with the name {host_name!r} "
+                "in the monitoring.",
+            )
 
 
 def mutually_exclusive_fields[T](
@@ -355,7 +346,7 @@ def mutually_exclusive_fields[T](
             return value
 
         raise GeneralRestAPIException(
-            status=500,
+            status=HTTPStatus.INTERNAL_SERVER_ERROR,
             title="Internal error",
             detail=f"Field `{field}` must be of type `{expected_type.__name__}`, but got `{type(value).__name__}`",
         )

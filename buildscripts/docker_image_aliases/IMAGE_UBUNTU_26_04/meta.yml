@@ -1,0 +1,2 @@
+source: ubuntu:26.04
+tag: int-registry.lan.checkmk.net/ci-build-images/ubuntu:26.04-image-alias-master-0628fdbe8df

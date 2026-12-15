@@ -4,18 +4,21 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkAlert from 'cmk-ui-library/components/CmkAlert.vue'
+import CmkAlertBoxDeprecated from 'cmk-ui-library/components/CmkAlertBoxDeprecated.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import useClickOutside from 'cmk-ui-library/lib/useClickOutside'
 import { nextTick, ref } from 'vue'
 
-import usei18n from '@/lib/i18n'
-import useClickOutside from '@/lib/useClickOutside'
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
+import type {
+  FilterOption,
+  ProviderOption,
+  QueryProvider
+} from '@/unified-search/providers/search-utils.types'
 
-import CmkAlertBox from '@/components/CmkAlertBox.vue'
-
-import type { FilterOption, ProviderOption } from '@/unified-search/providers/search-utils.types'
-
-import { getSearchUtils } from '../../providers/search-utils'
 import FilterOptionEntry from './FilterOptionEntry.vue'
-import { availableFilterOptions, availableProviderOptions } from './QueryOptions'
+import { availableFilterOptions } from './QueryOptions'
 
 const { _t } = usei18n()
 const searchUtils = getSearchUtils()
@@ -115,28 +118,20 @@ function getFilterOptions(): FilterOption[] {
           0) &&
       (fo.type === 'inline' &&
         searchUtils.query.filters.value.findIndex(
-          (f) => fo.notAvailableFor && fo.notAvailableFor?.indexOf(f.value) >= 0
+          (f) => fo.notAvailableFor && fo.notAvailableFor?.indexOf(f.value as QueryProvider) >= 0
         )) === -1
     )
   })
 }
-
-const deletePressedRef = ref<number>()
-searchUtils.input.onEmptyBackspace(() => {
-  if (deletePressedRef.value && Date.now() - deletePressedRef.value < 1000) {
-    searchUtils.input.setProviderValue(availableProviderOptions[0])
-    return
-  }
-
-  deletePressedRef.value = Date.now()
-})
 </script>
 
 <template>
   <div
     v-if="searchUtils.input.suggestionsActive.value === true"
-    v-click-outside="hideFilterSuggestions"
+    v-click-outside="{ open: true, close: hideFilterSuggestions }"
     class="unified-search-filters__suggestions"
+    role="listbox"
+    :aria-label="_t('Search operator suggestions')"
   >
     <ul ref="unified-search-filters__suggestions" class="unified-search-filters__suggestions-list">
       <FilterOptionEntry
@@ -150,14 +145,13 @@ searchUtils.input.onEmptyBackspace(() => {
         @keydown.enter.stop="() => handleFilterSelect(opt)"
       ></FilterOptionEntry>
     </ul>
-    <CmkAlertBox
+    <CmkAlert
       v-if="getFilterOptions().length === 0"
       variant="info"
       class="unified-search-filters__suggestions-info not-found"
-    >
-      {{ _t('No filters can be applied to your current search query.') }}
-    </CmkAlertBox>
-    <CmkAlertBox variant="info" class="unified-search-filters__suggestions-info">
+      :text="_t('No filters can be applied to your current search query.')"
+    />
+    <CmkAlertBoxDeprecated variant="info" class="unified-search-filters__suggestions-info">
       {{
         _t(
           'Search with regular expressions for menu entries, hosts, services or host and service groups.'
@@ -166,7 +160,7 @@ searchUtils.input.onEmptyBackspace(() => {
       <br />
 
       {{ _t("Note that for simplicity '*' will be substituted with '.*'.") }}
-    </CmkAlertBox>
+    </CmkAlertBoxDeprecated>
   </div>
 </template>
 
@@ -179,9 +173,9 @@ searchUtils.input.onEmptyBackspace(() => {
   padding: 0;
   background: var(--default-form-element-bg-color);
   height: auto;
-  border-bottom-left-radius: var(--border-radius-half);
-  border-bottom-right-radius: var(--border-radius-half);
-  z-index: +1;
+  border-bottom-left-radius: var(--border-radius);
+  border-bottom-right-radius: var(--border-radius);
+  z-index: +2;
 }
 
 .unified-search-filters__suggestions-list {
@@ -196,7 +190,7 @@ searchUtils.input.onEmptyBackspace(() => {
   border-top: 0;
   margin: 0;
   font-style: italic;
-  color: var(--help-text-font-color);
+  color: var(--dropdown-chevron-indicator-color);
   border-top-left-radius: 0;
   border-top-right-radius: 0;
 

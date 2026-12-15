@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Contact groups
 
 Contact groups are the link between hosts and services on one side and users on the other.
@@ -21,9 +24,12 @@ A contact group object can have the following relations present in `links`:
 """
 
 from collections.abc import Iterable, Mapping
+from http import HTTPStatus
 from typing import Any, cast, Literal
 
 from cmk.ccc import version
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
 from cmk.gui.config import active_config
 from cmk.gui.groups import GroupSpec
 from cmk.gui.http import Response
@@ -62,8 +68,9 @@ from cmk.gui.openapi.restful_objects import constructors, Endpoint, response_sch
 from cmk.gui.openapi.restful_objects.parameters import GROUP_NAME_FIELD
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.utils import ProblemException, serve_json
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.session_context import SuperUserContext
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.groups import (
     add_group,
     check_modify_group_permissions,
@@ -72,13 +79,17 @@ from cmk.gui.watolib.groups import (
     GroupInUseException,
     UnknownGroupException,
 )
-from cmk.gui.watolib.groups_io import (
-    InventoryPaths,
-    load_contact_group_information,
-    NothingOrChoices,
-    PermittedPath,
+from cmk.gui.watolib.groups_io import load_contact_group_information
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
 )
+from cmk.inventory.config import InventoryPathsConfig, NothingOrChoices, PermittedPath
+from cmk.livestatus_client import SiteConfigurations
 from cmk.utils import paths
+from cmk.web.utils import permission_verification as permissions
 
 PERMISSIONS = permissions.Perm("wato.users")
 
@@ -117,7 +128,7 @@ def _paths_from_api(raw_paths: list[APIPermittedPath]) -> Iterable[PermittedPath
         yield path
 
 
-def _inventory_paths_from_api(inventory_paths: APIInventoryPaths | None) -> InventoryPaths:
+def _inventory_paths_from_api(inventory_paths: APIInventoryPaths | None) -> InventoryPathsConfig:
     match inventory_paths:
         case None:
             return "allow_all"
@@ -161,7 +172,7 @@ def _paths_to_api(permitted_paths: Iterable[PermittedPath]) -> Iterable[APIPermi
         }
 
 
-def _inventory_paths_to_api(inventory_paths: InventoryPaths | None) -> APIInventoryPaths:
+def _inventory_paths_to_api(inventory_paths: InventoryPathsConfig | None) -> APIInventoryPaths:
     match inventory_paths:
         case None | "allow_all":
             return {"type": "allow_all"}
@@ -200,14 +211,19 @@ def create(params: Mapping[str, Any]) -> Response:
         "alias": body["alias"],
         "inventory_paths": _inventory_paths_from_api(body.get("inventory_paths")),
     }
-    if version.edition(paths.omd_root) is version.Edition.CME:
+    if version.edition(paths.omd_root) is version.Edition.ULTIMATEMT:
         group_details = update_customer_info(group_details, body["customer"])
     add_group(
         name,
         "contact",
         group_details,
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     group = fetch_group(name, "contact")
     return serve_group(_group_to_api(group), serialize_group("contact_group_config"))
@@ -239,7 +255,12 @@ def bulk_create(params: Mapping[str, Any]) -> Response:
             "contact",
             group_details,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
         contact_group_names.append(group_name)
 
@@ -256,7 +277,7 @@ def bulk_create(params: Mapping[str, Any]) -> Response:
     response_schema=ContactGroupCollection,
     permissions_required=PERMISSIONS,
 )
-def list_group(params: Mapping[str, Any]) -> Response:
+def list_group(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show all contact groups"""
     user.need_permission("wato.users")
     collection = [
@@ -291,7 +312,7 @@ def show(params: Mapping[str, Any]) -> Response:
     path_params=[GROUP_NAME_FIELD],
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[409],
+    additional_status_codes=[HTTPStatus.CONFLICT],
 )
 def delete(params: Mapping[str, Any]) -> Response:
     """Delete a contact group"""
@@ -305,23 +326,29 @@ def delete(params: Mapping[str, Any]) -> Response:
             delete_group(
                 name,
                 "contact",
+                tree=make_folder_tree(active_config),
                 pprint_value=active_config.wato_pprint_config,
-                use_git=active_config.wato_use_git,
+                pending_changes=_pending_changes(
+                    active_config.sites,
+                    use_git=active_config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
         except GroupInUseException as exc:
             raise ProblemException(
-                status=409,
+                status=HTTPStatus.CONFLICT,
                 title="Group in use problem",
                 detail=str(exc),
             )
         except UnknownGroupException as exc:
             raise ProblemException(
-                status=404,
+                status=HTTPStatus.NOT_FOUND,
                 title="Unknown group problem",
                 detail=str(exc),
             )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -331,13 +358,14 @@ def delete(params: Mapping[str, Any]) -> Response:
     request_schema=BulkDeleteContactGroup,
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[404, 409],
+    additional_status_codes=[HTTPStatus.NOT_FOUND, HTTPStatus.CONFLICT],
 )
 def bulk_delete(params: Mapping[str, Any]) -> Response:
     """Bulk delete contact groups"""
     user.need_permission("wato.edit")
     user.need_permission("wato.users")
     body = params["body"]
+    tree = make_folder_tree(active_config)
     with disable_permission_tracking(), SuperUserContext():
         for group_name in body["entries"]:
             # We need to supress this, because a lot of dashboard permissions are checked for
@@ -346,23 +374,29 @@ def bulk_delete(params: Mapping[str, Any]) -> Response:
                 delete_group(
                     group_name,
                     "contact",
+                    tree=tree,
                     pprint_value=active_config.wato_pprint_config,
-                    use_git=active_config.wato_use_git,
+                    pending_changes=_pending_changes(
+                        active_config.sites,
+                        use_git=active_config.wato_use_git,
+                        local_site=omd_site(),
+                        user_id=user.id,
+                    ),
                 )
             except GroupInUseException as exc:
                 raise ProblemException(
-                    status=409,
+                    status=HTTPStatus.CONFLICT,
                     title="Group in use problem",
                     detail=str(exc),
                 )
             except UnknownGroupException as exc:
                 raise ProblemException(
-                    status=404,
+                    status=HTTPStatus.NOT_FOUND,
                     title="Unknown group problem",
                     detail=str(exc),
                 )
 
-    return Response(status=204)
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 @Endpoint(
@@ -387,7 +421,12 @@ def update(params: Mapping[str, Any]) -> Response:
         "contact",
         updated_group_details(name, "contact", _group_from_api(params["body"], keep_unset=True)),
         pprint_value=active_config.wato_pprint_config,
-        use_git=active_config.wato_use_git,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=active_config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ),
     )
     group = fetch_group(name, "contact")
     return serve_group(_group_to_api(group), serialize_group("contact_group_config"))
@@ -418,18 +457,42 @@ def bulk_update(params: Mapping[str, Any]) -> Response:
             "contact",
             entries,
             pprint_value=active_config.wato_pprint_config,
-            use_git=active_config.wato_use_git,
+            pending_changes=_pending_changes(
+                active_config.sites,
+                use_git=active_config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
     ]
     return serve_json(serialize_group_list("contact_group_config", updated_contact_groups))
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(create, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_create, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(list_group, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_delete, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(update, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bulk_update, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(create)
+    endpoint_registry.register(bulk_create)
+    endpoint_registry.register(list_group)
+    endpoint_registry.register(show)
+    endpoint_registry.register(delete)
+    endpoint_registry.register(bulk_delete)
+    endpoint_registry.register(update)
+    endpoint_registry.register(bulk_update)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            index_update_change_hook,
+        ),
+    )

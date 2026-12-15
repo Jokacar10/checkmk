@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_fortigate_sslvpn():
+def _parameter_valuespec_fortigate_sslvpn() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -36,6 +36,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Virtual domain")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fortigate_sslvpn,
-        title=lambda: _("Fortigate SSL VPN"),
+        title=lambda: _("FortiGate SSL VPN"),
     )
 )

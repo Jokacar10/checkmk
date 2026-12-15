@@ -49,16 +49,18 @@ def generate_sql_command(
         f"--dbms={params.dbms}",
         f"--name={replace_macros(params.name, host_config.macros)}",
         f"--user={replace_macros(params.user, host_config.macros)}",
-        "--password-reference",
+        "--password-id",
         params.password,
     ]
 
     match params.port:
-        case "explicit", int(value):
-            args.append(f"--port={value}")
-        case "macro", str(value):
+        case None:
+            pass
+        case "explicit", port:
+            args.append(f"--port={port}")
+        case "macro", macro:
             # trigger the potential value error here, rather than in every call
-            args.append(f"--port={int(replace_macros(value, host_config.macros))}")
+            args.append(f"--port={int(replace_macros(macro, host_config.macros))}")
 
     if params.procedure and "useprocs" in params.procedure:
         args.append("--procedure")
@@ -81,7 +83,8 @@ def generate_sql_command(
         args.append(f"--text={params.text}")
 
     sql = replace_macros(params.sql, host_config.macros)
-    args.append("%s" % sql.replace("\n", r"\n").replace(";", r"\;"))
+    args.append("--sql-statement")
+    args.append(sql.replace("\n", r"\n").replace(";", r"\;"))
 
     yield ActiveCheckCommand(
         service_description=replace_macros(params.description, host_config.macros),

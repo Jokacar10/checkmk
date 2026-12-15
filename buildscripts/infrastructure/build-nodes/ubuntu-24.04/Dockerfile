@@ -4,7 +4,8 @@ ARG DISTRO_IMAGE_BASE
 # Create base image
 FROM ${DISTRO_IMAGE_BASE} AS base
 
-SHELL ["/bin/bash", "-c"]
+# kaniko is based on alpine, only shipping /bin/sh instead of /bin/bash
+SHELL ["/bin/sh", "-c"]
 ENV \
     DEBIAN_FRONTEND=noninteractive \
     LC_ALL=C.UTF-8 \
@@ -46,22 +47,26 @@ RUN apt-get install -y --fix-missing \
     gettext \
     git-buildpackage \
     gtk-doc-tools \
+    iproute2 \
     iputils-ping \
     joe \
     jq \
     libc6-dbg \
     libcurl4-openssl-dev \
+    libenchant-2-dev \
     libevent-dev \
     libffi-dev \
     libfreeradius-dev \
     libgd-dev \
     libglib2.0-dev \
+    libgmp-dev \
     libgnutls28-dev \
     libgsf-1-dev \
     libkrb5-dev \
     libldap2-dev \
     libltdl-dev \
     libmcrypt-dev \
+    libmpfr-dev \
     libmysqlclient-dev \
     libncurses5-dev \
     libpango1.0-dev \
@@ -74,9 +79,14 @@ RUN apt-get install -y --fix-missing \
     libtool \
     libxml2-dev \
     libxmlsec1-dev \
+    libzstd-dev \
     netcat-openbsd \
     openssh-client \
     patch \
+    # rpm provides rpmbuild, which Bazel uses to build the agent .rpm
+    # (//agents:check-mk-agent-rpm) on every distro, the .deb ones too.
+    rpm \
+    cpio \
     rpcbind \
     rsync \
     smbclient \
@@ -91,7 +101,7 @@ RUN rm /etc/cron.daily/apt-compat
 
 # Install our standard tool chain for building in seperate container
 # - gnu-toolchain is needed for compiling all the C++ stuff
-# - cmake is needed for e.g. building re2
+# - cmake is needed for pip's source builds of e.g. ninja and pybind11
 # - openssl is needed by Python 3.7+
 # - python is needed by our build / test chain
 FROM base AS builder
@@ -134,8 +144,6 @@ RUN /opt/install-protobuf-cpp.sh
 COPY install-openssl.sh /opt/
 RUN /opt/install-openssl.sh
 
-COPY install-python.sh /opt/
-RUN /opt/install-python.sh
 
 # install GDB after Python as it requires shared object files, see CMK-15854
 COPY install-gdb.sh /opt/
@@ -143,8 +151,8 @@ RUN /opt/install-gdb.sh
 
 # Now shrink all the binaries and libraries we produced to build a small image
 # in the next step
-COPY strip_binaries /opt/
-RUN /opt/strip_binaries /opt
+COPY strip_binaries.sh /opt/
+RUN /opt/strip_binaries.sh /opt
 
 # Run this AFTER strip_binaries!!
 COPY install-bazel.sh /opt/
@@ -168,7 +176,6 @@ RUN /opt/install-gnu-toolchain.sh link-only
 RUN /opt/install-valgrind.sh link-only
 RUN /opt/install-cmake.sh link-only
 RUN /opt/install-protobuf-cpp.sh --link-only
-RUN /opt/install-python.sh link-only
 RUN /opt/install-bazel.sh link-only
 
 # Install non cached dependencies
@@ -179,6 +186,10 @@ RUN /opt/install-cmk-dependencies.sh
 COPY install-patchelf.sh /opt/
 RUN /opt/install-patchelf.sh
 
+# lz4 is required to tar home cache folder
+COPY install-lz4-parallel.sh /opt/
+RUN /opt/install-lz4-parallel.sh
+
 # Ubuntu 23.10 introduced a user group named "ubuntu" with the ID 1000
 # Jenkins is using this group ID everywhere, so lets move it
 RUN groupmod -g 3000 ubuntu
@@ -187,13 +198,11 @@ COPY ci.bazelrc /etc/
 RUN <<EOF cat >> /etc/ci.bazelrc
 common:ci --@cmk//distro="ubuntu-24.04"
 common:ci --action_env=DISTRO=${DISTRO}
-common:ci --action_env=BRANCH_VERSION=${BRANCH_VERSION}
 # We encountered false cache hits with remote caching due to environment variables
 # not being propagated to external dependeny builds
 # In that case "--host_action_env=..." (in addition to "--action_env") might help
 # Currently we don't use any external dependencies though.
 common:ci --host_action_env=DISTRO=${DISTRO}
-common:ci --host_action_env=BRANCH_VERSION=${BRANCH_VERSION}
 EOF
 
 ARG VERS_TAG

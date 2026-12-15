@@ -3,8 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
+import contextlib
 import datetime
 import errno
+import itertools
 import json
 import logging
 import os
@@ -14,11 +17,11 @@ import time
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
-from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.ccc.hostaddress import HostAddress, HostName, HostNameValidationError
+from cmk.ccc.inotify import Event, INotify, Masks
 
-from ._inotify import Event, INotify, Masks
 from ._paths import payload_dir, source_status_dir
 
 logger = logging.getLogger(__name__)
@@ -44,11 +47,22 @@ class PiggybackMetaData:
             last_contact=None if (i := raw["last_contact"]) is None else int(i),
         )
 
+    def is_outdated(self, now: int, max_age: int) -> bool:
+        return now - self.last_update > max_age
+
 
 @dataclass(frozen=True)
 class PiggybackMessage:
     meta: PiggybackMetaData
     raw_data: bytes
+
+
+@dataclass(frozen=True, kw_only=True)
+class PiggybackDataRemovedMessage:
+    """The source has no data for the piggybacked host anymore"""
+
+    source: HostName
+    piggybacked: HostName
 
 
 # ***** Terminology *****
@@ -69,49 +83,114 @@ class PiggybackMessage:
 # - Path(tmp/check_mk/piggyback_sources/SOURCE).name
 
 
-def watch_new_messages(omd_root: Path) -> Iterator[PiggybackMessage]:
-    """Yields piggyback messages as they come in."""
+def watch_new_messages(omd_root: Path) -> Iterator[PiggybackMessage | PiggybackDataRemovedMessage]:
+    """Yields piggyback messages as they come in, and removals of piggyback data."""
 
-    inotify = INotify()
-    watch_for_new_piggybacked_hosts = inotify.add_watch(payload_dir(omd_root), Masks.CREATE)
-    watch_for_deleted_status_files = inotify.add_watch(source_status_dir(omd_root), Masks.DELETE)
-    for folder in _get_piggybacked_host_folders(omd_root):
-        inotify.add_watch(folder, Masks.MOVED_TO)
+    host_folder_mask = Masks.MOVED_TO | Masks.MOVED_FROM | Masks.DELETE_SELF
 
-    for event in inotify.read_forever():
-        # check if a new piggybacked host folder was created
-        if event.watchee == watch_for_new_piggybacked_hosts:
-            if event.type & Masks.CREATE:
-                inotify.add_watch(event.watchee.path / event.name, Masks.MOVED_TO)
-                # Handle all files already in the folder (we rather have duplicates than missing files)
-                yield from get_messages_for(HostAddress(event.name), omd_root)
-            continue
-        if event.watchee == watch_for_deleted_status_files:
-            if event.type & Masks.DELETE:
-                source = HostName(event.name)
-                for piggybacked_host in _get_piggybacked_hosts_for_source(omd_root, source):
-                    yield PiggybackMessage(
-                        PiggybackMetaData(
-                            source=source,
-                            piggybacked=piggybacked_host,
-                            last_update=int(time.time()),
-                            last_contact=None,
-                        ),
-                        b"",
+    with INotify() as inotify:
+        watch_for_new_piggybacked_hosts = inotify.add_watch(
+            payload_dir(omd_root), Masks.CREATE | Masks.MOVED_TO
+        )
+        watch_for_deleted_status_files = inotify.add_watch(
+            source_status_dir(omd_root), Masks.DELETE
+        )
+        for folder in _get_piggybacked_host_folders(omd_root):
+            inotify.add_watch(folder, host_folder_mask)
+
+        _last_processed_time: int = int(time.time())
+
+        for event in inotify.read_forever():
+            if event.type & Masks.Q_OVERFLOW:
+                logger.warning(
+                    "Too many messages for the piggyback-hub to progress at once, rescanning data. "
+                    "Consider raising /proc/sys/fs/inotify/max_queued_events."
+                )
+                # check if any data was missed when the event queue overflowed
+                for source_file in _get_source_state_files(omd_root):
+                    if (
+                        mtime := _get_mtime(source_file)
+                    ) is not None and mtime >= _last_processed_time:
+                        source = HostName(source_file.name)
+                        for piggybacked_host in _get_piggybacked_hosts_for_source(omd_root, source):
+                            yield from get_messages_for(
+                                HostAddress(piggybacked_host.name), omd_root
+                            )
+                _last_processed_time = int(time.time())
+                continue
+
+            if event.type & Masks.IGNORED:
+                continue
+
+            # check if a new piggybacked host folder was created
+            if event.watchee == watch_for_new_piggybacked_hosts:
+                # a host rename moves the folder in: watching it again tracks its new name
+                if event.type & (Masks.CREATE | Masks.MOVED_TO):
+                    inotify.add_watch(event.watchee.path / event.name, host_folder_mask)
+                    # Handle all files already in the folder (we rather have duplicates than missing files)
+                    yield from get_messages_for(HostAddress(event.name), omd_root)
+                _last_processed_time = int(time.time())
+                continue
+            if event.watchee == watch_for_deleted_status_files:
+                if event.type & Masks.DELETE:
+                    yield from _messages_for_removed_source(event.name, omd_root)
+                _last_processed_time = int(time.time())
+                continue
+
+            if event.type & Masks.DELETE_SELF:
+                inotify.rm_watch(event.watchee)
+                continue
+
+            # Only a source rename moves payload files away. Deletions (cleanup, manual) are not
+            # forwarded: each site expires its copies by its own maximum age.
+            if event.type & Masks.MOVED_FROM:
+                # payload files are written via hidden temporary files, which are no sources
+                if not event.name.startswith("."):
+                    yield PiggybackDataRemovedMessage(
+                        source=HostAddress(event.name),
+                        piggybacked=HostName(event.watchee.path.name),
                     )
-            continue
+                continue
 
-        if message := _make_message_from_event(event, omd_root):
-            yield message
+            if message := _make_message_from_event(event, omd_root):
+                _last_processed_time = int(time.time())
+                yield message
+
+
+def _messages_for_removed_source(
+    deleted_file_name: str, omd_root: Path
+) -> Iterator[PiggybackMessage]:
+    try:
+        source = HostName(deleted_file_name)
+    except HostNameValidationError:
+        return
+    for piggybacked_host_path in _get_piggybacked_hosts_for_source(omd_root, source):
+        yield PiggybackMessage(
+            PiggybackMetaData(
+                source=source,
+                piggybacked=HostName(piggybacked_host_path.name),
+                last_update=int(time.time()),
+                last_contact=None,
+            ),
+            b"",
+        )
 
 
 def _make_message_from_event(event: Event, omd_root: Path) -> PiggybackMessage | None:
+    # Note: we deliberately ignore potential host name validation errors here.
+    # The are handled further up the callstack, depending on the callsite.
     source = HostAddress(event.name)
     piggybacked = HostName(event.watchee.path.name)
     status_file_path = _get_source_status_file_path(source, omd_root)
     payload_file_path = event.watchee.path / event.name
 
     if (mtime := _get_mtime(payload_file_path)) is None:
+        return None
+
+    try:
+        raw_data = payload_file_path.read_bytes()
+    except FileNotFoundError:
+        # moved or removed since the stat, e.g. by a host rename; that has its own events
         return None
 
     return PiggybackMessage(
@@ -121,7 +200,7 @@ def _make_message_from_event(event: Event, omd_root: Path) -> PiggybackMessage |
             last_update=mtime,
             last_contact=_get_mtime(status_file_path),
         ),
-        payload_file_path.read_bytes(),
+        raw_data,
     )
 
 
@@ -130,7 +209,10 @@ def get_messages_for(
 ) -> Sequence[PiggybackMessage]:
     """Returns piggyback messages for the given host"""
     piggyback_meta_data = _get_payload_meta_data(piggybacked_hostname, omd_root)
-    logger.debug("%s piggyback files for '%s'.", len(piggyback_meta_data), piggybacked_hostname)
+    logger.debug(
+        "%(count)s piggyback files for '%(piggybacked_hostname)s'.",
+        {"count": len(piggyback_meta_data), "piggybacked_hostname": piggybacked_hostname},
+    )
 
     piggyback_data = []
     for meta_data in piggyback_meta_data:
@@ -145,7 +227,7 @@ def get_messages_for(
             # race condition: file was removed between listing and reading
             continue
 
-        logger.debug("Read piggyback file '%s'", content_path)
+        logger.debug("Read piggyback file '%(content_path)s'", {"content_path": content_path})
         piggyback_data.append(PiggybackMessage(meta_data, raw_data))
 
     return piggyback_data
@@ -185,9 +267,9 @@ def get_piggybacked_host_with_sources(
     }
 
 
-def _get_piggybacked_hosts_for_source(omd_root: Path, source: HostName) -> Sequence[HostName]:
+def _get_piggybacked_hosts_for_source(omd_root: Path, source: HostName) -> Sequence[Path]:
     return [
-        HostName(piggybacked_host.name)
+        piggybacked_host
         for piggybacked_host in _get_piggybacked_host_folders(omd_root)
         if (piggybacked_host / source).exists()
     ]
@@ -208,6 +290,17 @@ def remove_source_status_file(source_hostname: HostName, omd_root: Path) -> bool
     return _remove_piggyback_file(source_status_path)
 
 
+def remove_piggyback_raw_data(
+    source_hostname: HostName, piggybacked_hostname: HostName, omd_root: Path
+) -> None:
+    """Remove the data of a source for one host; folders and status files expire by cleanup."""
+    # A status file is only read for payload files of its source, so a leftover one is harmless.
+    # Removing it with the last payload file would mean scanning all host folders per removal.
+    _remove_piggyback_file(
+        _get_piggybacked_file_path(source_hostname, piggybacked_hostname, omd_root)
+    )
+
+
 def store_piggyback_raw_data(
     source_hostname: HostName,
     piggybacked_raw_data: Mapping[HostName, Sequence[bytes]],
@@ -223,7 +316,10 @@ def store_piggyback_raw_data(
     # Store the last contact with this piggyback source to be able to filter outdated data later
     # We use the mtime of this file later for comparison.
     # Only do this for hosts that sent piggyback data this turn.
-    logger.debug("Received piggyback data for %d hosts", len(piggybacked_raw_data))
+    logger.debug(
+        "Received piggyback data for %(host_count)d hosts",
+        {"host_count": len(piggybacked_raw_data)},
+    )
     status_file_path = _get_source_status_file_path(source_hostname, omd_root)
     # usually the status file is updated with the same timestamp as the piggyback files, but in
     # case of distributed piggyback we want to keep the original timestamps so the fetchers etc.
@@ -231,7 +327,10 @@ def store_piggyback_raw_data(
     _write_file_with_mtime(file_path=status_file_path, content=b"", mtime=contact_timestamp)
 
     for piggybacked_hostname, lines in piggybacked_raw_data.items():
-        logger.debug("Storing piggyback data for: %r", piggybacked_hostname)
+        logger.debug(
+            "Storing piggyback data for: %(piggybacked_hostname)r",
+            {"piggybacked_hostname": piggybacked_hostname},
+        )
         # Raw data is always stored as bytes. Later the content is
         # converted to unicode in abstact.py:_parse_info which respects
         # 'encoding' in section options.
@@ -372,6 +471,8 @@ def _extract_relevant_values(rule_value: Mapping[str, object]) -> Sequence[int]:
 
 
 def cleanup_piggyback_files(
+    *,
+    now: float,
     max_cache_file_age: int,
     all_configured_rule_values: Iterable[Mapping[str, object]],
     omd_root: Path,
@@ -383,71 +484,55 @@ def cleanup_piggyback_files(
     # if and only if they have exceeded the maximum cache age configured in the
     # global settings or in the rule 'Piggybacked Host Files'."""
 
-    cut_off_timestamp = time.time() - max(
+    cut_off_timestamp = now - max(
         max_cache_file_age, _compute_largest_configured_threshold(all_configured_rule_values)
     )
     logger.debug(
-        "Cleanup piggyback data from before %s (%s).",
-        _render_datetime(cut_off_timestamp),
-        cut_off_timestamp,
+        "Cleanup piggyback data from before %(cut_off)s (%(cut_off_timestamp)s).",
+        {
+            "cut_off": _render_datetime(cut_off_timestamp),
+            "cut_off_timestamp": cut_off_timestamp,
+        },
     )
 
-    piggybacked_hosts_settings = [
-        (piggybacked_host_folder, _files_in(piggybacked_host_folder))
-        for piggybacked_host_folder in _get_piggybacked_host_folders(omd_root)
-    ]
-
-    _cleanup_old_source_status_files(_get_source_state_files(omd_root), cut_off_timestamp)
-    _cleanup_old_piggybacked_files(piggybacked_hosts_settings, cut_off_timestamp)
+    _remove_files_older_than(_get_source_state_files(omd_root), cut_off_timestamp)
+    for piggybacked_host_folder in _get_piggybacked_host_folders(omd_root):
+        _remove_files_older_than(_files_in(piggybacked_host_folder), cut_off_timestamp)
+        _remove_folder_if_empty(piggybacked_host_folder)
 
 
-def _cleanup_old_source_status_files(
-    source_state_files: Sequence[Path],
-    cut_off_timestamp: float,
-) -> None:
-    """Remove source status files which exceed provided maximum age."""
-    for source_state_file in source_state_files:
-        if (mtime := _get_mtime(source_state_file)) is None:
-            continue  # File has been removed, that's OK.
+def _remove_files_older_than(files: Iterable[Path], cut_off_timestamp: float) -> None:
+    """Remove the files last modified before the cut-off.
 
-        if mtime < cut_off_timestamp:
-            logger.debug(
-                "Piggyback source status file '%s' too old (%s). Remove it.",
-                source_state_file,
-                _render_datetime(mtime),
-            )
-            _remove_piggyback_file(source_state_file)
+    Other processes may remove any of these files while we're looking at them.
+    That's OK: the file is gone, which is what we want anyway."""
+    for file in files:
+        if (mtime := _get_mtime(file)) is None or mtime >= cut_off_timestamp:
+            continue
 
-
-def _cleanup_old_piggybacked_files(
-    piggybacked_hosts_settings: Iterable[tuple[Path, Iterable[Path]]], cut_off_timestamp: float
-) -> None:
-    """Remove piggybacked data files which exceed provided maximum age."""
-
-    for piggybacked_host_folder, source_hosts in piggybacked_hosts_settings:
-        for piggybacked_host_source in source_hosts:
-            if (mtime := _get_mtime(piggybacked_host_source)) is None:
-                continue
-
-            if mtime < cut_off_timestamp:
-                logger.debug(
-                    "Piggyback file '%s' too old (%s). Remove it.",
-                    piggybacked_host_source,
-                    _render_datetime(mtime),
-                )
-                _remove_piggyback_file(piggybacked_host_source)
-
-        # Remove empty backed host directory
-        try:
-            piggybacked_host_folder.rmdir()
-        except OSError as e:
-            if e.errno == errno.ENOTEMPTY:
-                continue
-            raise
         logger.debug(
-            "Piggyback folder '%s' was empty. Removed it.",
-            piggybacked_host_folder,
+            "Piggyback file '%(file)s' too old (%(mtime)s). Remove it.",
+            {"file": file, "mtime": _render_datetime(mtime)},
         )
+        file.unlink(missing_ok=True)
+
+
+def _remove_folder_if_empty(folder: Path) -> None:
+    """Remove the folder unless it still contains files.
+
+    A folder that has vanished meanwhile (concurrent cleanup, host rename) is fine, too."""
+    try:
+        folder.rmdir()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        if e.errno == errno.ENOTEMPTY:
+            return
+        raise
+    logger.debug(
+        "Piggyback folder '%(folder)s' was empty. Removed it.",
+        {"folder": folder},
+    )
 
 
 def _get_mtime(path: Path) -> int | None:
@@ -465,34 +550,43 @@ def _render_datetime(timestamp: float) -> str:
     return datetime.datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def move_for_host_rename(omd_root: Path, old_host: str, new_host: str) -> tuple[str, ...]:
+type RenameAction = Literal["piggyback-load", "piggyback-pig"]
+
+
+def move_for_host_rename(omd_root: Path, old_host: str, new_host: str) -> tuple[RenameAction, ...]:
     """Move all piggybacked and source files from old_host to new_host
 
-    Return a tuple of strings representing the actions taken.
+    Return one action per moved file.
     """
-    piggyback_dir = payload_dir(omd_root)
 
-    def _rename_piggybacked_dir(old_name: str, new_name: str) -> Iterable[str]:
-        if not (old_path := piggyback_dir / old_name).exists():
+    def _rename_piggybacked_dir(basedir: Path) -> Iterable[RenameAction]:
+        if not (old_path := basedir / old_host).exists():
             return
+
+        with contextlib.suppress(FileNotFoundError):
+            shutil.rmtree(str(new_path := basedir / new_host))
 
         try:
-            shutil.rmtree(str(new_path := piggyback_dir / new_name))
+            os.rename(str(old_path), str(new_path))
         except FileNotFoundError:
-            pass
-
-        os.rename(str(old_path), str(new_path))
+            return
         yield "piggyback-load"
 
-    def _rename_payload_file(basedir: Path, old_name: str, new_name: str) -> Iterable[str]:
-        if not (old_path := basedir / old_name).exists():
+    def _rename_file(basedir: Path) -> Iterable[RenameAction]:
+        try:
+            (basedir / old_host).replace(basedir / new_host)
+        except FileNotFoundError:
             return
-
-        (new_path := basedir / new_name).unlink(missing_ok=True)
-        old_path.rename(new_path)
         yield "piggyback-pig"
 
+    # The status file goes first: the piggyback hub forwards each moved payload file together
+    # with the last contact it finds, and without one the receiving site drops the data.
+    # The payload files of the renamed host sit in the folder of every host it is a source of,
+    # so they have to be moved before its own folder is renamed away.
     return tuple(
-        *_rename_piggybacked_dir(old_host, new_host),
-        *_rename_payload_file(piggyback_dir, old_host, new_host),
+        itertools.chain(
+            _rename_file(source_status_dir(omd_root)),
+            *(_rename_file(folder) for folder in _get_piggybacked_host_folders(omd_root)),
+            _rename_piggybacked_dir(payload_dir(omd_root)),
+        )
     )

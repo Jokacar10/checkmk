@@ -5,13 +5,17 @@
 
 from collections.abc import Callable
 
+from cmk.gui.autocompleters import AutocompleterRegistry
 from cmk.gui.data_source import DataSourceRegistry
+from cmk.gui.openapi.framework.registry import VersionedEndpointRegistry
+from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamilyRegistry
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
-from cmk.gui.painter.v0 import PainterRegistry
+from cmk.gui.pages import PageRegistry
+from cmk.gui.pagetypes import BuiltinPagetypeTopicRegistry
+from cmk.gui.painter import PainterRegistry
 from cmk.gui.permissions import PermissionRegistry, PermissionSectionRegistry
-from cmk.gui.search import match_item_generator_registry
+from cmk.gui.search.matchers import match_item_generator_registry
 from cmk.gui.sidebar import SnapinRegistry
-from cmk.gui.valuespec import AutocompleterRegistry
 from cmk.gui.views.command import CommandRegistry
 from cmk.gui.views.icon import IconRegistry
 from cmk.gui.views.sorter import SorterRegistry
@@ -20,23 +24,24 @@ from cmk.gui.watolib.config_domain_name import (
     ConfigDomainRegistry,
     ConfigVariableGroupRegistry,
     ConfigVariableRegistry,
-    SampleConfigGeneratorRegistry,
 )
 from cmk.gui.watolib.config_sync import ReplicationPathRegistry
-from cmk.gui.watolib.groups import ContactGroupUsageFinderRegistry
+from cmk.gui.watolib.groups_io import ContactGroupUsageFinderRegistry
 from cmk.gui.watolib.main_menu import MainModuleRegistry
 from cmk.gui.watolib.mode import ModeRegistry
 from cmk.gui.watolib.notification_parameter import NotificationParameterRegistry
 from cmk.gui.watolib.rulespecs import RulespecGroupRegistry, RulespecRegistry
+from cmk.gui.watolib.sample_config import SampleConfigGeneratorRegistry
 from cmk.gui.watolib.timeperiods import TimeperiodUsageFinderRegistry
 
-from . import _filters, views, wato
+from . import _filters, _settings_page, views, wato
 from ._find_usage import (
     find_timeperiod_usage_in_ec_rules,
     find_usages_of_contact_group_in_ec_rules,
-    find_usages_of_contact_group_in_mkeventd_notify_contactgroup,
+    UsagesOfContactGroupInMkeventdNotifyContactGroupFinder,
 )
-from ._openapi import register as openapi_register
+from ._openapi.current_events import register as current_events_register
+from ._openapi.historical_events import register as historical_events_register
 from ._sidebar_snapin import SidebarSnapinEventConsole
 from .autocompleters import service_levels_autocompleter, syslog_facilities_autocompleter
 from .icon import MkeventdIcon
@@ -47,6 +52,7 @@ from .permission_section import PERMISSION_SECTION_EVENT_CONSOLE
 
 
 def register(
+    *,
     permission_section_registry: PermissionSectionRegistry,
     permission_registry: PermissionRegistry,
     data_source_registry: DataSourceRegistry,
@@ -68,11 +74,13 @@ def register(
     snapin_registry: SnapinRegistry,
     contact_group_usage_finder_registry: ContactGroupUsageFinderRegistry,
     timeperiod_usage_finder_registry: TimeperiodUsageFinderRegistry,
-    endpoint_registry: EndpointRegistry,
+    endpoint_registry: EndpointRegistry,  # noqa: ARG001
+    versioned_endpoint_registry: VersionedEndpointRegistry,
+    endpoint_family_registry: EndpointFamilyRegistry,
     replication_path_registry: ReplicationPathRegistry,
+    builtin_pagetype_topic_registry: BuiltinPagetypeTopicRegistry,
+    page_registry: PageRegistry,
     save_active_config: Callable[[], None],
-    *,
-    ignore_duplicate_endpoints: bool = False,
 ) -> None:
     views.register(
         data_source_registry,
@@ -80,6 +88,7 @@ def register(
         command_registry,
         sorter_registry,
         permission_registry,
+        builtin_pagetype_topic_registry,
     )
     icon_registry.register(MkeventdIcon)
     wato.register(
@@ -97,6 +106,7 @@ def register(
         notification_parameter_registry,
         replication_path_registry,
     )
+    _settings_page.register(page_registry, match_item_generator_registry)
     permission_section_registry.register(PERMISSION_SECTION_EVENT_CONSOLE)
     autocompleter_registry.register_autocompleter(
         "syslog_facilities", syslog_facilities_autocompleter
@@ -106,7 +116,19 @@ def register(
     snapin_registry.register(SidebarSnapinEventConsole)
     contact_group_usage_finder_registry.register(find_usages_of_contact_group_in_ec_rules)
     contact_group_usage_finder_registry.register(
-        find_usages_of_contact_group_in_mkeventd_notify_contactgroup
+        UsagesOfContactGroupInMkeventdNotifyContactGroupFinder(
+            mkeventd_notify_contactgroup_settings_title=wato.TITLE_MKEVENTD_NOTIFY_CONTACTGROUP,
+            mkevent_notify_contactgroup_default=wato.ConfigVariableEventConsoleNotifyContactgroup.primary_domain().default_globals()[
+                wato.ConfigVariableEventConsoleNotifyContactgroup.ident()
+            ],
+        )
     )
     timeperiod_usage_finder_registry.register(find_timeperiod_usage_in_ec_rules)
-    openapi_register(endpoint_registry, ignore_duplicates=ignore_duplicate_endpoints)
+    historical_events_register(
+        versioned_endpoint_registry=versioned_endpoint_registry,
+        endpoint_family_registry=endpoint_family_registry,
+    )
+    current_events_register(
+        versioned_endpoint_registry=versioned_endpoint_registry,
+        endpoint_family_registry=endpoint_family_registry,
+    )

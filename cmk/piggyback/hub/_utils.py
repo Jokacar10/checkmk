@@ -9,39 +9,45 @@ import multiprocessing
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from ssl import SSLCertVerificationError
-from typing import Generic, TypeVar
+from typing import override
 
 from pydantic import BaseModel
 
-from cmk.messaging import AppName, Channel, CMKConnectionError, Connection, DeliveryTag, QueueName
+from cmk.messaging import (
+    AppName,
+    BindingKey,
+    Channel,
+    CMKConnectionError,
+    Connection,
+    DeliveryTag,
+    QueueName,
+)
 
 APP_NAME = AppName("piggyback-hub")
 
-_ModelT = TypeVar("_ModelT", bound=BaseModel)
-
 
 def make_log_and_exit(log: Callable[[str], None], message: str) -> Callable[[object, object], None]:
-    def log_and_exit(signum: object, frame: object) -> None:
+    def log_and_exit(signum: object, frame: object) -> None:  # noqa: ARG001
         log(message)
         sys.exit(0)
 
     return log_and_exit
 
 
-class ReceivingProcess(multiprocessing.Process, Generic[_ModelT]):
+class ReceivingProcess[ModelT: BaseModel](multiprocessing.Process):
     def __init__(
         self,
         logger: logging.Logger,
         omd_root: Path,
         site: str,
-        model: type[_ModelT],
-        callback: Callable[[Channel[_ModelT], DeliveryTag, _ModelT], None],
+        model: type[ModelT],
+        callback: Callable[[Channel[ModelT], DeliveryTag, ModelT], None],
         crash_report_callback: Callable[[], str],
         queue: QueueName,
         message_ttl: int | None,
+        bindings: Sequence[BindingKey] | None = None,
     ) -> None:
         super().__init__()
         self.logger = logger
@@ -52,10 +58,12 @@ class ReceivingProcess(multiprocessing.Process, Generic[_ModelT]):
         self.crash_report_callback = crash_report_callback
         self.queue = queue
         self.message_ttl = message_ttl
+        self.bindings = bindings
         self.task_name = f"receiving on queue '{self.queue.value}'"
 
+    @override
     def run(self) -> None:
-        self.logger.info("Starting: %s", self.task_name)
+        self.logger.info("Starting: %(task_name)s", {"task_name": self.task_name})
         signal.signal(
             signal.SIGTERM,
             make_log_and_exit(self.logger.info, f"Terminating: {self.task_name}"),
@@ -64,21 +72,29 @@ class ReceivingProcess(multiprocessing.Process, Generic[_ModelT]):
             while True:
                 with make_connection(self.omd_root, self.site, self.logger, self.task_name) as conn:
                     try:
-                        channel: Channel[_ModelT] = conn.channel(self.model)
-                        channel.queue_declare(queue=self.queue, message_ttl=self.message_ttl)
+                        channel: Channel[ModelT] = conn.channel(self.model)
+                        channel.queue_declare(
+                            queue=self.queue, bindings=self.bindings, message_ttl=self.message_ttl
+                        )
 
-                        self.logger.debug("Consuming: %s", self.task_name)
+                        self.logger.debug("Consuming: %(task_name)s", {"task_name": self.task_name})
                         channel.consume(self.queue, self.callback)
                     except CMKConnectionError as exc:
                         self.logger.info(
-                            "Interrupted by failed connection: %s: %s", self.task_name, exc
+                            "Interrupted by failed connection: %(task_name)s: %(exc)s",
+                            {"task_name": self.task_name, "exc": exc},
                         )
-        except CMKConnectionError as exc:
-            self.logger.error("Reconnecting failed: %s: %s", self.task_name, exc)
+        except CMKConnectionError:
+            self.logger.exception(
+                "Reconnecting failed: %(task_name)s", {"task_name": self.task_name}
+            )
         except Exception as exc:
-            self.logger.exception("Exception: %s: %s", self.task_name, exc)
+            self.logger.exception(
+                "Exception: %(task_name)s: %(exc)s", {"task_name": self.task_name, "exc": exc}
+            )
             crash_report_msg = self.crash_report_callback()
-            self.logger.error(crash_report_msg)
+            # The traceback was already logged above; this only adds the crash report reference.
+            self.logger.error(crash_report_msg)  # noqa: TRY400
             raise
 
 
@@ -92,13 +108,12 @@ def make_connection(
         try:
             # Note: We re-read the certificates here.
             return Connection(APP_NAME, omd_root, omd_site)
-        except (
-            # Certs could have changed
-            SSLCertVerificationError,
-            # and/or broker is restarting
-            CMKConnectionError,
-        ) as exc:
-            logger.info("Connection failed (will retry): %s: %s", task_name, exc)
+        except CMKConnectionError as exc:
+            # Certs could have changed and/or broker is restarting
+            logger.info(
+                "Connection failed (will retry): %(task_name)s: %(exc)s",
+                {"task_name": task_name, "exc": exc},
+            )
             # Retry.
             time.sleep(interval)
 

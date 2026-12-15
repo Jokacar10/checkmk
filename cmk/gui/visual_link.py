@@ -3,8 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import cast
 
@@ -16,7 +17,6 @@ from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.http import Request, request, response
 from cmk.gui.type_defs import (
     FilterName,
-    HTTPVariables,
     InfoName,
     Row,
     SingleInfos,
@@ -25,27 +25,38 @@ from cmk.gui.type_defs import (
     VisualLinkSpec,
     VisualName,
 )
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.mobile import is_mobile
-from cmk.gui.utils.urls import makeuri, makeuri_contextless
+from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.visuals.info import visual_info_registry
 from cmk.gui.visuals.type import visual_type_registry, VisualType
+from cmk.web.utils.html import HTML
+from cmk.web.utils.urls import HTTPVariable, makeuri, makeuri_contextless
 
 
 def render_link_to_view(
-    content: str | HTML, row: Row, link_spec: VisualLinkSpec, *, request: Request
+    content: str | HTML,
+    row: Row,
+    link_spec: VisualLinkSpec,
+    user_permissions: UserPermissions,
+    *,
+    request: Request,
 ) -> str | HTML:
     if display_options.disabled(display_options.I):
         return content
 
-    url = url_to_visual(row, link_spec, request=request)
+    url = url_to_visual(row, link_spec, user_permissions, request=request, force=False)
     if url:
         return HTMLWriter.render_a(content, href=url)
     return content
 
 
 def url_to_visual(
-    row: Row, link_spec: VisualLinkSpec, *, request: Request, force: bool = False
+    row: Row,
+    link_spec: VisualLinkSpec,
+    user_permissions: UserPermissions,
+    *,
+    request: Request,
+    force: bool,
 ) -> str | None:
     """Compute a URL to a view or dashboard.
 
@@ -60,7 +71,7 @@ def url_to_visual(
     if not force and display_options.disabled(display_options.I):
         return None
 
-    visual = _get_visual_by_link_spec(link_spec)
+    visual = _get_visual_by_link_spec(link_spec, user_permissions)
     if not visual:
         return None
 
@@ -88,16 +99,17 @@ def url_to_visual(
     )
 
 
-def _get_visual_by_link_spec(link_spec: VisualLinkSpec | None) -> Visual | None:
+def _get_visual_by_link_spec(
+    link_spec: VisualLinkSpec | None, user_permissions: UserPermissions
+) -> Visual | None:
     if link_spec is None:
         return None
 
     visual_type = visual_type_registry[link_spec.type_name]()
-    visual_type.load_handler()
-    available_visuals = visual_type.permitted_visuals
+    available_visuals = visual_type.permitted_visuals(visual_type.visuals(), user_permissions)
 
     with suppress(KeyError):
-        return available_visuals[link_spec.name]  # type: ignore[no-any-return]
+        return available_visuals[link_spec.name]
 
     return None
 
@@ -118,27 +130,21 @@ def _get_singlecontext_html_vars_from_row(
         for filter_name in visuals.info_params(info_key):
             filter_object = visuals.get_filter(filter_name)
             # Get the list of URI vars to be set for that filter
-            try:
+            # The information needed for a mandatory filter (single context) is not available.
+            # Continue without failing: The target site will show up a warning and ask for the
+            # missing information.
+            with suppress(KeyError):
                 url_vars.update(filter_object.request_vars_from_row(row))
-            except KeyError:
-                # The information needed for a mandatory filter (single context) is not available.
-                # Continue without failing: The target site will show up a warning and ask for the
-                # missing information.
-                pass
 
     # See get_link_filter_names() comment for details
     for src_key, dst_key in visuals.get_link_filter_names(single_infos, infos, link_filters):
-        try:
+        with suppress(KeyError):
             url_vars.update(visuals.get_filter(src_key).request_vars_from_row(row))
-        except KeyError:
-            pass
 
-        try:
+        with suppress(KeyError):
             url_vars.update(visuals.get_filter(dst_key).request_vars_from_row(row))
-        except KeyError:
-            pass
 
-    add_site_hint = _may_add_site_hint(
+    add_site_hint = may_add_site_hint(
         visual_name,
         info_keys=tuple(visual_info_registry.keys()),
         single_info_keys=tuple(single_infos),
@@ -165,7 +171,7 @@ def make_linked_visual_url(
 
     # Include visual default context. This comes from the hard_filters. Linked
     # view would have no _active flag. Thus prepend the default context
-    required_vars: HTTPVariables = [(visual_type.ident_attr, name)]
+    required_vars: list[HTTPVariable] = [(visual_type.ident_attr, name)]
     required_vars += visuals.context_to_uri_vars(visual.get("context", {}))
 
     # add context link to this visual. For reports we put in
@@ -190,7 +196,7 @@ def make_linked_visual_url(
     )
 
 
-def _replace_group_vars(vars_: HTTPVariables) -> HTTPVariables:
+def _replace_group_vars(vars_: Sequence[HTTPVariable]) -> list[HTTPVariable]:
     """
     This is only needed for VisualTypeDashboards to get the correct http vars
     for host and service groups. Dashboards have no datasource so this is
@@ -199,7 +205,7 @@ def _replace_group_vars(vars_: HTTPVariables) -> HTTPVariables:
     Replace hostgroup and servicegroup variables with opthost_group /
     optservice_group
     """
-    filtered_vars: HTTPVariables = []
+    filtered_vars: list[HTTPVariable] = []
     for var in vars_:
         value = var[1]
         if var[0] == "hostgroup":
@@ -222,8 +228,8 @@ def _translate_filters(visual: Visual) -> Callable[[str], str]:
 
 def get_linked_visual_request_vars(
     visual: Visual, singlecontext_request_vars: dict[str, str]
-) -> HTTPVariables:
-    vars_values: HTTPVariables = []
+) -> list[HTTPVariable]:
+    vars_values: list[HTTPVariable] = []
 
     filters = visuals.get_single_info_keys(visual["single_infos"])
 
@@ -242,11 +248,11 @@ def get_linked_visual_request_vars(
         vars_values.append(("site", singlecontext_request_vars["site"]))
     else:
         # site may already be added earlier from the livestatus row
-        add_site_hint = _may_add_site_hint(
+        add_site_hint = may_add_site_hint(
             visual["name"],
             info_keys=tuple(visual_info_registry.keys()),
             single_info_keys=tuple(visual["single_infos"]),
-            filter_names=tuple(list(dict(vars_values).keys())),
+            filter_names=tuple(dict(vars_values).keys()),
         )
 
         if add_site_hint and request.var("site"):
@@ -256,7 +262,7 @@ def get_linked_visual_request_vars(
 
 
 @request_memoize()
-def _may_add_site_hint(
+def may_add_site_hint(
     visual_name: str,
     info_keys: SingleInfos,
     single_info_keys: SingleInfos,
@@ -276,10 +282,7 @@ def _may_add_site_hint(
 
     # Hack for servicedesc view which is meant to show all services with the given
     # description: Don't add the site filter for this view.
-    if visual_name == "servicedesc":
-        return False
-
-    return True
+    return visual_name != "servicedesc"
 
 
 def _is_single_site_info(info_key: InfoName) -> bool:

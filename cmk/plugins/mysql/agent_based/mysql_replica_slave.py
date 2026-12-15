@@ -3,12 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-# mypy: disable-error-code="arg-type"
 import re
 from collections.abc import Mapping
 from typing import Literal, NamedTuple, TypedDict
 
-from cmk.agent_based.v1.type_defs import StringTable
 from cmk.agent_based.v2 import (
     AgentSection,
     check_levels,
@@ -19,6 +17,7 @@ from cmk.agent_based.v2 import (
     Result,
     Service,
     State,
+    StringTable,
 )
 
 FloatLevels = tuple[Literal["no_levels"], None] | tuple[Literal["fixed"], tuple[float, float]]
@@ -46,7 +45,8 @@ def _parse_mysql_replica_slave(
             line[0][:-1]: int(" ".join(line[1:]))
             if " ".join(line[1:]).isdigit()
             else {"Yes": True, "No": False, "None": None}.get(
-                " ".join(line[1:]), " ".join(line[1:])
+                " ".join(line[1:]),
+                " ".join(line[1:]),  # type: ignore[arg-type]
             )
             for line in string_table
             if line[0].endswith(":")
@@ -95,14 +95,13 @@ def check_mysql_replica_slave(
     if data[f"{replica_or_slave}_IO_Running"]:
         yield Result(state=State.OK, summary=f"{replica_or_slave}-IO: running")
 
-        if rls := data["Relay_Log_Space"]:
-            if rls != "NULL":
-                yield from check_levels(
-                    value=rls,
-                    metric_name="relay_log_space",
-                    label="Relay log",
-                    render_func=render.bytes,
-                )
+        if (rls := data["Relay_Log_Space"]) and rls != "NULL":
+            yield from check_levels(
+                value=rls,
+                metric_name="relay_log_space",
+                label="Relay log",
+                render_func=render.bytes,
+            )
 
     else:
         yield Result(state=State.CRIT, summary=f"{replica_or_slave}-IO: not running")
@@ -145,6 +144,6 @@ check_plugin_mysql_replica_slave = CheckPlugin(
     check_function=check_mysql_replica_slave,
     check_ruleset_name="mysql_slave",
     check_default_parameters={
-        "seconds_behind_master": None,
+        "seconds_behind_master": ("no_levels", None),
     },
 )

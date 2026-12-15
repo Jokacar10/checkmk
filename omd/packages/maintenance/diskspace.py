@@ -3,10 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-# mypy: disallow-any-generics
-# mypy: disallow-any-decorated
-# mypy: disallow-any-unimported
-# mypy: disallow-subclassing-any
 import os
 import sys
 import traceback
@@ -17,7 +13,6 @@ from omdlib.utils import get_site_distributed_setup, SiteDistributedSetup
 # TODO: The diskspace tool depends on `check_mk` as a cli tool. Therefore, having the
 # "site context" as a dependency is probably appropriate. It could be moved to `cmk/diskspace`,
 # but that is also suboptimal, since the tool depends on `omdlib`.
-# pylint: disable=cmk-module-layer-violation
 from cmk.diskspace.abandoned import do_cleanup_abandoned_host_files
 from cmk.diskspace.config import read_config
 from cmk.diskspace.file import cleanup_aged, cleanup_oldest_files, load_plugins

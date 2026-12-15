@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_netscaler_sslcerts():
+def _parameter_valuespec_netscaler_sslcerts() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -46,6 +46,6 @@ rulespec_registry.register(
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_netscaler_sslcerts,
-        title=lambda: _("Citrix Netscaler SSL certificates"),
+        title=lambda: _("Citrix NetScaler SSL certificates"),
     )
 )

@@ -2,6 +2,12 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# ruff: noqa: T201  # It's OK for scripts to print()
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="no-any-return"
+
 import abc
 import argparse
 import asyncio
@@ -9,7 +15,7 @@ import enum
 import json
 import os
 import sys
-from typing import Final
+from typing import Final, override
 
 import boto3
 from azure.core.polling import LROPoller
@@ -18,12 +24,13 @@ from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.compute.models import (
     GalleryArtifactVersionFullSource,
     GalleryImageVersion,
+    GalleryImageVersionProperties,
     GalleryImageVersionPublishingProfile,
     GalleryImageVersionStorageProfile,
     GalleryOSDiskImage,
     TargetRegion,
 )
-from azure.mgmt.resource import ResourceManagementClient
+from azure.mgmt.resource.resources import ResourceManagementClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from cmk.ccc.version import _BaseVersion, ReleaseType, Version
@@ -41,6 +48,12 @@ def parse_arguments() -> argparse.Namespace:
         required=True,
         choices=CloudPublisher.CLOUD_TYPES,
     )
+
+    # Parse only cloud-type first to use that to define the mandatory args onwards without a subparser
+    cloud_type, _ = parser.parse_known_args()
+    cloud_is_aws = cloud_type.cloud_type == "aws"
+    cloud_is_azure = cloud_type.cloud_type == "azure"
+
     parser.add_argument(
         "--new-version",
         help="The new version which will be used for the update",
@@ -63,25 +76,25 @@ def parse_arguments() -> argparse.Namespace:
         "--marketplace-scanner-arn",
         help="The arn of an aws role which can access our ami images",
         action="store",
-        required=True,
+        required=cloud_is_aws,
     )
     parser.add_argument(
         "--product-id",
         help="The product id of the product which should receive a new version",
         action="store",
-        required=True,
+        required=cloud_is_aws,
     )
     parser.add_argument(
         "--azure-subscription-id",
         help="Azure's subscription id",
         action="store",
-        required=True,
+        required=cloud_is_azure,
     )
     parser.add_argument(
         "--azure-resource-group",
         help="Azure's resource group",
         action="store",
-        required=True,
+        required=cloud_is_azure,
     )
     return parser.parse_args()
 
@@ -98,7 +111,7 @@ class CloudPublisher(abc.ABC):
         self.image_name = image_name
 
     @abc.abstractmethod
-    async def publish(self): ...
+    async def publish(self) -> None: ...
 
     @staticmethod
     def build_release_notes_url(version: str) -> str:
@@ -133,6 +146,7 @@ class AWSPublisher(CloudPublisher):
     class ChangeTypes(enum.StrEnum):
         ADD_DELIVERY_OPTIONS = "AddDeliveryOptions"  # for updating the version
 
+    @override
     async def publish(self) -> None:
         image_id = self.get_ami_image_id()
         update_details = {
@@ -242,6 +256,8 @@ class AWSPublisher(CloudPublisher):
                     )
                 case "SUCCEEDED":
                     return
+                case _:
+                    pass  # TODO: Hmmmm...
 
 
 class AzurePublisher(CloudPublisher):
@@ -284,6 +300,10 @@ class AzurePublisher(CloudPublisher):
             filter=f"name eq '{self.image_name}'",
         )
         first_id = next(resource_list).id
+        if first_id is None:
+            raise RuntimeError(
+                f"Cannot identify a unique azure image by using {self.image_name=}. Got no results."
+            )
         if another_match := next(resource_list, None):
             raise RuntimeError(
                 f"Cannot identify a unique azure image by using {self.image_name=}. "
@@ -302,7 +322,7 @@ class AzurePublisher(CloudPublisher):
         assert isinstance(version.base, _BaseVersion)
         return f"{version.base.major}.{version.base.minor}.{version.release.value}"
 
-    async def build_gallery_image(self):
+    async def build_gallery_image(self) -> None:
         image_id = self.get_azure_image_id()
         print(f"Creating new gallery image from {self.version=} by using {image_id=}")
         self.update_succesful(
@@ -313,26 +333,29 @@ class AzurePublisher(CloudPublisher):
                 gallery_image_version_name=self.azure_compatible_version(self.version),
                 gallery_image_version=GalleryImageVersion(
                     location=self.LOCATION,
-                    publishing_profile=GalleryImageVersionPublishingProfile(
-                        target_regions=[
-                            TargetRegion(name=self.LOCATION),
-                        ],
-                        storage_account_type=self.STORAGE_ACCOUNT_TYPE,
-                    ),
-                    storage_profile=GalleryImageVersionStorageProfile(
-                        source=GalleryArtifactVersionFullSource(
-                            id=image_id,
+                    properties=GalleryImageVersionProperties(
+                        publishing_profile=GalleryImageVersionPublishingProfile(
+                            target_regions=[
+                                TargetRegion(name=self.LOCATION),
+                            ],
+                            storage_account_type=self.STORAGE_ACCOUNT_TYPE,
                         ),
-                        os_disk_image=GalleryOSDiskImage(
-                            # Taken from previous images
-                            host_caching="ReadWrite",
+                        storage_profile=GalleryImageVersionStorageProfile(
+                            source=GalleryArtifactVersionFullSource(
+                                id=image_id,
+                            ),
+                            os_disk_image=GalleryOSDiskImage(
+                                # Taken from previous images
+                                host_caching="ReadWrite",
+                            ),
                         ),
                     ),
                 ),
             ),
         )
 
-    async def publish(self):
+    @override
+    async def publish(self) -> None:
         """
         Azure's update process has 2 steps:
         * first, we need to create a gallery image from the VM image which was pushed by packer
@@ -398,3 +421,5 @@ if __name__ == "__main__":
                     args.azure_resource_group,
                 ).publish()
             )
+        case _:
+            pass

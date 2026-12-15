@@ -7,7 +7,7 @@
 # By default the 'reference image' will be used to create the container, but this
 # behavior can be customized using either @IMAGE_ALIAS or @IMAGE_ID as follows:
 #   run-in-docker.sh <CMD>                                     will use reference image
-#   IMAGE_ALIAS=IMAGE_SLES_15sp6 run-in-docker.sh <CMD>        will use dereferenced image alias IMAGE_SLES_15sp6
+#   IMAGE_ALIAS=IMAGE_SLES_15sp7 run-in-docker.sh <CMD>        will use dereferenced image alias IMAGE_SLES_15sp7
 #   IMAGE_ID=ubuntu-22.04:master-latest run-in-docker.sh <CMD>  will use provided image id directly
 # Also DOCKER_RUN_ADDOPTS can be set to add additional arguments to be passed to `docker run`
 #
@@ -72,6 +72,7 @@ mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home_cache"
 mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home_cache/bazel"
 mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/omd_build"
 mkdir -p "${CHECKOUT_ROOT}/shared_cargo_folder"
+mkdir -p "${CHECKOUT_ROOT}/tmp/shared_repository_cache"
 mkdir -p "${CHECKOUT_ROOT}/omd/build"
 mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home/$(realpath -s --relative-to="${HOME}" "${CHECKOUT_ROOT}")"
 mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home/$(realpath -s --relative-to="${HOME}" "${CHECKOUT_ROOT}/omd/build")"
@@ -80,6 +81,7 @@ mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home/$(realpath -s --relative-to="${HOME
 
 # Needed for .cargo which is shared between workspaces
 mkdir -p "${HOME}/shared_cargo_folder"
+mkdir -p "/tmp/shared_repository_cache"
 
 # UNCONDITIONAL MOUNTS
 DOCKER_MOUNT_ARGS="-v ${CONTAINER_SHADOW_WORKSPACE}/home:${HOME}"
@@ -93,6 +95,7 @@ DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} --tmpfs ${HOME}/.cache:exec,size=10g,mod
 # other folders in HOME/.cache are not touched to ensure a fast venv creation
 
 DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${HOME}/shared_cargo_folder:${CHECKOUT_ROOT}/shared_cargo_folder"
+DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v /tmp/shared_repository_cache:/tmp/shared_repository_cache"
 DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${CHECKOUT_ROOT}:${CHECKOUT_ROOT}"
 DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${GIT_COMMON_DIR}:${GIT_COMMON_DIR}"
 DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${CONTAINER_SHADOW_WORKSPACE}/omd_build:${CHECKOUT_ROOT}/omd/build"
@@ -102,16 +105,9 @@ if [ -d "${HOME}/.docker" ]; then
     DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${HOME}/.docker:${HOME}/.docker"
 fi
 
-# We're using git reference clones, see also jenkins/global-defaults.yml in checkmk_ci.
-# That's why we need to mount the reference repos.
-GIT_REFERENCE_CLONE_PATH="${HOME}/git_reference_clones/check_mk.git"
-if [ -d "${GIT_REFERENCE_CLONE_PATH}" ]; then
-    mkdir -p "${CONTAINER_SHADOW_WORKSPACE}/home/$(realpath -s --relative-to="${HOME}" "${GIT_REFERENCE_CLONE_PATH}")"
-    DOCKER_MOUNT_ARGS="${DOCKER_MOUNT_ARGS} -v ${GIT_REFERENCE_CLONE_PATH}:${GIT_REFERENCE_CLONE_PATH}:ro"
-fi
-
 : "${TERMINAL_FLAG:="$([ -t 0 ] && echo ""--interactive --tty"" || echo "")"}"
-: "${CPU_LIMITATION:="--cpus="$(($(nproc) - 3))""}"
+: "${CPU_LIMITATION:="--cpus=8"}"
+: "${MEMORY_LIMITATION:="--memory=24g"}"
 
 if [ -t 0 ]; then
     echo "Running in Docker container from image ${IMAGE_ID} (cmd=${CMD}) (workdir=${PWD})"
@@ -132,6 +128,7 @@ docker run -a stdout -a stderr \
     --rm \
     --name $CONTAINER_NAME \
     ${CPU_LIMITATION} \
+    ${MEMORY_LIMITATION} \
     --ulimit nofile=8192:8192 \
     ${TERMINAL_FLAG} \
     --init \
@@ -143,11 +140,9 @@ docker run -a stdout -a stderr \
     --group-add="$(getent group docker | cut -d: -f3)" \
     -e USER \
     -e CI \
-    -e BANDIT_OUTPUT_ARGS \
     -e SEMGREP_OUTPUT_ARGS \
     -e GROOVYLINT_OUTPUT_ARGS \
     -e JUNIT_XML \
-    -e PYLINT_ARGS \
     -e PYTEST_ADDOPTS \
     -e DOCKER_ADDOPTS \
     -e MYPY_ADDOPTS \
@@ -156,9 +151,11 @@ docker run -a stdout -a stderr \
     -e PYTHON_FILES \
     -e CHANGED_FILES \
     -e RESULTS \
+    -e RESULT_PATH \
     -e RUFF_OUTPUT_FORMAT \
     -e GERRIT_BRANCH \
     -e DOCKER_REGISTRY_NO_HTTPS \
+    -e DOCKER_REGISTRY_NAMESPACE \
     -w "${PWD}" \
     ${DOCKER_RUN_ADDOPTS} \
     "${IMAGE_ID}" \

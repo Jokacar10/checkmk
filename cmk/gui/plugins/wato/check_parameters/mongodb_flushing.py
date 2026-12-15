@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_mongodb_flushing():
+def _parameter_valuespec_mongodb_flushing() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -46,6 +46,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersStorage,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mongodb_flushing,
-        title=lambda: _("MongoDB Flushes"),
+        title=lambda: _("MongoDB flushes"),
     )
 )

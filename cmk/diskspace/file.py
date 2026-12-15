@@ -46,9 +46,9 @@ def _resolve_plugin_cleanup_paths(omd_root: Path, plugin: _PluginData) -> list[s
 def _load_plugin(plugin_base_dir: Path, plugin_file_name: str) -> _PluginData | None:
     plugin_file = plugin_base_dir / plugin_file_name
     verbose(f"Loading plugin: {plugin_file}")
-    plugin: dict[str, Any] = {}
+    plugin: dict[str, Any] = {}  # type: ignore[explicit-any]
     try:
-        exec(  # nosec B102 # BNS:aee528
+        exec(  # noqa: S102
             plugin_file.read_text(),
             plugin,
             plugin,
@@ -77,7 +77,7 @@ def _read_plugin_info(omd_root: Path, plugin: _PluginData) -> _Info:
 
 def load_plugins(omd_root: Path, plugin_dir: Path, plugin_dir_local: Path) -> Sequence[_Info]:
     try:
-        local_plugins: list[str] = list(p.name for p in plugin_dir_local.iterdir())
+        local_plugins: list[str] = [p.name for p in plugin_dir_local.iterdir()]
     except OSError:
         local_plugins = []  # this is optional
 

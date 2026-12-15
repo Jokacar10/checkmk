@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_cooling_cap():
+def _item_spec_cooling_cap() -> TextInput:
     return TextInput(
         title=_("Cooling device"),
         help=_("This name corresponds to the cooling device to be monitored."),
@@ -20,7 +20,7 @@ def _item_spec_cooling_cap():
     )
 
 
-def _parameter_valuespec_cooling_cap():
+def _parameter_valuespec_cooling_cap() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -45,7 +45,7 @@ def _parameter_valuespec_cooling_cap():
             ),
         ],
         help=_(
-            "Here you can set different warn/crit levels regarding the available cooling  capacity."
+            "Here, you can set different WARN/CRIT levels regarding the available cooling capacity."
         ),
     )
 

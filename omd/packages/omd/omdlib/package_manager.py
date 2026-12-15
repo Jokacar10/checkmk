@@ -3,128 +3,99 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import abc
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
-from typing import Literal, override
+from typing import Protocol
 
 
-def select_matching_packages(version: str, installed_packages: Sequence[str]) -> list[str]:
-    raw_version = version[:-4]
-    target_package_name = f"{get_edition(version)}-{raw_version}"
-    with_version_str = [package for package in installed_packages if target_package_name in package]
-    if "p" in raw_version:
-        return with_version_str
-    if "-" in raw_version:
-        return with_version_str
-    return [
-        package
-        for package in with_version_str
-        if f"{raw_version}p" not in package and f"{raw_version}-" not in package
-    ]
+class _CommandError:
+    def __init__(self, msg: str = "") -> None:
+        self.msg = msg
+
+    def show(self, prefix: str) -> str:
+        return f"{prefix}:\n{self.msg}" if self.msg else f"{prefix}\n"
 
 
-def get_edition(
-    omd_version: str,
-) -> Literal["raw", "enterprise", "managed", "free", "cloud", "saas", "unknown"]:
-    """Returns the long Checkmk Edition name or "unknown" of the given OMD version"""
-    parts = omd_version.split(".")
-    if parts[-1] == "demo":
-        edition_short = parts[-2]
+class _CompletedProcess(Protocol):
+    stdout: str
+    stderr: str
+    returncode: int
+
+
+def _run(
+    cmd: list[str], verbose: bool, _completed_run: _CompletedProcess | None = None
+) -> str | _CommandError:
+    if verbose:
+        sys.stdout.write("Executing: " + subprocess.list2cmdline(cmd) + "\n")
+    if _completed_run is not None:
+        result: _CompletedProcess = _completed_run
     else:
-        edition_short = parts[-1]
-
-    if edition_short == "cre":
-        return "raw"
-    if edition_short == "cee":
-        return "enterprise"
-    if edition_short == "cme":
-        return "managed"
-    if edition_short == "cfe":
-        return "free"
-    if edition_short == "cce":
-        return "cloud"
-    if edition_short == "cse":
-        return "saas"
-    return "unknown"
-
-
-class PackageManager(abc.ABC):
-    @classmethod
-    def factory(cls, distro_code: str) -> "PackageManager | None":
-        if os.path.exists("/etc/cma"):
-            return None
-
-        if distro_code.startswith("el") or distro_code.startswith("sles"):
-            return _PackageManagerRPM()
-        return _PackageManagerDEB()
-
-    @abc.abstractmethod
-    def uninstall(self, package_name: str, verbose: bool) -> None:
-        raise NotImplementedError()
-
-    @abc.abstractmethod
-    def get_all_installed_packages(self, verbose: bool) -> list[str]:
-        raise NotImplementedError()
-
-    def _execute_uninstall(self, cmd: list[str], verbose: bool) -> None:
-        p = self._execute(cmd, verbose)
-        output = p.communicate()[0]
-        if p.wait() != 0:
-            sys.exit("Failed to uninstall package:\n%s" % output)
-
-    def _execute(self, cmd: list[str], verbose: bool) -> subprocess.Popen:
-        if verbose:
-            sys.stdout.write("Executing: " + subprocess.list2cmdline(cmd))
-
-        return subprocess.Popen(
+        result = subprocess.run(
             cmd,
-            shell=False,
-            close_fds=True,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            capture_output=True,
             encoding="utf-8",
+            check=False,
         )
+    if result.returncode != 0:
+        return _CommandError(f"stdout:\n {result.stdout}\nstderr:\n {result.stderr}\n")
+    return result.stdout
 
 
-class _PackageManagerDEB(PackageManager):
-    @override
+def _stream(cmd: list[str]) -> _CommandError | None:
+    sys.stdout.write("Executing: " + subprocess.list2cmdline(cmd) + "\n")
+
+    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, encoding="utf-8", check=False)
+    if result.returncode != 0:
+        return _CommandError()
+    return None
+
+
+class PackageManager(Protocol):
+    def uninstall(self, package_name: str, verbose: bool) -> None: ...
+
+    def get_package(
+        self, version_path: str, verbose: bool, _completed_run: _CompletedProcess | None = None
+    ) -> list[str]: ...
+
+
+def package_manager_factory(distro_code: str) -> PackageManager | None:
+    if os.path.exists("/etc/cma"):
+        return None
+
+    if distro_code.startswith(("el", "sles")):
+        return _PackageManagerRPM()
+    return _PackageManagerDEB()
+
+
+class _PackageManagerDEB:
     def uninstall(self, package_name: str, verbose: bool) -> None:
-        self._execute_uninstall(["apt-get", "-y", "purge", package_name], verbose)
+        cmd = ["apt-get", "-y", "purge", package_name]
+        error = _stream(cmd) if verbose else _run(cmd, verbose)
+        if isinstance(error, _CommandError):
+            sys.exit(error.show("Failed to uninstall package"))
 
-    @override
-    def get_all_installed_packages(self, verbose: bool) -> list[str]:
-        p = self._execute(["dpkg", "-l"], verbose)
-        output = p.communicate()[0]
-        if p.wait() != 0:
-            sys.exit("Failed to get all installed packages:\n%s" % output)
-
-        packages: list[str] = []
-        for package in output.split("\n"):
-            if not package.startswith("ii"):
-                continue
-
-            packages.append(package.split()[1])
-
-        return packages
+    def get_package(
+        self, version_path: str, verbose: bool, _completed_run: _CompletedProcess | None = None
+    ) -> list[str]:
+        result = _run(["dpkg", "-S", version_path], verbose, _completed_run)
+        if isinstance(result, _CommandError):
+            sys.exit(result.show(f"Failed to get packages owning {version_path}"))
+        return result.split(":", maxsplit=1)[0].split(",")
 
 
-class _PackageManagerRPM(PackageManager):
+class _PackageManagerRPM:
     def uninstall(self, package_name: str, verbose: bool) -> None:
-        self._execute_uninstall(["rpm", "-e", package_name], verbose)
+        cmd = ["rpm", "-e", package_name]
+        error = _stream(cmd) if verbose else _run(cmd, verbose)
+        if isinstance(error, _CommandError):
+            sys.exit(error.show("Failed to uninstall package"))
 
-    def get_all_installed_packages(self, verbose: bool) -> list[str]:
-        p = self._execute(["rpm", "-qa"], verbose)
-        output = p.communicate()[0]
-
-        if p.wait() != 0:
-            sys.exit("Failed to find packages:\n%s" % output)
-
-        packages: list[str] = []
-        for package in output.split("\n"):
-            packages.append(package)
-
-        return packages
+    def get_package(
+        self, version_path: str, verbose: bool, _completed_run: _CompletedProcess | None = None
+    ) -> list[str]:
+        result = _run(["rpm", "-qf", version_path], verbose, _completed_run)
+        if isinstance(result, _CommandError):
+            sys.exit(result.show(f"Failed to get packages owning {version_path}"))
+        return result.splitlines()

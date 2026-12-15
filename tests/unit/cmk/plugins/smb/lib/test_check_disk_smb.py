@@ -18,8 +18,8 @@ class _SMBShareDiskUsageOK:
 
     def __call__(
         self,
-        *args: object,
-        **kwargs: object,
+        *args: object,  # noqa: ARG002
+        **kwargs: object,  # noqa: ARG002
     ) -> SMBShare:
         return SMBShare(
             mountpoint=self.mountpoint,
@@ -35,8 +35,8 @@ class _SMBShareDiskUsageError:
 
     def __call__(
         self,
-        *args: object,
-        **kwargs: object,
+        *args: object,  # noqa: ARG002
+        **kwargs: object,  # noqa: ARG002
     ) -> ErrorResult:
         return ErrorResult(
             state=self.state,
@@ -150,6 +150,28 @@ def test_main_access_denied(capsys: pytest.CaptureFixture[str]) -> None:
                 "cratus",
                 "--password",
                 "some-pw",
+                "-H",
+                "hostname",
+            ],
+            _SMBShareDiskUsageError(2, "Access denied"),
+        )
+        == 2
+    )
+    out, err = capsys.readouterr()
+    assert out == "Access denied\n"
+    assert not err
+
+
+def test_main_no_password(capsys: pytest.CaptureFixture[str]) -> None:
+    assert (
+        main(
+            [
+                "share",
+                "--levels",
+                "80",
+                "90",
+                "-u",
+                "cratus",
                 "-H",
                 "hostname",
             ],

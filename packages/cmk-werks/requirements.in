@@ -2,3 +2,5 @@ GitPython
 lxml
 markdown
 pydantic
+requests
+rich

@@ -3,11 +3,19 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+from typing import TypedDict
+
 from cmk.agent_based.v2 import (
+    check_levels,
+    CheckPlugin,
+    CheckResult,
+    LevelsT,
+    render,
     SimpleSNMPSection,
     SNMPTree,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 
 from .detect import DETECT_CISCO_SMA
 
@@ -25,4 +33,28 @@ snmp_section_disk_io_utilization = SimpleSNMPSection(
         oids=["3.0"],
     ),
     parse_function=parse,
+)
+
+
+class Params(TypedDict):
+    upper_levels: LevelsT[float]
+
+
+def check_disk_io_utilization(params: Params, section: float) -> CheckResult:
+    yield from check_levels(
+        section,
+        label="Total Disk IO Utilization",
+        metric_name="disk_io_utilization",
+        levels_upper=params["upper_levels"],
+        render_func=render.percent,
+    )
+
+
+check_plugin_disk_io_utilization = CheckPlugin(
+    name="disk_io_utilization",
+    service_name="Disk IO Utilization",
+    discovery_function=discover_one_service,
+    check_function=check_disk_io_utilization,
+    check_default_parameters=Params(upper_levels=("fixed", (80.0, 90.0))),
+    check_ruleset_name="generic_percentage_value",
 )

@@ -8,21 +8,17 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from cmk.gui.htmllib.foldable_container import (
+    foldable_container_click_action,
     foldable_container_id,
     foldable_container_img_id,
-    foldable_container_onclick,
 )
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.logged_in import user
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
-
-g_header_open = False
-g_section_open = False
-
+from cmk.web.utils import escaping
+from cmk.web.utils.html import HTML
 
 # New functions for painting forms
 
@@ -45,8 +41,7 @@ def header(
     show_more_mode: bool = False,
     help_text: str | HTML | None = None,
 ) -> None:
-    global g_header_open, g_section_open
-    if g_header_open:
+    if html.form_header_open:
         end()
 
     id_ = base64.b64encode(title.encode()).decode()
@@ -85,8 +80,8 @@ def header(
 
     html.open_tbody(id_=foldable_attrs.container_id, class_=foldable_attrs.class_)
     html.tr(HTMLWriter.render_td("", colspan=2))
-    g_header_open = True
-    g_section_open = False
+    html.form_header_open = True
+    html.form_section_open = False
 
 
 def _table_head(
@@ -102,13 +97,13 @@ def _table_head(
     if foldable_attrs.class_:
         html.open_td(
             id_=f"nform.{treename}.{id_}",
-            onclick=foldable_container_onclick(treename, id_, fetch_url=None),
             colspan=2,
+            **foldable_container_click_action(treename, id_, fetch_url=None).data_attributes(),
         )
         html.img(
             id_=foldable_container_img_id(treename, id_),
             class_=["treeangle", "nform"] + foldable_attrs.class_,
-            src=theme.url("images/tree_closed.svg"),
+            src=theme.detect_icon_path("tree_closed", prefix="icon_"),
             align="absbottom",
         )
     else:
@@ -117,7 +112,9 @@ def _table_head(
     html.write_text_permissive(title)
     html.help(help_text)
     if show_more_toggle:
-        html.more_button("foldable_" + id_, dom_levels_up=4, with_text=True)
+        html.more_button(
+            "foldable_" + id_, dom_levels_up=4, with_text=True, show_mode=user.show_mode
+        )
     html.close_td()
     html.close_tr()
     html.close_thead()
@@ -125,11 +122,10 @@ def _table_head(
 
 # container without legend and content
 def container() -> None:
-    global g_section_open
     section_close()
     html.open_tr()
     html.open_td(colspan=2)
-    g_section_open = True
+    html.form_section_open = True
 
 
 def space() -> None:
@@ -157,7 +153,6 @@ def section(
     is_changed: bool = False,
     is_required: bool = False,
 ) -> None:
-    global g_section_open
     section_close()
     html.open_tr(
         id_=section_id,
@@ -183,34 +178,35 @@ def section(
             else:
                 name, active, attrname = checkbox
                 html.checkbox(
-                    name, active, onclick="cmk.wato.toggle_attribute(this, '%s')" % attrname
+                    name,
+                    active,
+                    **ClickAction(
+                        action="wato_toggle_attribute", arguments={"attrname": attrname}
+                    ).data_attributes(),
                 )
             html.close_div()
         html.close_td()
     html.open_td(
         class_=["content"] + (["simple"] if simple else []), colspan=2 if not legend else None
     )
-    g_section_open = True
+    html.form_section_open = True
 
 
 def section_close() -> None:
-    if g_section_open:
+    if html.form_section_open:
         html.close_td()
         html.close_tr()
 
 
 def end() -> None:
-    global g_header_open
-    g_header_open = False
-    section_close()
-    html.tr(HTMLWriter.render_td("", colspan=2), class_=["bottom"])
-    html.close_tbody()
-    html.close_table()
+    if not html.form_header_open:
+        return
+    html.end_form_table()
 
 
 def remove_unused_vars(
     form_prefix: str,
-    is_var_to_delete: Callable[[str, str, str], bool] = lambda prefix, varname, value: True,
+    is_var_to_delete: Callable[[str, str, str], bool] = lambda prefix, varname, value: True,  # noqa: ARG005
 ) -> None:
     """Delete all variables for a form with prefix "form_prefix" that are not
     activated by a "varname_USE" entry.

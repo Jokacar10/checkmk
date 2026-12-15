@@ -10,16 +10,16 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersApplications,
 )
-from cmk.gui.valuespec import TextInput
+from cmk.gui.valuespec import Dictionary, TextInput
 
 
-def _item_spec_db2_logsize():
+def _item_spec_db2_logsize() -> TextInput:
     return TextInput(
         title=_("Instance"), help=_("DB2 instance followed by database name, e.g db2taddm:CMDBS1")
     )
 
 
-def _parameter_valuespec_db2_logsize():
+def _parameter_valuespec_db2_logsize() -> Dictionary:
     return vs_filesystem(elements=[FilesystemElements.levels])
 
 
@@ -30,6 +30,6 @@ rulespec_registry.register(
         item_spec=_item_spec_db2_logsize,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_db2_logsize,
-        title=lambda: _("DB2 logfile usage"),
+        title=lambda: _("DB2 log file usage"),
     )
 )

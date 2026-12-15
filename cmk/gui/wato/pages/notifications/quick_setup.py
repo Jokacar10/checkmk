@@ -4,42 +4,31 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 import re
 from collections.abc import Mapping, Sequence
-from typing import assert_never, cast, Final, get_args, Literal
+from typing import cast, Final, get_args, Literal
 
-from livestatus import SiteConfiguration
-
-from cmk.ccc.site import SiteId
+from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
+from cmk.events.notify_types import HostEventType, ServiceEventType
 from cmk.gui.config import active_config
-from cmk.gui.form_specs.converter import Tuple
-from cmk.gui.form_specs.private import (
-    CascadingSingleChoiceExtended,
+from cmk.gui.form_specs.unstable import (
     CommentTextArea,
     ConditionChoices,
-    DictionaryExtended,
     Labels,
-    ListExtended,
-    ListOfStrings,
     ListUniqueSelection,
-    MultipleChoiceExtended,
-    MultipleChoiceExtendedLayout,
     not_empty,
     SingleChoiceEditable,
-    SingleChoiceElementExtended,
-    SingleChoiceExtended,
     TwoColumnDictionary,
     World,
 )
-from cmk.gui.form_specs.private.cascading_single_choice_extended import (
-    CascadingSingleChoiceElementExtended,
-)
-from cmk.gui.form_specs.private.list_unique_selection import (
+from cmk.gui.form_specs.unstable.legacy_converter import Tuple
+from cmk.gui.form_specs.unstable.list_unique_selection import (
     UniqueCascadingSingleChoiceElement,
     UniqueSingleChoiceElement,
 )
-from cmk.gui.form_specs.private.multiple_choice import MultipleChoiceElementExtended
-from cmk.gui.hooks import request_memoize
+from cmk.gui.http import request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user as logged_in_user
 from cmk.gui.mkeventd import service_levels, syslog_facilities, syslog_priorities
 from cmk.gui.quick_setup.private.widgets import (
     ConditionalNotificationDialogWidget,
@@ -54,6 +43,7 @@ from cmk.gui.quick_setup.v0_unstable.setups import (
     QuickSetupAction,
     QuickSetupActionButtonIcon,
     QuickSetupActionMode,
+    QuickSetupContext,
     QuickSetupStage,
     QuickSetupStageAction,
 )
@@ -70,7 +60,7 @@ from cmk.gui.quick_setup.v0_unstable.widgets import (
     FormSpecWrapper,
     Widget,
 )
-from cmk.gui.user_sites import get_activation_site_choices
+from cmk.gui.user_sites import activation_sites, get_configured_site_choices
 from cmk.gui.userdb import load_users
 from cmk.gui.wato._group_selection import sorted_contact_group_choices
 from cmk.gui.wato.pages.notifications.migrate import (
@@ -82,16 +72,41 @@ from cmk.gui.wato.pages.notifications.migrate import (
 from cmk.gui.wato.pages.notifications.quick_setup_types import (
     NotificationQuickSetupSpec,
 )
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.groups_io import (
     load_host_group_information,
     load_service_group_information,
 )
-from cmk.gui.watolib.hosts_and_folders import folder_tree
 from cmk.gui.watolib.mode import mode_url
 from cmk.gui.watolib.notifications import NotificationRuleConfigFile
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.rulesets import get_host_tags_condition_choices
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
 from cmk.gui.watolib.timeperiods import load_timeperiods
 from cmk.gui.watolib.user_scripts import load_notification_scripts, NotificationUserScripts
 from cmk.gui.watolib.users import notification_script_choices
+from cmk.livestatus_client import SiteConfigurations
+from cmk.rulesets.internal.form_specs import (
+    Autocompleter,
+    AutocompleterData,
+    AutocompleterParams,
+    CascadingSingleChoiceElementExtended,
+    CascadingSingleChoiceExtended,
+    CascadingSingleChoiceLayout,
+    DictionaryExtended,
+    ListExtended,
+    ListOfStrings,
+    ListOfStringsLayout,
+    MultipleChoiceElementExtended,
+    MultipleChoiceExtended,
+    MultipleChoiceExtendedLayout,
+    SingleChoiceElementExtended,
+    SingleChoiceExtended,
+)
 from cmk.rulesets.v1 import Help, Label, Message, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoice,
@@ -121,17 +136,6 @@ from cmk.rulesets.v1.form_specs.validators import (
     ValidationError,
 )
 from cmk.shared_typing.configuration_entity import ConfigEntityType
-from cmk.shared_typing.vue_formspec_components import (
-    Autocompleter,
-    AutocompleterData,
-    AutocompleterParams,
-    CascadingSingleChoiceLayout,
-    Condition,
-    ConditionGroup,
-    ListOfStringsLayout,
-)
-from cmk.utils.notify_types import HostEventType, ServiceEventType
-from cmk.utils.tags import AuxTag, TagGroup
 from cmk.utils.timeperiod import TimeperiodName
 
 NEXT_BUTTON_ARIA_LABEL = _("Go to the next stage")
@@ -247,7 +251,7 @@ def _event_choices(
         UniqueCascadingSingleChoiceElement(
             parameter_form=CascadingSingleChoiceElementExtended(
                 name="acknowledgement",
-                title=Title("Acknowledgement of problem"),
+                title=Title("Acknowledgment of problem"),
                 parameter_form=FixedValue(value=None),
             ),
         ),
@@ -275,17 +279,19 @@ def _event_choices(
     ]
 
 
-def _validate_at_least_one_event(trigger_events: Mapping[str, object]) -> None:
-    if (
-        not trigger_events["host_events"]
-        and not trigger_events["service_events"]
-        and not trigger_events.get("ec_alerts", False)
-    ):
+def validate_at_least_one_event(trigger_events: Mapping[str, object]) -> None:
+    if not trigger_events:
         raise ValidationError(Message("At least one triggering event must be selected."))
+
+    if "host_events" in trigger_events and not trigger_events["host_events"]:
+        raise ValidationError(Message("At least one host event must be selected."))
+
+    if "service_events" in trigger_events and not trigger_events["service_events"]:
+        raise ValidationError(Message("At least one service event must be selected."))
 
 
 def triggering_events() -> QuickSetupStage:
-    def _components() -> Sequence[Widget]:
+    def _components(_ctx: QuickSetupContext) -> Sequence[Widget]:
         return [
             FormSpecWrapper(
                 id=FormSpecId("triggering_events"),
@@ -305,7 +311,7 @@ def triggering_events() -> QuickSetupStage:
                                             help_text=Help(
                                                 "Notifications are sent only for event types "
                                                 "defined by the 'Notified events for "
-                                                "hosts' ruleset. "
+                                                "hosts' rule set. "
                                                 "Note: Host events do not match "
                                                 "this rule if a service filter "
                                                 "matches. However, if an exclude "
@@ -329,8 +335,8 @@ def triggering_events() -> QuickSetupStage:
                                             title=Title("Service events"),
                                             help_text=Help(
                                                 "Notifications are sent only for event types "
-                                                "defined by the 'Notified events for "
-                                                "services' ruleset"
+                                                "defined by the 'Notified events for"
+                                                "services' rule set"
                                             ),
                                             prefill=DefaultValue(
                                                 [
@@ -353,7 +359,7 @@ def triggering_events() -> QuickSetupStage:
                                         ),
                                     ),
                                 },
-                                custom_validate=[_validate_at_least_one_event],
+                                custom_validate=[validate_at_least_one_event],
                             ),
                         ),
                         CascadingSingleChoiceElement(
@@ -362,7 +368,7 @@ def triggering_events() -> QuickSetupStage:
                             parameter_form=FixedValue(
                                 value=None,
                                 label=Label(
-                                    "All host events, service events and event console alerts will "
+                                    "All host events, service events and Event Console alerts will "
                                     "trigger a notification"
                                 ),
                             ),
@@ -392,8 +398,7 @@ def custom_recap_formspec_triggering_events(
     stage_index: StageIndex,
     all_stages_form_data: ParsedFormData,
     progress_logger: ProgressLogger,
-    site_configs: Mapping[SiteId, SiteConfiguration],
-    debug: bool,
+    ctx: QuickSetupContext,
 ) -> Sequence[Widget]:
     cleaned_stages_form_data = {
         form_spec_wrapper_id: (
@@ -413,8 +418,7 @@ def custom_recap_formspec_triggering_events(
         stage_index,
         cleaned_stages_form_data,
         progress_logger,
-        site_configs,
-        debug=debug,
+        ctx,
     )
 
 
@@ -430,48 +434,10 @@ def _get_service_levels_single_choice() -> Sequence[SingleChoiceElementExtended[
     return [
         SingleChoiceElementExtended(
             name=name,
-            title=Title("%s") % _(" %s") % title,
+            title=Title("%(title)s") % {"title": _(" %(title)s")} % {"title": title},
         )
         for name, title in service_levels()
     ]
-
-
-@request_memoize()
-def _get_cached_tags() -> Sequence[TagGroup | AuxTag]:
-    choices: list[TagGroup | AuxTag] = []
-    all_topics = active_config.tags.get_topic_choices()
-    tag_groups_by_topic = dict(active_config.tags.get_tag_groups_by_topic())
-    aux_tags_by_topic = dict(active_config.tags.get_aux_tags_by_topic())
-    for topic_id, _topic_title in all_topics:
-        for tag_group in tag_groups_by_topic.get(topic_id, []):
-            choices.append(tag_group)
-
-        for aux_tag in aux_tags_by_topic.get(topic_id, []):
-            choices.append(aux_tag)
-
-    return choices
-
-
-def _get_condition_choices() -> dict[str, ConditionGroup]:
-    choices: dict[str, ConditionGroup] = {}
-    for tag in _get_cached_tags():
-        match tag:
-            case TagGroup():
-                choices[tag.id] = ConditionGroup(
-                    title=tag.choice_title,
-                    conditions=[
-                        Condition(name=tag_id, title=tag_title)
-                        for tag_id, tag_title in tag.get_non_empty_tag_choices()
-                    ],
-                )
-            case AuxTag():
-                choices[tag.id] = ConditionGroup(
-                    title=tag.choice_title,
-                    conditions=[Condition(name=tag.id, title=tag.title)],
-                )
-            case other:
-                assert_never(other)
-    return choices
 
 
 def custom_recap_formspec_filter_for_hosts_and_services(
@@ -479,8 +445,7 @@ def custom_recap_formspec_filter_for_hosts_and_services(
     stage_index: StageIndex,
     all_stages_form_data: ParsedFormData,
     progress_logger: ProgressLogger,
-    site_configs: Mapping[SiteId, SiteConfiguration],
-    debug: bool,
+    ctx: QuickSetupContext,
 ) -> Sequence[Widget]:
     cleaned_stages_form_data = {
         form_spec_wrapper_id: form_data
@@ -488,7 +453,11 @@ def custom_recap_formspec_filter_for_hosts_and_services(
         if len(form_data) > 0
     }
     return recaps.recaps_form_spec(
-        quick_setup_id, stage_index, cleaned_stages_form_data, progress_logger, site_configs, debug
+        quick_setup_id,
+        stage_index,
+        cleaned_stages_form_data,
+        progress_logger,
+        ctx,
     )
 
 
@@ -521,7 +490,7 @@ class IsValidRegularExpression:
 
 
 def filter_for_hosts_and_services() -> QuickSetupStage:
-    def _components() -> Sequence[Widget]:
+    def _components(ctx: QuickSetupContext) -> Sequence[Widget]:
         return [
             ConditionalNotificationECAlertStageWidget(
                 items=[
@@ -539,7 +508,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                     field_size=FieldSize.MEDIUM,
                                                     custom_validate=[
                                                         NonEmptyString(
-                                                            Message("Please add a Rule ID.")
+                                                            Message("Please add a rule ID.")
                                                         )
                                                     ],
                                                 ),
@@ -548,7 +517,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                 custom_validate=[
                                                     not_empty(
                                                         error_msg=Message(
-                                                            "Please add at least one Rule ID."
+                                                            "Please add at least one rule ID."
                                                         )
                                                     )
                                                 ],
@@ -563,7 +532,8 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                         elements=[
                                                             SingleChoiceElementExtended(
                                                                 name=name,
-                                                                title=Title("%s") % title,
+                                                                title=Title("%(title)s")
+                                                                % {"title": title},
                                                             )
                                                             for name, title in syslog_priorities
                                                         ],
@@ -573,7 +543,8 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                         elements=[
                                                             SingleChoiceElementExtended(
                                                                 name=name,
-                                                                title=Title("%s") % title,
+                                                                title=Title("%(title)s")
+                                                                % {"title": title},
                                                             )
                                                             for name, title in syslog_priorities
                                                         ],
@@ -588,7 +559,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                 elements=[
                                                     SingleChoiceElementExtended(
                                                         name=name,
-                                                        title=Title("%s") % title,
+                                                        title=Title("%(title)s") % {"title": title},
                                                     )
                                                     for name, title in syslog_facilities
                                                 ],
@@ -600,7 +571,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                 field_size=FieldSize.LARGE,
                                                 custom_validate=[
                                                     NonEmptyString(
-                                                        Message("Please add an event comment..")
+                                                        Message("Please add an event comment.")
                                                     )
                                                 ],
                                             ),
@@ -627,7 +598,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                         no_more_condition_groups_to_add=Label(
                                             "No more tags to add"
                                         ),
-                                        get_conditions=_get_condition_choices,
+                                        get_conditions=get_host_tags_condition_choices,
                                         custom_validate=[
                                             not_empty(
                                                 error_msg=Message(
@@ -659,9 +630,10 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                         elements=[
                                             MultipleChoiceElementExtended(
                                                 name=group_name,
-                                                title=Title("%s") % group_name,
+                                                title=Title("%(group_name)s")
+                                                % {"group_name": group_name},
                                             )
-                                            for group_name in load_host_group_information().keys()
+                                            for group_name in load_host_group_information()
                                         ],
                                         show_toggle_all=True,
                                         layout=MultipleChoiceExtendedLayout.dual_list,
@@ -746,9 +718,10 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                 elements=[
                                                     MultipleChoiceElementExtended(
                                                         name=group_name,
-                                                        title=Title("%s") % group_name,
+                                                        title=Title("%(group_name)s")
+                                                        % {"group_name": group_name},
                                                     )
-                                                    for group_name in load_service_group_information().keys()
+                                                    for group_name in load_service_group_information()
                                                 ],
                                                 show_toggle_all=True,
                                                 layout=MultipleChoiceExtendedLayout.dual_list,
@@ -811,9 +784,10 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                                 elements=[
                                                     MultipleChoiceElementExtended(
                                                         name=group_name,
-                                                        title=Title("%s") % group_name,
+                                                        title=Title("%(group_name)s")
+                                                        % {"group_name": group_name},
                                                     )
-                                                    for group_name in load_service_group_information().keys()
+                                                    for group_name in load_service_group_information()
                                                 ],
                                                 show_toggle_all=True,
                                                 layout=MultipleChoiceExtendedLayout.dual_list,
@@ -922,12 +896,12 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                             parameter_form=MultipleChoiceExtended(
                                                 title=Title("Check types"),
                                                 help_text=Help(
-                                                    "Only apply the rule if the "
+                                                    "Only apply the rule, if the "
                                                     "notification originates from "
                                                     "certain types of check plug-ins. "
                                                     "Note: Host notifications never "
-                                                    "match this rule, if this option is "
-                                                    "being used."
+                                                    "match this rule, if this option "
+                                                    "is being used."
                                                 ),
                                                 elements=Autocompleter(
                                                     data=AutocompleterData(
@@ -978,7 +952,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                         elements=[
                                             MultipleChoiceElementExtended(
                                                 name=name,
-                                                title=Title("%s") % title,
+                                                title=Title("%(title)s") % {"title": title},
                                             )
                                             for name, title in sorted_contact_group_choices()
                                         ],
@@ -1010,7 +984,7 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                             elements=[
                                                 SingleChoiceElementExtended(
                                                     name=userid,
-                                                    title=Title("%s") % user,
+                                                    title=Title("%(user)s") % {"user": user},
                                                 )
                                                 for userid, user in _get_contact_group_users()
                                             ],
@@ -1078,9 +1052,13 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                         elements=[
                                             SingleChoiceElementExtended(
                                                 name=name,
-                                                title=Title("%s") % _(" %s") % folder,
+                                                title=Title("%(folder)s")
+                                                % {"folder": _(" %(folder)s")}
+                                                % {"folder": folder},
                                             )
-                                            for name, folder in folder_tree().folder_choices()
+                                            for name, folder in ctx.tree.folder_choices(
+                                                logged_in_user
+                                            )
                                         ],
                                     ),
                                 ),
@@ -1090,9 +1068,9 @@ def filter_for_hosts_and_services() -> QuickSetupStage:
                                         elements=[
                                             MultipleChoiceElementExtended(
                                                 name=name,
-                                                title=Title("%s") % title,
+                                                title=Title("%(title)s") % {"title": title},
                                             )
-                                            for name, title in get_activation_site_choices()
+                                            for name, title in get_configured_site_choices()
                                         ],
                                         show_toggle_all=True,
                                         layout=MultipleChoiceExtendedLayout.dual_list,
@@ -1144,7 +1122,7 @@ def notification_method() -> QuickSetupStage:
                 elements=[
                     CascadingSingleChoiceElement(
                         name="always",
-                        title=Title("Always bulk"),
+                        title=Title("Always build bulks"),
                         parameter_form=bulk_notification(
                             title="always",
                         ),
@@ -1156,7 +1134,11 @@ def notification_method() -> QuickSetupStage:
                             elements=[
                                 CascadingSingleChoiceElementExtended(
                                     name=name,
-                                    title=Title("%s") % (_("%s") % timeperiod),
+                                    title=Title("%(timeperiod)s")
+                                    % {
+                                        "timeperiod": _("%(timeperiod)s")
+                                        % {"timeperiod": timeperiod}
+                                    },
                                     parameter_form=bulk_notification(
                                         title="timeperiod",
                                     ),
@@ -1263,7 +1245,7 @@ def notification_method() -> QuickSetupStage:
                             "state": DictElement(
                                 required=False,
                                 parameter_form=FixedValue(
-                                    title=Title("Host/Service state"),
+                                    title=Title("Host/service state"),
                                     value=None,
                                 ),
                             ),
@@ -1288,7 +1270,7 @@ def notification_method() -> QuickSetupStage:
                     required=True,
                     parameter_form=Integer(
                         title=Title("Max. notifications per bulk"),
-                        unit_symbol="notifications",
+                        unit_symbol=_("notifications"),
                         prefill=DefaultValue(1000),
                         custom_validate=[NumberInRange(min_value=2, max_value=1000)],
                     ),
@@ -1308,7 +1290,7 @@ def notification_method() -> QuickSetupStage:
                         "bulk_outside_timeperiod": DictElement(
                             required=False,
                             parameter_form=DictionaryExtended(
-                                title=Title("Bulk outside of the timeperiod"),
+                                title=Title("Build bulks outside of the time period"),
                                 elements=bulk_notification(title="always").elements,
                             ),
                         )
@@ -1319,7 +1301,7 @@ def notification_method() -> QuickSetupStage:
             },
         )
 
-    def _components() -> Sequence[Widget]:
+    def _components(_ctx: QuickSetupContext) -> Sequence[Widget]:
         notification_scripts = load_notification_scripts()
         default_method_choice: DefaultValue[str] | InputHint[Title] = InputHint(
             Title("Please choose")
@@ -1352,7 +1334,8 @@ def notification_method() -> QuickSetupStage:
                                             title=Title("Method"),
                                             elements=[
                                                 CascadingSingleChoiceElementExtended(
-                                                    title=Title("%s") % (_("%s") % title),
+                                                    title=Title("%(title)s")
+                                                    % {"title": _("%(title)s") % {"title": title}},
                                                     name=script_name,
                                                     parameter_form=Dictionary(
                                                         elements={
@@ -1390,7 +1373,8 @@ def notification_method() -> QuickSetupStage:
                                             title=Title("Method"),
                                             elements=[
                                                 CascadingSingleChoiceElementExtended(
-                                                    title=Title("%s") % (_("%s") % title),
+                                                    title=Title("%(title)s")
+                                                    % {"title": _("%(title)s") % {"title": title}},
                                                     name=script_name,
                                                     parameter_form=FixedValue(value=None),
                                                 )
@@ -1434,7 +1418,7 @@ def _contact_group_choice() -> Sequence[UniqueSingleChoiceElement]:
         UniqueSingleChoiceElement(
             parameter_form=SingleChoiceElementExtended(
                 name=ident,
-                title=Title(title),  # pylint: disable=localization-of-non-literal-string
+                title=Title(title),  # astrein: disable=localization
             ),
         )
         for ident, title in sorted_contact_group_choices()
@@ -1451,8 +1435,103 @@ def custom_macros_cannot_be_empty(custom_macros: Sequence[tuple[str, str]]) -> N
             raise ValidationError(Message("A regular expression is required"))
 
 
-def recipient() -> QuickSetupStage:
-    def _components() -> Sequence[Widget]:
+def recipient(edition: Edition) -> QuickSetupStage:
+    def _components(_ctx: QuickSetupContext) -> Sequence[Widget]:
+        recipient_elements = [
+            UniqueCascadingSingleChoiceElement(
+                parameter_form=CascadingSingleChoiceElementExtended(
+                    title=Title("All contacts of the affected object"),
+                    name="all_contacts_affected",
+                    parameter_form=FixedValue(value=None),
+                ),
+            ),
+            UniqueCascadingSingleChoiceElement(
+                parameter_form=CascadingSingleChoiceElementExtended(
+                    title=Title("All users with an email address"),
+                    name="all_email_users",
+                    parameter_form=FixedValue(value=None),
+                ),
+            ),
+            UniqueCascadingSingleChoiceElement(
+                parameter_form=CascadingSingleChoiceElementExtended(
+                    title=Title("Contact group"),
+                    name="contact_group",
+                    parameter_form=ListUniqueSelection(
+                        prefill=DefaultValue([]),
+                        single_choice_prefill=InputHint(Title("Select contact group")),
+                        single_choice_type=SingleChoice,
+                        elements=_contact_group_choice(),
+                        custom_validate=[
+                            LengthInRange(
+                                min_value=1,
+                                error_msg=Message("Please add at least one contact group"),
+                            )
+                        ],
+                    ),
+                ),
+            ),
+        ]
+
+        if edition != Edition.CLOUD:
+            recipient_elements.append(
+                UniqueCascadingSingleChoiceElement(
+                    parameter_form=CascadingSingleChoiceElementExtended(
+                        title=Title("Explicit email addresses"),
+                        name="explicit_email_addresses",
+                        parameter_form=ListOfStrings(
+                            layout=ListOfStringsLayout.vertical,
+                            string_spec=String(
+                                custom_validate=[EmailAddress()],
+                            ),
+                            custom_validate=[
+                                LengthInRange(
+                                    min_value=1,
+                                    error_msg=Message("Please add at least one email address."),
+                                ),
+                            ],
+                        ),
+                    ),
+                )
+            )
+
+        recipient_elements.extend(
+            [
+                UniqueCascadingSingleChoiceElement(
+                    parameter_form=CascadingSingleChoiceElementExtended(
+                        title=Title("Specific users"),
+                        name="specific_users",
+                        parameter_form=ListUniqueSelection(
+                            prefill=DefaultValue([]),
+                            single_choice_prefill=InputHint(Title("Select user")),
+                            single_choice_type=SingleChoice,
+                            elements=[
+                                UniqueSingleChoiceElement(
+                                    parameter_form=SingleChoiceElementExtended(
+                                        name=ident,
+                                        title=Title(title),  # astrein: disable=localization
+                                    )
+                                )
+                                for ident, title in _get_sorted_users()
+                            ],
+                            custom_validate=[
+                                LengthInRange(
+                                    min_value=1,
+                                    error_msg=Message("Please add at least one user."),
+                                ),
+                            ],
+                        ),
+                    ),
+                ),
+                UniqueCascadingSingleChoiceElement(
+                    parameter_form=CascadingSingleChoiceElementExtended(
+                        title=Title("All users"),
+                        name="all_users",
+                        parameter_form=FixedValue(value=None),
+                    ),
+                ),
+            ]
+        )
+
         return [
             ConditionalNotificationDialogWidget(
                 items=[
@@ -1478,105 +1557,11 @@ def recipient() -> QuickSetupStage:
                                 prefill=DefaultValue([("all_contacts_affected", None)]),
                                 single_choice_type=CascadingSingleChoice,
                                 cascading_single_choice_layout=CascadingSingleChoiceLayout.horizontal,
-                                elements=[
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("All contacts of the affected object"),
-                                            name="all_contacts_affected",
-                                            parameter_form=FixedValue(value=None),
-                                        ),
-                                    ),
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("All users with an email address"),
-                                            name="all_email_users",
-                                            parameter_form=FixedValue(value=None),
-                                        ),
-                                    ),
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("Contact group"),
-                                            name="contact_group",
-                                            parameter_form=ListUniqueSelection(
-                                                prefill=DefaultValue([]),
-                                                single_choice_prefill=InputHint(
-                                                    Title("Select contact group")
-                                                ),
-                                                single_choice_type=SingleChoice,
-                                                elements=_contact_group_choice(),
-                                                custom_validate=[
-                                                    LengthInRange(
-                                                        min_value=1,
-                                                        error_msg=Message(
-                                                            "Please add at least one contact group"
-                                                        ),
-                                                    )
-                                                ],
-                                            ),
-                                        ),
-                                    ),
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("Explicit email addresses"),
-                                            name="explicit_email_addresses",
-                                            parameter_form=ListOfStrings(
-                                                layout=ListOfStringsLayout.vertical,
-                                                string_spec=String(
-                                                    custom_validate=[EmailAddress()],
-                                                ),
-                                                custom_validate=[
-                                                    LengthInRange(
-                                                        min_value=1,
-                                                        error_msg=Message(
-                                                            "Please add at least one email address"
-                                                        ),
-                                                    ),
-                                                ],
-                                            ),
-                                        ),
-                                    ),
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("Specific users"),
-                                            name="specific_users",
-                                            parameter_form=ListUniqueSelection(
-                                                prefill=DefaultValue([]),
-                                                single_choice_prefill=InputHint(
-                                                    Title("Select user")
-                                                ),
-                                                single_choice_type=SingleChoice,
-                                                elements=[
-                                                    UniqueSingleChoiceElement(
-                                                        parameter_form=SingleChoiceElementExtended(
-                                                            name=ident,
-                                                            title=Title(title),  # pylint: disable=localization-of-non-literal-string
-                                                        )
-                                                    )
-                                                    for ident, title in _get_sorted_users()
-                                                ],
-                                                custom_validate=[
-                                                    LengthInRange(
-                                                        min_value=1,
-                                                        error_msg=Message(
-                                                            "Please add at least one user"
-                                                        ),
-                                                    ),
-                                                ],
-                                            ),
-                                        ),
-                                    ),
-                                    UniqueCascadingSingleChoiceElement(
-                                        parameter_form=CascadingSingleChoiceElementExtended(
-                                            title=Title("All users"),
-                                            name="all_users",
-                                            parameter_form=FixedValue(value=None),
-                                        ),
-                                    ),
-                                ],
+                                elements=recipient_elements,
                                 add_element_label=Label("Add recipient"),
                                 custom_validate=[
                                     not_empty(
-                                        error_msg=Message("Please add at least one recipient")
+                                        error_msg=Message("Please add at least one recipient.")
                                     )
                                 ],
                             ),
@@ -1600,6 +1585,17 @@ def recipient() -> QuickSetupStage:
                                                     Title("Select contact group")
                                                 ),
                                                 single_choice_type=SingleChoice,
+                                                help_text=Help(
+                                                    "Restricts the list of "
+                                                    "contacts created by the "
+                                                    "previous options to those "
+                                                    "who are members of the "
+                                                    "selected contact groups. If "
+                                                    "more than one contact group "
+                                                    "is selected, the contact "
+                                                    "must be a member of all "
+                                                    "selected groups."
+                                                ),
                                                 elements=_contact_group_choice(),
                                                 custom_validate=[
                                                     LengthInRange(
@@ -1651,7 +1647,7 @@ def recipient() -> QuickSetupStage:
                                                     LengthInRange(
                                                         min_value=1,
                                                         error_msg=Message(
-                                                            "Please add at least one macro"
+                                                            "Please add at least one macro."
                                                         ),
                                                     ),
                                                     custom_macros_cannot_be_empty,
@@ -1716,7 +1712,7 @@ def validate_throttling_values(values: tuple[object, ...]) -> None:
 
 
 def sending_conditions() -> QuickSetupStage:
-    def _components() -> Sequence[Widget]:
+    def _components(_ctx: QuickSetupContext) -> Sequence[Widget]:
         return [
             FormSpecWrapper(
                 id=FormSpecId("sending_conditions"),
@@ -1734,7 +1730,9 @@ def sending_conditions() -> QuickSetupStage:
                                             elements=[
                                                 SingleChoiceElementExtended(
                                                     name=name,
-                                                    title=Title(title),  # pylint: disable=localization-of-non-literal-string
+                                                    title=Title(  # astrein: disable=localization
+                                                        title
+                                                    ),
                                                 )
                                                 for name, title in _get_time_periods()
                                             ],
@@ -1773,7 +1771,7 @@ def sending_conditions() -> QuickSetupStage:
                                                 Integer(
                                                     label=Label("send every"),
                                                     prefill=DefaultValue(5),
-                                                    unit_symbol="notifications",
+                                                    unit_symbol=_("notifications"),
                                                 ),
                                             ],
                                             layout="horizontal",
@@ -1790,7 +1788,7 @@ def sending_conditions() -> QuickSetupStage:
                                 elements={
                                     "by_plugin_output": DictElement(
                                         parameter_form=String(
-                                            title=Title("By plugin output"),
+                                            title=Title("By plug-in output"),
                                             help_text=Help(
                                                 "The text entered here is "
                                                 "handled as a regular expression "
@@ -1802,9 +1800,10 @@ def sending_conditions() -> QuickSetupStage:
                                             custom_validate=[
                                                 not_empty(
                                                     error_msg=Message(
-                                                        "Enter a plugin output to define what to filter for."
+                                                        "Enter a plug-in output to define what to filter for."
                                                     )
-                                                )
+                                                ),
+                                                IsValidRegularExpression(),
                                             ],
                                         )
                                     ),
@@ -1824,7 +1823,8 @@ def sending_conditions() -> QuickSetupStage:
                                                     error_msg=Message(
                                                         "Please enter a comment to filter for."
                                                     )
-                                                )
+                                                ),
+                                                IsValidRegularExpression(),
                                             ],
                                         )
                                     ),
@@ -1856,7 +1856,7 @@ def sending_conditions() -> QuickSetupStage:
 
 
 def general_properties() -> QuickSetupStage:
-    def _components() -> Sequence[Widget]:
+    def _components(_ctx: QuickSetupContext) -> Sequence[Widget]:
         return [
             FormSpecWrapper(
                 id=FormSpecId("general_properties"),
@@ -1941,19 +1941,23 @@ def save_and_test_action(
     mode: QuickSetupActionMode,
     _progress_logger: ProgressLogger,
     object_id: str | None,
-    use_git: bool,
-    pprint_value: bool,
+    ctx: QuickSetupContext,
 ) -> str:
-    match mode:
-        case QuickSetupActionMode.SAVE:
-            _save(all_stages_form_data, use_git=use_git, pprint_value=pprint_value)
-            result_msg = _("New notification rule successfully created!")
-        case QuickSetupActionMode.EDIT:
-            assert object_id is not None
-            _edit(all_stages_form_data, object_id, use_git=use_git, pprint_value=pprint_value)
-            result_msg = _("Notification rule successfully edited!")
-        case _:
-            raise ValueError(f"Unknown mode {mode}")
+    result_msg = _save_or_edit(
+        all_stages_form_data,
+        mode,
+        _progress_logger,
+        object_id,
+        pprint_value=ctx.pprint_value,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=ctx.use_git,
+            local_site=omd_site(),
+            user_id=logged_in_user.id,
+        ),
+    )
+    # We don't forward the search parameter, so that we don't hide notifications
+    # when testing them in the "Test notifications" mode.
     return mode_url("test_notifications", result=result_msg)
 
 
@@ -1962,30 +1966,88 @@ def save_and_new_action(
     mode: QuickSetupActionMode,
     _progress_logger: ProgressLogger,
     object_id: str | None,
-    use_git: bool,
-    pprint_value: bool,
+    ctx: QuickSetupContext,
 ) -> str:
-    match mode:
-        case QuickSetupActionMode.SAVE:
-            _save(all_stages_form_data, use_git=use_git, pprint_value=pprint_value)
-            result_msg = _("New notification rule successfully created!")
-        case QuickSetupActionMode.EDIT:
-            assert object_id is not None
-            _edit(all_stages_form_data, object_id, use_git=use_git, pprint_value=pprint_value)
-            result_msg = _("Notification rule successfully edited!")
-        case _:
-            raise ValueError(f"Unknown mode {mode}")
+    result_msg = _save_or_edit(
+        all_stages_form_data,
+        mode,
+        _progress_logger,
+        object_id,
+        pprint_value=ctx.pprint_value,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=ctx.use_git,
+            local_site=omd_site(),
+            user_id=logged_in_user.id,
+        ),
+    )
+    search = request.get_str_input("search", "")
     return mode_url(
-        "notification_rule_quick_setup",
-        result=result_msg,
+        "notification_rule_quick_setup", result=result_msg, **({"search": search} if search else {})
     )
 
 
-def register(quick_setup_registry: QuickSetupRegistry) -> None:
-    quick_setup_registry.register(quick_setup_notifications)
+def save_and_view_action(
+    all_stages_form_data: ParsedFormData,
+    mode: QuickSetupActionMode,
+    _progress_logger: ProgressLogger,
+    object_id: str | None,
+    ctx: QuickSetupContext,
+) -> str:
+    result_msg = _save_or_edit(
+        all_stages_form_data,
+        mode,
+        _progress_logger,
+        object_id,
+        pprint_value=ctx.pprint_value,
+        pending_changes=_pending_changes(
+            active_config.sites,
+            use_git=ctx.use_git,
+            local_site=omd_site(),
+            user_id=logged_in_user.id,
+        ),
+    )
+    search = request.get_str_input("search", "")
+    return mode_url("notifications", result=result_msg, **({"search": search} if search else {}))
 
 
-def _save(all_stages_form_data: ParsedFormData, *, use_git: bool, pprint_value: bool) -> None:
+def _save_or_edit(
+    all_stages_form_data: ParsedFormData,
+    mode: QuickSetupActionMode,
+    _progress_logger: ProgressLogger,
+    object_id: str | None,
+    *,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
+) -> str:
+    match mode:
+        case QuickSetupActionMode.SAVE:
+            _save(all_stages_form_data, pprint_value=pprint_value, pending_changes=pending_changes)
+            result_msg = _("New notification rule successfully created!")
+        case QuickSetupActionMode.EDIT:
+            assert object_id is not None
+            _edit(
+                all_stages_form_data,
+                object_id,
+                pprint_value=pprint_value,
+                pending_changes=pending_changes,
+            )
+            result_msg = _("Notification rule successfully edited!")
+        case _:
+            raise ValueError(f"Unknown mode {mode}")
+    return result_msg
+
+
+def register(edition: Edition, quick_setup_registry: QuickSetupRegistry) -> None:
+    quick_setup_registry.register(quick_setup_notifications(edition))
+
+
+def _save(
+    all_stages_form_data: ParsedFormData,
+    *,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
+) -> None:
     config_file = NotificationRuleConfigFile()
     notifications_rules = list(config_file.load_for_modification())
     notifications_rules += [
@@ -1994,12 +2056,16 @@ def _save(all_stages_form_data: ParsedFormData, *, use_git: bool, pprint_value: 
     config_file.rule_created(
         notifications_rules,
         pprint_value=pprint_value,
-        use_git=use_git,
+        pending_changes=pending_changes,
     )
 
 
 def _edit(
-    all_stages_form_data: ParsedFormData, object_id: str, *, use_git: bool, pprint_value: bool
+    all_stages_form_data: ParsedFormData,
+    object_id: str,
+    *,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     config_file = NotificationRuleConfigFile()
     notification_rules = list(config_file.load_for_modification())
@@ -2013,7 +2079,10 @@ def _edit(
             break
 
     config_file.rule_updated(
-        rules=notification_rules, rule_number=rule_nr, pprint_value=pprint_value, use_git=use_git
+        rules=notification_rules,
+        rule_number=rule_nr,
+        pprint_value=pprint_value,
+        pending_changes=pending_changes,
     )
 
 
@@ -2026,29 +2095,57 @@ def load_notifications(object_id: str) -> ParsedFormData:
     return {}
 
 
-quick_setup_notifications = QuickSetup(
-    title=_("Notification rule"),
-    id=QuickSetupId("notification_rule"),
-    stages=[
-        triggering_events,
-        filter_for_hosts_and_services,
-        notification_method,
-        recipient,
-        sending_conditions,
-        general_properties,
-    ],
-    actions=[
-        QuickSetupAction(
-            id=ActionId("apply_and_test"),
-            label=_("Apply & test notification rule"),
-            action=save_and_test_action,
+def quick_setup_notifications(edition: Edition) -> QuickSetup:
+    return QuickSetup(
+        title=_("Notification rule"),
+        id=QuickSetupId("notification_rule"),
+        stages=[
+            triggering_events,
+            filter_for_hosts_and_services,
+            notification_method,
+            lambda: recipient(edition),
+            sending_conditions,
+            general_properties,
+        ],
+        actions=[
+            QuickSetupAction(
+                id=ActionId("apply_and_test"),
+                label=_("Apply & test notification rule"),
+                action=save_and_test_action,
+            ),
+            QuickSetupAction(
+                id=ActionId("apply_and_create_new"),
+                label=_("Apply & create another rule"),
+                icon=QuickSetupActionButtonIcon(name="checkmark-plus"),
+                action=save_and_new_action,
+                modes=[QuickSetupActionMode.SAVE],
+            ),
+            QuickSetupAction(
+                id=ActionId("apply_and_view"),
+                label=_("Apply"),
+                action=save_and_view_action,
+                modes=[QuickSetupActionMode.EDIT],
+            ),
+        ],
+        load_data=load_notifications,
+    )
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
         ),
-        QuickSetupAction(
-            id=ActionId("apply_and_create_new"),
-            label=_("Apply & create another rule"),
-            icon=QuickSetupActionButtonIcon(name="checkmark-plus"),
-            action=save_and_new_action,
-        ),
-    ],
-    load_data=load_notifications,
-)
+    )

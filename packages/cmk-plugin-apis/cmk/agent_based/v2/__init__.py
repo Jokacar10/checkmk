@@ -11,10 +11,6 @@ aware of when migrating your plug-in to this API version.
 
 Note that changes are expressed in relation to the API version 1.
 
-You can find a script in `doc/treasures/migration_helpers/` that
-will do most of the migration for you. This script is not officially
-supported, so use at your own risk.
-
 `type_defs` module is dissolved
 *******************************
 The `type_defs` module has been dissolved.
@@ -112,7 +108,13 @@ from cmk.agent_based.v1.type_defs import (
 )
 
 from . import clusterize, render
-from ._check_levels import check_levels, FixedLevelsT, LevelsT, NoLevelsT, PredictiveLevelsT
+from ._check_levels import (
+    check_levels,
+    FixedLevelsT,
+    LevelsT,
+    NoLevelsT,
+    PredictiveLevelsT,
+)
 from ._get_average import get_average
 from ._plugins import (
     AgentParseFunction,

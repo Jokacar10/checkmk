@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 #   .--NodeGen.------------------------------------------------------------.
 #   |              _   _           _       ____                            |
 #   |             | \ | | ___   __| | ___ / ___| ___ _ __                  |
@@ -12,24 +13,33 @@
 #   |                                                                      |
 #   +----------------------------------------------------------------------+
 
-from typing import override
+from collections.abc import Mapping
+from typing import override, TypedDict
 
 from cmk.bi.actions import BIActionSchema, BICallARuleAction, BIStateOfHostActionSchema
 from cmk.bi.lib import ABCBICompiledNode, ABCBISearcher, create_nested_schema
 from cmk.bi.node_generator_interface import ABCBINodeGenerator
 from cmk.bi.schema import Schema
 from cmk.bi.search import BIEmptySearchSchema, BISearchSchema
-from cmk.utils.macros import MacroMapping
+from cmk.bi.type_defs import ActionSerialized, SearchSerialized
+
+
+class BINodeGeneratorSerialized(TypedDict):
+    search: SearchSerialized
+    action: ActionSerialized
 
 
 class BINodeGenerator(ABCBINodeGenerator):
     @override
     @classmethod
-    def schema(cls) -> type["BINodeGeneratorSchema"]:
+    @override
+    def schema(cls) -> type[BINodeGeneratorSchema]:
         return BINodeGeneratorSchema
 
     @override
-    def compile(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[ABCBICompiledNode]:
+    def compile(
+        self, macros: Mapping[str, str], bi_searcher: ABCBISearcher
+    ) -> list[ABCBICompiledNode]:
         search_results = self.search.execute(macros, bi_searcher)
 
         # Note: This feature is currently unused
@@ -44,7 +54,7 @@ class BINodeGenerator(ABCBINodeGenerator):
 
         return sorted(self.action.execute_search_results(search_results, macros, bi_searcher))
 
-    def serialize(self):
+    def serialize(self) -> BINodeGeneratorSerialized:
         return {
             "search": self.search.serialize(),
             "action": self.action.serialize(),

@@ -2,15 +2,15 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from collections.abc import Callable, Mapping
 
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Callable, Mapping, Sequence
+
+from cmk.ccc.store import load_mk_file
 from cmk.ccc.version import Edition, edition
-from cmk.gui.form_specs.private import ListExtended
-from cmk.gui.mkeventd import (
-    service_levels,
-    syslog_facilities,
-    syslog_priorities,
-)
+from cmk.ec.syslog import SyslogFacility, SyslogPriority
+from cmk.rulesets.internal.form_specs import ListExtended
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoice,
@@ -34,7 +34,28 @@ from cmk.rulesets.v1.form_specs import (
     validators,
 )
 from cmk.rulesets.v1.rule_specs import SpecialAgent, Topic
-from cmk.utils.paths import omd_root
+from cmk.utils.paths import default_config_dir, omd_root
+
+# Keep in sync with mkeventd_service_levels default in cmk/gui/plugins/config/base.py
+_DEFAULT_SERVICE_LEVELS: Sequence[tuple[int, str]] = [
+    (0, "(no Service level)"),
+    (10, "Silver"),
+    (20, "Gold"),
+    (30, "Platinum"),
+]
+
+
+def _load_service_levels() -> Sequence[tuple[int, str]]:
+    """Load the mkeventd_service_levels global setting from the Setup GUI config.
+
+    This loads the setting directly from globals.mk to avoid importing the GUI module.
+    """
+    settings = load_mk_file(
+        default_config_dir / "multisite.d/wato/global.mk", default={}, lock=False
+    )
+    service_levels = settings.get("mkeventd_service_levels", _DEFAULT_SERVICE_LEVELS)
+    assert isinstance(service_levels, Sequence)
+    return service_levels
 
 
 def _valuespec_special_agents_datadog() -> Dictionary:
@@ -61,7 +82,7 @@ def _valuespec_special_agents_datadog() -> Dictionary:
                         "app_key": DictElement(
                             required=True,
                             parameter_form=Password(
-                                title=Title("Application Key"),
+                                title=Title("Application key"),
                                 custom_validate=(validators.LengthInRange(min_value=1),),
                                 migrate=migrate_to_password,
                             ),
@@ -133,7 +154,7 @@ def _valuespec_special_agents_datadog() -> Dictionary:
 
 
 def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
-    if edition(omd_root) is Edition.CSE:  # disabled in CSE
+    if edition(omd_root) is Edition.CLOUD:  # disabled in Cloud
         return {}
     return {
         "events": DictElement(
@@ -153,8 +174,8 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             help_text=Help(
                                 "During each run, the agent will fetch events which are at "
                                 "maximum this old. The agent memorizes events already fetched "
-                                "during the last run, s.t. no event will be sent to the event "
-                                "console multiple times. Setting this value lower than the "
+                                "during the last run, s.t. no event will be sent to the Event "
+                                "Console multiple times. Setting this value lower than the "
                                 "check interval of the host will result in missing events. "
                                 "Also note that the Datadog API allows for creating new events "
                                 "which lie in the past. Such events will be missed by the "
@@ -214,10 +235,10 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             elements=[
                                 CascadingSingleChoiceElement(
                                     name=name,
-                                    title=Title(name),  # pylint: disable=localization-of-non-literal-string
-                                    parameter_form=FixedValue(value=value),
+                                    title=Title(name),  # astrein: disable=localization
+                                    parameter_form=FixedValue(value=value, label=Label("")),
                                 )
-                                for value, name in syslog_facilities
+                                for value, name in SyslogFacility.NAMES.items()
                             ],
                             prefill=DefaultValue("user"),
                             migrate=_migrate_facility,
@@ -233,10 +254,10 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             elements=[
                                 CascadingSingleChoiceElement(
                                     name=name,
-                                    title=Title(name),  # pylint: disable=localization-of-non-literal-string
-                                    parameter_form=FixedValue(value=value),
+                                    title=Title(name),  # astrein: disable=localization
+                                    parameter_form=FixedValue(value=value, label=Label("")),
                                 )
-                                for value, name in syslog_priorities
+                                for value, name in SyslogPriority.NAMES.items()
                             ],
                             prefill=DefaultValue("alert"),
                             migrate=_migrate_priority,
@@ -248,10 +269,10 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             elements=[
                                 CascadingSingleChoiceElement(
                                     name=_format_service_level(value),
-                                    title=Title(name),  # pylint: disable=localization-of-non-literal-string
-                                    parameter_form=FixedValue(value=value),
+                                    title=Title(name),  # astrein: disable=localization
+                                    parameter_form=FixedValue(value=value, label=Label("")),
                                 )
-                                for value, name in service_levels()
+                                for value, name in _load_service_levels()
                             ],
                             title=Title("Service level"),
                             help_text=Help(
@@ -279,11 +300,13 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                                 "Add text of events to data forwarded to the Event Console. "
                                 "Newline characters are replaced by '~'."
                             ),
-                            migrate=lambda value: value
-                            if isinstance(value, str)
-                            else "add_text"
-                            if value is True
-                            else "do_not_add_text",
+                            migrate=lambda value: (
+                                value
+                                if isinstance(value, str)
+                                else "add_text"
+                                if value is True
+                                else "do_not_add_text"
+                            ),
                         ),
                     ),
                 },
@@ -294,7 +317,7 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
             parameter_form=Dictionary(
                 title=Title("Fetch logs"),
                 help_text=Help(
-                    "Fetch logs of your datadog instance. Fetched logs will be forwared to the "
+                    "Fetch logs of your Datadog instance. Fetched logs will be forwarded to the "
                     "Event Console of the site where the special agent is executed."
                 ),
                 elements={
@@ -305,8 +328,8 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             help_text=Help(
                                 "During each run, the agent will fetch logs which are at "
                                 "maximum this old. The agent memorizes logs already fetched "
-                                "during the last run, s.t. no logs will be sent to the event "
-                                "console multiple times. Setting this value lower than the "
+                                "during the last run, s.t. no logs will be sent to the Event "
+                                "Console multiple times. Setting this value lower than the "
                                 "check interval of the host will result in missing logs. "
                             ),
                             migrate=_migrate_to_float,
@@ -326,8 +349,8 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                         parameter_form=String(
                             title=Title("Log search query"),
                             help_text=Help(
-                                "Query to speficy which logs should be forwarded to the event "
-                                "console. Use the Datadog "
+                                "Query to specify which logs should be forwarded to the Event "
+                                "Console. Use the Datadog "
                                 "<a href='https://docs.datadoghq.com/logs/explorer/search_syntax'>log search syntax</a>."
                             ),
                         ),
@@ -353,10 +376,10 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             elements=[
                                 CascadingSingleChoiceElement(
                                     name=name,
-                                    title=Title(name),  # pylint: disable=localization-of-non-literal-string
-                                    parameter_form=FixedValue(value=value),
+                                    title=Title(name),  # astrein: disable=localization
+                                    parameter_form=FixedValue(value=value, label=Label("")),
                                 )
-                                for value, name in syslog_facilities
+                                for value, name in SyslogFacility.NAMES.items()
                             ],
                             prefill=DefaultValue("user"),
                             migrate=_migrate_facility,
@@ -368,10 +391,10 @@ def _fetch_events_and_logs_elements() -> Mapping[str, DictElement]:
                             elements=[
                                 CascadingSingleChoiceElement(
                                     name=_format_service_level(value),
-                                    title=Title(name),  # pylint: disable=localization-of-non-literal-string
-                                    parameter_form=FixedValue(value=value),
+                                    title=Title(name),  # astrein: disable=localization
+                                    parameter_form=FixedValue(value=value, label=Label("")),
                                 )
-                                for value, name in service_levels()
+                                for value, name in _load_service_levels()
                             ],
                             title=Title("Service level"),
                             help_text=Help(
@@ -418,7 +441,7 @@ def _migrate_to_float(v: object) -> float:
     >>> _migrate_to_float(1.0)
     1.0
     """
-    match v:
+    match v:  # type: ignore[exhaustive-match]
         case int() | float():
             return float(v)
     raise ValueError(f"Expected int or float, got {type(v)}")
@@ -428,7 +451,7 @@ def _tuple_do_dict_with_keys(*keys: str) -> Callable[[object], Mapping[str, obje
     def _tuple_to_dict(
         param: object,
     ) -> Mapping[str, object]:
-        match param:
+        match param:  # type: ignore[exhaustive-match]
             case tuple():
                 return dict(zip(keys, param))
             case dict() as already_migrated:
@@ -439,31 +462,37 @@ def _tuple_do_dict_with_keys(*keys: str) -> Callable[[object], Mapping[str, obje
 
 
 def _migrate_facility(value: object) -> tuple[str, int]:
-    match value:
+    match value:  # type: ignore[exhaustive-match]
         case tuple((str(s), int(i))):
             return (s, i)
         case int(i):
-            return next((name, facility) for facility, name in syslog_facilities if facility == i)
+            return next(
+                (name, facility) for facility, name in SyslogFacility.NAMES.items() if facility == i
+            )
     raise ValueError(f"Invalid facility value: {value!r}")
 
 
 def _migrate_priority(value: object) -> tuple[str, int]:
-    match value:
+    match value:  # type: ignore[exhaustive-match]
         case tuple((str(s), int(i))):
             return (s, i)
         case int(i):
-            return next((name, priority) for priority, name in syslog_priorities if priority == i)
+            return next(
+                (name, priority) for priority, name in SyslogPriority.NAMES.items() if priority == i
+            )
     raise ValueError(f"Invalid priority value: {value!r}")
 
 
 def _migrate_service_levels(value: object) -> tuple[str, int]:
-    match value:
+    match value:  # type: ignore[exhaustive-match]
         case tuple((str(s), int(i))) if s.startswith("internal_id_"):
             # Already migrated to e.g. ("internal_id_10", 10)
             return s, i
         case int(i) | tuple((str(_), int(i))):
             return next(
-                (_format_service_level(i), value) for value, name in service_levels() if value == i
+                (_format_service_level(i), value)
+                for value, name in _load_service_levels()
+                if value == i
             )
     raise ValueError(f"Invalid priority value: {value!r}")
 

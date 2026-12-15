@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_skype_mobile():
+def _parameter_valuespec_skype_mobile() -> Dictionary:
     return Dictionary(
         elements=[
             (

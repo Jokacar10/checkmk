@@ -1,0 +1,30 @@
+title: AWS DynamoDB: Write Capacity (deprecated)
+agents: aws
+catalog: cloud/aws
+license: GPLv2
+distribution: check_mk
+description:
+ This check and the associated special agent (agent_aws) are deprecated
+ and will be removed in a future version.
+
+ Please configure the new special agent using the
+ "Amazon Web Services (AWS)" ruleset.
+
+ This check monitors the write capacity of DynamoDB tables based on the
+ Cloudwatch metric "ConsumedWriteCapacityUnits". It reports both the
+ average consumption as well as the minimum and maximum consumption of
+ individual requests. The check also computes the average usage in
+ percent based on a limit value on the average consumption. For
+ provisioned tables, this limit value can be fetched from the API. For
+ on-demand tables, you have to configure a limit value yourself,
+ otherwise, the average usage will not be computed.
+
+ Upper and lower levels for this check can be configured using the
+ rule "AWS/DynamoDB read/write capacity (deprecated)". By default, there are upper
+ levels on the average usage at 80/90%.
+
+ To make this check work, you have to configure the related special
+ agent {Amazon Web Services (AWS) (deprecated)}.
+
+discovery:
+ One service is created.

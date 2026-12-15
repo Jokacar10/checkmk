@@ -2,8 +2,11 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+from http import HTTPStatus
 from typing import Annotated
 
+from cmk.gui.dashboard.store import get_all_dashboards
+from cmk.gui.dashboard.token_util import disable_dashboard_token
 from cmk.gui.openapi.framework import (
     ApiContext,
     APIVersion,
@@ -15,31 +18,26 @@ from cmk.gui.openapi.framework import (
     QueryParam,
     VersionedEndpoint,
 )
-from cmk.gui.openapi.framework.model import api_model, ApiOmitted
+from cmk.gui.openapi.framework.model import ApiOmitted
 from cmk.gui.openapi.restful_objects.constructors import object_href
 from cmk.gui.openapi.utils import ProblemException
 from cmk.gui.type_defs import AnnotatedUserId
 
-from ..store import get_all_dashboards, save_all_dashboards
 from ._family import DASHBOARD_FAMILY
 from ._utils import (
     get_permitted_user_id,
-    PERMISSIONS_DASHBOARD,
+    make_pending_changes,
+    PERMISSIONS_DASHBOARD_EDIT,
+    save_dashboard_to_file,
     serialize_relative_grid_dashboard,
-    sync_user_to_remotes,
 )
-from .model.dashboard import BaseRelativeGridDashboardRequest, RelativeGridDashboardResponse
+from .model.dashboard import RelativeGridDashboardRequest, RelativeGridDashboardResponse
 from .model.response_model import RelativeGridDashboardDomainObject
-
-
-@api_model
-class EditDashboardV1(BaseRelativeGridDashboardRequest):
-    pass
 
 
 def edit_relative_grid_dashboard_v1(
     api_context: ApiContext,
-    body: EditDashboardV1,
+    body: RelativeGridDashboardRequest,
     dashboard_id: Annotated[
         str,
         PathParam(description="Dashboard ID", example="main"),
@@ -59,19 +57,30 @@ def edit_relative_grid_dashboard_v1(
     dashboards = get_all_dashboards()
     if key not in dashboards:
         raise ProblemException(
-            status=404,
+            status=HTTPStatus.NOT_FOUND,
             title="Dashboard not found",
             detail=f"The dashboard with ID '{dashboard_id}' does not exist for user '{user_id}'.",
         )
 
-    embedded_views = dashboards[key].get("embedded_views", {})
-    body.validate(api_context, embedded_views=embedded_views)
+    old_dashboard = dashboards[key]
+    embedded_views = old_dashboard.get("embedded_views", {})
+    body.validate(
+        api_context, embedded_views=embedded_views, stored_widgets=old_dashboard["widgets"]
+    )
 
-    dashboards[key] = body.to_internal(user_id, dashboard_id, embedded_views)
-    save_all_dashboards()
-    sync_user_to_remotes(api_context.config.sites)
+    new_dashboard = body.to_internal(user_id, embedded_views, old_dashboard.get("public_token_id"))
+
+    save_dashboard_to_file(
+        api_context.config.sites,
+        new_dashboard,
+        user_id,
+        pending_changes=make_pending_changes(api_context),
+        old_dashboard_id=dashboard_id,
+    )
+    disable_dashboard_token(new_dashboard)
+
     return serialize_relative_grid_dashboard(
-        dashboard_id, RelativeGridDashboardResponse.from_internal(dashboards[key])
+        body.dashboard_id, RelativeGridDashboardResponse.from_internal(new_dashboard)
     )
 
 
@@ -81,7 +90,7 @@ ENDPOINT_EDIT_RELATIVE_GRID_DASHBOARD = VersionedEndpoint(
         link_relation="cmk/edit_dashboard_relative_grid",
         method="put",
     ),
-    permissions=EndpointPermissions(required=PERMISSIONS_DASHBOARD),
+    permissions=EndpointPermissions(required=PERMISSIONS_DASHBOARD_EDIT),
     doc=EndpointDoc(family=DASHBOARD_FAMILY.name),
     versions={APIVersion.UNSTABLE: EndpointHandler(handler=edit_relative_grid_dashboard_v1)},
 )

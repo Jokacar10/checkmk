@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_fireeye_mailq():
+def _parameter_valuespec_fireeye_mailq() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -55,6 +56,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fireeye_mailq,
-        title=lambda: _("Fireeye Mail Queues"),
+        title=lambda: _("FireEye mail queues"),
     )
 )

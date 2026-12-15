@@ -1,0 +1,19 @@
+title: Checkmk Event Console: Events per Host or Application
+agents: active
+catalog: agentless
+license: GPLv2
+distribution: check_mk
+
+item:
+ Name of the application
+
+description:
+ Checks the Event Console for open events for a host - either for any events or
+ for those with certain application names. This check can be used for having the
+ event status visible in the normal monitoring views. Note: only events of those
+ hosts that are part of the monitoring can be checked that way.
+
+ The service state is the worst state of all open and acknowledged events, or OK
+ if there are none. Optionally, acknowledged events can be ignored for the
+ service state computation, so that only open events determine the state. The
+ summary always counts both open and acknowledged events.

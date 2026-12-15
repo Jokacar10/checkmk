@@ -36,6 +36,7 @@ OS_PACKAGES    += xinetd
 OS_PACKAGES    += freeradius-utils
 OS_PACKAGES    += bc # Needed by some third-party check plugins
 OS_PACKAGES    += file # Needed by some third-party check plugins
+OS_PACKAGES    += procps # needed for having pgrep available
 #
 # Checkmk build specific packages below
 #
@@ -50,15 +51,13 @@ OS_PACKAGES    += libfl2 # needed by heirloom-pkgtools
 OS_PACKAGES    += poppler-utils # needed for preview of PDF in reporting
 OS_PACKAGES    += libffi8ubuntu1 # needed for pyOpenSSL and dependant
 OS_PACKAGES    += libpq5
+OS_PACKAGES    += libzstd1
 USERADD_OPTIONS   =
 ADD_USER_TO_GROUP = gpasswd -a %(user)s %(group)s
 APACHE_CONF_DIR   = /etc/apache2/conf.d
 APACHE_INIT_NAME  = apache2
 APACHE_USER       = www-data
 APACHE_CTL        = /usr/sbin/apache2ctl
-APACHE_MODULE_DIR = /usr/lib/apache2/modules
 APACHE_MODULE_DIR_64 = /usr/lib/apache2/modules
-HTPASSWD_BIN      = /usr/bin/htpasswd
 ARCH              = $(shell dpkg --print-architecture)
-MOUNT_OPTIONS     =
 INIT_CMD          = /etc/init.d/%(name)s %(action)s

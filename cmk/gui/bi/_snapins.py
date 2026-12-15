@@ -3,18 +3,22 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Mapping
-from typing import Any
+# mypy: disable-error-code="explicit-any"
 
-from cmk.gui import bi
+from collections.abc import Mapping
+from typing import Any, override
+
 from cmk.gui.config import Config
 from cmk.gui.htmllib.foldable_container import foldable_container
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
 from cmk.gui.sidebar import bulletlink, SidebarSnapin, SnapinRegistry
-from cmk.gui.utils.urls import makeuri_contextless, urlencode
+from cmk.web.utils.urls import makeuri_contextless, urlencode
+
+from ._packs import aggregation_group_choices, get_aggregation_group_trees
 
 
 def register(snapin_registry: SnapinRegistry) -> None:
@@ -24,41 +28,50 @@ def register(snapin_registry: SnapinRegistry) -> None:
 
 class SidebarSnapinAggregationGroupList(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "biaggr_groups"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("BI aggregation groups")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("A direct link to all groups of BI aggregations")
 
+    @override
     def show(self, config: Config) -> None:
-        html.open_ul()
-        for _ident, group in bi.aggregation_group_choices():
-            bulletlink(group, "view.py?view_name=aggr_group&aggr_group=%s" % urlencode(group))
-        html.close_ul()
+        if len(aggregation_group_choices()):
+            html.open_ul()
+            for _ident, group in aggregation_group_choices():
+                bulletlink(group, "view.py?view_name=aggr_group&aggr_group=%s" % urlencode(group))
+            html.close_ul()
 
 
 class SidebarSnapinAggregationGroupTree(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "biaggr_groups_tree"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("BI aggregation groups tree")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("A direct link to all groups of BI aggregations organized as tree")
 
+    @override
     def show(self, config: Config) -> None:
         tree: dict[str, dict[str, Any]] = {}
-        for group in bi.get_aggregation_group_trees():
-            self._build_tree(tuple(group.split("/")), tree, tuple())
+        for group in get_aggregation_group_trees():
+            self._build_tree(tuple(group.split("/")), tree, ())
         self._render_tree(tree)
 
     def _build_tree(
@@ -91,12 +104,10 @@ class SidebarSnapinAggregationGroupTree(SidebarSnapin):
                 with foldable_container(
                     treename="bi_aggregation_group_trees",
                     id_=aggr_group_tree,
-                    isopen=False,
-                    title=HTMLWriter.render_a(
-                        group,
-                        href=fetch_url,
-                        target="main",
+                    isopen=user.get_tree_state(
+                        "bi_aggregation_group_trees", aggr_group_tree, False
                     ),
+                    title=HTMLWriter.render_a(group, href=fetch_url),
                 ):
                     self._render_tree(attrs["__children__"])
             else:

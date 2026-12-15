@@ -17,7 +17,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Tuple
 
 
-def _parameter_valuespec_mcafee_web_gateway():
+def _parameter_valuespec_mcafee_web_gateway() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -25,7 +25,7 @@ def _parameter_valuespec_mcafee_web_gateway():
                 Tuple(
                     title=_("Upper levels for infections"),
                     help=_(
-                        "Here you can specify upper levels for the number of "
+                        "Here, you can specify upper levels for the number of "
                         "infections detected by anti-malware engine."
                     ),
                     elements=[

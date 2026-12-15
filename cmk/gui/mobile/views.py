@@ -4,7 +4,6 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Sequence
-from functools import partial
 from typing import override
 
 from cmk.ccc.user import UserId
@@ -12,14 +11,15 @@ from cmk.gui.htmllib.html import html
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _, _l
 from cmk.gui.logged_in import user
-from cmk.gui.painter.v0 import Cell
+from cmk.gui.painter import Cell
 from cmk.gui.painter_options import PainterOptions
 from cmk.gui.type_defs import ColumnSpec, Rows, SorterSpec, ViewSpec, VisualLinkSpec
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.mobile import is_mobile
-from cmk.gui.views.layout import Layout
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.views.layout import Layout, make_link_renderer
 from cmk.gui.views.store import multisite_builtin_views
-from cmk.gui.visual_link import render_link_to_view
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName
 
 #   .--Views---------------------------------------------------------------.
 #   |                    __     ___                                        |
@@ -330,7 +330,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "status",
+            "icon": DynamicIconName("status"),
             "datasource": "hosts",
             "group_painters": [],
             "layout": "mobiledataset",
@@ -369,7 +369,7 @@ multisite_builtin_views.update(
                 ColumnSpec(name="host_pnpgraph"),
             ],
             "sorters": [],
-            "title": _l("Host status"),
+            "title": _l("Host state"),
             "owner": UserId.builtin(),
             "name": "mobile_hoststatus",
             "single_infos": ["host"],
@@ -575,7 +575,7 @@ multisite_builtin_views.update(
             "user_sortable": False,
             "play_sounds": False,
             "mustsearch": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "topic": "history",
             "datasource": "log",
             "group_painters": [ColumnSpec(name="log_date")],
@@ -639,7 +639,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "datasource": "log_events",
             "group_painters": [ColumnSpec(name="log_date")],
             "layout": "mobilelist",
@@ -661,7 +661,7 @@ multisite_builtin_views.update(
                 SorterSpec(sorter="log_time", negate=False),
                 SorterSpec(sorter="log_lineno", negate=False),
             ],
-            "title": _l("Events of host & services"),
+            "title": _l("Events of hosts & services"),
             "owner": UserId.builtin(),
             "single_infos": ["host"],
             "context": {
@@ -689,7 +689,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "datasource": "log_events",
             "group_painters": [ColumnSpec(name="log_date")],
             "layout": "mobilelist",
@@ -732,7 +732,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "topic": "history",
             "datasource": "log",
             "group_painters": [ColumnSpec(name="log_date")],
@@ -794,7 +794,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "topic": "history",
             "datasource": "log",
             "group_painters": [ColumnSpec(name="log_date")],
@@ -820,7 +820,7 @@ multisite_builtin_views.update(
                 SorterSpec(sorter="log_time", negate=False),
                 SorterSpec(sorter="log_lineno", negate=False),
             ],
-            "title": _l("Notifications of host & services"),
+            "title": _l("Notifications of hosts & services"),
             "owner": UserId.builtin(),
             "single_infos": ["host"],
             "context": {
@@ -857,7 +857,7 @@ multisite_builtin_views.update(
             "play_sounds": False,
             "mustsearch": False,
             "hidden": True,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "topic": "history",
             "datasource": "log",
             "group_painters": [ColumnSpec(name="log_date")],
@@ -919,10 +919,11 @@ multisite_builtin_views.update(
 def render_mobile_table(
     rows: Rows,
     view: ViewSpec,
-    group_cells: Sequence[Cell],
+    group_cells: Sequence[Cell],  # noqa: ARG001
     cells: Sequence[Cell],
     num_columns: int,
-    show_checkboxes: bool,
+    show_checkboxes: bool,  # noqa: ARG001
+    user_permissions: UserPermissions,
 ) -> None:
     if not is_mobile(request, response):
         html.show_error(_("This view can only be used in mobile mode."))
@@ -940,10 +941,11 @@ def render_mobile_table(
         html.open_tr()
         n = 0
         for cell in cells:
-            cell.paint_as_header()
+            cell.paint_as_header(html)
         html.close_tr()
 
-    link_renderer = partial(render_link_to_view, request=request)
+    link_renderer = make_link_renderer(request, user_permissions)
+
     # Paint data rows
     for row in rows:
         odd = "even" if odd == "odd" else "odd"
@@ -958,10 +960,12 @@ def render_mobile_table(
             else:
                 colspan = None
 
-            cell.paint(row, link_renderer, user=user, colspan=colspan)
+            cell.paint(row, link_renderer, user=user, writer=html, colspan=colspan)
         html.close_tr()
     html.close_table()
-    html.javascript('$("table.mobile a").attr("data-ajax", "false");')
+    html.call_ts_function(
+        function_name="mobile_disable_ajax_links", arguments={"selector": "table.mobile a"}
+    )
 
 
 class LayoutMobileTable(Layout):
@@ -989,17 +993,21 @@ class LayoutMobileTable(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        render_mobile_table(rows, view, group_cells, cells, num_columns, show_checkboxes)
+        render_mobile_table(
+            rows, view, group_cells, cells, num_columns, show_checkboxes, user_permissions
+        )
 
 
 def render_mobile_list(
     rows: Rows,
-    view: ViewSpec,
-    group_cells: Sequence[Cell],
+    view: ViewSpec,  # noqa: ARG001
+    group_cells: Sequence[Cell],  # noqa: ARG001
     cells: Sequence[Cell],
     num_columns: int,
-    show_checkboxes: bool,
+    show_checkboxes: bool,  # noqa: ARG001
+    user_permissions: UserPermissions,
 ) -> None:
     if not is_mobile(request, response):
         html.show_error(_("This view can only be used in mobile mode."))
@@ -1011,7 +1019,8 @@ def render_mobile_list(
 
     html.open_ul(class_="mobilelist", **{"data-role": "listview"})
 
-    link_renderer = partial(render_link_to_view, request=request)
+    link_renderer = make_link_renderer(request, user_permissions)
+
     # Paint data rows
     for row in rows:
         html.open_li()
@@ -1026,7 +1035,7 @@ def render_mobile_list(
                     [
                         rendered_cell[1]
                         for rendered_cell in rendered_cells[1 : num_columns + 1]
-                        if isinstance(rendered_cell[1], str | HTML)
+                        if isinstance(rendered_cell[1], str | HTML)  # type: ignore[redundant-expr]
                     ]
                 )
                 html.h3(content)
@@ -1037,14 +1046,16 @@ def render_mobile_list(
                     rendered_class, rendered_content = rendered_cell
                     assert isinstance(rendered_content, str | HTML)
                     html.open_p(class_="ui-li-desc")
-                    cell.paint_as_header()
+                    cell.paint_as_header(html)
                     html.write_text_permissive(": ")
                     html.span(rendered_content, class_=rendered_class)
                     html.close_p()
 
         html.close_li()
     html.close_ul()
-    html.javascript('$("ul.mobilelist a").attr("data-ajax", "false");')
+    html.call_ts_function(
+        function_name="mobile_disable_ajax_links", arguments={"selector": "ul.mobilelist a"}
+    )
 
 
 class LayoutMobileList(Layout):
@@ -1072,17 +1083,21 @@ class LayoutMobileList(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        render_mobile_list(rows, view, group_cells, cells, num_columns, show_checkboxes)
+        render_mobile_list(
+            rows, view, group_cells, cells, num_columns, show_checkboxes, user_permissions
+        )
 
 
 def render_mobile_dataset(
     rows: Rows,
-    view: ViewSpec,
-    group_cells: Sequence[Cell],
+    view: ViewSpec,  # noqa: ARG001
+    group_cells: Sequence[Cell],  # noqa: ARG001
     cells: Sequence[Cell],
-    num_columns: int,
-    show_checkboxes: bool,
+    num_columns: int,  # noqa: ARG001
+    show_checkboxes: bool,  # noqa: ARG001
+    user_permissions: UserPermissions,
 ) -> None:
     if not is_mobile(request, response):
         html.show_error(_("This view can only be used in mobile mode."))
@@ -1091,7 +1106,8 @@ def render_mobile_dataset(
     painter_options = PainterOptions.get_instance()
     painter_options.set("ts_format", "both")
 
-    link_renderer = partial(render_link_to_view, request=request)
+    link_renderer = make_link_renderer(request, user_permissions)
+
     for row in rows:
         html.open_table(class_="dataset")
         for cell in cells:
@@ -1104,14 +1120,11 @@ def render_mobile_dataset(
             html.close_tr()
 
             html.open_tr(class_="data")
-            cell.paint(row, link_renderer, user=user)
+            cell.paint(row, link_renderer, user=user, writer=html)
             html.close_tr()
 
         html.close_table()
-    html.javascript(
-        '$("table.dataset > tbody > tr.data > td").addClass("ui-shadow").not(".state").addClass("nonstatus");\n'
-        '$("table.dataset > tbody > tr.data a").attr("data-ajax", "false");\n'
-    )
+    html.call_ts_function(function_name="mobile_dataset_table_init")
 
 
 class LayoutMobileDataset(Layout):
@@ -1139,5 +1152,8 @@ class LayoutMobileDataset(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        render_mobile_dataset(rows, view, group_cells, cells, num_columns, show_checkboxes)
+        render_mobile_dataset(
+            rows, view, group_cells, cells, num_columns, show_checkboxes, user_permissions
+        )

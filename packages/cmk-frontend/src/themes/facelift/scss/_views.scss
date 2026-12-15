@@ -1,10 +1,10 @@
-@use "sass:color";
+@use 'sass:color';
 @charset "UTF-8";
 // Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-@use "_mixins" as *;
+@use '_mixins' as *;
 
 /*-------------------------------------------------------------------------.
 |  _____     _            ___      ___        _   _                        |
@@ -71,17 +71,14 @@ div.floatfilter {
       &#optservice_group {
         width: 237px;
       }
+
+      &.neg + .select2-container {
+        min-width: 237px;
+      }
     }
 
-    .multigroup {
-      table {
-        margin-top: -3px;
-      }
-
-      select {
-        width: 150px;
-        height: 66px;
-      }
+    select.select2-enable:not(.op, .neg) + .select2-container {
+      min-width: 150px;
     }
 
     .filtertime select {
@@ -108,7 +105,7 @@ div.floatfilter {
       margin-bottom: 0;
     }
 
-    input[type="text"] {
+    input[type='text'] {
       width: calc(100% - 12px); // subtract padding
 
       &.number {
@@ -120,28 +117,29 @@ div.floatfilter {
       }
     }
 
-    input.neg[type="text"] {
+    input.neg[type='text'],
+    > input[type='text']:has(+ nobr) {
       position: relative;
       top: -1px;
       width: 237px;
     }
 
-    input[type^="radio"],
-    select[type^="radio"],
-    textarea[type^="radio"],
-    [type^="radio"]#mk_side_search_field {
+    input[type^='radio'],
+    select[type^='radio'],
+    textarea[type^='radio'],
+    [type^='radio']#mk_side_search_field {
       width: auto;
       margin-bottom: 0;
     }
 
-    input[type="radio"] {
+    input[type='radio'] {
       margin-left: 5px;
     }
 
     .radiobutton_group {
       display: inline-block;
 
-      input[type="radio"] {
+      input[type='radio'] {
         margin-left: 0;
       }
 
@@ -174,7 +172,7 @@ div.floatfilter {
       max-width: 52%;
     }
 
-    input[type="text"] {
+    input[type='text'] {
       display: inline-block;
       width: 40%;
       margin-left: 4px;
@@ -184,6 +182,10 @@ div.floatfilter {
   table.vs_duallist {
     width: 300px;
     border-spacing: 0 3px;
+
+    & ~ br {
+      display: none;
+    }
 
     a.control {
       padding: 0 6px;
@@ -199,16 +201,6 @@ div.floatfilter {
   &.invswpac_version,
   &.invswpac_package_version {
     input.text {
-      margin-left: 4px;
-    }
-  }
-
-  div.service_level {
-    display: block;
-    float: left;
-    margin: 0 8px 2px 0;
-
-    .select2-container {
       margin-left: 4px;
     }
   }
@@ -262,7 +254,7 @@ div.floatfilter {
       margin-right: 8px;
     }
 
-    input[type="checkbox"] + label::before {
+    input[type='checkbox'] + label::before {
       margin: 0 4px 0 0;
     }
   }
@@ -304,13 +296,13 @@ div.floatfilter {
   &.host_address,
   &.host_ipv4_address,
   &.host_ipv6_address {
-    input[type="text"] {
+    input[type='text'] {
       margin-bottom: 8px;
     }
   }
 
   &.invswpac {
-    div.content > input[type="text"] {
+    div.content > input[type='text'] {
       margin-bottom: 8px;
     }
 
@@ -320,7 +312,7 @@ div.floatfilter {
     }
   }
 
-  table.valuespec_listof.filter &[class$="_labels"] {
+  table.valuespec_listof.filter &[class$='_labels'] {
     @include label-groups-mixin; // from _main.scss
 
     &,
@@ -329,7 +321,11 @@ div.floatfilter {
       padding-right: 0;
     }
 
-    div.label_group select[id$="_vs"] + span.select2-container--default {
+    select + span.select2-container--default {
+      min-width: 0;
+    }
+
+    div.label_group select[id$='_vs'] + span.select2-container--default {
       width: auto !important;
       max-width: $label-filters-label-max-width;
     }
@@ -350,7 +346,7 @@ div.side_popup_content table.valuespec_listof.filter {
     a.delete_button img {
       position: absolute;
       margin-top: 4px;
-      right: $simplebar-track-width;
+      right: 2px;
       z-index: 5;
       width: 12px;
       height: 12px;
@@ -371,6 +367,12 @@ select.vlof_filter {
   width: 312px;
 }
 
+/* Long view and dashboard titles would stretch a column's drill-down target list. */
+select[id*='_p_link_spec_'][id*='_p_target_'] + span.select2-container,
+.select2-dropdown:has(ul[id*='_p_link_spec_'][id*='_p_target_']) {
+  max-width: 656px;
+}
+
 table.nform table.valuespec_listof {
   border-spacing: 0;
 
@@ -389,11 +391,6 @@ table.nform table.valuespec_listof {
 
     .valuespec_tuple {
       border-spacing: 8px;
-    }
-
-    .content nobr {
-      display: inline-block;
-      margin-top: 8px;
     }
   }
 
@@ -603,6 +600,10 @@ table.data.single {
     &.perfometer div.glass {
       width: 100%;
     }
+
+    &.inv_cell_no_padding {
+      padding: 0;
+    }
   }
 }
 
@@ -670,6 +671,10 @@ table.data.matrix {
       padding: 0;
     }
   }
+
+  td.inv_cell_no_padding {
+    padding: 0;
+  }
 }
 
 /*-------------------------------------------------------------------------.
@@ -707,6 +712,10 @@ table.data.availability {
 
   td.state span {
     font-weight: $font-weight-default;
+  }
+
+  td.number span {
+    border: none !important;
   }
 }
 
@@ -750,7 +759,7 @@ table.timeline td.ooservice,
 div.avlegend.timeline div.state.ooservice {
   color: $font-color-black;
   background-color: $middarkgrey;
-  background-image: url("images/ooservice.png");
+  background-image: url('../facelift/images/ooservice.png');
   background-repeat: repeat;
 }
 
@@ -868,7 +877,7 @@ div.avlegend {
   margin-top: 10px;
   text-align: right;
   background-color: $headline-color;
-  border-radius: 5px;
+  border-radius: $theme-border-radius;
 
   h3 {
     margin-top: 0;
@@ -951,6 +960,10 @@ td.invtree {
       height: 14px;
       padding: 2px 6px;
       background-color: $nested-table-td-bg-color;
+
+      &.inv_cell_no_padding {
+        padding: 0;
+      }
 
       &.inactive_cell {
         background-color: $nested-table-td-inactive-bg-color;
@@ -1231,4 +1244,10 @@ td.agent_config table.rulesets td {
 
 span.muted_text {
   color: $font-color-dimmed;
+}
+
+table.data {
+  td.inv_cell_no_padding {
+    padding: 0 !important;
+  }
 }

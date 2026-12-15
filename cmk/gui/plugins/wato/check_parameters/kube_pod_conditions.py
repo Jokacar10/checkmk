@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.kube import age_levels_dropdown
 from cmk.gui.plugins.wato.utils import (
@@ -13,7 +14,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary
 
 
-def _parameter_valuespec():
+def _parameter_valuespec() -> Dictionary:
     return Dictionary(
         help=_(
             "A Pod's status depends on an array of conditions through which the"
@@ -46,8 +47,30 @@ def _parameter_valuespec():
                 "ready",
                 age_levels_dropdown(_("Time until alert, if READY condition is false")),
             ),
+            (
+                "resizepending",
+                age_levels_dropdown(_("Time until alert, if RESIZEPENDING condition is true")),
+            ),
+            (
+                "resizeinprogress",
+                age_levels_dropdown(_("Time until alert, if RESIZEINPROGRESS condition is true")),
+            ),
+            (
+                "allcontainersrestarting",
+                age_levels_dropdown(
+                    _("Time until alert, if ALLCONTAINERSRESTARTING condition is true")
+                ),
+            ),
         ],
-        optional_keys=["initialized", "scheduled", "containersready", "ready"],
+        optional_keys=[
+            "initialized",
+            "scheduled",
+            "containersready",
+            "ready",
+            "resizepending",
+            "resizeinprogress",
+            "allcontainersrestarting",
+        ],
     )
 
 

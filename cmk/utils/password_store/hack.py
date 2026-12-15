@@ -14,6 +14,8 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import NoReturn
 
+from cmk.password_store.v1 import Secret
+
 from ._pwstore import lookup
 
 HACK_AGENTS = {
@@ -22,64 +24,69 @@ HACK_AGENTS = {
     # if we have to apply the password store hack.
     # Make sure to have *all* special agent plugins listed here, so we
     # can test for it
+    "acme_sbc": False,  # needs no secret
+    "activemq": False,
+    "alertmanager": False,
+    "allnet_ip_sensoric": False,  # needs no secret
+    "appdynamics": False,
     "aws": False,
     "aws_status": False,  # needs no secret
-    "azure": True,
+    "aws_v2": False,
     "azure_status": False,  # needs no secret
-    "bazel_cache": True,
+    "azure": False,
+    "azure_v2": False,
+    "bazel_cache": False,
     "bi": False,  # needs no secret
-    "cisco_meraki": True,
-    "cisco_prime": True,
-    "datadog": True,
-    "elasticsearch": True,
+    "cisco_meraki": False,
+    "cisco_prime": False,
+    "couchbase": False,
+    "datadog": False,
+    "ddn_s2a": False,
+    "elasticsearch": False,
+    "extremecloud_iq": False,
     "fritzbox": False,  # needs no secret
-    "gcp": True,
+    "gcp_status": False,  # needs no secret
+    "gcp": False,
     "gerrit": False,
-    "jenkins": True,
-    "mobileiron": True,
-    "netapp_ontap": True,
-    "prism": True,
-    "proxmox_ve": True,
-    "pure_storage_fa": True,
-    "three_par": True,
-    "emcvnx": True,
-    "rabbitmq": True,
+    "graylog": False,
+    "hivemanager_ng": False,
+    "hivemanager": False,
+    "hp_msa": False,
+    "ibmsvc": False,  # needs no secret
+    "innovaphone": False,
+    "ipmi_sensors": False,
+    "jenkins": False,
+    "jira": False,
+    "jolokia": False,
+    "kube": False,
+    "mobileiron": False,
+    "mqtt": False,
+    "netapp_ontap": False,
+    "otel": False,  # needs no secret
+    "prism": False,
+    "prism_v4": False,
+    "prometheus": False,
+    "proxmox_ve": False,
+    "pure_storage_fa": False,
+    "rabbitmq": False,
+    "random": False,  # needs no secret
     "redfish": False,
     "redfish_power": False,
-    "tinkerforge": False,  # needs no secret
-    "couchbase": True,
-    "zerto": True,
-    "siemens_plc": False,  # needs no secret
-    "acme_sbc": False,  # needs no secret
-    "activemq": True,
-    "alertmanager": False,
-    "prometheus": False,
-    "allnet_ip_sensoric": False,  # needs no secret
-    "graylog": True,
-    "storeonce": True,
-    "appdynamics": True,
-    "ddn_s2a": True,
-    "gcp_status": False,  # needs no secret
-    "hivemanager_ng": True,
-    "hivemanager": True,
-    "hp_msa": True,
-    "ibmsvc": False,  # needs no secret
-    "innovaphone": True,
-    "storeonce4x": True,
-    "vsphere": True,
-    "jolokia": True,
-    "random": False,  # needs no secret
-    "mqtt": True,
-    "splunk": True,
-    "vnx_quotas": True,
-    "ucs_bladecenter": True,
-    "smb_share": True,
-    "jira": True,
+    "ruckus_spot": False,
+    "kube_v2": False,
     "salesforce": False,  # needs no secret
-    "ipmi_sensors": True,
-    "ruckus_spot": True,
-    "kube": True,
-    "otel": False,  # needs no secret
+    "siemens_plc": False,  # needs no secret
+    "smb_share": False,
+    "splunk": False,
+    "storeonce4x": False,
+    "storeonce": False,
+    "three_par": False,
+    "tinkerforge": False,  # needs no secret
+    "ucs_bladecenter": False,
+    "veeam": False,
+    "vnx_quotas": False,
+    "vsphere": False,
+    "zerto": False,
 }
 
 
@@ -89,7 +96,6 @@ HACK_CHECKS = {
     # if we have to apply the password store hack.
     # Make sure to have *all* active check plug-ins listed here, so we
     # can test for it
-    "bi_aggr": False,
     "by_ssh": False,  # has no secret
     "cert": False,  # has no secret
     "cmk_inv": False,  # has no secret
@@ -174,7 +180,7 @@ def resolve_password_hack(
 
 def apply_password_hack(
     command_spec: Iterable[str | tuple[str, str, str]],
-    passwords: Mapping[str, str],
+    passwords: Mapping[str, Secret[str]],
     pw_file: Path,
     logger: Callable[[str], None],
     log_label: str,
@@ -187,13 +193,13 @@ def apply_password_hack(
             formatted.append(arg)
             continue
 
-        if isinstance(arg, tuple) and len(arg) == 3:
+        if isinstance(arg, tuple) and len(arg) == 3:  # type: ignore[redundant-expr]
             pw_ident, preformated_arg = arg[1:]
         else:
             raise ValueError(f"Invalid argument for command line: {arg!r}")
 
         try:
-            password = passwords[pw_ident]
+            password = passwords[pw_ident].reveal()
         except KeyError:
             logger(f'The stored password "{pw_ident}"{log_label} does not exist (anymore).')
             password = "%%%"

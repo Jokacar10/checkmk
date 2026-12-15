@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 import ast
 import pickle
@@ -52,7 +51,7 @@ class AggregationStore:
     def get(self, aggregation_id: str) -> BICompiledAggregation:
         return self.get_by_identifier(generate_identifier(aggregation_id))
 
-    def yield_stored_identifiers(self) -> Generator[Identifier, None, None]:
+    def yield_stored_identifiers(self) -> Generator[Identifier]:
         for path in self.fs_cache.compiled_aggregations.iterdir():
             # yield only valid identifiers (filter out temp files with *.new suffix)
             if path.is_file() and _IDENTIFIER_REGEX.match(path.name):
@@ -98,6 +97,15 @@ class FrozenAggregationStore:
             / generate_identifier(branch_title)
         )
 
+    def get_branch_path_of(self, frozen_aggregation: BICompiledAggregation) -> Path:
+        """Path of the snapshot a frozen aggregation was loaded from."""
+        if (frozen_info := frozen_aggregation.frozen_info) is None:
+            raise ValueError(f"Aggregation {frozen_aggregation.id!r} is not frozen")
+        return self.get_branch_path(
+            aggregation_id=frozen_info.based_on_aggregation_id,
+            branch_title=frozen_info.based_on_branch_title,
+        )
+
 
 class MetadataStore:
     def __init__(self, fs: BIFileSystem) -> None:
@@ -141,7 +149,7 @@ class LookupStore:
         return bool(self._redis_client.exists(lookup_key))
 
     @contextmanager
-    def get_aggregation_lookup_lock(self) -> Generator[None, None, None]:
+    def get_aggregation_lookup_lock(self) -> Generator[None]:
         lock = self._redis_client.lock(self._lookup_key_lock)
         try:
             lock.acquire()
@@ -181,7 +189,7 @@ class LookupStore:
         aggregation_lookup_map: dict[str, list[str]] = {}
         for aggr_id, compiled_aggregation in compiled_aggregations.items():
             for branch in compiled_aggregation.branches:
-                for _, host_name, service_description in branch.required_elements():
+                for _, host_name, service_description in branch.required_elements:
                     # This information can be used to selectively load the relevant compiled
                     # aggregation for any host/service. Right now it is only an indicator if this
                     # host/service is part of an aggregation

@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_db2_connections():
+def _item_spec_db2_connections() -> TextInput:
     return TextInput(
         title=_("Instance"), help=_("DB2 instance followed by database name, e.g db2taddm:CMDBS1")
     )
 
 
-def _parameter_valuespec_db2_connections():
+def _parameter_valuespec_db2_connections() -> Dictionary:
     return Dictionary(
         help=_("This rule allows you to set limits for the maximum number of DB2 connections"),
         elements=[
@@ -43,6 +43,6 @@ rulespec_registry.register(
         item_spec=_item_spec_db2_connections,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_db2_connections,
-        title=lambda: _("DB2 Connections"),
+        title=lambda: _("DB2 connections"),
     )
 )

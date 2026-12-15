@@ -5,54 +5,53 @@
 """These functions implement a web service with that a master can call
 automation functions on slaves,"""
 
-import secrets
+# mypy: disable-error-code="type-arg"
+
 import traceback
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import datetime
+from typing import override
 
 import cmk.ccc.version as cmk_version
-import cmk.gui.utils
 import cmk.gui.watolib.utils as watolib_utils
-import cmk.utils.paths
 from cmk import trace
-from cmk.automations.results import result_type_registry, SerializedResult
-from cmk.ccc import store
+from cmk.automations.internal import AutomationID
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.site import omd_site
 from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.crypto.password import Password
 from cmk.gui import userdb
-from cmk.gui.config import active_config, Config
+from cmk.gui.config import Config
 from cmk.gui.exceptions import MKAuthException
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
 from cmk.gui.logged_in import user
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
-from cmk.gui.session import SuperUserContext
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.session_context import SuperUserContext
 from cmk.gui.type_defs import CustomUserAttrSpec
+from cmk.gui.user_connection_config_types import UserConnectionConfig
 from cmk.gui.userdb import get_user_attributes
+from cmk.gui.utils.configuration_lock import lock_checkmk_configuration
 from cmk.gui.watolib.automation_commands import automation_command_registry, AutomationCommand
 from cmk.gui.watolib.automations import (
     check_mk_local_automation_serialized,
     cmk_version_of_remote_automation_source,
-    get_local_automation_failure_message,
     LastKnownCentralSiteVersion,
     LastKnownCentralSiteVersionStore,
-    MKAutomationException,
     verify_request_compatibility,
 )
-from cmk.gui.watolib.hosts_and_folders import collect_all_hosts
+from cmk.gui.watolib.hosts_and_folders import collect_all_hosts, make_folder_tree
 from cmk.utils.local_secrets import DistributedSetupSecret
-from cmk.utils.paths import configuration_lockfile
 
 tracer = trace.get_tracer()
 
 
-def register(page_registry: PageRegistry) -> None:
-    page_registry.register(PageEndpoint("automation_login", PageAutomationLogin))
-    page_registry.register(PageEndpoint("noauth:automation", PageAutomation))
+def register(edition: Edition, page_registry: PageRegistry) -> None:
+    page_registry.register(PageEndpoint("automation_login", PageAutomationLogin(edition)))
+    page_registry.register(PageEndpoint("noauth:automation", PageAutomation(edition)))
 
 
 def _store_central_site_info() -> None:
@@ -78,20 +77,29 @@ class PageAutomationLogin(AjaxPage):
     When the page method is execute a remote (central) site has successfully
     logged in using valid credentials of an administrative user. The login is
     done be exchanging a login secret. If such a secret is not yet present it
-    is created on the fly."""
+    is created on the fly.
+
+    The requests of this login must stay recognized by is_site_login(): it lets
+    them through the post-auth gates (e.g. the trial mode selection). The gates
+    are off on most development sites, so a mismatch goes unnoticed there."""
+
+    def __init__(self, edition: Edition) -> None:
+        self._edition = edition
 
     # TODO: Better use AjaxPage.handle_page() for standard AJAX call error handling. This
     # would need larger refactoring of the generic html.popup_trigger() mechanism.
-    def handle_page(self, config: Config) -> None:
-        self._handle_exc(config, self.page)
+    @override
+    def handle_page(self, ctx: PageContext) -> None:
+        self._handle_exc(ctx, self.page)
 
     @tracer.instrument("PageAutomationLogin.page")
-    def page(self, config: Config) -> PageResult:
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
         if not user.may("wato.automation"):
             raise MKAuthException(_("This account has no permission for automation."))
 
         response.set_content_type("text/plain")
-        _set_version_headers()
+        _set_version_headers(self._edition)
 
         # Parameter was added with 1.5.0p10
         if not request.has_var("_version"):
@@ -105,7 +113,7 @@ class PageAutomationLogin(AjaxPage):
             repr(
                 {
                     "version": cmk_version.__version__,
-                    "edition_short": cmk_version.edition(cmk.utils.paths.omd_root).short,
+                    "edition_short": self._edition.short,
                     "login_secret": DistributedSetupSecret().read_or_create().raw,
                 }
             )
@@ -120,9 +128,12 @@ class PageAutomation(AjaxPage):
     login secret that has previously been exchanged during "site login" (see above).
     """
 
-    def _from_vars(self) -> None:
+    def __init__(self, edition: Edition) -> None:
+        self._edition = edition
+
+    def _handle_http_request(self) -> None:
         self._authenticate()
-        _set_version_headers()
+        _set_version_headers(self._edition)
         self._command = request.get_str_input_mandatory("command")
         # licensing information has to be distributed before checking for compatibility
         # to deal with remote sites in license state "free"
@@ -142,111 +153,110 @@ class PageAutomation(AjaxPage):
 
     # TODO: Better use AjaxPage.handle_page() for standard AJAX call error handling. This
     # would need larger refactoring of the generic html.popup_trigger() mechanism.
-    def handle_page(self, config: Config) -> None:
+    @override
+    def handle_page(self, ctx: PageContext) -> None:
         # The automation page is accessed unauthenticated. After leaving the index.py area
         # into the page handler we always want to have a user context initialized to keep
         # the code free from special cases (if no user logged in, then...). So fake the
         # logged in user here.
         with SuperUserContext():
-            self._handle_exc(config, self.page)
+            self._handle_http_request()
+            self._handle_exc(ctx, self.page)
 
     @tracer.instrument("PageAutomation.page")
-    def page(self, config: Config) -> PageResult:
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
         # To prevent mixups in written files we use the same lock here as for
         # the normal Setup page processing. This might not be needed for some
         # special automation requests, like inventory e.g., but to keep it simple,
         # we request the lock in all cases.
-        lock_config = not (
-            self._command == "checkmk-automation"
-            and request.get_str_input_mandatory("automation") == "active-check"
-        )
-        with (
-            store.lock_checkmk_configuration(configuration_lockfile)
-            if lock_config
-            else nullcontext()
-        ):
-            self._execute_automation(config)
+        with lock_checkmk_configuration() if self._needs_configuration_lock() else nullcontext():
+            self._execute_automation(ctx.config)
         return None
+
+    def _needs_configuration_lock(self) -> bool:
+        if self._command == "checkmk-automation":
+            return request.get_str_input_mandatory("automation") != "active-check"
+        if self._command in automation_command_registry:
+            return automation_command_registry[self._command]().needs_configuration_lock()
+        return True
 
     def _execute_automation(self, config: Config) -> None:
         with tracer.span(f"_execute_automation[{self._command}]"):
             # TODO: Refactor these two calls to also use the automation_command_registry
             if self._command == "checkmk-automation":
-                self._execute_cmk_automation(debug=config.debug)
+                self._execute_cmk_automation(config, debug=config.debug)
                 return
             if self._command == "push-profile":
-                self._execute_push_profile(config.wato_user_attrs, debug=config.debug)
+                self._execute_push_profile(
+                    config.wato_user_attrs,
+                    user_connections=config.user_connections,
+                    pprint_value=config.wato_pprint_config,
+                    debug=config.debug,
+                )
                 return
             try:
                 automation_command = automation_command_registry[self._command]
             except KeyError:
-                raise MKGeneralException(_("Invalid automation command: %s.") % self._command)
+                raise MKGeneralException(
+                    _("Invalid automation command: %(command)s.") % {"command": self._command}
+                )
             self._execute_automation_command(automation_command, config)
 
-    @staticmethod
-    def _format_cmk_automation_result(
-        *,
-        serialized_result: SerializedResult,
-        cmk_command: str,
-        cmdline_cmd: Iterable[str],
-        debug: bool,
-    ) -> SerializedResult:
-        try:
-            return (
-                result_type_registry[cmk_command]
-                .deserialize(serialized_result)
-                .serialize(cmk_version_of_remote_automation_source(request))
-            )
-        except SyntaxError as e:
-            msg = get_local_automation_failure_message(
-                command=cmk_command,
-                cmdline=cmdline_cmd,
-                out=serialized_result,
-                exc=e,
-                debug=debug,
-            )
-            raise MKAutomationException(msg)
-
-    def _execute_cmk_automation(self, *, debug: bool) -> None:
-        cmk_command = request.get_str_input_mandatory("automation")
+    def _execute_cmk_automation(self, config: Config, *, debug: bool) -> None:
+        cmk_command = AutomationID(request.get_str_input_mandatory("automation"))
         args = watolib_utils.mk_eval(request.get_str_input_mandatory("arguments"))
         indata = watolib_utils.mk_eval(request.get_str_input_mandatory("indata"))
         stdin_data = watolib_utils.mk_eval(request.get_str_input_mandatory("stdin_data"))
         timeout = watolib_utils.mk_eval(request.get_str_input_mandatory("timeout"))
-        cmdline_cmd, serialized_result = check_mk_local_automation_serialized(
+        _cmdline, serialized_result = check_mk_local_automation_serialized(
             command=cmk_command,
             args=args,
             indata=indata,
             stdin_data=stdin_data,
             timeout=timeout,
+            for_cmk_version=str(cmk_version_of_remote_automation_source(request)),
             debug=debug,
-            collect_all_hosts=collect_all_hosts,
+            collect_all_hosts=lambda: collect_all_hosts(make_folder_tree(config)),
         )
         # Don't use write_text() here (not needed, because no HTML document is rendered)
-        response.set_data(
-            self._format_cmk_automation_result(
-                serialized_result=SerializedResult(serialized_result),
-                cmk_command=cmk_command,
-                cmdline_cmd=cmdline_cmd,
-                debug=debug,
-            )
-        )
+        response.set_data(serialized_result)
 
     def _execute_push_profile(
-        self, custom_user_attributes: Sequence[CustomUserAttrSpec], *, debug: bool
+        self,
+        custom_user_attributes: Sequence[CustomUserAttrSpec],
+        *,
+        user_connections: Sequence[UserConnectionConfig],
+        pprint_value: bool,
+        debug: bool,
     ) -> None:
         try:
             response.set_data(
-                str(watolib_utils.mk_repr(self._automation_push_profile(custom_user_attributes)))
+                str(
+                    watolib_utils.mk_repr(
+                        self._automation_push_profile(
+                            custom_user_attributes,
+                            user_connections=user_connections,
+                            pprint_value=pprint_value,
+                        )
+                    )
+                )
             )
         except Exception as e:
             logger.exception("error pushing profile")
             if debug:
                 raise
-            response.set_data(_("Internal automation error: %s\n%s") % (e, traceback.format_exc()))
+            response.set_data(
+                _("Internal automation error: %(error)s\n%(traceback)s")
+                % {"error": e, "traceback": traceback.format_exc()}
+            )
 
     def _automation_push_profile(
-        self, custom_user_attributes: Sequence[CustomUserAttrSpec]
+        self,
+        custom_user_attributes: Sequence[CustomUserAttrSpec],
+        *,
+        user_connections: Sequence[UserConnectionConfig],
+        pprint_value: bool,
     ) -> bool:
         site_id = request.var("siteid")
         if not site_id:
@@ -258,10 +268,12 @@ class PageAutomation(AjaxPage):
 
         our_id = omd_site()
 
-        if our_id is not None and our_id != site_id:
+        if our_id != site_id:
             raise MKGeneralException(
-                _("Site ID mismatch. Our ID is '%s', but you are saying we are '%s'.")
-                % (our_id, site_id)
+                _(
+                    "Site ID mismatch. Our ID is '%(our_id)s', but you are saying we are '%(site_id)s'."
+                )
+                % {"our_id": our_id, "site_id": site_id}
             )
 
         profile = request.var("profile")
@@ -273,10 +285,11 @@ class PageAutomation(AjaxPage):
         userdb.save_users(
             users,
             get_user_attributes(custom_user_attributes),
-            active_config.user_connections,
+            user_connections,
             now=datetime.now(),
-            pprint_value=active_config.wato_pprint_config,
+            pprint_value=pprint_value,
             call_users_saved_hook=True,
+            changed_users=[user_id],
         )
 
         return True
@@ -292,30 +305,16 @@ class PageAutomation(AjaxPage):
             logger.exception("error executing automation command")
             if config.debug:
                 raise
-            response.set_data(_("Internal automation error: %s\n%s") % (e, traceback.format_exc()))
+            response.set_data(
+                _("Internal automation error: %(error)s\n%(traceback)s")
+                % {"error": e, "traceback": traceback.format_exc()}
+            )
 
 
-def _set_version_headers() -> None:
+def _set_version_headers(edition: Edition) -> None:
     """Add the x-checkmk-version, x-checkmk-edition headers to the HTTP response
 
     Has been added with 2.0.0p13.
     """
     response.headers["x-checkmk-version"] = cmk_version.__version__
-    response.headers["x-checkmk-edition"] = cmk_version.edition(cmk.utils.paths.omd_root).short
-
-
-def _get_login_secret(create_on_demand: bool = False) -> str | None:
-    path = cmk.utils.paths.var_dir / "wato/automation_secret.mk"
-
-    secret = store.load_object_from_file(path, default=None)
-    if secret is not None:
-        return secret
-
-    if not create_on_demand:
-        return None
-
-    # Note: This will make a secret and base64 encode it, so we'll end up with 43 chars for our
-    #       32 bytes. It would be better to store the raw secret bytes and encode when needed.
-    secret = secrets.token_urlsafe(32)
-    store.save_object_to_file(path, secret)
-    return secret
+    response.headers["x-checkmk-edition"] = edition.short

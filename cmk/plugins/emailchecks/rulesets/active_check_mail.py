@@ -3,13 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
-from collections.abc import Mapping
+import ast
 from typing import Literal
 
 from cmk.ccc.version import Edition, edition
-from cmk.gui.mkeventd import syslog_facilities
-from cmk.plugins.emailchecks.forwarding_option import ECForwarding
+from cmk.ec.syslog import SyslogFacility
 from cmk.rulesets.v1 import Help, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoice,
@@ -55,76 +53,46 @@ def _valuespec_active_checks_mail() -> Dictionary:
             ),
             "fetch": DictElement(
                 required=True,
-                parameter_form=fetching({"IMAP", "POP3", "EWS"}),
+                parameter_form=fetching({"IMAP", "POP3", "EWS", "GRAPHAPI"}),
             ),
             "connect_timeout": DictElement(
                 parameter_form=timeout(),
             ),
             **(
                 {}
-                if edition(omd_root) is Edition.CSE
+                if edition(omd_root) is Edition.CLOUD
                 else {"forward": DictElement(parameter_form=_forward_to_ec_form())}
             ),
         },
     )
 
 
-def _migrate_method(
-    value: object,
-) -> tuple[Literal["ec"], ECForwarding] | tuple[Literal["syslog"], Mapping[str, object]]:
-    match value:
-        # already migrated cases:
-        case "ec", ("local", ""):
-            return "ec", ("local", "")
-        case "ec", ("socket", str(socket)):
-            return "ec", ("socket", socket)
-        case "ec", ("spool_local", ""):
-            return "ec", ("spool_local", "")
-        case "ec", ("spool", str(spooldir)):
-            return "ec", ("spool", spooldir)
-        case "syslog", dict() as syslog_forwarding:
-            return "syslog", syslog_forwarding
-        # actual migration:
-        case ("udp" | "tcp" as protocol, str(address), int(port)):
-            return "syslog", {"protocol": protocol, "address": address, "port": port}
-        case "":
-            return "ec", ("local", "")
-        case "spool:":
-            return "ec", ("spool_local", "")
-        case str(spooldir) if spooldir.startswith("spool:"):
-            return "ec", ("spool", spooldir[6:])
-        case str(socket):
-            return "ec", ("socket", socket)
-
-    raise ValueError(f"Invalid method value: {value!r}")
-
-
 def _ec_forwarding() -> CascadingSingleChoice:
     return CascadingSingleChoice(
-        title=Title("Send events to local event console"),
+        title=Title("Send events to local Event Console"),
         prefill=DefaultValue("local"),
         elements=(
             CascadingSingleChoiceElement(
                 name="local",
-                title=Title("Send events to local event console in same OMD site"),
+                title=Title("Send events to local Event Console in same OMD site"),
                 parameter_form=FixedValue(value=""),
             ),
             CascadingSingleChoiceElement(
                 name="socket",
-                title=Title("Send events to local event console into unix socket"),
+                title=Title("Send events to local Event Console into Unix socket"),
                 parameter_form=String(
                     custom_validate=(validators.LengthInRange(min_value=1),),
                 ),
             ),
             CascadingSingleChoiceElement(
                 name="spool_local",
-                title=Title("Spooling: Send events to local event console in same OMD site"),
+                title=Title("Spooling: Send events to local Event Console in same OMD site"),
                 parameter_form=FixedValue(value=""),
             ),
             CascadingSingleChoiceElement(
                 name="spool",
                 title=Title(
-                    "Spooling: Send events to local event console into given spool directory"
+                    "Spooling: Send events to local Event Console into given spool directory"
                 ),
                 parameter_form=String(
                     custom_validate=(validators.LengthInRange(min_value=1),),
@@ -166,19 +134,29 @@ def _syslog_forwarding() -> Dictionary:
     )
 
 
-def _migrate_facility(value: object) -> tuple[str, int]:
-    match value:
-        case tuple((str(s), int(i))):
-            return (s, i)
-        case int(i):
-            return next((name, facility) for facility, name in syslog_facilities if facility == i)
-    raise ValueError(f"Invalid facility value: {value!r}")
-
-
-def _migrate_application(
+def _migrate_cleanup(
     value: object,
-) -> tuple[Literal["subject"], None] | tuple[Literal["spec"], str]:
-    return ("subject", None) if value is None else ("spec", str(value))
+) -> tuple[Literal["delete"], Literal["delete"]] | tuple[Literal["move"], str]:
+    match value:
+        case ("delete", "delete"):
+            return "delete", "delete"
+        case ("delete", None):
+            # created by 2.4.0p23 - 2.4.0p29 and 2.5.0b1 - 2.5.0p3
+            return "delete", "delete"
+        case ("move", str(folder)):
+            # 2.4.0 - 2.4.0p22 wrapped the repr of already migrated values into a "move"
+            # (possibly repeatedly), for example ("move", "('delete', 'delete')").
+            try:
+                wrapped = ast.literal_eval(folder)
+            except ValueError, SyntaxError:
+                return "move", folder
+            match wrapped:
+                case ("delete" | "move", _):
+                    return _migrate_cleanup(wrapped)
+                case _:
+                    return "move", folder
+        case _:
+            raise ValueError(f"Invalid cleanup value: {value!r}")
 
 
 def _forward_to_ec_form() -> Dictionary:
@@ -187,12 +165,12 @@ def _forward_to_ec_form() -> Dictionary:
         elements={
             "method": DictElement(
                 parameter_form=CascadingSingleChoice(
-                    title=Title("Forwarding Method"),
+                    title=Title("Forwarding method"),
                     prefill=DefaultValue("ec"),
                     elements=(
                         CascadingSingleChoiceElement(
                             name="ec",
-                            title=Title("Send events to local event console"),
+                            title=Title("Send events to local Event Console"),
                             parameter_form=_ec_forwarding(),
                         ),
                         CascadingSingleChoiceElement(
@@ -201,7 +179,6 @@ def _forward_to_ec_form() -> Dictionary:
                             parameter_form=_syslog_forwarding(),
                         ),
                     ),
-                    migrate=_migrate_method,
                 ),
             ),
             "match_subject": DictElement(
@@ -216,26 +193,25 @@ def _forward_to_ec_form() -> Dictionary:
             ),
             "facility": DictElement(
                 parameter_form=CascadingSingleChoice(
-                    title=Title("Events: Syslog facility"),
+                    title=Title("Events: syslog facility"),
                     help_text=Help("Use this syslog facility for all created events"),
                     elements=[
                         CascadingSingleChoiceElement(
                             name=name,
-                            title=Title(  # pylint: disable=localization-of-non-literal-string  # we have no choice here.
+                            title=Title(  # astrein: disable=localization  # we have no choice here.
                                 name
                             ),
                             parameter_form=FixedValue(value=value),
                         )
-                        for value, name in syslog_facilities
+                        for value, name in SyslogFacility.NAMES.items()
                     ],
                     # our tests will fail if this is no longer found in syslog_facilities
                     prefill=DefaultValue("mail"),
-                    migrate=_migrate_facility,
                 ),
             ),
             "application": DictElement(
                 parameter_form=CascadingSingleChoice(
-                    title=Title("Events: Syslog application"),
+                    title=Title("Events: syslog application"),
                     help_text=Help("Use this syslog application for all created events"),
                     prefill=DefaultValue("subject"),
                     elements=(
@@ -257,12 +233,11 @@ def _forward_to_ec_form() -> Dictionary:
                             ),
                         ),
                     ),
-                    migrate=_migrate_application,
                 ),
             ),
             "host": DictElement(
                 parameter_form=String(
-                    title=Title("Events: Host name"),
+                    title=Title("Events: host name"),
                     help_text=Help(
                         "Use this host name for all created events instead of the name of the mailserver"
                     ),
@@ -272,7 +247,7 @@ def _forward_to_ec_form() -> Dictionary:
                 parameter_form=Integer(
                     title=Title("Limit length of mail body"),
                     help_text=Help(
-                        "When forwarding mails from the mailbox to the event console, the "
+                        "When forwarding mails from the mailbox to the Event Console, the "
                         "body of the mail is limited to the given number of characters."
                     ),
                     prefill=DefaultValue(1000),
@@ -280,10 +255,10 @@ def _forward_to_ec_form() -> Dictionary:
             ),
             "cleanup": DictElement(
                 parameter_form=CascadingSingleChoice(
-                    title=Title("Cleanup messages"),
+                    title=Title("Clean up messages"),
                     help_text=Help(
                         "The handled messages (see <i>subject matching</i>) can be cleaned up by either "
-                        "deleting them or moving them to a subfolder. By default nothing is cleaned up."
+                        "deleting them or moving them to a subfolder. By default, nothing is cleaned up."
                     ),
                     elements=(
                         CascadingSingleChoiceElement(
@@ -307,9 +282,7 @@ def _forward_to_ec_form() -> Dictionary:
                             ),
                         ),
                     ),
-                    migrate=lambda value: (
-                        ("delete", "delete") if value is True else ("move", str(value))
-                    ),
+                    migrate=_migrate_cleanup,
                 ),
             ),
         },

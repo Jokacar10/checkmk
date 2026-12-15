@@ -3,7 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Generic, NotRequired, TypedDict, TypeVar
+# mypy: disable-error-code="type-arg"
+
+from typing import NotRequired, TypedDict
 
 from cmk.rulesets.v1 import Help, rule_specs, Title
 from cmk.rulesets.v1.form_specs import (
@@ -25,12 +27,10 @@ from cmk.rulesets.v1.form_specs import (
     validators,
 )
 
-_NumberT = TypeVar("_NumberT", int, float)
 
-
-class _DualLevels(TypedDict, Generic[_NumberT]):
-    upper: LevelsConfigModel[_NumberT]
-    lower: LevelsConfigModel[_NumberT]
+class _DualLevels[T: (int, float)](TypedDict):
+    upper: LevelsConfigModel[T]
+    lower: LevelsConfigModel[T]
 
 
 class _LevelsModel(TypedDict):
@@ -110,7 +110,7 @@ def scale_predictive(p: dict, factor: float) -> dict:
 
 
 def _scale_predictive_element(k: str, v: object, factor: float) -> object:
-    match k, v:
+    match k, v:  # type: ignore[exhaustive-match]
         case "levels_upper" | "levels_lower", (type_, (float(warn), float(crit))):
             return (type_, (warn * factor, crit * factor) if type_ == "absolute" else (warn, crit))
         case "levels_upper_min", (float(warn), float(crit)):
@@ -214,22 +214,22 @@ def _parameters_memory_pagefile_win() -> Dictionary:
             ),
             "pagefile": DictElement(
                 parameter_form=Dictionary(
-                    title=Title("Commit charge levels"),
+                    title=Title("Virtual memory levels"),
                     elements={
                         "perc_used": DictElement(
                             parameter_form=_perc_used_levels(
-                                Title("Commit charge in percent (relative to commit limit)"),
+                                Title("Used virtual memory in percent"),
                                 "pagefile_used_percent",
                             ),
                         ),
                         "abs_used": DictElement(
                             parameter_form=_abs_levels(
-                                Title("Absolute used commit charge"), "pagefile_used"
+                                Title("Absolute used virtual memory"), "pagefile_used"
                             ),
                         ),
                         "abs_free": DictElement(
                             parameter_form=_abs_levels(
-                                Title("Absolute commitable memory"), "pagefile_free"
+                                Title("Absolute free virtual memory"), "pagefile_free"
                             ),
                         ),
                     },

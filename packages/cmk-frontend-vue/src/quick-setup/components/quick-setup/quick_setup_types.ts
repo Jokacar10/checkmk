@@ -3,12 +3,13 @@
  * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
  * conditions defined in the file COPYING, which is part of this source code package.
  */
+import type { SimpleIcons } from 'cmk-ui-library/components/CmkIcon'
 import type { Ref, VNode } from 'vue'
 
 import type { WizardMode } from './useWizard'
 
 export interface QuickSetupStageActionIcon {
-  name?: string | undefined
+  name?: SimpleIcons | undefined
   rotate?: number | undefined
 }
 
@@ -42,6 +43,9 @@ export interface QuickSetupProps {
 
   /** @property {boolean} hideWaitIcon - When set to true will hide the spinner and "please wait" legend  */
   hideWaitIcon?: boolean
+
+  /** @property {(stageIndex: number) => void} goToStage - Method to navigate to a specific stage */
+  goToStage?: (stageIndex: number) => void
 }
 
 /**
@@ -62,6 +66,9 @@ export interface QuickSetupSaveStageSpec {
 export interface QuickSetupStageSpec extends QuickSetupSaveStageSpec {
   /** @property {string} title - Title of the stage */
   title: string
+
+  /** @property {boolean | undefined} is_applicable - When false, the stage is not shown */
+  is_applicable?: boolean
 
   /** @property {undefined | null | () => void} goToThisStage - Method to open the stage */
   goToThisStage?: (() => void) | null

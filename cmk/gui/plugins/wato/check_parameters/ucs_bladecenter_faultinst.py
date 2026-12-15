@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice
 
 
-def _parameter_valuespec_ucs_bladecenter_faultinst():
+def _parameter_valuespec_ucs_bladecenter_faultinst() -> Dictionary:
     status_choices = [
         (0, _("Ok")),
         (1, _("Warning")),
@@ -40,7 +40,7 @@ def _parameter_valuespec_ucs_bladecenter_faultinst():
             (
                 "warning",
                 DropdownChoice(
-                    title=_("'Warning' state"),
+                    title=_("'WARNING' state"),
                     choices=status_choices,
                     default_value=1,
                 ),

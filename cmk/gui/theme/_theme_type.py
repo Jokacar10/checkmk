@@ -41,8 +41,10 @@ class Theme:
             raise MKInternalError(_("No valid theme directories found."))
         if self._default_theme not in self.theme_choices:
             raise MKInternalError(
-                _('The default theme "%s" is not given among the found theme choices: %s.')
-                % (self._default_theme, self.theme_choices)
+                _(
+                    'The default theme "%(default_theme)s" is not given among the found theme choices: %(theme_choices)s.'
+                )
+                % {"default_theme": self._default_theme, "theme_choices": self.theme_choices}
             )
 
     def from_config(self, default_theme: str) -> None:
@@ -108,19 +110,33 @@ class Theme:
 
         return None
 
-    def url(self, rel_url: str) -> str:
-        return f"themes/{self._theme}/{rel_url}"
+    def favicon(self) -> str:
+        return self._url("images/favicon.ico")
+
+    def css(self) -> str:
+        return self._url("theme.css")
+
+    def _url(self, rel_url: str) -> str:
+        # find out which theme holds the file:
+        for theme in [self._theme, "facelift"]:
+            if any(
+                (base_dir / "htdocs/themes" / theme / rel_url).exists()
+                for base_dir in [self._local_web_dir, self._web_dir]
+            ):
+                break
+        # still return the url even if the file does not exist
+        return f"themes/{theme}/{rel_url}"
 
     def base_dir(self) -> Path:
         return self._local_web_dir / "htdocs" / "themes" / self._theme
 
     def has_custom_logo(self, logo_name: str) -> bool:
-        """Whether or not the current CME customer has a custom logo
+        """Whether the customer has a custom logo
 
-        CME snapshot sync copies the customer logo to themes/facelift/images/<logo_name>.png.
+        The snapshot sync copies the customer logo to themes/facelift/images/<logo_name>.png.
         See CMESnapshotDataCollector._update_customer_sidebar_top.
         """
         return (
-            self._edition is Edition.CME
+            self._edition is Edition.ULTIMATEMT
             and self.base_dir().joinpath("images", f"{logo_name}.png").exists()
         )

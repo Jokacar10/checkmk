@@ -38,8 +38,8 @@ fn registry(
     path: &Path,
     certs: &certs::X509Certs,
     controller_uuid: uuid::Uuid,
-) -> config::Registry {
-    let mut registry = config::Registry::from_file(path).unwrap();
+) -> config::WritableRegistry {
+    let mut registry = config::Registry::writable(path).unwrap();
     registry.register_connection(
         &config::ConnectionMode::Pull,
         &site_spec::SiteID::from_str("some_server/some_site").unwrap(),
@@ -48,9 +48,10 @@ fn registry(
                 uuid: controller_uuid,
                 private_key: String::from_utf8(certs.controller_private_key.clone()).unwrap(),
                 certificate: String::from_utf8(certs.controller_cert.clone()).unwrap(),
-                root_cert: String::from_utf8(certs.ca_cert.clone()).unwrap(),
+                root_certs: vec![String::from_utf8(certs.ca_cert.clone()).unwrap()],
             },
             receiver_port: 1234,
+            agent_update_authorization: Default::default(),
         },
     );
     registry
@@ -68,12 +69,12 @@ fn test_pull_inconsistent_cert() -> AnyhowResult<()> {
 
     let controller_uuid = uuid::Uuid::new_v4();
     let x509_certs = X509Certs::new("Test CA", "Test receiver", "some certainly wrong uuid");
-    let registry = registry(
+    registry(
         &test_path.join("registered_connections.json"),
         &x509_certs,
         controller_uuid,
-    );
-    registry.save()?;
+    )
+    .save()?;
 
     let output_err = assert_cmd::Command::new(common::controller_command_path())
         .env("DEBUG_HOME_DIR", test_path)
@@ -166,7 +167,7 @@ impl AgentStreamFixture {
 
     #[cfg(windows)]
     fn setup(_test_path: &Path) -> Self {
-        let backend = async_std::task::block_on(agent::win::make_agent_response_peer()).unwrap();
+        let backend = agent::win::make_agent_response_peer().unwrap();
         let agent_channel = Some("ms/".to_string() + backend.used_name());
         Self {
             thread: tokio::spawn(agent::win::run_agent_response_loop(
@@ -530,8 +531,13 @@ async fn _test_pull_reload(prefix: &str, ip_addr: IpAddr, port: u16) -> AnyhowRe
     }
     let test_dir = common::setup_test_dir(prefix);
     TrustFixture::setup(test_dir.path())?;
+    let agent_stream_fixture = AgentStreamFixture::setup(test_dir.path());
     let p = find_available_port_if_busy(port);
-    let pull_proc_fixture = PullProcessFixture::setup(test_dir.path(), &p, None)?;
+    let pull_proc_fixture = PullProcessFixture::setup(
+        test_dir.path(),
+        &p,
+        agent_stream_fixture.get_agent_channel(),
+    )?;
 
     // Give it some time to provide the TCP socket
     tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -573,7 +579,7 @@ async fn _test_pull_reload(prefix: &str, ip_addr: IpAddr, port: u16) -> AnyhowRe
     // If socket is still not closed we will fail.
     assert!(socket_closed, "port is {} ", p,);
 
-    teardown(test_dir, pull_proc_fixture, None)
+    teardown(test_dir, pull_proc_fixture, Some(agent_stream_fixture))
         .await
         .context("Teardown failed")
 }

@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_power_multiitem():
+def _item_spec_power_multiitem() -> TextInput:
     return TextInput(
         title=_("Component"),
         help=_("The identifier of device component the consumed power is related to."),
     )
 
 
-def _parameter_valuespec_power_multiitem():
+def _parameter_valuespec_power_multiitem() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -43,6 +43,6 @@ rulespec_registry.register(
         item_spec=_item_spec_power_multiitem,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_power_multiitem,
-        title=lambda: _("Device Component Power Consumption"),
+        title=lambda: _("Device component power consumption"),
     )
 )

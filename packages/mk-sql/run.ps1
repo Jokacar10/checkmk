@@ -24,8 +24,8 @@ $package_name = Split-Path -Path (Get-Location) -Leaf
 
 $exe_name = "$package_name.exe"
 $work_dir = "$pwd"
-$cargo_toolchain = "1.87.0" # to be in sync with rust toolchain/bazel/etc
-$cargo_target = "i686-pc-windows-msvc"
+$cargo_toolchain = "1.98.1" # to be in sync with rust toolchain/bazel/etc
+$cargo_target = "x86_64-pc-windows-msvc"
 
 $packBuild = $false
 $packClippy = $false
@@ -214,6 +214,9 @@ try {
         Write-Host "Killing processes in $target_dir" -ForegroundColor White
         Get-Process | Where-Object { $_.path -and ($_.path -like "$target_dir\*") } | Stop-Process -Force
         Invoke-Cargo-With-Explicit-Package "build" "--release" "--target" $cargo_target
+        $exe_dir = Join-Path (cargo metadata --no-deps | ConvertFrom-json).target_directory "$cargo_target" "release"
+        Write-Host "Uploading artifacts: [ $exe_dir/$exe_name -> $arte_dir/$exe_name ] ..." -Foreground White
+        Copy-Item $exe_dir/$exe_name $arte_dir/$exe_name -Force -ErrorAction Stop
     }
     if ($packClippy) {
         Invoke-Cargo-With-Explicit-Package "clippy" "--release" "--target" $cargo_target "--tests" "--" "--deny" "warnings"
@@ -232,12 +235,10 @@ try {
         }
         # TODO(timi): move it to CI
         .\tests\files\ci-scripts\manage-test-registry-set.ps1 --reinstall 2.5.0
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Loading the test registry failed." -ErrorAction Stop
+        }
         Invoke-Cargo-With-Explicit-Package "test" "--release" "--target" $cargo_target "--" "--test-threads=4"
-    }
-    if ($packBuild -and $packTest -and $packClippy) {
-        $exe_dir = Join-Path (cargo metadata --no-deps | ConvertFrom-json).target_directory "$cargo_target" "release"
-        Write-Host "Uploading artifacts: [ $exe_dir/$exe_name -> $arte_dir/$exe_name ] ..." -Foreground White
-        Copy-Item $exe_dir/$exe_name $arte_dir/$exe_name -Force -ErrorAction Stop
     }
     if ($packDoc) {
         Invoke-Cargo-With-Explicit-Package "doc"

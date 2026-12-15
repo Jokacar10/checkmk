@@ -3,12 +3,22 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
+"""agent_bi
+
+Checkmk special agent for monitoring BI aggregations.
+"""
+
 import argparse
 import json
 import select
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from http import HTTPStatus
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Self, TypedDict
@@ -18,12 +28,12 @@ import urllib3
 from pydantic import BaseModel, Field
 
 import cmk.ccc.site
+from cmk.ccc.regex import regex
 from cmk.ccc.site import omd_site
 from cmk.ccc.user import UserId
 from cmk.utils.local_secrets import AutomationUserSecret, SiteInternalSecret
 from cmk.utils.password_store import lookup
 from cmk.utils.paths import omd_root
-from cmk.utils.regex import regex
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -106,11 +116,11 @@ class AggregationData:
         return self._bi_rawdata
 
     @property
-    def missing_aggr(self):
+    def missing_aggr(self) -> list:
         return self._missing_aggr
 
     @property
-    def missing_sites(self):
+    def missing_sites(self) -> list:
         return self._missing_sites
 
     @property
@@ -153,8 +163,8 @@ class AggregationData:
         return aggr_response["aggregations"]
 
     @classmethod
-    def parse_legacy_response(cls, rows):
-        result = {}
+    def parse_legacy_response(cls, rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
         for row in rows:
             tree = row["tree"]
             effective_state = tree["aggr_effective_state"]
@@ -233,8 +243,8 @@ class AggregationRawdataGenerator:
 
         response = requests.get(
             f"{self._site_url}"
-            + "/check_mk/api/1.0"
-            + "/domain-types/bi_aggregation/actions/aggregation_state/invoke",
+            "/check_mk/api/1.0"
+            "/domain-types/bi_aggregation/actions/aggregation_state/invoke",
             headers={"Authorization": self._get_authentication_token()},
             params={
                 "filter_names": filter_query.names,
@@ -242,8 +252,24 @@ class AggregationRawdataGenerator:
             },
             timeout=900,
         )
+
+        if response.status_code in {HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT}:
+            # BI aggregations are compiled asynchronously (see cmk.gui.bi._openapi); the
+            # endpoint returns 503 with a human-readable `detail` while compilation is
+            # still pending, and 504 once computing the state hits its time bound. Surface
+            # that message instead of the generic HTTP error text.
+            raise RawdataException(self._get_error_detail(response))
+
         response.raise_for_status()
         return response.text
+
+    @staticmethod
+    def _get_error_detail(response: requests.Response) -> str:
+        try:
+            detail = response.json().get("detail")
+        except ValueError:
+            detail = None
+        return detail or f"{response.status_code} Server Error: {response.reason}"
 
     def _parse_response_text(self, response_text: str) -> dict[str, Any]:
         try:
@@ -333,15 +359,19 @@ def _optionally_read_stdin_list() -> list[str]:
     In case stdin is not provided (in manual calls for example) we time out
     after just 1 second.
     """
-    if select.select([sys.stdin], [], [], 1.0)[0]:
-        return json.load(sys.stdin)
-    return []
+    raw_data = sys.stdin.read() if select.select([sys.stdin], [], [], 1.0)[0] else ""
+    if not raw_data:
+        return []
+    return [str(e) for e in json.loads(raw_data)]
 
 
 def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = argparse.ArgumentParser(prog=prog, description=description)
     parser.add_argument("--debug", action="store_true", help="Debug mode: raise Python exceptions")
+    # astrein: disable=argparse-nargs
     parser.add_argument("--secrets", default=[], nargs="*", help="List of secrets")
+    # astrein: disable=argparse-nargs
     parser.add_argument("--configs", default=[], nargs="*", help="List of configs")
     return parser.parse_args(argv)
 

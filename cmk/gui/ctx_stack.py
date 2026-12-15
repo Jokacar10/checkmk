@@ -3,25 +3,23 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-# mypy: disable-error-code="no-any-return, no-untyped-call, no-untyped-def"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
 
-from __future__ import annotations
 
 from functools import partial
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from flask import g as g
 from flask import request, session
 from werkzeug.local import LocalProxy
 
-T = TypeVar("T")
-
-VarName = Literal[
+RequestLocalVarName = Literal[
     "config",
     "display_options",
     "html",
     "output_funnel",
-    "permission_tracking",
+    "permission_tracker",
     "response",
     "theme",
     "timeout_manager",
@@ -29,8 +27,10 @@ VarName = Literal[
     "user_errors",
 ]
 
+SessionVarName = Literal["user"] | tuple[Literal["user"], Literal["transactions"]]
 
-def set_global_var(name: VarName, obj: Any) -> None:
+
+def set_global_var(name: RequestLocalVarName, obj: Any) -> None:
     # We ignore this, so we don't have to introduce cyclical dependencies.
     request.meta[name] = obj  # type: ignore[attr-defined]
 
@@ -63,7 +63,7 @@ If you're operating in the GUI and try to run a thread:
 
 If you're in a script without a request context:
 
-    Create your request context with the `script_helpers:gui_context` context manager.
+    Create your request context with the `cmk.gui.wsgi.app:gui_context` context manager.
 
 """
 
@@ -75,7 +75,7 @@ class Unset:
 unset = Unset()
 
 
-def global_var(name: VarName, default: Any | Unset = unset) -> Any:
+def global_var(name: RequestLocalVarName, default: Any | Unset = unset) -> Any:
     if default is unset:
         try:
             return request.meta[name]  # type: ignore[attr-defined]
@@ -85,10 +85,8 @@ def global_var(name: VarName, default: Any | Unset = unset) -> Any:
     return request.meta.get(name, default)  # type: ignore[attr-defined]
 
 
-def session_attr(
-    name: str | tuple[Literal["user"], Literal["transactions"]], type_class: type[T]
-) -> T:
-    def get_attr_or_item(obj, key):
+def session_attr[T](name: SessionVarName, type_class: type[T]) -> T:
+    def get_attr_or_item(obj: Any, key: str) -> Any:
         if hasattr(obj, key):
             return getattr(obj, key)
 
@@ -98,7 +96,7 @@ def session_attr(
             return None
 
     def maybe_tuple_lookup(attr_names: tuple[str, ...]) -> T | None:
-        rv = session
+        rv: object = session
         for attr in attr_names:
             rv = get_attr_or_item(rv, attr)
 
@@ -123,7 +121,7 @@ def session_attr(
     )  # type: ignore[return-value]
 
 
-def request_local_attr(name: str, type_class: type[T]) -> T:
+def request_local_attr[T](name: RequestLocalVarName, type_class: type[T]) -> T:
     """Delegate access to the corresponding attribute on RequestContext
 
     When the returned object is accessed, the Proxy will fetch the current

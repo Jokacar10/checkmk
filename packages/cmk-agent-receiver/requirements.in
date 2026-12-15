@@ -1,11 +1,11 @@
-cryptography
 fastapi
 gunicorn
 h11
-httpx
+httpx2
 python-dateutil
 python-multipart
-requests
 starlette
 uvicorn
 uvicorn-worker
+pydantic
+pydantic-core

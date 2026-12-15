@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 import datetime
 import logging
@@ -15,11 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cmk import trace
-from cmk.ccc import store
-from cmk.gui.config import active_config
+from cmk.ccc import fileio, store
+from cmk.gui.config import active_config, Config
 from cmk.gui.cron import cron_job_registry, CronJob
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils.script_helpers import gui_context
+from cmk.gui.session_context import SuperUserContext
+from cmk.gui.wsgi.app import gui_context
 from cmk.utils import paths
 
 logger = logging.getLogger("cmk.web.ui-job-scheduler")
@@ -56,7 +55,9 @@ def _run_scheduler(
                 run_scheduled_jobs(list(cron_job_registry.values()), state, crash_report_callback)
             except Exception as exc:
                 crash_msg = crash_report_callback(exc)
-                logger.error("Exception in scheduler (Crash ID: %s)", crash_msg, exc_info=True)
+                logger.exception(
+                    "Exception in scheduler (Crash ID: %(crash_id)s)", {"crash_id": crash_msg}
+                )
 
             if (sleep_time := 5 - (time.time() - cycle_start)) > 0:
                 state.next_cycle_start = int(time.time() + sleep_time)
@@ -64,7 +65,7 @@ def _run_scheduler(
         finally:
             # The UI code does not clean up locks properly in all cases, so we need to do it here
             # in case there were some locks left over
-            store.release_all_locks()
+            fileio.release_all_locks()
 
     logger.info("Waiting for jobs to finish")
     _wait_for_job_threads(state.running_jobs)
@@ -81,6 +82,7 @@ def _load_last_job_runs() -> dict[str, datetime.datetime]:
         for ident, ts in store.load_object_from_file(
             _last_job_runs_file_path(),
             default={},
+            debug=False,
         ).items()
     }
 
@@ -93,7 +95,7 @@ def _save_last_job_runs(runs: Mapping[str, datetime.datetime]) -> None:
 
 
 def reset_scheduling(job_id: str) -> None:
-    with store.locked(_last_job_runs_file_path()):
+    with fileio.locked(_last_job_runs_file_path()):
         _save_last_job_runs(
             {
                 ident: datetime
@@ -103,7 +105,9 @@ def reset_scheduling(job_id: str) -> None:
         )
 
 
-def _jobs_to_run(jobs: Sequence[CronJob], job_runs: dict[str, datetime.datetime]) -> list[CronJob]:
+def _jobs_to_run(
+    jobs: Sequence[CronJob[Config]], job_runs: dict[str, datetime.datetime]
+) -> list[CronJob[Config]]:
     return [
         job
         for job in jobs
@@ -113,7 +117,7 @@ def _jobs_to_run(jobs: Sequence[CronJob], job_runs: dict[str, datetime.datetime]
 
 
 def _run_scheduled_jobs(
-    jobs: Sequence[CronJob],
+    jobs: Sequence[CronJob[Config]],
     state: SchedulerState,
     crash_report_callback: Callable[[Exception], str],
     job_runs: dict[str, datetime.datetime],
@@ -121,7 +125,9 @@ def _run_scheduled_jobs(
     for job in _jobs_to_run(jobs, job_runs):
         try:
             if job.name in state.running_jobs:
-                logger.debug("Skipping [%s] as it is already running", job.name)
+                logger.debug(
+                    "Skipping [%(job_name)s] as it is already running", {"job_name": job.name}
+                )
                 continue
 
             with tracer.span(
@@ -134,7 +140,7 @@ def _run_scheduled_jobs(
             ) as span:
                 state.job_executions[job.name] += 1
                 if job.run_in_thread:
-                    logger.debug("Starting [%s] in thread", job.name)
+                    logger.debug("Starting [%(job_name)s] in thread", {"job_name": job.name})
                     state.running_jobs[job.name] = ScheduledJob(
                         started_at=int(time.time()),
                         thread=(
@@ -150,32 +156,30 @@ def _run_scheduled_jobs(
                         ),
                     )
                     thread.start()
-                    logger.debug("Started [%s]", job.name)
+                    logger.debug("Started [%(job_name)s]", {"job_name": job.name})
                 else:
-                    logger.debug("Starting [%s] unthreaded", job.name)
+                    logger.debug("Starting [%(job_name)s] unthreaded", {"job_name": job.name})
                     with gui_context(), SuperUserContext():
                         job.callable(active_config)
-                    logger.debug("Finished [%s]", job.name)
+                    logger.debug("Finished [%(job_name)s]", {"job_name": job.name})
         except Exception as exc:
             crash_msg = crash_report_callback(exc)
-            logger.error(
-                "Exception in cron job (Job: %s Crash ID: %s)",
-                job.name,
-                crash_msg,
-                exc_info=True,
+            logger.exception(
+                "Exception in cron job (Job: %(job_name)s Crash ID: %(crash_id)s)",
+                {"job_name": job.name, "crash_id": crash_msg},
             )
         job_runs[job.name] = datetime.datetime.now()
 
 
 @tracer.instrument()
 def run_scheduled_jobs(
-    jobs: Sequence[CronJob],
+    jobs: Sequence[CronJob[Config]],
     state: SchedulerState,
     crash_report_callback: Callable[[Exception], str],
 ) -> None:
     logger.debug("Starting cron jobs")
 
-    with store.locked(_last_job_runs_file_path()):
+    with fileio.locked(_last_job_runs_file_path()):
         last_job_runs = _load_last_job_runs()
         _run_scheduled_jobs(jobs, state, crash_report_callback, last_job_runs)
         _save_last_job_runs(last_job_runs)
@@ -184,7 +188,7 @@ def run_scheduled_jobs(
 
 
 def job_thread_main(
-    job: CronJob, origin_span: trace.Link, crash_report_callback: Callable[[Exception], str]
+    job: CronJob[Config], origin_span: trace.Link, crash_report_callback: Callable[[Exception], str]
 ) -> None:
     try:
         with (
@@ -199,16 +203,14 @@ def job_thread_main(
             job.callable(active_config)
     except Exception as exc:
         crash_msg = crash_report_callback(exc)
-        logger.error(
-            "Exception in cron job thread (Job: %s Crash ID: %s)",
-            job.name,
-            crash_msg,
-            exc_info=True,
+        logger.exception(
+            "Exception in cron job thread (Job: %(job_name)s Crash ID: %(crash_id)s)",
+            {"job_name": job.name, "crash_id": crash_msg},
         )
     finally:
         # The UI code does not clean up locks properly in all cases, so we need to do it here
         # in case there were some locks left over
-        store.release_all_locks()
+        fileio.release_all_locks()
 
 
 @tracer.instrument()
@@ -222,7 +224,7 @@ def _wait_for_job_threads(running_jobs: dict[str, ScheduledJob]) -> None:
 def _collect_finished_threads(running_jobs: dict[str, ScheduledJob]) -> None:
     for job_name, job in list(running_jobs.items()):
         if not job.thread.is_alive():
-            logger.debug("Removing finished thread [%s]", job_name)
+            logger.debug("Removing finished thread [%(job_name)s]", {"job_name": job_name})
             del running_jobs[job_name]
 
 

@@ -3,30 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
 
 from collections.abc import Mapping
-from typing import Any, cast, get_args
+from typing import Any, cast, get_args, override
 
 from marshmallow import post_dump
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
-from cmk.gui.fields import (
-    AuxTagIDField,
-    FolderIDField,
-    GlobalHTTPProxyField,
-    IPField,
-    PasswordStoreIDField,
-    ServiceLevelField,
-    TagGroupIDField,
-)
-from cmk.gui.fields.utils import BaseSchema
-from cmk.gui.openapi.endpoints.notification_rules.request_example import (
-    notification_rule_request_example,
-)
-from cmk.gui.openapi.restful_objects.response_schemas import DomainObject, DomainObjectCollection
-from cmk.gui.rest_api_types.notifications_rule_types import PluginType
-from cmk.utils.notify_types import (
+from cmk.events.notify_types import (
     BuiltInPluginNames,
     EmailBodyElementsType,
     get_builtin_plugin_names,
@@ -41,6 +28,23 @@ from cmk.utils.notify_types import (
     SysLogFacilityStrType,
     SysLogPriorityStrType,
 )
+from cmk.gui.fields import (
+    AuxTagIDField,
+    FolderIDField,
+    GlobalHTTPProxyField,
+    IPField,
+    PasswordStoreIDField,
+    ServiceLevelField,
+    TagGroupIDField,
+)
+from cmk.gui.fields.utils import BaseSchema
+from cmk.gui.openapi.endpoints.notification_rules.common import (
+    EVENT_CONSOLE_ALERTS_DESCRIPTION,
+    EVENT_CONSOLE_MATCH_TYPE_DESCRIPTION,
+    notification_rule_request_example,
+)
+from cmk.gui.openapi.restful_objects.response_schemas import DomainObject, DomainObjectCollection
+from cmk.gui.rest_api_types.notifications_rule_types import PluginType
 
 
 class CheckboxOutput(BaseSchema):
@@ -86,13 +90,18 @@ class EventConsoleAlertAttrsResponse(BaseSchema):
 class EventConsoleAlertsResponse(CheckboxOutput):
     match_type = fields.String(
         enum=["match_only_event_console_alerts", "do_not_match_event_console_alerts"],
-        example="match_only_event_console_events",
-        description="",
+        example="match_only_event_console_alerts",
+        description=EVENT_CONSOLE_MATCH_TYPE_DESCRIPTION,
     )
     values = fields.Nested(EventConsoleAlertAttrsResponse)
 
     @post_dump
-    def _post_dump(self, data, many, **kwargs):
+    def _post_dump(  # type: ignore[misc]
+        self,
+        data: dict[str, Any],
+        many: bool,  # noqa: ARG002
+        **kwargs: Any,  # noqa: ARG002
+    ) -> dict[str, Any]:
         if data.get("values") == {}:
             del data["values"]
         return data
@@ -158,6 +167,7 @@ class CheckboxWithFolderStrOutput(CheckboxOutput):
 class AuxTagOutput(BaseSchema):
     tag_type = fields.Constant(
         "aux_tag",
+        required=True,
         description="Identifies the type of host tag.",
     )
     operator = fields.String(
@@ -173,6 +183,7 @@ class AuxTagOutput(BaseSchema):
 class TagGroupBaseOutput(BaseSchema):
     tag_type = fields.String(
         enum=["aux_tag", "tag_group"],
+        required=True,
         example="tag_group",
         description="Identifies the type of host tag.",
     )
@@ -184,7 +195,7 @@ class TagGroupBaseOutput(BaseSchema):
 
 
 class TagGroupNoneOfOrOneOfOutput(TagGroupBaseOutput):
-    operator = fields.String(enum=["one_of", "none_of"])
+    operator = fields.String(enum=["one_of", "none_of"], required=True)
     tag_ids = fields.List(
         AuxTagIDField(
             example="checkmk-agent",
@@ -195,7 +206,7 @@ class TagGroupNoneOfOrOneOfOutput(TagGroupBaseOutput):
 
 
 class TagGroupIsNotOrIsOutput(TagGroupBaseOutput):
-    operator = fields.String(enum=["is", "is_not"])
+    operator = fields.String(enum=["is", "is_not"], required=True)
     tag_id = AuxTagIDField(
         example="checkmk-agent",
         description="Tag groups tag ids are available via the host tag group endpoint.",
@@ -204,7 +215,7 @@ class TagGroupIsNotOrIsOutput(TagGroupBaseOutput):
 
 class TagGroupSelectorOutput(OneOfSchema):
     type_field = "operator"
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "one_of": TagGroupNoneOfOrOneOfOutput,
         "none_of": TagGroupNoneOfOrOneOfOutput,
         "is_not": TagGroupIsNotOrIsOutput,
@@ -212,8 +223,9 @@ class TagGroupSelectorOutput(OneOfSchema):
     }
     type_field_remove = False
 
-    def get_obj_type(self, obj):
-        operator = obj.get("operator")
+    @override
+    def get_obj_type(self, obj: Any) -> str:
+        operator: str = obj.get("operator")
         if operator in self.type_schemas:
             return operator
 
@@ -222,14 +234,15 @@ class TagGroupSelectorOutput(OneOfSchema):
 
 class TagTypeSelectorOutput(OneOfSchema):
     type_field = "tag_type"
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "aux_tag": AuxTagOutput,
         "tag_group": TagGroupSelectorOutput,
     }
     type_field_remove = False
 
-    def get_obj_type(self, obj):
-        tag_type = obj.get("tag_type")
+    @override
+    def get_obj_type(self, obj: Any) -> str:
+        tag_type: str = obj.get("tag_type")
         if tag_type in self.type_schemas:
             return tag_type
 
@@ -466,6 +479,20 @@ class URLPrefixForLinksToCheckMkCheckbox(CheckboxOutput):
     )
 
 
+class ExplicitOrStoreOptions(BaseSchema):
+    option = fields.String(
+        enum=["store", "explicit"],
+        example="store",
+    )
+
+
+class SMTPPassword(ExplicitOrStoreOptions):
+    store_id = PasswordStoreIDField()
+    password = fields.String(
+        example="password", description="An explicitly entered value is returned as `******`."
+    )
+
+
 class Authentication(BaseSchema):
     method = fields.String(
         enum=["plaintext"],
@@ -476,9 +503,10 @@ class Authentication(BaseSchema):
         description="The username for the SMTP connection",
         example="user_1",
     )
-    password = fields.String(
-        description="The password for the SMTP connection.",
-        example="password",
+    password = fields.Nested(
+        SMTPPassword,
+        description="The password for the SMTP connection, either from the password store or "
+        "explicitly configured.",
     )
 
 
@@ -538,16 +566,12 @@ class HTMLEmailParamsResponse(MailCommonParams):
 # Cisco -------------------------------------------------------------
 
 
-class ExplicitOrStoreOptions(BaseSchema):
-    option = fields.String(
-        enum=["store", "explicit"],
-        example="store",
-    )
-
-
 class WebhookURLResponse(ExplicitOrStoreOptions):
     store_id = PasswordStoreIDField()
-    url = fields.URL(example="http://example_webhook_url.com")
+    url = fields.String(
+        example="http://example_webhook_url.com",
+        description="An explicitly entered value is returned as `******`.",
+    )
 
 
 DISABLE_SSL_CERT_VERIFICATION = fields.Nested(
@@ -561,17 +585,34 @@ URL_PREFIX_FOR_LINKS_TO_CHECKMK_RESPONSE = fields.Nested(
 )
 
 
+class HttpProxyPassword(ExplicitOrStoreOptions):
+    store_id = PasswordStoreIDField()
+    password = fields.String(
+        example="password", description="An explicitly entered value is returned as `******`."
+    )
+
+
+class HttpProxyAuth(BaseSchema):
+    user = fields.String(example="proxy_user")
+    password = fields.Nested(HttpProxyPassword)
+
+
 class HttpProxy(BaseSchema):
     option = fields.String(
-        enum=["no_proxy", "environment", "url", "global"],
+        enum=["no_proxy", "environment", "global", "manual"],
         example="no_proxy",
-    )
-    url = fields.String(
-        example="http://example_proxy",
     )
     global_proxy_id = GlobalHTTPProxyField(
         presence="should_exist",
     )
+    scheme = fields.String(example="http")
+    proxy_server_name = fields.String(example="proxy.example.com")
+    port = fields.Integer(
+        example=3128,
+        description="The port of the proxy server. 0 means that the proxy URL this proxy was "
+        "converted from had no valid port, and the proxy has to be fixed.",
+    )
+    auth = fields.Nested(HttpProxyAuth)
 
 
 class HttpProxyValue(CheckboxOutput):
@@ -603,7 +644,9 @@ PASSWORD_STORE_ID_SHOULD_EXIST = PasswordStoreIDField()
 
 class IlertKeyResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
-    key = fields.String(example="example_key")
+    key = fields.String(
+        example="example_key", description="An explicitly entered value is returned as `******`."
+    )
 
 
 class IlertPluginResponse(PluginName):
@@ -640,11 +683,11 @@ class AuthResponse(BaseSchema):
         example="user_1",
     )
     password = fields.String(
-        description="The password for the connection",
+        description="The password for the connection. An explicitly entered value is returned as `******`.",
         example="password",
     )
     token = fields.String(
-        description="The token for the connection",
+        description="The token for the connection. An explicitly entered value is returned as `******`.",
         example="token",
     )
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
@@ -731,7 +774,9 @@ class MSTeamsPluginResponse(PluginName):
 
 class OpsGeniePasswordResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
-    key = fields.String(example="example key")
+    key = fields.String(
+        example="example key", description="An explicitly entered value is returned as `******`."
+    )
 
 
 class CheckboxOpsGeniePriorityValue(CheckboxOutput):
@@ -748,6 +793,18 @@ class CheckboxOpsExtraPropertiesValue(CheckboxOutput):
         description="A list of extra properties to be included in the notification",
         example=["abstime", "address", "longoutput"],
     )
+
+
+class JsmTypedResponderOutput(BaseSchema):
+    type = fields.String(
+        enum=["user", "schedule", "escalation"],
+        example="user",
+    )
+    name = fields.String(example="alice@example.com")
+
+
+class CheckboxWithListOfTypedRespondersOutput(CheckboxOutput):
+    value = fields.List(fields.Nested(JsmTypedResponderOutput))
 
 
 class OpsgeniePluginResponse(PluginName):
@@ -771,11 +828,35 @@ class OpsgeniePluginResponse(PluginName):
     extra_properties = fields.Nested(CheckboxOpsExtraPropertiesValue)
 
 
+class JsmOperationsPluginResponse(PluginName):
+    api_key = fields.Nested(OpsGeniePasswordResponse)
+    disable_ssl_cert_verification = DISABLE_SSL_CERT_VERIFICATION
+    http_proxy = fields.Nested(HttpProxyValue)
+    owner = fields.Nested(CheckboxWithStrValueOutput)
+    source = fields.Nested(CheckboxWithStrValueOutput)
+    priority = fields.Nested(CheckboxOpsGeniePriorityValue)
+    note_while_creating = fields.Nested(CheckboxWithStrValueOutput)
+    note_while_closing = fields.Nested(CheckboxWithStrValueOutput)
+    desc_for_host_alerts = fields.Nested(CheckboxWithStrValueOutput)
+    desc_for_service_alerts = fields.Nested(CheckboxWithStrValueOutput)
+    message_for_host_alerts = fields.Nested(CheckboxWithStrValueOutput)
+    message_for_service_alerts = fields.Nested(CheckboxWithStrValueOutput)
+    responsible_teams = fields.Nested(CheckboxWithListOfStrOutput)
+    additional_responders = fields.Nested(CheckboxWithListOfTypedRespondersOutput)
+    actions = fields.Nested(CheckboxWithListOfStrOutput)
+    tags = fields.Nested(CheckboxWithListOfStrOutput)
+    entity = fields.Nested(CheckboxWithStrValueOutput)
+    extra_properties = fields.Nested(CheckboxOpsExtraPropertiesValue)
+
+
 # PagerDuty ---------------------------------------------------------
 
 
 class PagerDutyIntegrationKeyResponse(ExplicitOrStoreOptions):
-    key = fields.String(example="some_key_example")
+    key = fields.String(
+        example="some_key_example",
+        description="An explicitly entered value is returned as `******`.",
+    )
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
 
 
@@ -784,6 +865,14 @@ class PagerDutyPluginResponse(PluginName):
     disable_ssl_cert_verification = DISABLE_SSL_CERT_VERIFICATION
     url_prefix_for_links_to_checkmk = URL_PREFIX_FOR_LINKS_TO_CHECKMK_RESPONSE
     http_proxy = HTTP_PROXY_RESPONSE
+    webhook_url = fields.String(
+        enum=[
+            "https://events.pagerduty.com/v2/enqueue",
+            "https://events.eu.pagerduty.com/v2/enqueue",
+        ],
+        description="PagerDuty Events API v2 endpoint matching the account region.",
+        example="https://events.pagerduty.com/v2/enqueue",
+    )
 
 
 # PushOver ----------------------------------------------------------
@@ -825,11 +914,18 @@ class Sounds(CheckboxOutput):
     )
 
 
-class PushOverPluginResponse(PluginName):
-    api_key = fields.String(
+class PushOverAPIKeyResponse(ExplicitOrStoreOptions):
+    store_id = PASSWORD_STORE_ID_SHOULD_EXIST
+    key = fields.String(
         example="azGDORePK8gMaC0QOYAMyEEuzJnyUi",
-        description="You need to provide a valid API key to be able to send push notifications using Pushover. Register and login to Pushover, thn create your Check_MK installation as application and obtain your API key",
-        pattern="^[a-zA-Z0-9]{30,40}$",
+        description="An explicitly entered value is returned as `******`.",
+    )
+
+
+class PushOverPluginResponse(PluginName):
+    api_key = fields.Nested(
+        PushOverAPIKeyResponse,
+        description="The API key of the Pushover application, entered explicitly or taken from the password store.",
     )
     user_group_key = fields.String(
         example="azGDORePK8gMaC0QOYAMyEEuzJnyUi",
@@ -917,7 +1013,10 @@ class ServiceNowPluginResponse(PluginName):
 
 class SignL4TeamSecretResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
-    secret = fields.String(example="http://example_webhook_url.com")
+    secret = fields.String(
+        example="http://example_webhook_url.com",
+        description="An explicitly entered value is returned as `******`.",
+    )
 
 
 class Signl4PluginResponse(PluginName):
@@ -936,7 +1035,10 @@ class Signl4PluginResponse(PluginName):
 
 class SlackWebhookURLResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
-    url = fields.String(example="http://example_webhook_url.com")
+    url = fields.String(
+        example="http://example_webhook_url.com",
+        description="An explicitly entered value is returned as `******`.",
+    )
 
 
 class SlackPluginResponse(PluginName):
@@ -951,7 +1053,10 @@ class SlackPluginResponse(PluginName):
 
 class SMSAPIPAsswordResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
-    password = fields.String(example="http://example_webhook_url.com")
+    password = fields.String(
+        example="http://example_webhook_url.com",
+        description="An explicitly entered value is returned as `******`.",
+    )
 
 
 class SMSAPIPluginResponse(PluginName):
@@ -999,7 +1104,7 @@ class SpectrumPluginResponse(PluginName):
     )
     snmp_community = fields.String(
         example="",
-        description="SNMP community for the SNMP trap. The password entered here is stored in plain text within the monitoring site. This usually needed because the monitoring process needs to have access to the unencrypted password because it needs to submit it to authenticate with remote systems",
+        description="SNMP community for the SNMP trap. The password entered here is stored in plain text within the monitoring site. This usually needed because the monitoring process needs to have access to the unencrypted password because it needs to submit it to authenticate with remote systems. Returned as `******`.",
     )
     base_oid = fields.String(
         example="1.3.6.1.4.1.1234",
@@ -1014,6 +1119,7 @@ class SplunkRESTEndpointResponse(ExplicitOrStoreOptions):
     store_id = PASSWORD_STORE_ID_SHOULD_EXIST
     url = fields.String(
         example="https://alert.victorops.com/integrations/example",
+        description="An explicitly entered value is returned as `******`.",
     )
 
 
@@ -1066,6 +1172,7 @@ class PluginBase(BaseSchema):
         description="The plug-in name and configuration parameters defined.",
     )
 
+    @override
     def dump(self, obj: dict[str, Any], *args: Any, **kwargs: Any) -> Mapping:
         if obj["plugin_params"]["plugin_name"] not in get_builtin_plugin_names():
             return obj
@@ -1078,6 +1185,7 @@ class PluginBase(BaseSchema):
             "ilert": IlertPluginResponse,
             "jira_issues": JiraPluginResponse,
             "opsgenie_issues": OpsgeniePluginResponse,
+            "jsm_operations": JsmOperationsPluginResponse,
             "pagerduty": PagerDutyPluginResponse,
             "pushover": PushOverPluginResponse,
             "servicenow": ServiceNowPluginResponse,
@@ -1192,7 +1300,10 @@ class ConditionsAttributes(BaseSchema):
     restrict_to_notification_numbers = fields.Nested(CheckboxRestrictNotificationNumbersOutput)
     throttle_periodic_notifications = fields.Nested(CheckboxThrottlePeriodicNotifcationsOuput)
     match_notification_comment = fields.Nested(CheckboxWithStrValueOutput)
-    event_console_alerts = fields.Nested(MatchEventConsoleAlertsResponse)
+    event_console_alerts = fields.Nested(
+        MatchEventConsoleAlertsResponse,
+        description=EVENT_CONSOLE_ALERTS_DESCRIPTION,
+    )
 
 
 class NotificationRuleAttributes(BaseSchema):
@@ -1204,26 +1315,33 @@ class NotificationRuleAttributes(BaseSchema):
 
 class NotificationRuleConfig(BaseSchema):
     rule_config = fields.Nested(NotificationRuleAttributes)
+    rule_index = fields.Integer(
+        description=(
+            "The position of this rule within the notification rule chain. Notification rules "
+            "are evaluated from the lowest to the highest index."
+        ),
+        example=0,
+    )
 
 
 class NotificationRuleResponse(DomainObject):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "rule_notifications",
         description="The domain type of the object.",
     )
-    extensions = fields.Nested(
+    extensions = fields.Nested(  # type: ignore[mutable-override]
         NotificationRuleConfig,
         description="The configuration attributes of a notification rule.",
-        example={"rule_config": notification_rule_request_example()},
+        example={"rule_config": notification_rule_request_example(), "rule_index": 0},
     )
 
 
 class NotificationRuleResponseCollection(DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "rule_notifications",
         description="The domain type of the objects in the collection.",
     )
-    value = fields.List(
+    value = fields.List(  # type: ignore[mutable-override]
         fields.Nested(NotificationRuleResponse),
         description="A list of notification rule objects.",
         example=[
@@ -1233,7 +1351,10 @@ class NotificationRuleResponseCollection(DomainObjectCollection):
                 "id": "1",
                 "title": "Rule Description",
                 "members": {},
-                "extensions": {"rule_config": notification_rule_request_example()},
+                "extensions": {
+                    "rule_config": notification_rule_request_example(),
+                    "rule_index": 0,
+                },
             }
         ],
     )

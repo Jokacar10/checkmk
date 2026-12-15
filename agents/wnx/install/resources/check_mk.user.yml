@@ -163,8 +163,8 @@ global:
         # log in file also internal debug messages, recommended when we have problems
         # allowed no, yes and all. Default yes!
         debug: yes
-        # you may send logging messages in realtime in windows debug sink, default is yes
-        windbg: yes
+        # you may send logging messages in realtime in windows debug sink, default is no
+        windbg: no
 
         # you may disable your eventlog ability
         eventlog: yes
@@ -199,9 +199,12 @@ winperf:
     # Format:
     # - id:name
     # where id is OS counter and name is part of CHECK_MK Header
+    # if name is $DISABLE, then the counter with this id is not monitored,
+    # also when another config file asks for it
     counters:
         #- 638: tcp_conn
         #- Terminal Services: ts_sessions
+        #- 234: $DISABLE  # exclude the 234 counter from monitoring
 
 _logfiles:
     enabled: no
@@ -239,6 +242,20 @@ logwatch:
         # - 'System': warn nocontext    # another example
         # - 'YourOwn': all nocontext    # yet another example
         # - '*': warn nocontext         # This is default params for not missing entries
+
+    filter_ids: # to filter event log by id
+        # - 'Application': ;;              # do not filter Application log by id
+        # - '*': 20-1000;1010;;30-40       # include [20,1000], 1010 and exclude [30-40], all INCLUSIVE from all logs with exception of Application
+
+    filter_sources: # to filter event log by source
+        # - 'Application': ;;SAP           # exclude SAP from Application log
+        # - '*': checkmk;ibm;;Microsoft    # include checkmk and ibm, exclude Microsoft from all logs with exception of Application
+
+    clusters: # cluster name and node IPs that belong to the cluster
+       # test_cluster:
+       #    - ip1
+       #    - ip2
+       #    - ip3
 
 plugins:
     # enabled: yes

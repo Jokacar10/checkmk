@@ -2,8 +2,8 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 from collections.abc import Mapping
-from typing import Any
 
 from pytest import mark, param
 
@@ -38,7 +38,6 @@ RESULT_INACTIVE_OK = Result(state=State.OK, summary="2 Inactive")
 RESULT_INACTIVE_WARN = Result(
     state=State.WARN, summary="2 Inactive (warn/crit at 1 Inactive/20 Inactive)"
 )
-_PERFDATA = [Metric("active", 18), Metric("inactive", 2)]
 
 
 @mark.parametrize("section, expected", [[_SECTION, [Service()]], [[], []]])
@@ -100,6 +99,6 @@ def test_discovery_winperf_ts_sessions(section: StringTable, expected: Discovery
     ],
 )
 def test_check_winperf_ts_sessions(
-    section: StringTable, params: Mapping[str, Any], expected: CheckResult
+    section: StringTable, params: Mapping[str, object], expected: CheckResult
 ) -> None:
     assert list(check_winperf_ts_sessions(params, section)) == expected

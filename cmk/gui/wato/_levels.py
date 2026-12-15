@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Sequence
 from typing import Any
 
@@ -111,12 +114,14 @@ def PredictiveLevels(
                                         Percentage(
                                             title=_("Warning at"),
                                             # xgettext: no-python-format
+                                            # astrein: disable=localization-named-placeholder
                                             unit=_("% above predicted value"),
                                             default_value=10,
                                         ),
                                         Percentage(
                                             title=_("Critical at"),
                                             # xgettext: no-python-format
+                                            # astrein: disable=localization-named-placeholder
                                             unit=_("% above predicted value"),
                                             default_value=20,
                                         ),
@@ -240,7 +245,7 @@ def PredictiveLevels(
 # To be used as ValueSpec for levels on numeric values, with
 # prediction
 def Levels(
-    help: str | None = None,
+    help: str | None = None,  # noqa: A002
     default_levels: tuple[float, float] = (0.0, 0.0),
     default_difference: tuple[float, float] = (0.0, 0.0),
     default_value: tuple[float, float] | None = None,
@@ -250,7 +255,7 @@ def Levels(
     def match_levels_alternative(v: dict[Any, Any] | tuple[Any, Any]) -> int:
         if isinstance(v, dict):
             return 2
-        if isinstance(v, tuple) and v != (None, None):
+        if isinstance(v, tuple) and v != (None, None):  # type: ignore[redundant-expr]
             return 1
         return 0
 
@@ -267,7 +272,7 @@ def Levels(
             totext=_("Do not impose levels, always be OK"),
         ),
         Tuple(
-            title=_("Fixed Levels"),
+            title=_("Fixed levels"),
             elements=[
                 Float(
                     unit=unit,

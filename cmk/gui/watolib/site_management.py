@@ -3,30 +3,28 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from collections.abc import Set
 
-from livestatus import (
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
+from cmk.gui.i18n import _
+from cmk.gui.log import logger
+from cmk.gui.watolib.activate_changes import clear_site_replication_status
+from cmk.gui.watolib.automations import do_site_login, remote_automation_config_from_site_config
+from cmk.gui.watolib.broker_certificates import trigger_remote_certs_creation
+from cmk.gui.watolib.config_domain_name import ABCConfigDomain, GUI
+from cmk.gui.watolib.hosts_and_folders import FolderTree
+from cmk.gui.watolib.pending_changes import Change, ChangeScope, PendingChanges
+from cmk.gui.watolib.sites import site_management_registry
+from cmk.licensing.license_distribution_registry import distribute_license_to_remotes
+from cmk.livestatus_client import (
     BrokerConnection,
     BrokerConnections,
     ConnectionId,
     SiteConfiguration,
     SiteConfigurations,
 )
-
-from cmk.ccc.site import omd_site, SiteId
-from cmk.ccc.user import UserId
-from cmk.gui.i18n import _
-from cmk.gui.logged_in import user
-from cmk.gui.watolib.activate_changes import clear_site_replication_status
-from cmk.gui.watolib.audit_log import LogMessage
-from cmk.gui.watolib.automations import do_site_login
-from cmk.gui.watolib.broker_certificates import trigger_remote_certs_creation
-from cmk.gui.watolib.changes import add_change
-from cmk.gui.watolib.config_domain_name import ABCConfigDomain
-from cmk.gui.watolib.config_domains import ConfigDomainGUI
-from cmk.gui.watolib.sites import site_management_registry
 
 DEFAULT_MESSAGE_BROKER_PORT = 5672
 
@@ -50,35 +48,109 @@ class SitesApiMgr:
             raise SiteDoesNotExistException
         return existing_site
 
-    def delete_a_site(self, site_id: SiteId, *, pprint_value: bool, use_git: bool) -> None:
+    def delete_a_site(
+        self,
+        tree: FolderTree,
+        site_id: SiteId,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
+        liveproxyd_enabled: bool,
+        use_git: bool,
+        acting_user_id: UserId | None,
+    ) -> None:
         if self.all_sites.get(site_id):
-            self.site_mgmt.delete_site(site_id, pprint_value=pprint_value, use_git=use_git)
+            self.site_mgmt.delete_site(
+                tree,
+                site_id,
+                pprint_value=pprint_value,
+                pending_changes=pending_changes,
+                liveproxyd_enabled=liveproxyd_enabled,
+                use_git=use_git,
+                acting_user_id=acting_user_id,
+            )
         raise SiteDoesNotExistException
 
     def login_to_site(
-        self, site_id: SiteId, username: str, password: str, *, pprint_value: bool, debug: bool
+        self,
+        tree: FolderTree,
+        site_id: SiteId,
+        username: str,
+        password: str,
+        *,
+        pprint_value: bool,
+        debug: bool,
+        liveproxyd_enabled: bool,
+        use_git: bool,
+        acting_user_id: UserId | None,
     ) -> None:
         site = self.get_a_site(site_id)
-        try:
-            site["secret"] = do_site_login(site, UserId(username), password, debug=debug)
-        except Exception as exc:
-            raise LoginException(str(exc))
+        if "secret" not in site:  # when login is not already done
+            try:
+                site["secret"] = do_site_login(site, UserId(username), password, debug=debug)
+            except Exception as exc:
+                raise LoginException(str(exc))
 
-        self.site_mgmt.save_sites(self.all_sites, activate=True, pprint_value=pprint_value)
-        trigger_remote_certs_creation(site_id, site, force=False, debug=debug)
+            self.site_mgmt.save_sites(
+                tree,
+                self.all_sites,
+                activate=True,
+                pprint_value=pprint_value,
+                liveproxyd_enabled=liveproxyd_enabled,
+                use_git=use_git,
+                acting_user_id=acting_user_id,
+            )
+            trigger_remote_certs_creation(site_id, site, force=False, debug=debug)
+            distribute_license_to_remotes(
+                logger,
+                remote_automation_configs=[remote_automation_config_from_site_config(site)],
+            )
 
-    def logout_of_site(self, site_id: SiteId, *, pprint_value: bool) -> None:
+    def logout_of_site(
+        self,
+        tree: FolderTree,
+        site_id: SiteId,
+        *,
+        pprint_value: bool,
+        liveproxyd_enabled: bool,
+        use_git: bool,
+        acting_user_id: UserId | None,
+    ) -> None:
         site = self.get_a_site(site_id)
         if "secret" in site:
             del site["secret"]
-            self.site_mgmt.save_sites(self.all_sites, activate=True, pprint_value=pprint_value)
+            self.site_mgmt.save_sites(
+                tree,
+                self.all_sites,
+                activate=True,
+                pprint_value=pprint_value,
+                liveproxyd_enabled=liveproxyd_enabled,
+                use_git=use_git,
+                acting_user_id=acting_user_id,
+            )
 
     def validate_and_save_site(
-        self, site_id: SiteId, site_config: SiteConfiguration, *, pprint_value: bool
+        self,
+        tree: FolderTree,
+        site_id: SiteId,
+        site_config: SiteConfiguration,
+        *,
+        pprint_value: bool,
+        liveproxyd_enabled: bool,
+        use_git: bool,
+        acting_user_id: UserId | None,
     ) -> None:
         self.site_mgmt.validate_configuration(site_id, site_config, self.all_sites)
         self.all_sites[site_id] = site_config
-        self.site_mgmt.save_sites(self.all_sites, activate=True, pprint_value=pprint_value)
+        self.site_mgmt.save_sites(
+            tree,
+            self.all_sites,
+            activate=True,
+            pprint_value=pprint_value,
+            liveproxyd_enabled=liveproxyd_enabled,
+            use_git=use_git,
+            acting_user_id=acting_user_id,
+        )
 
     def get_connected_sites_to_update(
         self,
@@ -126,23 +198,25 @@ def add_changes_after_editing_broker_connection(
     connection_id: str,
     is_new_broker_connection: bool,
     sites: list[SiteId],
-    use_git: bool,
-) -> LogMessage:
+    pending_changes: PendingChanges,
+) -> str:
     change_message = (
-        _("Created new peer-to-peer broker connection ID %s") % connection_id
+        _("Created new peer-to-peer broker connection ID %(connection_id)s")
+        % {"connection_id": connection_id}
         if is_new_broker_connection
-        else _("Modified peer-to-peer broker connection ID %s") % connection_id
+        else _("Modified peer-to-peer broker connection ID %(connection_id)s")
+        % {"connection_id": connection_id}
     )
 
-    add_change(
-        action_name="edit-sites",
-        text=change_message,
-        user_id=user.id,
-        need_sync=True,
-        need_restart=True,
-        sites=[omd_site()] + sites,
-        domains=[ConfigDomainGUI()],
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name="edit-sites",
+            text=change_message,
+            force_sync=True,
+            force_restart=True,
+            domains=[GUI],
+        ),
+        ChangeScope.sites([omd_site()] + sites),
     )
 
     return change_message
@@ -155,51 +229,52 @@ def add_changes_after_editing_site_connection(
     replication_enabled: bool,
     is_local_site: bool,
     connected_sites: Set[SiteId],
-    use_git: bool,
-) -> LogMessage:
+    pending_changes: PendingChanges,
+) -> str:
     change_message = (
-        _("Created new connection to site %s") % site_id
+        _("Created new connection to site %(site_id)s") % {"site_id": site_id}
         if is_new_connection
-        else _("Modified site connection %s") % site_id
+        else _("Modified site connection %(site_id)s") % {"site_id": site_id}
     )
 
     sites_to_update = connected_sites | {site_id}
-    add_change(
-        action_name="edit-sites",
-        text=change_message,
-        user_id=user.id,
-        sites=list(sites_to_update),
-        # This was ABCConfigDomain.enabled_domains() before. Since e.g. apache config domain takes
-        # significant more time to restart than the other domains, we now try to be more specific
-        # and mention potentially affected domains instead. The idea here is to first hard code
-        # the list of config domains produced by enabled_domains and then reduce it step by step.
-        #
-        # One the list is minimized, we can turn it into an explicit positive list.
-        #
-        # If you extend this, please also check the other "add_change" calls triggered by the site
-        # management.
-        domains=[
-            d
-            for d in ABCConfigDomain.enabled_domains()
-            if d.ident()
-            not in {
-                "apache",
-                "ca-certificates",
-                "check_mk",
-                "diskspace",
-                "ec",
-                "omd",
-                "otel_collector",
-                "rrdcached",
-                # Can we remove more here? Investigate further to minimize the domains:
-                # "liveproxyd",
-                # "multisite",
-                # "piggyback_hub",
-                # "dcd",
-                # "mknotifyd",
-            }
-        ],
-        use_git=use_git,
+    pending_changes.add(
+        Change(
+            action_name="edit-sites",
+            text=change_message,
+            # This was ABCConfigDomain.enabled_domains() before. Since e.g. apache config domain takes
+            # significant more time to restart than the other domains, we now try to be more specific
+            # and mention potentially affected domains instead. The idea here is to first hard code
+            # the list of config domains produced by enabled_domains and then reduce it step by step.
+            #
+            # One the list is minimized, we can turn it into an explicit positive list.
+            #
+            # If you extend this, please also check the other "add_change" calls triggered by the site
+            # management.
+            domains=[
+                d.ident()
+                for d in ABCConfigDomain.enabled_domains()
+                if d.ident()
+                not in {
+                    "apache",
+                    "ca-certificates",
+                    "check_mk",
+                    "data_backend",
+                    "diskspace",
+                    "ec",
+                    "omd",
+                    "otel_collector",
+                    "rrdcached",
+                    # Can we remove more here? Investigate further to minimize the domains:
+                    # "liveproxyd",
+                    # "multisite",
+                    # "piggyback_hub",
+                    # "dcd",
+                    # "mknotifyd",
+                }
+            ],
+        ),
+        ChangeScope.sites(sites_to_update),
     )
 
     # In case a site is not being replicated anymore, confirm all changes for this site!
@@ -208,13 +283,13 @@ def add_changes_after_editing_site_connection(
 
     if site_id != omd_site():
         # On central site issue a change only affecting the GUI
-        add_change(
-            action_name="edit-sites",
-            text=change_message,
-            user_id=user.id,
-            sites=[omd_site()],
-            domains=[ConfigDomainGUI()],
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name="edit-sites",
+                text=change_message,
+                domains=[GUI],
+            ),
+            ChangeScope.sites([omd_site()]),
         )
 
     return change_message

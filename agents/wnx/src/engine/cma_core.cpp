@@ -1029,39 +1029,18 @@ bool TheMiniBox::waitForEndWindows(std::chrono::milliseconds timeout) {
 }
 
 namespace {
-constexpr std::chrono::milliseconds time_grane{250};
+constexpr std::chrono::milliseconds updater_time_grane{50};
 }  // namespace
 
-void TheMiniBox::readAndAppend(HANDLE read_handle,
-                               std::chrono::milliseconds timeout) {
+void TheMiniBox::readAndAppend(HANDLE read_handle) {
     const auto buf = wtools::ReadFromHandle(read_handle);
     if (buf.empty()) {
         return;
     }
 
-    if (process_->getData().empty()) {
-        // after getting first data, we need to decrease timeout to
-        // prevent too long waiting for nothing
-        timeout = std::min(timeout, 10 * time_grane);
-    }
     appendResult(read_handle, buf);
-    XLOG::d.t("Appended [{}] bytes from '{}', timeout is [{}ms]", buf.size(),
-              wtools::ToUtf8(exec_), timeout.count());
-}
-
-bool TheMiniBox::waitForBreakLoop(std::chrono::milliseconds timeout) {
-    if (timeout < time_grane) {
-        XLOG::d("Plugin '{}' hits timeout", wtools::ToUtf8(exec_));
-        return true;
-    }
-
-    if (waitForStop(time_grane)) {
-        XLOG::d("Plugin '{}' gets signal stop [{}], timeout left [{}ms]!",
-                wtools::ToUtf8(exec_), stop_set_, timeout.count());
-        return true;
-    }
-
-    return false;
+    XLOG::d.t("Appended [{}] bytes from '{}'", buf.size(),
+              wtools::ToUtf8(exec_));
 }
 
 /// Modified version to be used by Updater
@@ -1071,25 +1050,54 @@ bool TheMiniBox::waitForUpdater(std::chrono::milliseconds timeout) {
     }
 
     auto *read_handle = getReadHandle();
+    auto remaining_timeout = timeout;
 
-    while (true) {
-        readAndAppend(read_handle, timeout);
-        if (waitForBreakLoop(timeout)) {
+    const auto pid = getProcessId();
+    // We provide not empty output
+    constexpr std::string_view text{
+        "<<<cmk_update_agent_alive>>>\nThis marker is added by the Windows agent to by pass the exit state check of cmk-update-agent.It's not consumed by any check on Checkmk server side.\n"};
+    std::vector<char> buf{text.begin(), text.end()};
+    tools::AddVector(process_->getData(), buf);
+    while (remaining_timeout > std::chrono::milliseconds::zero()) {
+        readAndAppend(read_handle);
+        if (waitForStop(updater_time_grane)) {
             break;
         }
-        timeout -= time_grane;
+
+        // Check if process has exited
+        auto [exitCode, error] = wtools::GetProcessExitCode(pid);
+        if (error == ERROR_INVALID_PARAMETER ||
+            (error == 0 && exitCode != STILL_ACTIVE)) {
+            // Process has exited, read any remaining data
+            // ERROR_INVALID_PARAMETER is a special case, it means that the
+            // process has already exited and we cannot get its exit code. In
+            // this case, we will just log that the exit code is unknown.
+            readWhatLeft();
+            XLOG::d.i("Updater success {}",
+                      error == ERROR_INVALID_PARAMETER
+                          ? "Exit code is unknown"
+                          : fmt::format("Process exits {}", exitCode));
+            return true;
+        }
+        remaining_timeout -= updater_time_grane;
     }
 
-    if (process_->getData().empty()) {
-        auto process_id = getProcessId();
-        failed_ = timeout < time_grane;
+    auto [exitCode, error] = wtools::GetProcessExitCode(pid);
+    // Timeout expired or break condition met
+    // we do not care too much about updater data:
+    // timeout is abnormal
+    // external break, no sense to process - kill too
+    failed_ = remaining_timeout <= std::chrono::milliseconds::zero();
+    if (error == ERROR_INVALID_PARAMETER ||
+        (error == 0 && exitCode != STILL_ACTIVE)) {
+        XLOG::d.i("Updater timeout and already terminated");
+    } else {
+        XLOG::l.i(
+            "Updater timeout and to be killed due to {}. Error = {} Exit code = {}",
+            failed_ ? "timeout" : "external break", error, exitCode);
         process_->kill(true);
-        XLOG::l("Process '{}' [{}] is killed", wtools::ToUtf8(exec_),
-                process_id);
-        return false;
     }
 
-    readWhatLeft();
     return true;
 }
 
@@ -1280,9 +1288,17 @@ std::vector<char> PluginEntry::getResultsAsync(bool start_process_now) {
             }
         }
     }
+    XLOG::t(
+        "### Data age = {}, cache age = {}, empty =  {}, ok = {}, to be old = {}",
+        duration_cast<std::chrono::seconds>(data_age).count(), cacheAge(),
+        data_.empty(), data_ok, going_to_be_old);
     if (!data_ok) {
-        XLOG::d("Data '{}' is too old, age is '{}' seconds", path(),
-                duration_cast<std::chrono::seconds>(data_age).count());
+        if (data_.empty()) {
+            XLOG::d("No data");
+        } else {
+            XLOG::d("Data '{}' is too old, age is '{}' seconds", path(),
+                    duration_cast<std::chrono::seconds>(data_age).count());
+        }
     }
 
     // execution phase
@@ -1522,9 +1538,6 @@ std::pair<std::vector<char>, int> RunSyncPlugins(PluginMap &plugins,
     return {out, delivered_count};
 }
 
-void RunDetachedPlugins(const PluginMap & /*plugins_map*/,
-                        int & /*start_count*/) {}
-
 // To get data from async plugins with cache_age=0
 void PickupAsync0data(int timeout, PluginMap &plugins, std::vector<char> &out,
                       std::vector<std::pair<bool, std::string>> &async_nul_s) {
@@ -1561,6 +1574,7 @@ std::pair<std::vector<char>, int> RunAsyncPlugins(PluginMap &plugins,
                                                   bool start_immediately) {
     std::vector<char> result;
 
+    XLOG::d.i("Run async plugins");
     int count = 0;
     for (auto &plugin : plugins | std::views::values) {
         if (!plugin.async() || !provider::config::IsRunAsync(plugin)) {

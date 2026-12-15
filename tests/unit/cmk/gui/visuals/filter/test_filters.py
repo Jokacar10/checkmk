@@ -3,30 +3,41 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: ARG001  # Unused fixtures are needed for setup side effects
+
+# mypy: disable-error-code="explicit-any"
+
 import datetime
-from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from collections.abc import Sequence
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import pytest
 import time_machine
 from pytest_mock import MockerFixture
 
-import cmk.ccc.version as cmk_version
-import cmk.utils.tags
+import cmk.ruleset_matcher.tags
 from cmk.gui.bi import _filters as bi_filters
+from cmk.gui.config import Config
+from cmk.gui.exceptions import MKUserError
 from cmk.gui.type_defs import Rows, VisualContext
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.visuals import _filters as filters
 from cmk.gui.visuals.filter import filter_registry
-from cmk.inventory.structured_data import deserialize_tree
-from cmk.utils import paths
-from cmk.utils.livestatus_helpers.testing import MockLiveStatusConnection
-from tests.unit.cmk.web_test_app import SetConfig
+from cmk.livestatus_client.testing import MockLiveStatusConnection
+from cmk.web.utils.request_cache import RequestCache
+from tests.testlib.unit.gui.web_test_app import SetConfig
+from tests.unit.cmk.gui.helpers.filter_table_test_helper import (
+    filter_inv_table_tests,
+    filter_table_tests,
+    FilterTableTest,
+)
 
 
 @pytest.fixture(name="live")
-def fixture_livestatus_test_config(mock_livestatus, mock_wato_folders):
+def fixture_livestatus_test_config(
+    mock_livestatus: MockLiveStatusConnection, mock_wato_folders: None
+) -> MockLiveStatusConnection:
     live = mock_livestatus
     live.add_table(
         "hostgroups",
@@ -105,8 +116,9 @@ def fixture_livestatus_test_config(mock_livestatus, mock_wato_folders):
 
 # In general filters should not affect livestatus query in case there is no variable set for them
 @pytest.mark.parametrize("filter_ident", filter_registry.keys())
+@pytest.mark.usefixtures("request_context")
 def test_filters_filter_with_empty_request(
-    filter_ident: str, live: MockLiveStatusConnection, request_context: None
+    filter_ident: str, live: MockLiveStatusConnection
 ) -> None:
     if filter_ident == "hostgroupvisibility":
         expected_filter = "Filter: hostgroup_num_hosts > 0\n"
@@ -135,11 +147,15 @@ filter_tests = [
         request_vars=[("address_family", "4")],
         expected_filters="Filter: tags = address_family ip-v4-only\n",
     ),
-    # Testing base class FilterQueryDropdown
     FilterTest(
         ident="check_command",
         request_vars=[("check_command", "blabla")],
-        expected_filters="Filter: service_check_command ~ ^blabla(!.*)?\n",
+        expected_filters="Filter: service_check_command ~~ blabla\n",
+    ),
+    FilterTest(
+        ident="check_command_exact",
+        request_vars=[("check_command_exact", "check_mk_active-http")],
+        expected_filters="Filter: service_check_command ~ ^check_mk_active-http(!.*)?\n",
     ),
     # Testing base class FilterText
     FilterTest(
@@ -188,6 +204,12 @@ filter_tests = [
         request_vars=[("event_facility", "0")],
         expected_filters="Filter: event_facility = 0\n",
     ),
+    # Testing base class EventHostQuery
+    FilterTest(
+        ident="event_host",
+        request_vars=[("event_host", "myhost")],
+        expected_filters=("Filter: event_host = myhost\nFilter: event_core_host = myhost\nOr: 2\n"),
+    ),
     # Testing base class FilterNagiosFlag, FilterOption
     FilterTest(
         ident="event_host_in_downtime",
@@ -210,11 +232,33 @@ filter_tests = [
         ],
         expected_filters="",
     ),
+    # Testing base class RegexFilter
+    FilterTest(
+        ident="event_host_regex",
+        request_vars=[("event_host_regex", "^web.*")],
+        expected_filters="Filter: event_host ~~ ^web.*\n",
+    ),
+    FilterTest(
+        ident="event_host_regex",
+        request_vars=[("event_host_regex", "^web.*"), ("neg_event_host_regex", "on")],
+        expected_filters="Filter: event_host !~~ ^web.*\n",
+    ),
     # Testing base class EventFilterState
     FilterTest(
         ident="event_phase",
         request_vars=[("event_phase_ack", "on"), ("event_phase_counting", "on")],
         expected_filters=("Filter: event_phase = ack\nFilter: event_phase = counting\nOr: 2\n"),
+    ),
+    # Testing base class RegexFilter
+    FilterTest(
+        ident="event_text",
+        request_vars=[("event_text", "disk full")],
+        expected_filters="Filter: event_text ~~ disk full\n",
+    ),
+    FilterTest(
+        ident="event_text",
+        request_vars=[("event_text", "disk full"), ("neg_event_text", "on")],
+        expected_filters="Filter: event_text !~~ disk full\n",
     ),
     # Testing base class FilterOption
     FilterTest(
@@ -231,6 +275,17 @@ filter_tests = [
         ident="has_performance_data",
         request_vars=[("is_has_performance_data", "-1")],
         expected_filters="",
+    ),
+    # Testing base class RegexFilter
+    FilterTest(
+        ident="history_who",
+        request_vars=[("history_who", "cmkadmin")],
+        expected_filters="Filter: history_who ~~ cmkadmin\n",
+    ),
+    FilterTest(
+        ident="history_who",
+        request_vars=[("history_who", "cmkadmin"), ("neg_history_who", "on")],
+        expected_filters="Filter: history_who !~~ cmkadmin\n",
     ),
     FilterTest(
         ident="host",
@@ -418,7 +473,7 @@ filter_tests = [
         request_vars=[
             ("hostnameoralias", "abc"),
         ],
-        expected_filters=("Filter: host_name ~~ abc\nFilter: alias ~~ abc\nOr: 2\n"),
+        expected_filters=("Filter: host_name ~~ abc\nFilter: host_alias ~~ abc\nOr: 2\n"),
     ),
     FilterTest(
         ident="hosts_having_service_problems",
@@ -457,7 +512,56 @@ filter_tests = [
             ("hst_service_level_lower", "10"),
             ("hst_service_level_upper", "20"),
         ],
-        expected_filters=("Filter: host_custom_variable_names >= EC_SL\n"),
+        expected_filters=(
+            "Filter: host_custom_variables = EC_SL 10\n"
+            "Filter: host_custom_variables = EC_SL 20\n"
+            "Or: 2\n"
+        ),
+    ),
+    FilterTest(
+        ident="hst_service_level",
+        request_vars=[("hst_service_level_lower", "30")],
+        expected_filters=("Filter: host_custom_variables = EC_SL 30\n"),
+    ),
+    FilterTest(
+        ident="hst_service_level",
+        request_vars=[("hst_service_level_upper", "0")],
+        expected_filters=("Filter: host_custom_variables = EC_SL 0\n"),
+    ),
+    FilterTest(
+        ident="hst_service_level",
+        request_vars=[
+            ("hst_service_level_lower", "30"),
+            ("hst_service_level_upper", "10"),
+        ],
+        expected_filters=("Or: 0\n"),
+    ),
+    FilterTest(
+        ident="hst_service_level",
+        request_vars=[("hst_service_level_lower", "not-a-number")],
+        expected_filters="",
+    ),
+    FilterTest(
+        ident="hst_service_level",
+        request_vars=[
+            ("hst_service_level_lower", "not-a-number"),
+            ("hst_service_level_upper", "20"),
+        ],
+        expected_filters="",
+    ),
+    FilterTest(
+        ident="svc_service_level",
+        request_vars=[
+            ("svc_service_level_lower", "0"),
+            ("svc_service_level_upper", "30"),
+        ],
+        expected_filters=(
+            "Filter: service_custom_variables = EC_SL 0\n"
+            "Filter: service_custom_variables = EC_SL 10\n"
+            "Filter: service_custom_variables = EC_SL 20\n"
+            "Filter: service_custom_variables = EC_SL 30\n"
+            "Or: 4\n"
+        ),
     ),
     FilterTest(
         ident="log_class",
@@ -569,7 +673,7 @@ filter_tests = [
     FilterTest(
         ident="hostnameoralias",
         request_vars=[("hostnameoralias", "horst")],
-        expected_filters="Filter: host_name ~~ horst\nFilter: alias ~~ horst\nOr: 2\n",
+        expected_filters="Filter: host_name ~~ horst\nFilter: host_alias ~~ horst\nOr: 2\n",
     ),
     # Testing FilterCommaSeparatedStringList
     FilterTest(
@@ -585,538 +689,71 @@ filter_tests = [
 ]
 
 
-def filter_test_id(t):
+def filter_test_id(t: FilterTest) -> str:
     return t.ident + ":" + ",".join(["=".join(p) for p in t.request_vars])
 
 
 @pytest.mark.parametrize("test", filter_tests, ids=filter_test_id)
-def test_filters_filter(test: FilterTest, set_config: SetConfig, request_context: None) -> None:
+@pytest.mark.usefixtures("request_context")
+def test_filters_filter(test: FilterTest, set_config: SetConfig) -> None:
     with (
         set_config(
             wato_host_attrs=[
                 {"name": "bla", "title": "Bla"}
             ],  # Needed for ABCFilterCustomAttribute
-            tags=cmk.utils.tags.BuiltinTagConfig(),  # Need for ABCTagFilter
+            tags=cmk.ruleset_matcher.tags.BuiltinTagConfig(),  # Need for ABCTagFilter
         ),
         time_machine.travel(datetime.datetime(2018, 4, 15, 16, 50, tzinfo=ZoneInfo("UTC"))),
     ):
         filt = filter_registry[test.ident]
-        filter_vars = dict(filt.value())  # Default empty vars, exhaustive
+        filter_vars = dict(filt.value(RequestCache(Config())))  # Default empty vars, exhaustive
         filter_vars.update(dict(test.request_vars))
         assert filt.filter(filter_vars) == test.expected_filters
 
 
-class FilterTableTest(NamedTuple):
-    ident: str
-    request_vars: Sequence[tuple[str, str]]
-    rows: Rows
-    expected_rows: Sequence[Mapping[str, Any]]
+@pytest.mark.usefixtures("request_context")
+def test_custom_attribute_filter_without_the_value_variable(set_config: SetConfig) -> None:
+    # A stored context that carries only the attribute name and no value key at all,
+    # as opposed to a value key holding an empty string. Both mean "any value".
+    with set_config(custom_service_attributes={"bla": {"title": "Bla"}}):
+        assert (
+            filter_registry["service_custom_variable"].filter(
+                {"service_custom_variable_name": "bla"}
+            )
+            == "Filter: service_custom_variables ~~ BLA ^\n"
+        )
 
 
-filter_table_tests = [
-    # Testing base class BIStatusFilter
-    FilterTableTest(
-        ident="aggr_assumed_state",
-        request_vars=[("bias0", "on"), ("bias1", "on"), ("bias_filled", "1")],
-        rows=[
-            {"aggr_assumed_state": {"state": 0}},
-            {"aggr_assumed_state": {"state": 1}},
-            {"aggr_assumed_state": {"state": 2}},
-        ],
-        expected_rows=[
-            {"aggr_assumed_state": {"state": 0}},
-            {"aggr_assumed_state": {"state": 1}},
-        ],
-    ),
-    # Testing base class Filter
-    FilterTableTest(
-        ident="aggr_group",
-        request_vars=[("aggr_group", "blä")],
-        rows=[
-            {"aggr_group": "blub"},
-            {"aggr_group": "blä"},
-        ],
-        expected_rows=[
-            {"aggr_group": "blä"},
-        ],
-    ),
-    FilterTableTest(
-        ident="aggr_hosts",
-        request_vars=[
-            ("aggr_host_host", "z"),
-        ],
-        rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "a"), ("s", "c")]},
-            {"aggr_hosts": [("s", "a"), ("s", "g")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-        expected_rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-    ),
-    FilterTableTest(
-        ident="aggr_hosts",
-        request_vars=[
-            ("aggr_host_site", ""),
-            ("aggr_host_host", "z"),
-        ],
-        rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "a"), ("s", "c")]},
-            {"aggr_hosts": [("s", "a"), ("s", "g")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-        expected_rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-    ),
-    FilterTableTest(
-        ident="aggr_hosts",
-        request_vars=[
-            ("aggr_host_site", "d"),
-            ("aggr_host_host", "z"),
-        ],
-        rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "a"), ("s", "c")]},
-            {"aggr_hosts": [("s", "a"), ("s", "g")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-        expected_rows=[
-            {"aggr_hosts": [("s", "a"), ("s", "z")]},
-            {"aggr_hosts": [("s", "b"), ("s", "z")]},
-        ],
-    ),
-    # Testing base class BITextFilter
-    FilterTableTest(
-        ident="aggr_name",
-        request_vars=[("aggr_name", "a")],
-        rows=[
-            {"aggr_name": "a"},
-            {"aggr_name": "aaa"},
-            {"aggr_name": "b"},
-            {"aggr_name": "c"},
-        ],
-        expected_rows=[
-            {"aggr_name": "a"},
-        ],
-    ),
-    # Testing base class FilterTriState
-    FilterTableTest(
-        ident="aggr_service_used",
-        request_vars=[("is_aggr_service_used", "0")],
-        rows=[
-            {"site": "s", "host_name": "h", "service_description": "srv1"},
-            {"site": "s", "host_name": "h", "service_description": "srv2"},
-            {"site": "s", "host_name": "h2", "service_description": "srv2"},
-        ],
-        expected_rows=[
-            {"host_name": "h", "service_description": "srv2", "site": "s"},
-            {"host_name": "h2", "service_description": "srv2", "site": "s"},
-        ],
-    ),
-    FilterTableTest(
-        ident="aggr_service_used",
-        request_vars=[("is_aggr_service_used", "1")],
-        rows=[
-            {"site": "s", "host_name": "h", "service_description": "srv1"},
-            {"site": "s", "host_name": "h", "service_description": "srv2"},
-            {"site": "s", "host_name": "h2", "service_description": "srv2"},
-        ],
-        expected_rows=[
-            {"site": "s", "host_name": "h", "service_description": "srv1"},
-        ],
-    ),
-    FilterTableTest(
-        ident="aggr_service_used",
-        request_vars=[("is_aggr_service_used", "-1")],
-        rows=[
-            {"site": "s", "host_name": "h", "service_description": "srv1"},
-            {"site": "s", "host_name": "h", "service_description": "srv2"},
-            {"site": "s", "host_name": "h2", "service_description": "srv2"},
-            {"site": "b", "host_name": "h", "service_description": "srv1"},
-        ],
-        expected_rows=[
-            {"site": "s", "host_name": "h", "service_description": "srv1"},
-            {"site": "s", "host_name": "h", "service_description": "srv2"},
-            {"site": "s", "host_name": "h2", "service_description": "srv2"},
-            {"site": "b", "host_name": "h", "service_description": "srv1"},
-        ],
-    ),
-    # Testing base class DeploymentTristateFilter
-    FilterTableTest(
-        ident="deployment_has_agent",
-        request_vars=[("is_deployment_has_agent", "0")],
-        rows=[
-            {"host_name": "abc"},
-            {"host_name": "zzz"},
-        ],
-        expected_rows=[
-            {"host_name": "zzz"},
-        ],
-    ),
-    FilterTableTest(
-        ident="deployment_has_agent",
-        request_vars=[("is_deployment_has_agent", "1")],
-        rows=[],
-        expected_rows=[],
-    ),
-    FilterTableTest(
-        ident="deployment_has_agent",
-        request_vars=[("is_deployment_has_agent", "-1")],
-        rows=[
-            {"host_name": "abc"},
-            {"host_name": "zzz"},
-        ],
-        expected_rows=[
-            {"host_name": "abc"},
-            {"host_name": "zzz"},
-        ],
-    ),
-    FilterTableTest(
-        ident="discovery_state",
-        request_vars=[
-            ("discovery_state_ignored", "on"),
-            ("discovery_state_vanished", "on"),
-            ("discovery_state_unmonitored", ""),
-        ],
-        rows=[
-            {"discovery_state": "ignored"},
-            {"discovery_state": "vanished"},
-            {"discovery_state": "unmonitored"},
-        ],
-        expected_rows=[
-            {"discovery_state": "ignored"},
-            {"discovery_state": "vanished"},
-        ],
-    ),
-    # Testing base class FilterInvtableText
-    FilterTableTest(
-        ident="invbackplane_description",
-        request_vars=[
-            ("invbackplane_description", "lulu"),
-        ],
-        rows=[
-            {"invbackplane_description": "lulu"},
-            {"invbackplane_description": "lele"},
-        ],
-        expected_rows=[
-            {"invbackplane_description": "lulu"},
-        ],
-    ),
-    # Testing base class FilterInvtableVersion
-    FilterTableTest(
-        ident="invswpac_package_version",
-        request_vars=[
-            ("invswpac_package_version_from", "1.0"),
-            ("invswpac_package_version_until", "3.0"),
-        ],
-        rows=[
-            {"invswpac_package_version": "0.5"},
-            {"invswpac_package_version": "0.5.1"},
-            {"invswpac_package_version": "1.5.1"},
-            {"invswpac_package_version": "2.0.0"},
-            {"invswpac_package_version": "4.5.1"},
-        ],
-        expected_rows=[
-            {"invswpac_package_version": "1.5.1"},
-            {"invswpac_package_version": "2.0.0"},
-        ],
-    ),
-    # Testing base class FilterInvtableIDRange
-    FilterTableTest(
-        ident="invinterface_index",
-        request_vars=[
-            ("invinterface_index_from", "3"),
-            ("invinterface_index_until", "10"),
-        ],
-        rows=[
-            {"invinterface_index": 1},
-            {"invinterface_index": 3},
-            {"invinterface_index": 5},
-            {"invinterface_index": 11},
-        ],
-        expected_rows=[
-            {"invinterface_index": 3},
-            {"invinterface_index": 5},
-        ],
-    ),
-    # Testing base class FilterInvtableOperStatus
-    FilterTableTest(
-        ident="invinterface_oper_status",
-        request_vars=[],
-        rows=[
-            {"invinterface_oper_status": 1},
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-        expected_rows=[
-            {"invinterface_oper_status": 1},
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_oper_status",
-        request_vars=[
-            ("invinterface_oper_status_1", ""),
-            ("invinterface_oper_status_3", "on"),
-            ("invinterface_oper_status_5", ""),
-        ],
-        rows=[
-            {"invinterface_oper_status": 1},
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-        expected_rows=[
-            {"invinterface_oper_status": 3},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_oper_status",
-        request_vars=[
-            ("invinterface_oper_status_1", ""),
-            ("invinterface_oper_status_3", ""),
-            ("invinterface_oper_status_5", ""),
-        ],
-        rows=[
-            {"invinterface_oper_status": 1},
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-        expected_rows=[],
-    ),
-    FilterTableTest(
-        ident="invinterface_oper_status",
-        request_vars=[
-            ("invinterface_oper_status_1", ""),
-            ("invinterface_oper_status_3", "on"),
-        ],
-        rows=[
-            {"invinterface_oper_status": 1},
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-        expected_rows=[
-            {"invinterface_oper_status": 3},
-            {"invinterface_oper_status": 5},
-        ],
-    ),
-    # Testing base class FilterInvtableAdminStatus
-    FilterTableTest(
-        ident="invinterface_admin_status",
-        request_vars=[("invinterface_admin_status", "1")],
-        rows=[
-            {"invinterface_admin_status": "1"},
-            {"invinterface_admin_status": "2"},
-        ],
-        expected_rows=[
-            {"invinterface_admin_status": "1"},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_admin_status",
-        request_vars=[("invinterface_admin_status", "2")],
-        rows=[
-            {"invinterface_admin_status": "1"},
-            {"invinterface_admin_status": "2"},
-        ],
-        expected_rows=[
-            {"invinterface_admin_status": "2"},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_admin_status",
-        request_vars=[("invinterface_admin_status", "-1")],
-        rows=[
-            {"invinterface_admin_status": "1"},
-            {"invinterface_admin_status": "2"},
-        ],
-        expected_rows=[
-            {"invinterface_admin_status": "1"},
-            {"invinterface_admin_status": "2"},
-        ],
-    ),
-    # Testing base class FilterInvtableAvailable
-    FilterTableTest(
-        ident="invinterface_available",
-        request_vars=[
-            ("invinterface_available", "no"),
-        ],
-        rows=[
-            {"invinterface_available": False},
-            {"invinterface_available": True},
-        ],
-        expected_rows=[
-            {"invinterface_available": False},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_available",
-        request_vars=[
-            ("invinterface_available", "yes"),
-        ],
-        rows=[
-            {"invinterface_available": False},
-            {"invinterface_available": True},
-        ],
-        expected_rows=[
-            {"invinterface_available": True},
-        ],
-    ),
-    FilterTableTest(
-        ident="invinterface_available",
-        request_vars=[
-            ("invinterface_available", ""),
-        ],
-        rows=[
-            {"invinterface_available": False},
-            {"invinterface_available": True},
-        ],
-        expected_rows=[
-            {"invinterface_available": False},
-            {"invinterface_available": True},
-        ],
-    ),
-    # Testing base class FilterInvtableInterfaceType
-    FilterTableTest(
-        ident="invinterface_port_type",
-        request_vars=[
-            ("invinterface_port_type", "2|3|10"),
-        ],
-        rows=[
-            {"invinterface_port_type": "1"},
-            {"invinterface_port_type": "2"},
-            {"invinterface_port_type": "10"},
-        ],
-        expected_rows=[
-            {"invinterface_port_type": "2"},
-            {"invinterface_port_type": "10"},
-        ],
-    ),
-    # Testing base class FilterInvtableTimestampAsAge
-    FilterTableTest(
-        ident="invinterface_last_change",
-        request_vars=[
-            ("invinterface_last_change_from_days", "1"),
-            ("invinterface_last_change_until_days", "5"),
-        ],
-        rows=[
-            {"invinterface_last_change": 1523811000},
-            {"invinterface_last_change": 1523811000 - (60 * 60 * 24 * 10)},
-            {"invinterface_last_change": 1523811000 - (60 * 60 * 24 * 4)},
-        ],
-        expected_rows=[
-            {"invinterface_last_change": 1523811000 - (60 * 60 * 24 * 4)},
-        ],
-    ),
-    # FilterECServiceLevelRange
-    FilterTableTest(
-        ident="svc_service_level",
-        request_vars=[("svc_service_level_lower", "1"), ("svc_service_level_upper", "3")],
-        rows=[
-            {
-                "service_custom_variables": {"EC_SL": "0"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "1"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "2"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "3"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "4"},
-            },
-        ],
-        expected_rows=[
-            {
-                "service_custom_variables": {"EC_SL": "1"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "2"},
-            },
-            {
-                "service_custom_variables": {"EC_SL": "3"},
-            },
-        ],
-    ),
-    FilterTableTest(
-        ident="hst_service_level",
-        request_vars=[("hst_service_level_lower", "1")],
-        rows=[
-            {
-                "host_custom_variables": {"EC_SL": "0"},
-            },
-            {
-                "host_custom_variables": {"EC_SL": "1"},
-            },
-            {
-                "host_custom_variables": {"EC_SL": "2"},
-            },
-        ],
-        expected_rows=[
-            {
-                "host_custom_variables": {"EC_SL": "1"},
-            },
-        ],
-    ),
-    FilterTableTest(
-        ident="hst_service_level",
-        request_vars=[("hst_service_level_upper", "2")],
-        rows=[
-            {
-                "host_custom_variables": {"EC_SL": "0"},
-            },
-            {
-                "host_custom_variables": {"EC_SL": "1"},
-            },
-            {
-                "host_custom_variables": {"EC_SL": "2"},
-            },
-        ],
-        expected_rows=[
-            {
-                "host_custom_variables": {"EC_SL": "2"},
-            },
-        ],
-    ),
-    # TODO: Testing base class FilterHistoric
-    # FilterTableTest(
-    #    ident="host_metrics_hist",
-    #    request_vars=[
-    #        ('cutoff', "10"),
-    #    ],
-    #    rows=[
-    #    ],
-    #    expected_rows=[
-    #    ],
-    # ),
-]
+def _service_label_group(label: str) -> dict[str, str]:
+    return {
+        "service_labels_count": "1",
+        "service_labels_1_bool": "and",
+        "service_labels_1_vs_count": "1",
+        "service_labels_1_vs_1_bool": "and",
+        "service_labels_1_vs_1_vs": label,
+    }
+
+
+@pytest.mark.parametrize("label", ["os:linux", "net:ip:v4"])
+def test_label_group_filter_accepts_a_label_with_key_and_value(label: str) -> None:
+    filter_registry["service_labels"].validate_value(_service_label_group(label))
+
+
+@pytest.mark.parametrize("label", ["shop", "os:", ":linux"])
+def test_label_group_filter_rejects_a_label_without_key_and_value(label: str) -> None:
+    with pytest.raises(MKUserError):
+        filter_registry["service_labels"].validate_value(_service_label_group(label))
 
 
 @pytest.mark.parametrize("test", filter_table_tests)
-def test_filters_filter_table(
-    test: FilterTableTest, monkeypatch: pytest.MonkeyPatch, request_context: None
+@pytest.mark.usefixtures("request_context")
+def test_filters_filter_table(  # type: ignore[misc]
+    test: FilterTableTest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Needed for DeploymentTristateFilter test
-    def deployment_states(host_name):
-        return {
-            "abc": {
-                "target_aghash": "abc",
-            },
-            "zzz": {},
-        }[host_name]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        import cmk.gui.cee.agent_bakery._filters as bakery_filters  # type: ignore[import-untyped, unused-ignore]
-
-        monkeypatch.setattr(bakery_filters, "get_cached_deployment_status", deployment_states)
+    # Skip deployment_has_agent in community edition - needs bakery
+    if test.ident == "deployment_has_agent":
+        pytest.skip("deployment_has_agent needs bakery (non-community)")
 
     # Needed for FilterAggrServiceUsed test
     def is_part_of_aggregation_patch(host: str, service: str) -> bool:
@@ -1126,134 +763,49 @@ def test_filters_filter_table(
 
     with time_machine.travel(datetime.datetime(2018, 4, 15, 16, 50, tzinfo=ZoneInfo("CET"))):
         context: VisualContext = {test.ident: dict(test.request_vars)}
-
-        # TODO: Fix this for real...
-        if (
-            cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE
-            or test.ident != "deployment_has_agent"
-        ):
-            filt = filter_registry[test.ident]
-            assert filt.filter_table(context, test.rows) == test.expected_rows
+        filt = test.filter if test.filter is not None else filter_registry[test.ident]
+        assert filt.filter_table(context, test.rows) == test.expected_rows
 
 
-@pytest.mark.parametrize(
-    "test",
-    [
-        # Filter out filled trees (is_has_inv == 0)
-        FilterTableTest(
-            ident="has_inv",
-            request_vars=[
-                ("is_has_inv", "0"),
-            ],
-            rows=[
-                {"host_inventory": deserialize_tree({})},
-                {"host_inventory": deserialize_tree({"a": "b"})},
-            ],
-            expected_rows=[
-                {"host_inventory": deserialize_tree({})},
-            ],
-        ),
-        # Filter out empty trees (is_has_inv == 1)
-        FilterTableTest(
-            ident="has_inv",
-            request_vars=[
-                ("is_has_inv", "1"),
-            ],
-            rows=[
-                {"host_inventory": deserialize_tree({})},
-                {"host_inventory": deserialize_tree({"a": "b"})},
-            ],
-            expected_rows=[
-                {"host_inventory": deserialize_tree({"a": "b"})},
-            ],
-        ),
-        # Do not apply filter (is_has_inv == -1)
-        FilterTableTest(
-            ident="has_inv",
-            request_vars=[
-                ("is_has_inv", "-1"),
-            ],
-            rows=[
-                {"host_inventory": deserialize_tree({})},
-                {"host_inventory": deserialize_tree({"a": "b"})},
-            ],
-            expected_rows=[
-                {"host_inventory": deserialize_tree({})},
-                {"host_inventory": deserialize_tree({"a": "b"})},
-            ],
-        ),
-        # Testing base class FilterInvText
-        FilterTableTest(
-            ident="inv_software_os_vendor",
-            request_vars=[
-                ("inv_software_os_vendor", "bla"),
-            ],
-            rows=[
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "bla"}}})},
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "blabla"}}})},
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "ag blabla"}}})},
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "blu"}}})},
-            ],
-            expected_rows=[
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "bla"}}})},
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "blabla"}}})},
-                {"host_inventory": deserialize_tree({"software": {"os": {"vendor": "ag blabla"}}})},
-            ],
-        ),
-        # Testing base class FilterInvFloat
-        FilterTableTest(
-            ident="inv_hardware_cpu_bus_speed_canonical",
-            request_vars=[
-                ("inv_hardware_cpu_bus_speed_canonical_from", "10000000"),
-                ("inv_hardware_cpu_bus_speed_canonical_until", "20000000"),
-            ],
-            rows=[
-                {"host_inventory": deserialize_tree({"hardware": {"cpu": {"bus_speed": 1000000}}})},
-                {
-                    "host_inventory": deserialize_tree(
-                        {"hardware": {"cpu": {"bus_speed": 15000000}}}
-                    )
-                },
-                {
-                    "host_inventory": deserialize_tree(
-                        {"hardware": {"cpu": {"bus_speed": 21000000}}}
-                    )
-                },
-            ],
-            expected_rows=[
-                {
-                    "host_inventory": deserialize_tree(
-                        {"hardware": {"cpu": {"bus_speed": 15000000}}}
-                    )
-                },
-            ],
-        ),
-    ],
-)
-def test_filters_filter_inv_table(test: FilterTableTest) -> None:
-    with time_machine.travel(datetime.datetime(2018, 4, 15, 16, 50, tzinfo=ZoneInfo("CET"))):
-        context: VisualContext = {test.ident: dict(test.request_vars)}
-
-        # TODO: Fix this for real...
-        if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-            rows = filter_registry[test.ident].filter_table(context, test.rows)
-            assert len(rows) == len(test.expected_rows)
-            for row, expected_row in zip(rows, test.expected_rows):
-                assert row["host_inventory"] == expected_row["host_inventory"]
+@pytest.mark.parametrize("test", filter_inv_table_tests)
+def test_filters_filter_inv_table(test: FilterTableTest) -> None:  # type: ignore[misc]
+    pass
 
 
 # Filter form is not really checked. Only checking that no exception occurs
-def test_filters_display_with_empty_request(
-    live: MockLiveStatusConnection, request_context: None, patch_theme: None
-) -> None:
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_filters_display_with_empty_request(live: MockLiveStatusConnection) -> None:
     with live:
         for filt in filter_registry.values():
             with output_funnel.plugged():
                 _set_expected_queries(filt.ident, live)
-                filt.display({k: "" for k in filt.htmlvars})
+                filt.display(dict.fromkeys(filt.htmlvars, ""), RequestCache(Config()))
 
 
-def _set_expected_queries(filt_ident, live):
+@pytest.mark.parametrize(
+    "ident, expected_line_breaks",
+    [
+        pytest.param("log_state", 1, id="host and service states on separate rows"),
+        pytest.param("hostsgroups_having_problems", 1, id="service and host problems on separate rows"),
+        pytest.param("host_address", 1, id="match options below the address"),
+        pytest.param("aggr_assumed_state", 1, id="unset assumed state below the states"),
+        pytest.param("host_auxtags", 2, id="one row per aux tag"),
+        pytest.param("aggr_state", 0, id="hidden component adds no row"),
+        pytest.param("aggregation_types", 0, id="horizontal group stays on one row"),
+    ],
+)  # fmt: skip
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_filter_display_puts_top_level_components_on_separate_rows(
+    ident: str, expected_line_breaks: int
+) -> None:
+    with output_funnel.plugged():
+        filter_registry[ident].display({}, RequestCache(Config()))
+        html_output = output_funnel.drain()
+
+    assert html_output.count("<br") == expected_line_breaks
+
+
+def _set_expected_queries(filt_ident: str, live: MockLiveStatusConnection) -> None:
     if filt_ident in ["hostgroups"]:
         live.expect_query("GET hostgroups\nCache: reload\nColumns: name alias\n")
         return

@@ -3,16 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import shutil
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, NewType
 
-from livestatus import SiteConfigurations
-
-import cmk.ccc.version as cmk_version
-import cmk.gui.watolib.changes as _changes
 from cmk.ccc.site import SiteId
+from cmk.ccc.version import Edition
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import active_config
 from cmk.gui.customer import customer_api, SCOPE_GLOBAL
@@ -20,7 +19,6 @@ from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
-from cmk.gui.logged_in import user
 from cmk.gui.page_menu import (
     make_simple_link,
     PageMenu,
@@ -29,18 +27,20 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
-from cmk.gui.site_config import get_login_sites
+from cmk.gui.site_config import wato_site_ids
 from cmk.gui.table import table_element
 from cmk.gui.type_defs import ActionResult
 from cmk.gui.user_connection_config_types import ConfigurableUserConnectionSpec
 from cmk.gui.userdb import load_connection_config, UserConnectionConfigFile
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import DocReference, make_confirm_delete_link, makeuri_contextless
-from cmk.gui.watolib.audit_log import LogMessage
 from cmk.gui.watolib.config_domains import ConfigDomainGUI
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link, make_action_link
 from cmk.gui.watolib.mode import redirect
-from cmk.utils import paths
+from cmk.gui.watolib.pending_changes import PendingChanges
+from cmk.livestatus_client import SiteConfigurations
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeactionuri_contextless, makeuri_contextless
 
 DisplayIndex = NewType("DisplayIndex", int)
 RealIndex = NewType("RealIndex", int)
@@ -49,7 +49,7 @@ RealIndex = NewType("RealIndex", int)
 def _related_page_menu_entries() -> Iterable[PageMenuEntry]:
     yield PageMenuEntry(
         title=_("Users"),
-        icon_name="users",
+        icon_name=StaticIcon(IconNames.users),
         item=make_simple_link(
             makeuri_contextless(
                 request,
@@ -78,13 +78,15 @@ def add_connections_page_menu(
                         entries=[
                             PageMenuEntry(
                                 title=_("Add connection"),
-                                icon_name="new",
+                                icon_name=StaticIcon(IconNames.new),
                                 item=make_simple_link(
-                                    folder_preserving_link(
+                                    makeuri_contextless(
+                                        request,
                                         [
                                             ("mode", edit_mode_path),
                                             ("new", request.get_ascii_input("id")),
-                                        ]
+                                        ],
+                                        filename="wato.py",
                                     )
                                 ),
                                 is_shortcut=True,
@@ -136,10 +138,15 @@ def _connections_by_gui_index(
 
 
 def render_connections_page(
-    connection_type: str, edit_mode_path: str, config_mode_path: str
+    edition: Edition,
+    connection_type: str,
+    edit_mode_path: str,
+    config_mode_path: str,
+    *,
+    table_row_limit: int,
 ) -> None:
     customer = customer_api()
-    with table_element() as table:
+    with table_element(limit=table_row_limit) as table:
         for display_index, (real_index, connection) in _connections_by_gui_index(
             connection_type, load_connection_config(lock=False)
         ).items():
@@ -150,36 +157,49 @@ def render_connections_page(
 
             table.cell(_("Actions"), css=["buttons"])
             connection_id = connection["id"]
-            edit_url = folder_preserving_link(
-                [("mode", edit_mode_path), ("id", connection_id), ("edit", connection_id)]
+            edit_url = makeuri_contextless(
+                request,
+                [("mode", edit_mode_path), ("id", connection_id), ("edit", connection_id)],
+                filename="wato.py",
             )
             delete_url = make_confirm_delete_link(
-                url=make_action_link([("mode", config_mode_path), ("_delete", real_index)]),
-                title=_("Delete connection #%d") % display_index,
+                i18n=_,
+                url=makeactionuri_contextless(
+                    request,
+                    transactions.get(),
+                    [("mode", config_mode_path), ("_delete", real_index)],
+                    filename="wato.py",
+                ),
+                title=_("Delete connection #%(display_index)d") % {"display_index": display_index},
                 suffix=connection.get("name", connection["id"]),
-                message=_("ID: %s") % connection["id"],
+                message=_("ID: %(connection_id)s") % {"connection_id": connection["id"]},
             )
-            drag_url = make_action_link(
+            drag_url = makeactionuri_contextless(
+                request,
+                transactions.get(),
                 [
                     ("mode", config_mode_path),
                     ("_move", real_index),
                     ("_connection_type", connection["type"]),
-                ]
+                ],
+                filename="wato.py",
             )
-            clone_url = folder_preserving_link(
-                [("mode", edit_mode_path), ("clone", connection["id"])]
+            clone_url = makeuri_contextless(
+                request, [("mode", edit_mode_path), ("clone", connection["id"])], filename="wato.py"
             )
 
-            html.icon_button(edit_url, _("Edit this connection"), "edit")
-            html.icon_button(clone_url, _("Create a copy of this connection"), "clone")
-            html.element_dragger_url("tr", base_url=drag_url)
-            html.icon_button(delete_url, _("Delete this connection"), "delete")
+            html.icon_button(edit_url, _("Edit this connection"), StaticIcon(IconNames.edit))
+            html.icon_button(
+                clone_url, _("Create a copy of this connection"), StaticIcon(IconNames.clone)
+            )
+            table.element_dragger_url("tr", base_url=drag_url)
+            html.icon_button(delete_url, _("Delete this connection"), StaticIcon(IconNames.delete))
 
             table.cell("", css=["narrow"])
             if connection.get("disabled"):
-                html.icon(
-                    "disabled",
-                    _("This connection is currently not being used for synchronization."),
+                html.static_icon(
+                    StaticIcon(IconNames.disabled),
+                    title=_("This connection is currently not being used for synchronization."),
                 )
             else:
                 html.empty_icon_button()
@@ -188,51 +208,45 @@ def render_connections_page(
             table.cell(_("ID"), connection_id)
             table.cell(_("Name"), connection.get("name", connection_id))
 
-            if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
+            if edition is Edition.ULTIMATEMT:
                 table.cell(_("Customer"), customer.get_customer_name(connection))
 
             table.cell(_("Description"))
             url = connection.get("docu_url")
             if url:
                 html.icon_button(
-                    url, _("Context information about this connection"), "url", target="_blank"
+                    url,
+                    _("Context information about this connection"),
+                    StaticIcon(IconNames.url),
+                    target="_blank",
                 )
                 html.write_text_permissive("&nbsp;")
             html.write_text_permissive(connection["description"])
 
 
-def add_change(*, action_name: str, text: LogMessage, sites: list[SiteId], use_git: bool) -> None:
-    _changes.add_change(
-        action_name=action_name,
-        text=text,
-        user_id=user.id,
-        domains=[ConfigDomainGUI()],
-        sites=sites,
-        use_git=use_git,
-    )
-
-
 def get_affected_sites(
-    site_configs: SiteConfigurations, connection: ConfigurableUserConnectionSpec
+    edition: Edition, site_configs: SiteConfigurations, connection: ConfigurableUserConnectionSpec
 ) -> list[SiteId]:
-    if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
+    if edition is Edition.ULTIMATEMT:
         # TODO CMK-14203
         _customer_api = customer_api()
         customer: str | None = connection.get("customer", SCOPE_GLOBAL)
         if _customer_api.is_global(customer):
-            return list(site_configs)
+            return wato_site_ids(site_configs)
         assert customer is not None
         return list(_customer_api.get_sites_of_customer(customer).keys())
-    return get_login_sites(site_configs)
+    return wato_site_ids(site_configs)
 
 
 def _delete_connection(
     *,
+    edition: Edition,
     index: int,
     connection_type: Literal["ldap", "saml2"],
     custom_config_dirs: Iterable[Path],
     site_configs: SiteConfigurations,
-    use_git: bool,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     user_connection_config_file = UserConnectionConfigFile()
     connections = user_connection_config_file.load_for_modification()
@@ -245,14 +259,13 @@ def _delete_connection(
 
     del connections[index]
     user_connection_config_file.delete(
-        user_id=user.id,
         cfg=connections,
         connection_id=connection_id,
         connection_type=connection_type,
-        sites=get_affected_sites(site_configs, connection),
+        sites=get_affected_sites(edition, site_configs, connection),
         domains=[ConfigDomainGUI()],
-        pprint_value=active_config.wato_pprint_config,
-        use_git=use_git,
+        pprint_value=pprint_value,
+        pending_changes=pending_changes,
     )
 
 
@@ -263,12 +276,14 @@ def _remove_custom_files(cert_dir: Path) -> None:
 
 
 def _move_connection(
+    edition: Edition,
     from_index: int,
     to_index: int,
     connection_type: Literal["ldap", "saml2"],
     site_configs: SiteConfigurations,
     *,
-    use_git: bool,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     user_connection_config_file = UserConnectionConfigFile()
     connections = user_connection_config_file.load_for_modification()
@@ -276,15 +291,14 @@ def _move_connection(
     del connections[from_index]  # make to_pos now match!
     connections[to_index:to_index] = [connection]
     user_connection_config_file.move(
-        user_id=user.id,
         cfg=connections,
         connection_id=connection["id"],
         connection_type=connection_type,
         to_index=to_index,
-        sites=get_affected_sites(site_configs, connection),
+        sites=get_affected_sites(edition, site_configs, connection),
         domains=[ConfigDomainGUI()],
-        pprint_value=active_config.wato_pprint_config,
-        use_git=use_git,
+        pprint_value=pprint_value,
+        pending_changes=pending_changes,
     )
 
 
@@ -302,27 +316,32 @@ def _gui_index_to_real_index(
 
 
 def connection_actions(
+    edition: Edition,
     config_mode_url: str,
     connection_type: Literal["ldap", "saml2"],
     custom_config_dirs: Iterable[Path],
     site_configs: SiteConfigurations,
     *,
-    use_git: bool,
+    pprint_value: bool,
+    pending_changes: PendingChanges,
 ) -> ActionResult:
-    if not transactions.check_transaction():
+    if not transactions.check_transaction(request):
         return redirect(config_mode_url)
 
     if request.has_var("_delete"):
         _delete_connection(
+            edition=edition,
             index=request.get_integer_input_mandatory("_delete"),
             connection_type=connection_type,
             custom_config_dirs=custom_config_dirs,
             site_configs=site_configs,
-            use_git=use_git,
+            pprint_value=pprint_value,
+            pending_changes=pending_changes,
         )
 
     elif request.has_var("_move"):
         _move_connection(
+            edition,
             from_index=request.get_integer_input_mandatory("_move"),
             to_index=_gui_index_to_real_index(
                 request.get_ascii_input_mandatory("_connection_type"),
@@ -331,7 +350,8 @@ def connection_actions(
             ),
             connection_type=connection_type,
             site_configs=site_configs,
-            use_git=use_git,
+            pprint_value=pprint_value,
+            pending_changes=pending_changes,
         )
 
     return redirect(config_mode_url)

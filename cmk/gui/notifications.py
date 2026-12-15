@@ -2,21 +2,21 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="no-any-return"
+
 import time
 from typing import NamedTuple, override
 
-from livestatus import LivestatusResponse, MKLivestatusNotFoundError
-
-import cmk.gui.pages
 import cmk.utils.render
-from cmk.gui import sites
+from cmk.gui import hooks, sites
 from cmk.gui.breadcrumb import Breadcrumb, make_simple_page_breadcrumb
 from cmk.gui.config import active_config, Config
 from cmk.gui.ctx_stack import g
 from cmk.gui.exceptions import MKAuthException
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
+from cmk.gui.http import Request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.main_menu import main_menu_registry
@@ -27,26 +27,32 @@ from cmk.gui.page_menu import (
     PageMenuEntry,
     PageMenuTopic,
 )
-from cmk.gui.pages import Page, PageEndpoint, PageRegistry
+from cmk.gui.pages import Page, PageContext, PageEndpoint, PageRegistry
 from cmk.gui.permissions import (
-    declare_dynamic_permissions,
+    dynamic_permission_registry,
     PermissionSection,
     PermissionSectionRegistry,
 )
 from cmk.gui.table import table_element
-from cmk.gui.user_async_replication import user_profile_async_replication_page
-from cmk.gui.utils.flashed_messages import get_flashed_messages
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import make_confirm_delete_link, makeactionuri
-from cmk.gui.watolib.user_scripts import declare_notification_plugin_permissions
-from cmk.gui.watolib.users import get_enabled_remote_sites_for_logged_in_user
+from cmk.gui.watolib.profile_replication import start_profile_replication_job
+from cmk.gui.watolib.user_scripts import notification_plugin_permissions
+from cmk.livestatus_client import LivestatusResponse, MKLivestatusNotFoundError
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeactionuri
 
 
 def register(
     page_registry: PageRegistry, permission_section_registry: PermissionSectionRegistry
 ) -> None:
-    page_registry.register(PageEndpoint("clear_failed_notifications", ClearFailedNotificationPage))
+    page_registry.register(
+        PageEndpoint("clear_failed_notifications", ClearFailedNotificationPage())
+    )
     permission_section_registry.register(PERMISSION_SECTION_NOTIFICATION_PLUGINS)
+    dynamic_permission_registry.register(
+        PERMISSION_SECTION_NOTIFICATION_PLUGINS.name, notification_plugin_permissions
+    )
 
 
 class FailedNotificationTimes(NamedTuple):
@@ -68,11 +74,6 @@ PERMISSION_SECTION_NOTIFICATION_PLUGINS = PermissionSection(
     title=_("Notification plug-ins"),
     do_sort=True,
 )
-
-
-def load_plugins() -> None:
-    """Plug-in initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
-    declare_dynamic_permissions(declare_notification_plugin_permissions)
 
 
 def _acknowledge_failed_notifications(timestamp: float, now: float) -> None:
@@ -101,7 +102,7 @@ def acknowledged_time() -> float:
                 user.acknowledged_notifications, now
             )
 
-    return g.failed_notification_times.acknowledged_unitl  # type: ignore[no-any-return]
+    return g.failed_notification_times.acknowledged_unitl
 
 
 def number_of_failed_notifications(after: float | None) -> int:
@@ -189,48 +190,68 @@ def _may_see_failed_notifications() -> bool:
 
 
 class ClearFailedNotificationPage(Page):
-    def __init__(self) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         if not _may_see_failed_notifications():
             raise MKAuthException(_("You are not allowed to view the failed notifications."))
 
-    @override
-    def page(self, config: Config) -> None:
-        acktime = request.get_float_input_mandatory("acktime", time.time())
-        if request.var("_confirm"):
+        acktime = ctx.request.get_float_input_mandatory("acktime", time.time())
+        if ctx.request.var("_confirm"):
             _acknowledge_failed_notifications(acktime, time.time())
+            hooks.call("failed-notifications-acknowledged")
 
-            if get_enabled_remote_sites_for_logged_in_user(user, config.sites):
-                title = _("Replicate user profile")
-                breadcrumb = make_simple_page_breadcrumb(
-                    main_menu_registry.menu_monitoring(), title
-                )
-                make_header(html, title, breadcrumb)
-
-                for message in get_flashed_messages():
-                    html.show_message(message.msg)
-                user_profile_async_replication_page(back_url="clear_failed_notifications.py")
-                return
+            start_profile_replication_job(
+                back_url="clear_failed_notifications.py",
+                config=ctx.config,
+            )
+            html.reload_whole_page()
+            return
 
         failed_notifications = load_failed_notifications(before=acktime, after=acknowledged_time())
-        self._show_page(acktime, failed_notifications)
-        if request.var("_confirm"):
-            html.reload_whole_page()
+        self._show_page(
+            ctx.request,
+            acktime,
+            failed_notifications,
+            ctx.config,
+        )
 
     # TODO: We should really recode this to use the view and a normal view command / action
-    def _show_page(self, acktime: float, failed_notifications: LivestatusResponse) -> None:
+    def _show_page(
+        self,
+        request: Request,
+        acktime: float,
+        failed_notifications: LivestatusResponse,
+        config: Config,
+    ) -> None:
         title = _("Confirm failed notifications")
         breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_monitoring(), title)
 
-        page_menu = self._page_menu(acktime, failed_notifications, breadcrumb)
+        page_menu = self._page_menu(request, acktime, failed_notifications, breadcrumb)
 
-        make_header(html, title, breadcrumb, page_menu)
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=page_menu,
+            debug=config.debug,
+            lang=user.language,
+            inject_js_profiling_code=config.inject_js_profiling_code,
+            load_frontend_vue=config.load_frontend_vue,
+            custom_style_sheet=config.custom_style_sheet,
+            screenshotmode=config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-        self._show_notification_table(failed_notifications)
+        self._show_notification_table(failed_notifications, table_row_limit=config.table_row_limit)
 
         html.footer()
 
-    def _show_notification_table(self, failed_notifications: LivestatusResponse) -> None:
-        with table_element() as table:
+    def _show_notification_table(
+        self, failed_notifications: LivestatusResponse, *, table_row_limit: int
+    ) -> None:
+        with table_element(limit=table_row_limit) as table:
             header = {name: idx for idx, name in enumerate(g_columns)}
             for row in failed_notifications:
                 table.row()
@@ -246,15 +267,17 @@ class ClearFailedNotificationPage(Page):
 
     def _page_menu(
         self,
+        request: Request,
         acktime: float,
         failed_notifications: LivestatusResponse,
         breadcrumb: Breadcrumb,
     ) -> PageMenu:
         confirm_url = make_simple_link(
             make_confirm_delete_link(
+                i18n=_,
                 url=makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     [("acktime", str(acktime)), ("_confirm", "1")],
                 ),
                 title=_("Acknowledge all failed notifications"),
@@ -274,7 +297,7 @@ class ClearFailedNotificationPage(Page):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Acknowledge"),
-                                    icon_name="save",
+                                    icon_name=StaticIcon(IconNames.save),
                                     item=confirm_url,
                                     is_shortcut=True,
                                     is_suggested=True,

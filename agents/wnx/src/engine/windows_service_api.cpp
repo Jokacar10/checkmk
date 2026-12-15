@@ -14,6 +14,7 @@
 #include "common/wtools_service.h"
 #include "tools/_kbd.h"
 #include "tools/_process.h"
+#include "wnx/agent_controller.h"
 #include "wnx/cap.h"
 #include "wnx/cfg.h"
 #include "wnx/commander.h"
@@ -606,14 +607,53 @@ std::wstring JoinParams(const std::vector<std::wstring> &params) {
 }
 }  // namespace
 
-void ReportNoUpdaterFile(const fs::path &f,
-                         const std::vector<std::wstring> &params) {
-    XLOG::l.w("Agent Updater File '{}' not found", f);
+/// The Python updater is absent and the integrated one is activated: name the
+/// way that does work on this host.
+void ReportIntegratedUpdater(const fs::path &f,
+                             const std::vector<std::wstring> &params) {
+    XLOG::l.i(
+        "Agent Updater File '{}' not found, the integrated updater is activated",
+        f);
+    const auto controller = fs::path{cfg::GetRootDir()} / cfg::files::kAgentCtl;
     XLOG::SendStringToStdio(
         fmt::format(
-            "\n\tYou must install Agent Updater Python plugin to use the updater with parameters '{}'.\n"
-            "\tTo install the plugin you may use the Bakery.\n"
-            "\tAnother possibility is copy Agent Updater file manually into the plugins directory\n",
+            "\n\tThe Agent Updater Python plugin is not installed, so the updater\n"
+            "\tcannot run with parameters '{}'.\n"
+            "\n"
+            "\tThis host updates its agent through the agent controller instead.\n"
+            "\tRegister the controller with your Checkmk site once, then drive the\n"
+            "\tupdates with it:\n"
+            "\n"
+            "\t  Connect this host to a site:\n"
+            "\t    \"{}\" register --help\n"
+            "\n"
+            "\t  Report whether a newer agent is available:\n"
+            "\t    \"{}\" update --check-only\n"
+            "\n"
+            "\t  Download the newer agent and install it:\n"
+            "\t    \"{}\" update\n",
+            wtools::ToUtf8(JoinParams(params)), controller, controller,
+            controller),
+        XLOG::Colors::white);
+}
+
+/// Neither updater is active here, which is what a host without an agent
+/// updater rule looks like. Nothing on the host can fix that.
+void ReportUpdatesDisabled(const fs::path &f,
+                           const std::vector<std::wstring> &params) {
+    XLOG::l.w("Agent Updater File '{}' not found and no updater is activated",
+              f);
+    XLOG::SendStringToStdio(
+        fmt::format(
+            "\n\tAgent updates are not configured for this host, so the updater\n"
+            "\tcannot run with parameters '{}'.\n"
+            "\n"
+            "\tNeither the Agent Updater Python plugin nor the updater built into\n"
+            "\tthe agent controller is active here.\n"
+            "\n"
+            "\tTurn updates on with the \"Agent updater (Linux, Windows, Solaris)\"\n"
+            "\trule in Setup, then bake the agent of this host and install the new\n"
+            "\tpackage.\n",
             wtools::ToUtf8(JoinParams(params))),
         XLOG::Colors::white);
 }
@@ -644,7 +684,11 @@ int ExecCmkUpdateAgent(const std::vector<std::wstring> &params) {
 
     auto updater_file = plugins_dir / cfg::files::kAgentUpdaterPython;
     if (!fs::exists(updater_file)) {
-        ReportNoUpdaterFile(updater_file, params);
+        if (ac::IsIntegratedUpdaterActivated(ac::UpdateTomlConfigFile())) {
+            ReportIntegratedUpdater(updater_file, params);
+        } else {
+            ReportUpdatesDisabled(updater_file, params);
+        }
         return 1;
     }
 
@@ -653,6 +697,31 @@ int ExecCmkUpdateAgent(const std::vector<std::wstring> &params) {
     cfg::modules::ModuleCommander mc;
     mc.LoadDefault();
     auto command_to_run = mc.buildCommandLine(wtools::ToStr(updater_file));
+
+    // Python provisioning can be delayed, since it's unpacked only after Agent
+    // installation during PostInstall. We wait for its completion because
+    // scripts may call the agent updater via agent controller immediately after
+    // installation.
+    if (command_to_run.empty() && install::IsPostInstallRequired()) {
+        XLOG::l.i(
+            "Python module is not ready yet, waiting for post-install to finish");
+        constexpr int wait_seconds = 120;
+        for (int i = 0; i < wait_seconds && command_to_run.empty(); ++i) {
+            const bool finalized = !install::IsPostInstallRequired();
+            tools::sleep(1000);
+            cfg::modules::ModuleCommander retry;
+            retry.LoadDefault();
+            command_to_run =
+                retry.buildCommandLine(wtools::ToStr(updater_file));
+            if (finalized) {
+                break;
+            }
+        }
+        if (!command_to_run.empty()) {
+            XLOG::l.i("Python module is ready now, continuing with updater");
+        }
+    }
+
     if (command_to_run.empty()) {
         ReportNoPythonModule(params);
         return 1;
@@ -663,12 +732,19 @@ int ExecCmkUpdateAgent(const std::vector<std::wstring> &params) {
     cfg::SetupPluginEnvironment();
 
     ModifyStdio(false);
-    auto proc_id = tools::RunStdCommand(command_to_run, tools::WaitForEnd::yes);
+    auto result = tools::RunStdCommand(command_to_run, tools::WaitForEnd::yes);
     ModifyStdio(true);
 
-    if (proc_id.has_value() && *proc_id > 0) {
-        XLOG::l.i("Agent Updater process [{}] started\n", proc_id);
-        return 0;
+    if (result.has_value() && result->pid > 0) {
+        const auto exit_code = result->exit_code.value_or(1);
+        if (exit_code == 0) {
+            XLOG::l.i("Agent Updater process [{}] finished successfully\n",
+                      result->pid);
+        } else {
+            XLOG::l("Agent Updater process [{}] failed with code {}\n",
+                    result->pid, exit_code);
+        }
+        return static_cast<int>(exit_code);
     }
 
     XLOG::l("Agent Updater process '{}' failed to start\n",

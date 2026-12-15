@@ -2,18 +2,20 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import functools
 import sys
 import threading
 import traceback
 import typing
 from collections.abc import Callable
-from typing import Any, Literal, NamedTuple
+from typing import Literal, NamedTuple
 
 from cmk import trace
 from cmk.ccc.exceptions import MKGeneralException
-
-# mypy: disable-error-code="no-any-return"
 
 tracer = trace.get_tracer()
 
@@ -26,14 +28,8 @@ class Hook(NamedTuple):
 hooks: dict[str, list[Hook]] = {}
 
 
-def load_plugins() -> None:
-    """Plug-in initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
-    # Cleanup all plug-in hooks. They need to be renewed by load_plugins()
-    # of the other modules
-    unregister_plugin_hooks()
-
-
 def unregister_plugin_hooks() -> None:
+    """Cleanup all plug-in hooks. They need to be renewed by load_plugins()"""
     old_hooks = hooks.copy()
     for name, registered_hooks in old_hooks.items():
         hooks_left = [h for h in registered_hooks if h.is_builtin]
@@ -77,7 +73,7 @@ def registered(name: str) -> bool:
     return hooks.get(name, []) != []
 
 
-def call(name: str, *args: Any) -> None:
+def call(name: str, *args: object) -> None:
     if not (registered_hooks := hooks.get(name, [])):
         return
 

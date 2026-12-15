@@ -15,9 +15,9 @@
 from collections.abc import Mapping
 from typing import override
 
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
-from cmk.bi.lib import ReqBoolean, ReqConstant, ReqInteger, ReqNested, ReqString
+from cmk.bi.fields import ReqBoolean, ReqConstant, ReqInteger, ReqNested, ReqString
 from cmk.bi.schema import Schema
 
 
@@ -90,7 +90,7 @@ class BINodeVisLayoutStyleSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
 
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "none": BINodeVisNoneStyleSchema,
         "block": BINodeVisBlockStyleSchema,
         "hierarchy": BINodeVisHierarchyStyleSchema,

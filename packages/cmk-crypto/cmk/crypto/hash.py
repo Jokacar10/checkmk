@@ -4,8 +4,6 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 """Hash algorithms"""
 
-from __future__ import annotations
-
 import hashlib
 from enum import Enum
 
@@ -15,8 +13,8 @@ from cryptography.hazmat.primitives import hashes as crypto_hashes
 class HashAlgorithm(Enum):
     """This is just a facade to selected hash algorithms from cryptography"""
 
-    MD5 = crypto_hashes.MD5()  # nosec B303 # BNS:e9bfaa
-    Sha1 = crypto_hashes.SHA1()  # nosec B303 # BNS:02774b
+    MD5 = crypto_hashes.MD5()  # noqa: S303
+    Sha1 = crypto_hashes.SHA1()  # noqa: S303
     Sha256 = crypto_hashes.SHA256()
     Sha384 = crypto_hashes.SHA384()
     Sha512 = crypto_hashes.SHA512()
@@ -30,10 +28,12 @@ class HashAlgorithm(Enum):
                 return HashAlgorithm.Sha384
             case crypto_hashes.SHA512():
                 return HashAlgorithm.Sha512
-        raise ValueError(f"Unsupported hash algorithm: '{algo.name}'")
+            case _:
+                raise ValueError(f"Unsupported hash algorithm: '{algo.name}'")
 
     def to_hashlib(self) -> hashlib._Hash:
         match self.value:
-            case crypto_hashes.SHA1():
-                return hashlib.new("sha1")  # nosec B324 # BNS:eb967b
-        raise ValueError(f"Unsupported hash algorithm: '{self.value.name}'")
+            case crypto_hashes.SHA1():  # noqa: S303  # a class pattern, nothing is hashed here
+                return hashlib.new("sha1")  # noqa: S324
+            case _:
+                raise ValueError(f"Unsupported hash algorithm: '{self.value.name}'")

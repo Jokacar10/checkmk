@@ -2,19 +2,19 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-import time
-from typing import Any
 
-from livestatus import MultiSiteConnection
+import time
+from collections.abc import Sequence
 
 from cmk.ccc.site import omd_site, SiteId
 from cmk.gui.livestatus_utils.commands.type_defs import LivestatusCommand
+from cmk.livestatus_client import MultiSiteConnection
 
 
 def send_command(
     connection: MultiSiteConnection,
     command: LivestatusCommand,
-    params: list[Any],
+    params: Sequence[object],
     site_id: SiteId | None = None,
 ) -> None:
     """Send a command to livestatus.
@@ -32,24 +32,6 @@ def send_command(
 
         site_id:
             The site name
-
-    Examples:
-
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> with simple_expect(
-        ...         "COMMAND [...] ADD_HOST_COMMENT", match_type="ellipsis") as live:
-        ...      send_command(live, "ADD_HOST_COMMENT", [])
-
-        >>> with simple_expect(
-        ...          "COMMAND [...] ADD_HOST_COMMENT;1;2;3", match_type="ellipsis") as live:
-        ...      send_command(live, "ADD_HOST_COMMENT", [1, 2, 3])
-
-        >>> with simple_expect(
-        ...         "COMMAND [...] ADD_HOST_COMMENT;1;2;3", match_type="ellipsis") as live:
-        ...      send_command(live, "ADD_HOST_COMMENT", [object()])
-        Traceback (most recent call last):
-        ...
-        ValueError: Unknown type of parameter 0: <class 'object'>
 
     """
     current_time = int(time.time())

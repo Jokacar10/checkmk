@@ -335,6 +335,9 @@ optionally_encrypt() { cat; }
 # commands. This version does not conserve the original exit code
 # of the command. It is successfull if the command terminated
 # in time.
+#
+# SIGTERM is sent first, then if the PID is still around after a second,
+# we send SIGKILL.
 waitmax() {
     TIMEOUT=${1}0
     shift
@@ -343,7 +346,7 @@ waitmax() {
     ksh93 -c "$*" &
     PID=$!
 
-    # Wait for termination within TIMOUT seconds
+    # Wait for termination within TIMEOUT seconds
     while [ "${TIMEOUT}" -gt 0 ]; do
         TIMEOUT=$((TIMEOUT - 1))
         if [ ! -e /proc/${PID} ]; then
@@ -352,15 +355,27 @@ waitmax() {
         perl -e "select(undef, undef, undef, 0.1);"
     done
 
-    # Process did not terminate in time. Kill and
-    # return with an error
+    # Process did not terminate in time. First try a graceful kill to give
+    # sudo a chance to propagate the signal to child processes.
+    kill ${PID}
+    # Wait for up to 1 second
+    WAIT=10
+    while [ "${WAIT}" -gt 0 ]; do
+        WAIT=$((WAIT - 1))
+        if [ ! -e /proc/${PID} ]; then
+            return 255
+        fi
+        perl -e "select(undef, undef, undef, 0.1);"
+    done
+
+    # Process still alive after graceful kill, force kill it
     kill -9 ${PID}
     return 255
 }
 
 section_checkmk() {
     echo "<<<check_mk>>>"
-    echo "Version: 2.5.0b1"
+    echo "Version: 3.0.0-beta.1"
     echo "AgentOS: aix"
     echo "Hostname: $(hostname)"
 
@@ -581,16 +596,16 @@ section_uptime() {
 
     case ${UPTIME} in
         *:*)
-            HOURS=$(echo "${UPTIME}" | sed -e 's/.*days\{0,1\},//g' -e 's/:.*//g')
-            MINS=$(echo "${UPTIME}" | sed -e 's/.*days\{0,1\},//g' -e 's/.*://g' -e 's/,.*//g')
+            HOURS=$(echo "${UPTIME}" | sed -e 's/.*days\{0,1\},\{0,1\}//g' -e 's/:.*//g')
+            MINS=$(echo "${UPTIME}" | sed -e 's/.*days\{0,1\},\{0,1\}//g' -e 's/.*://g' -e 's/,.*//g')
             ;;
         *hr*)
-            HOURS=$(echo "${UPTIME}" | sed -e 's/hrs\{0,1\},.*//g' -e 's/.*,//g')
+            HOURS=$(echo "${UPTIME}" | sed -e 's/hrs\{0,1\},.*//g' -e 's/.*days\{0,1\},\{0,1\}//g')
             MINS=0
             ;;
         *min*)
             HOURS=0
-            MINS=$(echo "${UPTIME}" | sed -e 's/mins\{0,1\},.*//g' -e 's/.*hrs\{0,1\},//g' -e 's/.*days\{0,1\},//g')
+            MINS=$(echo "${UPTIME}" | sed -e 's/mins\{0,1\},.*//g' -e 's/.*hrs\{0,1\},//g' -e 's/.*days\{0,1\},\{0,1\}//g')
             ;;
         *)
             HOURS="0"
@@ -612,7 +627,12 @@ section_job() {
         # read file names from stdin and write like `head -n -0 -v file`
         while read -r file; do
             printf "==> %s <==\n" "${file##./}"
-            cat "${file}"
+            # Job files are written by the user that ran the job, so their content is not
+            # trusted: a line the server reads as a section, piggyback or job marker would
+            # let that user inject into the agent output (CMK-38538). Escaping the leading
+            # token keeps such a line plain data. Leading blanks are covered as well, since
+            # the server strips them before it looks for the "==>" record separator.
+            sed -e 's/^[[:space:]]*<<</\\&/' -e 's/^[[:space:]]*==>/\\&/' "${file}"
         done
     }
 
@@ -767,7 +787,8 @@ _run_cached_internal() {
     # maximum cache livetime in seconds
 
     OUTPUT_TIMEOUT="${4}"
-    # threshold in seconds for how long the cache file will be output (regardless of whether it is outdated)
+    # DEPRECATED: Previously gated sync output by cache age. Now unused — cache is always output
+    # with a cached() annotation, letting the server decide on staleness. Retained for API compatibility.
 
     CREATION_TIMEOUT="${5}"
     # threshold in seconds for how long the process is allowed to be running before it is killed (see below for details)
@@ -791,8 +812,8 @@ HERE
     MTIME="$(get_file_mtime "${CACHEFILE}" 2>/dev/null)" || MTIME=0
 
     if ${MK_RUN_SYNC_PARTS}; then
-        if [ -s "${CACHEFILE}" ] && [ $((NOW - MTIME)) -le "${OUTPUT_TIMEOUT}" ]; then
-            # Output the file (if it is not too outdated)
+        if [ -s "${CACHEFILE}" ]; then
+            # Output the file (the cached annotation tells the server how old it is)
             CACHE_INFO="cached(${MTIME},${MAXAGE})"
             # prefix or insert cache info, unless already present.
             # WATCH OUT: AIX does not allow us to pass this as a single '-e' option!
@@ -841,7 +862,7 @@ HERE
         }
 
         # Time to refresh cache file and new job not yet running?
-        if [ $((NOW - MTIME)) -gt "${REFRESH_INTERVAL}" ] && [ ! -e "$(_cfile_in_use)" ]; then
+        if [ $((NOW - MTIME)) -ge "${REFRESH_INTERVAL}" ] && [ ! -e "$(_cfile_in_use)" ]; then
             # Start it. If the command fails the output is thrown away
             cat <<HERE | nohup "${CURRENT_SHELL}" >/dev/null 2>&1 &
                 eval '${MK_DEFINE_LOG_SECTION_TIME}'
@@ -1019,7 +1040,7 @@ run_mrpe() {
     shift
 
     PLUGIN="${1%% *}"
-    OUTPUT="$(eval "${MK_DEFINE_LOG_SECTION_TIME}; _log_section_time $*")"
+    OUTPUT="$(eval "${MK_DEFINE_LOG_SECTION_TIME}; _log_section_time $*" </dev/null)"
     STATUS="$?"
 
     printf "<<<mrpe>>>\n"

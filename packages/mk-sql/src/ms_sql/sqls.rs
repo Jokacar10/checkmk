@@ -21,7 +21,8 @@ pub enum Id {
     ClusterActiveNodes,
     ClusterNodes,
     IsClustered,
-    DatabaseNames,
+    DatabaseNamesAll,
+    DatabaseNamesActive,
     Databases,
     Datafiles,
     Backup,
@@ -168,7 +169,37 @@ WHERE object_name NOT LIKE '%Deprecated%'
             CAST(blocking_session_id AS varchar) AS blocking_session_id
     FROM sys.dm_os_waiting_tasks";
 
-    pub const DATABASE_NAMES: &str = "SELECT name FROM sys.databases";
+    /// Every database, unfiltered. Consumed only by the backup section, which
+    /// reads backup history from `msdb` over the instance connection and never
+    /// opens a database - so an offline or otherwise inaccessible database must
+    /// keep its last-backup reporting and stay in this list.
+    pub const DATABASE_NAMES_ALL: &str = "SELECT name FROM sys.databases";
+
+    /// Skips secondary replica databases participating in availability groups
+    /// sys.fn_hadr_is_primary_replica(d.name) returns
+    /// 1 for primary replica
+    /// 0 for secondary replica
+    /// NULL for databases not participating in availability groups
+    /// ONLY SUPPORTED since version 12 (SQL Server 2014)
+    ///
+    /// The second column `has_access` is `HAS_DBACCESS(d.name)` (1 / 0 / NULL):
+    /// whether the monitoring login can open the database. Inaccessible databases
+    /// are deliberately KEPT in the result - the caller reports them with a
+    /// simulated error line instead of attempting a per-database login, which is
+    /// what floods the SQL Server error log (18456 / 4060). A NULL result (the
+    /// database vanished mid-query) counts as no access.
+    pub const DATABASE_NAMES_ACTIVE: &str = r#"IF CAST(PARSENAME(CAST(SERVERPROPERTY('ProductVersion') AS varchar(30)), 4) AS int) >= 12
+BEGIN
+    SELECT d.name, CAST(HAS_DBACCESS(d.name) AS NVARCHAR(1)) AS has_access
+    FROM sys.databases AS d
+    WHERE sys.fn_hadr_is_primary_replica(d.name) IS NULL
+       OR sys.fn_hadr_is_primary_replica(d.name) = 1;
+END
+ELSE
+BEGIN
+    SELECT d.name, CAST(HAS_DBACCESS(d.name) AS NVARCHAR(1)) AS has_access
+    FROM sys.databases AS d;
+END;"#;
 
     /// Executes `sp_spaceused` for each database parsing output AS resuult set
     /// Requires NVARCHAR support
@@ -230,14 +261,14 @@ BEGIN
       LEFT OUTER JOIN sys.databases db ON CAST(b.database_name AS NVARCHAR(MAX)) = CAST(db.name AS NVARCHAR(MAX))
       LEFT OUTER JOIN sys.dm_hadr_database_replica_states rep ON db.database_id = rep.database_id
     WHERE
-      (is_local is null or is_local = ''1'')
-      AND (is_primary_replica is null or is_primary_replica = ''1'')
-      AND UPPER(machine_name) = UPPER(CAST(SERVERPROPERTY(''Machinename'') AS NVARCHAR(120)))
+      (rep.is_local is null or rep.is_local = 1)
+      AND (rep.is_primary_replica is null or rep.is_primary_replica = 1)
+      AND UPPER(b.machine_name) = UPPER(CAST(SERVERPROPERTY(''Machinename'') AS NVARCHAR(120)))
     GROUP BY
-      type,
-      replica_id,
-      is_primary_replica,
-      is_local,
+      b.type,
+      rep.replica_id,
+      rep.is_primary_replica,
+      rep.is_local,
       CAST(db.name AS NVARCHAR(MAX)),
       CAST(b.machine_name AS NVARCHAR(MAX)),
       rep.synchronization_state,
@@ -299,9 +330,44 @@ FROM master.dbo.sysdatabases";
     pub const CLUSTER_ACTIVE_NODES: &str =
         "SELECT CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS NVARCHAR(MAX)) AS active_node";
 
-    pub const CONNECTIONS: &str = r"SELECT name AS DbName,
-      CAST((SELECT COUNT(dbid) AS Num_Of_Connections FROM sys.sysprocesses WHERE dbid > 0 AND name = DB_NAME(dbid) GROUP BY dbid ) AS bigint) AS NumberOfConnections 
-FROM sys.databases";
+    /// Number of sessions per database, zero for a database without sessions.
+    ///
+    /// The sessions are counted first, inside the subquery, and only the
+    /// result - one row per database id - is joined to `sys.databases`.
+    /// Counting after the join is what made this query slow: SQL Server has
+    /// no statistics about `sys.dm_exec_sessions`, so it may read the whole
+    /// session list once per database instead of once in total. In that shape,
+    /// over `sys.sysprocesses`, one reported instance with 61 databases needed
+    /// five minutes instead of five seconds.
+    ///
+    /// `sys.dm_exec_sessions.database_id` exists since SQL Server 2012 only,
+    /// older instances get [`CONNECTIONS_PRE_2012`].
+    pub const CONNECTIONS: &str = r"SELECT d.name AS DbName,
+       CAST(ISNULL(s.cnt, 0) AS bigint) AS NumberOfConnections
+FROM sys.databases AS d
+LEFT JOIN (SELECT database_id, COUNT(*) AS cnt
+           FROM sys.dm_exec_sessions
+           GROUP BY database_id) AS s
+       ON s.database_id = d.database_id
+ORDER BY d.name";
+
+    /// [`CONNECTIONS`] for SQL Server 2008 R2 and older.
+    ///
+    /// These instances have no `sys.dm_exec_sessions.database_id` and keep the
+    /// deprecated compatibility view. The counts are higher than the ones from
+    /// [`CONNECTIONS`]: `sys.sysprocesses` holds one row per execution context
+    /// (`ecid`), so a request running in parallel contributes one row per
+    /// worker thread. The counting happens inside the subquery here as well,
+    /// for the same reason.
+    pub const CONNECTIONS_PRE_2012: &str = r"SELECT d.name AS DbName,
+       CAST(ISNULL(p.cnt, 0) AS bigint) AS NumberOfConnections
+FROM sys.databases AS d
+LEFT JOIN (SELECT dbid, COUNT(*) AS cnt
+           FROM sys.sysprocesses
+           WHERE dbid > 0
+           GROUP BY dbid) AS p
+       ON p.dbid = d.database_id
+ORDER BY d.name";
 
     // TODO: check use msdb.dbo instead of dbo
     pub const JOBS: &str = r"
@@ -382,7 +448,25 @@ IF OBJECT_ID('sys.dm_hadr_availability_group_states') IS NOT NULL
     FROM sys.dm_hadr_availability_group_states Groups
     INNER JOIN master.sys.availability_groups GroupsName ON Groups.group_id = GroupsName.group_id";
 
+    /// Normal editions: `@@SERVICENAME` is the reliable instance name
+    /// ('MSSQLSERVER' for a default instance, the instance name for a named one).
+    /// It must match the Normal branch of `obtain_instance_name`. The Azure
+    /// `SERVERPROPERTY` fallback chain (see `INSTANCE_PROPERTIES_AZURE`) must NOT be
+    /// used here: on a default instance `SERVERPROPERTY('InstanceName')` is NULL, so
+    /// the chain would wrongly fall back to `FilestreamShareName`/`ServerName` and
+    /// yield a name that never matches the real instance.
     pub const INSTANCE_PROPERTIES: &str = r"SELECT
+    CAST(@@SERVICENAME AS NVARCHAR(MAX)) AS InstanceName,
+    CAST(SERVERPROPERTY( 'ProductVersion' ) AS NVARCHAR(MAX)) AS ProductVersion,
+    CAST(SERVERPROPERTY( 'MachineName' ) AS NVARCHAR(MAX)) AS MachineName,
+    CAST(SERVERPROPERTY( 'Edition' ) AS NVARCHAR(MAX)) AS Edition,
+    CAST(SERVERPROPERTY( 'ProductLevel' ) AS NVARCHAR(MAX)) AS ProductLevel,
+    CAST(SERVERPROPERTY( 'ComputerNamePhysicalNetBIOS' ) AS NVARCHAR(MAX)) AS NetBios";
+
+    /// Azure SQL has no `@@SERVICENAME` instance concept, so the name is derived
+    /// from `SERVERPROPERTY`: InstanceName, else FilestreamShareName, else ServerName.
+    /// Kept identical to the Azure branch of `obtain_instance_name`.
+    pub const INSTANCE_PROPERTIES_AZURE: &str = r"SELECT
     CAST(ISNULL(ISNULL(SERVERPROPERTY('InstanceName'), SERVERPROPERTY('FilestreamShareName')), SERVERPROPERTY('ServerName')) AS NVARCHAR(MAX)) AS InstanceName,
     CAST(SERVERPROPERTY( 'ProductVersion' ) AS NVARCHAR(MAX)) AS ProductVersion,
     CAST(SERVERPROPERTY( 'MachineName' ) AS NVARCHAR(MAX)) AS MachineName,
@@ -403,21 +487,56 @@ pub fn get_wow64_32_registry_instances_query() -> String {
         .to_string()
         .replace(r"SOFTWARE\Microsoft\", r"SOFTWARE\WOW6432Node\Microsoft\")
 }
-pub fn _get_blocking_sessions_query() -> String {
-    format!("{} WHERE blocking_session_id <> 0 ", query::WAITING_TASKS).to_string()
+
+/// Major version of SQL Server 2012, the first release exposing
+/// `sys.dm_exec_sessions.database_id`.
+const SQL_SERVER_2012: u32 = 11;
+
+/// Major version of an instance whose version could not be determined.
+const UNKNOWN_VERSION: u32 = 0;
+
+/// Query for instances older than `before_major`.
+#[derive(Debug, Clone, Copy)]
+struct OlderThan<'a> {
+    before_major: u32,
+    query: &'a str,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct QueryMap<'a> {
     normal: &'a str,
     azure: Option<&'a str>,
+    older: Option<OlderThan<'a>>,
 }
 
 impl<'a> QueryMap<'a> {
     pub fn new(normal: &'a str, azure: Option<&'a str>) -> Self {
-        QueryMap { normal, azure }
+        QueryMap {
+            normal,
+            azure,
+            older: None,
+        }
     }
-    fn get_query(&self, edition: &Edition) -> &'a str {
+
+    /// Adds the query to use when the instance is older than `before_major`,
+    /// for a normal query relying on a feature such instances lack.
+    pub fn older_than(mut self, before_major: u32, query: &'a str) -> Self {
+        self.older = Some(OlderThan {
+            before_major,
+            query,
+        });
+        self
+    }
+
+    fn get_query(&self, edition: &Edition, version_major: u32) -> &'a str {
+        // Version wins over edition: an instance lacking the feature cannot
+        // run the Azure variant either. An unknown version counts as modern,
+        // the fallback is meant for instances positively identified as old.
+        if let Some(older) = self.older {
+            if version_major != UNKNOWN_VERSION && version_major < older.before_major {
+                return older.query;
+            }
+        }
         if edition == &Edition::Azure {
             self.azure.unwrap_or(self.normal)
         } else {
@@ -437,18 +556,19 @@ lazy_static::lazy_static! {
         (Id::Mirroring, QueryMap::new(query::MIRRORING_NORMAL, Some(query::MIRRORING_AZURE))),
         (Id::Jobs, QueryMap::new(query::JOBS, None)),
         (Id::AvailabilityGroups, QueryMap::new(query::AVAILABILITY_GROUP_NORMAL, Some(query::AVAILABILITY_GROUP_AZURE))),
-        (Id::InstanceProperties, QueryMap::new(query::INSTANCE_PROPERTIES, None)),
+        (Id::InstanceProperties, QueryMap::new(query::INSTANCE_PROPERTIES, Some(query::INSTANCE_PROPERTIES_AZURE))),
         (Id::UtcEntry, QueryMap::new(query::UTC_ENTRY, None)),
         (Id::ClusterActiveNodes, QueryMap::new(query::CLUSTER_ACTIVE_NODES, None)),
         (Id::ClusterNodes, QueryMap::new(query::CLUSTER_NODES_NORMAL, Some(query::CLUSTER_NODES_AZURE))),
         (Id::IsClustered, QueryMap::new(query::IS_CLUSTERED, None)),
-        (Id::DatabaseNames, QueryMap::new(query::DATABASE_NAMES, None)),
+        (Id::DatabaseNamesAll, QueryMap::new(query::DATABASE_NAMES_ALL, None)),
+        (Id::DatabaseNamesActive, QueryMap::new(query::DATABASE_NAMES_ACTIVE, None)),
         (Id::Databases, QueryMap::new(query::DATABASES, None)),
         (Id::Datafiles, QueryMap::new(query::DATAFILES, None)),
         (Id::Backup, QueryMap::new(query::BACKUP, None)),
         (Id::TableSpaces, QueryMap::new(query::SPACE_USED, None)),
         (Id::CounterEntries, QueryMap::new(query::COUNTERS_ENTRIES_NORMAL, Some(query::COUNTERS_ENTRIES_AZURE))),
-        (Id::Connections, QueryMap::new(query::CONNECTIONS, None)),
+        (Id::Connections, QueryMap::new(query::CONNECTIONS, None).older_than(SQL_SERVER_2012, query::CONNECTIONS_PRE_2012)),
         (Id::TransactionLogs, QueryMap::new(query::TRANSACTION_LOGS, None)),
         (Id::BadQuery, QueryMap::new(query::BAD_QUERY, None)),
         (Id::WaitingTasks, QueryMap::new(query::WAITING_TASKS, None)), // used only in tests no None))w
@@ -458,13 +578,120 @@ lazy_static::lazy_static! {
     ]);
 }
 
+/// Query for `query_id`, for an instance of unknown version.
 pub fn find_known_query<T: Borrow<Id>>(query_id: T, edition: &Edition) -> Result<&'static str> {
+    find_known_query_for_version(query_id, edition, UNKNOWN_VERSION)
+}
+
+/// Query for `query_id`, for an instance with the given major version.
+///
+/// A query relying on a feature that older instances lack has a fallback
+/// registered with [`QueryMap::older_than`]; `version_major` selects it.
+pub fn find_known_query_for_version<T: Borrow<Id>>(
+    query_id: T,
+    edition: &Edition,
+    version_major: u32,
+) -> Result<&'static str> {
     QUERY_MAP
         .get(query_id.borrow())
         .copied()
-        .map(|x| x.get_query(edition))
+        .map(|x| x.get_query(edition, version_major))
         .ok_or(anyhow::anyhow!(
             "Query for {:?} not found",
             query_id.borrow()
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGISTRY_KEY_NORMAL: &str = r"SOFTWARE\Microsoft\Microsoft SQL Server";
+    const REGISTRY_KEY_WOW64: &str = r"SOFTWARE\WOW6432Node\Microsoft\Microsoft SQL Server";
+
+    #[test]
+    fn test_win_registry_instances_query() {
+        let query = get_win_registry_instances_query();
+        assert_eq!(query, query::WINDOWS_REGISTRY_INSTANCES_BASE);
+        assert!(query.contains(REGISTRY_KEY_NORMAL));
+    }
+
+    #[test]
+    fn test_wow64_32_registry_instances_query() {
+        // Every registry key of the base query must be redirected to the 32 bit hive.
+        let query = get_wow64_32_registry_instances_query();
+        assert!(query.contains(REGISTRY_KEY_WOW64));
+        assert!(!query.contains(REGISTRY_KEY_NORMAL));
+    }
+
+    #[test]
+    fn test_find_known_query_azure_override() {
+        assert_eq!(
+            find_known_query(Id::Mirroring, &Edition::Azure).unwrap(),
+            query::MIRRORING_AZURE
+        );
+        assert_eq!(
+            find_known_query(Id::Mirroring, &Edition::Normal).unwrap(),
+            query::MIRRORING_NORMAL
+        );
+        // Anything that is not Azure falls back to the normal query.
+        assert_eq!(
+            find_known_query(Id::Mirroring, &Edition::Undefined).unwrap(),
+            query::MIRRORING_NORMAL
+        );
+    }
+
+    #[test]
+    fn test_find_known_query_version_override() {
+        const SQL_SERVER_2008_R2: u32 = 10;
+        for edition in [Edition::Azure, Edition::Normal, Edition::Undefined] {
+            assert_eq!(
+                find_known_query_for_version(Id::Connections, &edition, SQL_SERVER_2008_R2)
+                    .unwrap(),
+                query::CONNECTIONS_PRE_2012
+            );
+            assert_eq!(
+                find_known_query_for_version(Id::Connections, &edition, SQL_SERVER_2012).unwrap(),
+                query::CONNECTIONS
+            );
+            // An instance of unknown version gets the query for modern ones.
+            assert_eq!(
+                find_known_query_for_version(Id::Connections, &edition, UNKNOWN_VERSION).unwrap(),
+                query::CONNECTIONS
+            );
+            assert_eq!(
+                find_known_query(Id::Connections, &edition).unwrap(),
+                query::CONNECTIONS
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_known_query_without_version_override() {
+        for version_major in [UNKNOWN_VERSION, 10, 11, 16] {
+            assert_eq!(
+                find_known_query_for_version(Id::Jobs, &Edition::Normal, version_major).unwrap(),
+                query::JOBS
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_known_query_without_azure_override() {
+        for edition in [Edition::Azure, Edition::Normal, Edition::Undefined] {
+            assert_eq!(find_known_query(Id::Jobs, &edition).unwrap(), query::JOBS);
+        }
+    }
+
+    #[test]
+    fn test_find_known_query_composed() {
+        assert_eq!(
+            find_known_query(Id::BlockedSessions, &Edition::Normal).unwrap(),
+            format!("{} WHERE blocking_session_id <> 0 ", query::WAITING_TASKS)
+        );
+        assert_eq!(
+            find_known_query(Id::Counters, &Edition::Azure).unwrap(),
+            format!("{};{};", query::UTC_ENTRY, query::COUNTERS_ENTRIES_AZURE)
+        );
+    }
 }

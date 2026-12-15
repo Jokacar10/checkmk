@@ -3,27 +3,23 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: ARG001  # Unused fixtures are needed for setup side effects
 
-from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from datetime import datetime
 
 import pytest
-from pytest import MonkeyPatch
 
-import cmk.ccc.version
-import cmk.gui.userdb._user_attribute._registry
-import cmk.gui.userdb.session  # pylint: disable-unused-import
 import cmk.utils.paths
 from cmk.ccc.user import UserId
 from cmk.crypto import password_hashing
 from cmk.crypto.password import Password
 from cmk.gui import http, userdb
+from cmk.gui.authorization import Authorization
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.ldap import ldap_connector as ldap
+from cmk.gui.ldap_integration import ldap_connector as ldap
 from cmk.gui.session import session
 from cmk.gui.type_defs import (
     CustomUserAttrSpec,
@@ -48,16 +44,21 @@ from cmk.gui.userdb.store import (
     save_users,
 )
 from cmk.gui.utils.htpasswd import Htpasswd
+from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.valuespec import Dictionary
-from tests.testlib.common.repo import is_managed_repo
-
-if TYPE_CHECKING:
-    from tests.unit.cmk.web_test_app import SetConfig, SingleRequest, WebTestAppForCMK
+from tests.testlib.unit.gui.common_fixtures import set_config_context
+lazy from tests.testlib.unit.gui.web_test_app import SetConfig, SingleRequest, WebTestAppForCMK
 
 
 @pytest.fixture(name="user_id")
 def fixture_user_id(with_user: tuple[UserId, str]) -> UserId:
     return with_user[0]
+
+
+@pytest.fixture(name="lock_on_logon_failures")
+def fixture_lock_on_logon_failures(user_id: UserId) -> Generator[int]:
+    with set_config_context(lock_on_logon_failures=10):
+        yield 10
 
 
 # user_id needs to be used here because it executes a reload of the config and the monkeypatch of
@@ -84,9 +85,13 @@ def single_auth_request(wsgi_app: WebTestAppForCMK, auth_request: http.Request) 
 
         session_id = session.session_info.session_id
         user_id = auth_request.environ["REMOTE_USER"]
+        session.session_info.session_state = infos[session_id].session_state = (
+            session.check_and_update_session_state()
+        )
         userdb.session.save_session_infos(user_id, session_infos={session_id: session.session_info})
         assert session.user.id == user_id
-        return session.user.id, infos[session_id]
+        assert session.session_info.session_state == "logged_in"
+        return session.user.id, infos[session_id]  # type: ignore[return-value]
 
     return caller
 
@@ -105,15 +110,6 @@ TimedOutSession = Callable[[], tuple[UserId, SessionInfo]]
 
 def _load_failed_logins(user_id: UserId) -> int | None:
     return load_custom_attr(user_id=user_id, key="num_failed_logins", parser=int)
-
-
-def test_load_pre_20_session(user_id: UserId) -> None:
-    timestamp = 1234567890
-    userdb.save_custom_attr(user_id, "session_info", f"sess2|{timestamp}")
-    old_session = load_session_infos(user_id)
-    assert isinstance(old_session, dict)
-    assert old_session["sess2"].started_at == timestamp
-    assert old_session["sess2"].last_activity == timestamp
 
 
 def test_on_succeeded_login(single_auth_request: SingleRequest) -> None:
@@ -135,7 +131,7 @@ def test_on_succeeded_login(single_auth_request: SingleRequest) -> None:
             flashes=[],
             csrf_token=session_info.csrf_token,
             encrypter_secret=session_info.encrypter_secret,
-            logged_out=False,
+            session_state="logged_in",
             auth_type="web_server",
         )
     }
@@ -144,19 +140,22 @@ def test_on_succeeded_login(single_auth_request: SingleRequest) -> None:
     assert _load_failed_logins(user_id) == 0
 
 
-def test_on_failed_login_no_locking(user_id: UserId) -> None:
+def test_on_failed_login_no_locking(user_id: UserId, lock_on_logon_failures: int) -> None:
     now = datetime.now()
     user_attributes = get_user_attributes([])
-    assert active_config.lock_on_logon_failures == 10
+    assert active_config.lock_on_logon_failures == lock_on_logon_failures
     assert _load_failed_logins(user_id) == 0
     assert not userdb.user_locked(user_id, load_user(user_id))
 
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
-        lock_on_logon_failures=10,
+        lock_on_logon_failures=lock_on_logon_failures,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 1
     assert not userdb.user_locked(user_id, load_user(user_id))
@@ -164,9 +163,12 @@ def test_on_failed_login_no_locking(user_id: UserId) -> None:
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
-        lock_on_logon_failures=10,
+        lock_on_logon_failures=lock_on_logon_failures,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 2
     assert not userdb.user_locked(user_id, load_user(user_id))
@@ -174,27 +176,35 @@ def test_on_failed_login_no_locking(user_id: UserId) -> None:
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
-        lock_on_logon_failures=10,
+        lock_on_logon_failures=lock_on_logon_failures,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 3
     assert not userdb.user_locked(user_id, load_user(user_id))
 
 
-def test_on_failed_login_count_reset_on_succeeded_login(user_id: UserId) -> None:
+def test_on_failed_login_count_reset_on_succeeded_login(
+    user_id: UserId, lock_on_logon_failures: int
+) -> None:
     now = datetime.now()
     user_attributes = get_user_attributes(active_config.wato_user_attrs)
-    assert active_config.lock_on_logon_failures == 10
+    assert active_config.lock_on_logon_failures == lock_on_logon_failures
     assert _load_failed_logins(user_id) == 0
     assert not userdb.user_locked(user_id, load_user(user_id))
 
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
-        lock_on_logon_failures=10,
+        lock_on_logon_failures=lock_on_logon_failures,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 1
     assert not userdb.user_locked(user_id, load_user(user_id))
@@ -213,9 +223,12 @@ def test_on_failed_login_with_locking(user_id: UserId) -> None:
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
         lock_on_logon_failures=3,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 1
     assert not userdb.user_locked(user_id, load_user(user_id))
@@ -223,9 +236,12 @@ def test_on_failed_login_with_locking(user_id: UserId) -> None:
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
         lock_on_logon_failures=3,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 2
     assert not userdb.user_locked(user_id, load_user(user_id))
@@ -233,22 +249,66 @@ def test_on_failed_login_with_locking(user_id: UserId) -> None:
     userdb.on_failed_login(
         user_id,
         user_attributes,
+        [],
         now=now,
         lock_on_logon_failures=3,
+        time_based_lock_out_enabled=False,
         log_logon_failures=True,
+        pprint_value=False,
     )
     assert _load_failed_logins(user_id) == 3
     assert userdb.user_locked(user_id, load_user(user_id))
 
 
-def test_on_logout_no_session(wsgi_app: WebTestAppForCMK, auth_request: http.Request) -> None:
+def test_on_failed_login_logs_remaining_attempts(
+    user_id: UserId, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="cmk.web.auth"):
+        userdb.on_failed_login(
+            user_id,
+            get_user_attributes([]),
+            [],
+            now=datetime.now(),
+            lock_on_logon_failures=3,
+            time_based_lock_out_enabled=False,
+            log_logon_failures=True,
+            pprint_value=False,
+        )
+
+    assert "locked: No, failed logins until locked: 2" in caplog.text
+
+
+def test_on_failed_login_locking_disabled(user_id: UserId) -> None:
+    now = datetime.now()
+    user_attributes = get_user_attributes([])
+
+    userdb.on_failed_login(
+        user_id,
+        user_attributes,
+        [],
+        now=now,
+        lock_on_logon_failures=None,
+        time_based_lock_out_enabled=False,
+        log_logon_failures=True,
+        pprint_value=False,
+    )
+    assert _load_failed_logins(user_id) == 0
+    assert not userdb.user_locked(user_id, load_user(user_id))
+
+
+def test_on_logout_no_session(
+    wsgi_app: WebTestAppForCMK, auth_request: http.Request, with_user: tuple[UserId, str]
+) -> None:
+    # login using user
+    wsgi_app.login(*with_user)
     wsgi_app.get(auth_request)
 
     user_id = session.user.ident
     old_session = session.session_info
     session_id = old_session.session_id
 
-    old_session.invalidate()
+    # logout
+    old_session.logout()
     userdb.session.save_session_infos(user_id, {session_id: old_session})
 
     # Make another request to update "last_activity"
@@ -268,10 +328,12 @@ def test_on_logout_invalidate_session(single_auth_request: SingleRequest) -> Non
     user_id, session_info = single_auth_request()
     assert session_info.session_id in load_session_infos(user_id)
 
-    session_info.invalidate()
+    session_info.logout()
     userdb.session.save_session_infos(user_id, {session_info.session_id: session_info})
 
-    assert load_session_infos(user_id)[session_info.session_id].logged_out
+    assert (
+        load_session_infos(user_id)[session_info.session_id].session_state == "credentials_needed"
+    )
 
 
 def test_access_denied_with_invalidated_session(single_auth_request: SingleRequest) -> None:
@@ -280,10 +342,12 @@ def test_access_denied_with_invalidated_session(single_auth_request: SingleReque
 
     assert session_id in load_session_infos(user_id)
     assert is_valid_user_session(user_id, load_session_infos(user_id), session_id)
-    session.session_info.invalidate()
+    session.logout()
     userdb.session.save_session_infos(user_id, {session_id: session.session_info})
 
-    assert load_session_infos(user_id)[session_info.session_id].logged_out
+    assert (
+        load_session_infos(user_id)[session_info.session_id].session_state == "credentials_needed"
+    )
     assert not is_valid_user_session(user_id, load_session_infos(user_id), session_id)
 
 
@@ -291,30 +355,35 @@ def test_on_access_update_valid_session(
     wsgi_app: WebTestAppForCMK,
     auth_request: http.Request,
 ) -> None:
+    """Test that accessing with a valid session updates last_activity."""
     wsgi_app.get(auth_request)
 
-    # We push the access furhter in the past to see if its updated on the next request.
+    # We push the access further in the past to see if its updated on the next request.
     session.session_info.last_activity -= 3600
     session.persist()
 
-    session_info = session.session_info
+    old_session_info = session.session_info
+
+    assert session.session_info.session_id == old_session_info.session_id
 
     wsgi_app.get(auth_request)
 
-    assert session.session_info.session_id == session_info.session_id
-    assert session.session_info.started_at == session_info.started_at
-    assert session.session_info.last_activity > session_info.last_activity
+    assert session.session_info.session_id == old_session_info.session_id
+    assert session.session_info.started_at == old_session_info.started_at
+    assert session.session_info.last_activity > old_session_info.last_activity
 
 
 def test_timed_out_session_gets_a_new_one_instead(
-    wsgi_app: WebTestAppForCMK, auth_request: http.Request
+    wsgi_app: WebTestAppForCMK, auth_request: http.Request, with_user: tuple[UserId, str]
 ) -> None:
-    wsgi_app.get(auth_request)
+    # login user
+    wsgi_app.login(*with_user)
 
     user_id = session.user.ident
     session_id = session.session_info.session_id
 
     # Make the session older than it actually was
+    # user is logged out.
     old_session = session.session_info
     old_session.started_at -= 3600 * 2
     old_session.last_activity -= 3600 * 2
@@ -338,9 +407,16 @@ def test_update_unknown_session(single_auth_request: SingleRequest) -> None:
     assert not is_valid_user_session(user_id, load_session_infos(user_id), "xyz")
 
 
-def test_logout_on_idle_timeout(single_auth_request: SingleRequest, set_config: SetConfig) -> None:
+@pytest.mark.usefixtures("set_config")
+def test_logout_on_idle_timeout(single_auth_request: SingleRequest) -> None:
     user_id, session_info = single_auth_request()
-    session.initialize(user_id, auth_type="web_server")
+    session.initialize(
+        user_id,
+        auth_type="web_server",
+        user_permissions=UserPermissions({}, {}, {}, []),
+        secure_flag=False,
+        authorization=Authorization.UNRESTRICTED,
+    )
     now = datetime.now()
     session.session_info = session_info
     session.session_info.last_activity = int(datetime.now().timestamp()) - 5401
@@ -349,7 +425,13 @@ def test_logout_on_idle_timeout(single_auth_request: SingleRequest, set_config: 
 
 def test_logout_on_maximum_session_reached(single_auth_request: SingleRequest) -> None:
     user_id, session_info = single_auth_request()
-    session.initialize(user_id, auth_type="web_server")
+    session.initialize(
+        user_id,
+        auth_type="web_server",
+        user_permissions=UserPermissions({}, {}, {}, []),
+        secure_flag=False,
+        authorization=Authorization.UNRESTRICTED,
+    )
     now = datetime.now()
     session.session_info = session_info
     session.session_info.started_at = int(datetime.now().timestamp()) - 86401
@@ -414,8 +496,14 @@ def test_ensure_user_can_init_with_previous_session_timeout(user_id: UserId) -> 
 
 @pytest.mark.usefixtures("single_user_session_enabled")
 def test_ensure_user_can_init_with_previous_invalidated_session(user_id: UserId) -> None:
-    session.initialize(user_id, auth_type="web_server")
-    session.invalidate()
+    session.initialize(
+        user_id,
+        auth_type="web_server",
+        user_permissions=UserPermissions({}, {}, {}, []),
+        secure_flag=False,
+        authorization=Authorization.UNRESTRICTED,
+    )
+    session.logout()
     userdb.session.save_session_infos(
         user_id, {session.session_info.session_id: session.session_info}
     )
@@ -505,29 +593,15 @@ def test_create_session_id_changes() -> None:
     assert userdb.session.create_session_id() != userdb.session.create_session_id()
 
 
-def test_refresh_session_success(single_auth_request: SingleRequest) -> None:
-    user_id, old_session_info = single_auth_request()
-    session_valid = old_session_info.session_id
-
-    last_activity = old_session_info.last_activity
-
-    old_session_info.refresh(datetime.now() - timedelta(minutes=30))
-    assert old_session_info.last_activity < last_activity
-    userdb.session.save_session_infos(user_id, {session_valid: old_session_info})
-
-    new_session_info = load_session_infos(user_id)[session_valid]
-    new_session_info.refresh()
-    assert new_session_info.session_id == old_session_info.session_id
-    assert new_session_info.last_activity > old_session_info.last_activity
-
-
 def test_invalidate_session(single_auth_request: SingleRequest) -> None:
     user_id, session_info = single_auth_request()
     session_id = session_info.session_id
     assert session_id in load_session_infos(user_id)
-    session_info.invalidate()
+    session_info.logout()
     userdb.session.save_session_infos(user_id, {session_id: session_info})
-    assert load_session_infos(user_id)[session_info.session_id].logged_out
+    assert (
+        load_session_infos(user_id)[session_info.session_id].session_state == "credentials_needed"
+    )
 
 
 def test_get_last_activity(single_auth_request: SingleRequest) -> None:
@@ -621,7 +695,7 @@ def test_user_attribute_sync_plugins() -> None:
     assert ldap_plugin.needed_attributes(connection, {"attr": "vip_attr"}) == ["vip_attr"]
     assert isinstance(ldap_plugin.parameters(connection), Dictionary)
 
-    assert "vip" in dict(ldap.ldap_attribute_plugins_elements(connection, user_attributes)).keys()
+    assert "vip" in dict(ldap.ldap_attribute_plugins_elements(connection, user_attributes))
 
 
 def test_check_credentials_local_user(with_user: tuple[UserId, str]) -> None:
@@ -631,12 +705,16 @@ def test_check_credentials_local_user(with_user: tuple[UserId, str]) -> None:
             username,
             Password(password),
             get_user_attributes([]),
+            active_config.user_connections,
             datetime.now(),
             UserSpec(
                 contactgroups=[],
                 roles=["user"],
                 force_authuser=False,
             ),
+            time_based_lock_out_enabled=False,
+            pprint_value=False,
+            debug=False,
         )
         == username
     )
@@ -661,12 +739,16 @@ def test_check_credentials_local_user_create_htpasswd_user_ad_hoc() -> None:
             user_id,
             Password("cmk"),
             get_user_attributes([]),
+            active_config.user_connections,
             datetime.now(),
             UserSpec(
                 contactgroups=[],
                 roles=["user"],
                 force_authuser=False,
             ),
+            time_based_lock_out_enabled=False,
+            pprint_value=False,
+            debug=False,
         )
         == user_id
     )
@@ -686,12 +768,16 @@ def test_check_credentials_local_user_disallow_locked(with_user: tuple[UserId, s
             user_id,
             Password(password),
             user_attributes,
+            active_config.user_connections,
             now,
             UserSpec(
                 contactgroups=[],
                 roles=["user"],
                 force_authuser=False,
             ),
+            time_based_lock_out_enabled=False,
+            pprint_value=False,
+            debug=False,
         )
         == user_id
     )
@@ -706,129 +792,26 @@ def test_check_credentials_local_user_disallow_locked(with_user: tuple[UserId, s
         now=now,
         pprint_value=True,
         call_users_saved_hook=False,
+        changed_users=[user_id],
     )
 
-    with pytest.raises(MKUserError, match="User is locked"):
-        userdb.check_credentials(
-            user_id,
-            Password(password),
-            user_attributes,
-            now,
-            UserSpec(
-                contactgroups=[],
-                roles=["user"],
-                force_authuser=False,
-            ),
-        )
-
-
-# user_id needs to be used here because it executes a reload of the config and the monkeypatch of
-# the config needs to be done after loading the config
-@pytest.fixture()
-def make_cme(monkeypatch: MonkeyPatch, user_id: UserId, set_config: SetConfig) -> Generator[None]:
-    monkeypatch.setattr(cmk.ccc.version, "omd_version", lambda: "2.0.0i1.cme")
-    assert cmk.ccc.version.edition(cmk.utils.paths.omd_root) is cmk.ccc.version.Edition.CME
-
-    with set_config(current_customer="test-customer"):
-        # Fix CRE mypy tests that do not have this attribute defined
-        assert active_config.current_customer == "test-customer"
-        yield
-
-
-@pytest.mark.skipif(not is_managed_repo(), reason="managed-edition-only test")
-@pytest.mark.usefixtures("make_cme")
-def test_check_credentials_managed_global_user_is_allowed(with_user: tuple[UserId, str]) -> None:
-    user_id, password = with_user
-    now = datetime.now()
-    from cmk.gui.cme import managed  # type: ignore[import-untyped, unused-ignore]
-
-    users = _load_users_uncached(lock=True)
-    users[user_id]["customer"] = managed.SCOPE_GLOBAL
-    save_users(
-        users,
-        (user_attributes := get_user_attributes([])),
-        user_connections=[],
-        now=now,
-        pprint_value=True,
-        call_users_saved_hook=False,
-    )
     assert (
         userdb.check_credentials(
             user_id,
             Password(password),
             user_attributes,
+            active_config.user_connections,
             now,
             UserSpec(
                 contactgroups=[],
                 roles=["user"],
                 force_authuser=False,
             ),
+            time_based_lock_out_enabled=False,
+            pprint_value=False,
+            debug=False,
         )
-        == user_id
-    )
-
-
-@pytest.mark.skipif(not is_managed_repo(), reason="managed-edition-only test")
-@pytest.mark.usefixtures("make_cme")
-def test_check_credentials_managed_customer_user_is_allowed(with_user: tuple[UserId, str]) -> None:
-    user_id, password = with_user
-    now = datetime.now()
-    users = _load_users_uncached(lock=True)
-    users[user_id]["customer"] = "test-customer"
-    save_users(
-        users,
-        (user_attributes := get_user_attributes([])),
-        user_connections=[],
-        now=now,
-        pprint_value=True,
-        call_users_saved_hook=False,
-    )
-    assert (
-        userdb.check_credentials(
-            user_id,
-            Password(password),
-            user_attributes,
-            now,
-            UserSpec(
-                contactgroups=[],
-                roles=["user"],
-                force_authuser=False,
-            ),
-        )
-        == user_id
-    )
-
-
-@pytest.mark.skipif(not is_managed_repo(), reason="managed-edition-only test")
-@pytest.mark.usefixtures("make_cme")
-def test_check_credentials_managed_wrong_customer_user_is_denied(
-    with_user: tuple[UserId, str],
-) -> None:
-    user_id, password = with_user
-    now = datetime.now()
-    users = _load_users_uncached(lock=True)
-    users[user_id]["customer"] = "wrong-customer"
-    save_users(
-        users,
-        (user_attributes := get_user_attributes([])),
-        user_connections=[],
-        now=now,
-        pprint_value=True,
-        call_users_saved_hook=False,
-    )
-    assert (
-        userdb.check_credentials(
-            user_id,
-            Password(password),
-            user_attributes,
-            now,
-            UserSpec(
-                contactgroups=[],
-                roles=["user"],
-                force_authuser=False,
-            ),
-        )
-        is False
+        == userdb.CredentialFailure.USER_LOCKED
     )
 
 
@@ -931,7 +914,8 @@ def test_disable_web_authentication(user_id: UserId) -> None:
     assert not userdb.is_two_factor_login_enabled(user_id)
 
 
-def test_make_two_factor_backup_codes(user_id: UserId) -> None:
+@pytest.mark.usefixtures("user_id")
+def test_make_two_factor_backup_codes() -> None:
     codes = userdb.make_two_factor_backup_codes()
     assert len(codes) == 10
     for password, pwhashed in codes:

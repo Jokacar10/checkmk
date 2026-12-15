@@ -13,6 +13,7 @@ namespace {
 constexpr double percentile = 0.50;
 constexpr double horizon = 10;  // seconds
 const double weight_per_second = pow(1.0 - percentile, 1.0 / horizon);
+double lerp(double a, double b, double t) { return ((1 - t) * a) + (t * b); }
 }  // namespace
 
 // TODO (sk): unit tests
@@ -20,7 +21,7 @@ const double weight_per_second = pow(1.0 - percentile, 1.0 / horizon);
 // algorithm. It's the same as here.
 void Average::update(double value) {
     auto now = std::chrono::steady_clock::now();
-    const std::scoped_lock l(_lock);
+    const std::scoped_lock sl{_lock};
     if (_last_update == std::chrono::steady_clock::time_point{}) {
         _average = value;
     } else {
@@ -31,8 +32,7 @@ void Average::update(double value) {
             // updates
             timedif = 0.5;
         }
-        const double weight = pow(weight_per_second, timedif);
-        _average = _average * weight + value * (1 - weight);
+        _average = lerp(value, _average, pow(weight_per_second, timedif));
     }
     _last_update = now;
 }

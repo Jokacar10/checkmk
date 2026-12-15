@@ -1,0 +1,29 @@
+#!/bin/bash
+# Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+# This file is for execution by the pre-commit framework.
+# Maps changed Python file paths to their Bazel packages and runs mypy on those packages.
+set -e
+
+# shellcheck source=.pre-commit-scripts/lib-precommit
+source "$(dirname "$0")/lib-precommit"
+
+declare -a PACKAGES
+
+for param in "$@"; do
+    PACKAGES+=("$(find_bazel_package "$param")")
+done
+
+if [ "${#PACKAGES[@]}" == "0" ]; then
+    echo "No packages to type-check." >&2
+    exit 0
+fi
+
+# Deduplicate
+mapfile -t PACKAGES < <(printf '%s\n' "${PACKAGES[@]}" | sort -u)
+
+pushd "${GIT_ROOT}" >/dev/null
+bazel build --config=mypy --build_manual_tests -- "${PACKAGES[@]}"
+popd >/dev/null

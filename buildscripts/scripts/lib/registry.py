@@ -2,34 +2,39 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# ruff: noqa: T201  # It's OK for test/script helpers to print()
+
 """
 Library with container registry focussed functionality
 """
 
+import dataclasses
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from http import HTTPStatus
 from os import environ
 from pathlib import Path
-from typing import NamedTuple, Self, TypeAlias
+from typing import NamedTuple, Self
 from urllib.parse import urlparse
 
-import docker  # type: ignore[import-untyped]
+import docker
 import requests
 
 from cmk.ccc.version import BuildDate, ReleaseType, Version
 
 sys.path.insert(0, Path(__file__).parent.parent.parent.parent.as_posix())
-from tests.testlib.utils import (
+from tests.testlib.common.utils2 import (
     get_cmk_download_credentials as _get_cmk_download_credentials,
 )
 
 # FQIN -> Fully Qualified Image Name
 # The format is: registryhost[:port]/repository/imagename[:tag]
-FQIN: TypeAlias = str
-DockerTag: TypeAlias = str
+type FQIN = str
+type DockerTag = str
 
 
 class Credentials(NamedTuple):
@@ -86,7 +91,7 @@ class Registry:
             headers = {"Accept": "application/vnd.docker.distribution.manifest.v2+json"}
             print(f"Get digest of tag '{tag}' from '{url}'")
             response = requests.get(url, auth=docker_auth, headers=headers, timeout=30)
-            if response.status_code != 200:
+            if response.status_code != HTTPStatus.OK:
                 raise RuntimeError(
                     f"Could not get digest of tag {tag} for image {image_name} with {url}: {response.status_code}"
                 )
@@ -94,8 +99,9 @@ class Registry:
             assert digest, "Did not receive Docker-Content-Digest. Headers: {response.headers}"
             print(f"Digest of tag {tag} of image {image_name}: {digest}")
 
+            # Harbor removes the whole artifact, including all tags pointing to it.
+            # https://int-registry.lan.checkmk.net/v2/ci-build-images/check-mk-cloud/manifests/<DIGEST>
             url = f"{self.url}/v2/{image_name}/manifests/{digest}"
-            # https://registry.checkmk.com/v2/enterprise/check-mk-enterprise/manifests/<DIGEST>
 
         # German Angst starts here :P
         response = requests.delete(url, auth=docker_auth, headers=headers, timeout=30)
@@ -111,17 +117,17 @@ class Registry:
         """
         Check if the given image is also known by a `latest` tag.
 
-        This checks if the image is known as either the `latest` or has a
-        version-specific tag (e.g. `1.2.3-latest` or `4.5.6-daily`) applied to it.
-        If it is known as a latest version `True` will be returned.
+        This checks if the image has a version-specific latest tag (e.g. `1.2.3-latest`
+        or `4.5.6-daily`) applied to it. If it is known as a latest version `True` will
+        be returned.
+
+        The tags come back from docker fully qualified (`checkmk/check-mk-pro:2.3.0-latest`),
+        so a bare `latest` cannot be matched here. It does not have to be: `latest` is only
+        ever applied together with a `<branch>-latest` tag.
         """
         assert image.tag, f"Expected image to have a tag, it has {image.tag!r}"
 
         for applied_tag in self.get_all_image_tags(image):
-            if applied_tag == "latest":
-                sys.stderr.write(f"The image {image.full_name()} is tagged as 'latest'.\n")
-                return True
-
             if applied_tag.endswith(("-latest", "-daily")):
                 sys.stderr.write(
                     f"The image {image.full_name()} is a latest of a specific version: {applied_tag}\n"
@@ -130,7 +136,7 @@ class Registry:
 
         return False
 
-    def get_all_image_tags(self, image: DockerImage) -> tuple[DockerTag]:
+    def get_all_image_tags(self, image: DockerImage) -> tuple[DockerTag, ...]:
         "Get all tags applied to an image"
 
         image_from_registry = self.client.images.pull(image.image_name, tag=image.tag)
@@ -173,17 +179,13 @@ class Registry:
 
             next_url = json_response.get("next")
 
-    def _get_image_tags_enterprise(self, image: str) -> Iterator[DockerTag]:
+    def _get_image_tags_internal(self, image: str) -> Iterator[DockerTag]:
         """
         Get image tags for a specific image.
 
         The image has the format `namespace/image_name`.
         """
-        yield from requests.get(
-            f"{self.url}/v2/{image}/tags/list",
-            auth=(self.credentials.username, self.credentials.password),
-            timeout=30,
-        ).json()["tags"]
+        yield from self._get_existing_tags(f"{self.url}/v2/{image}/tags/list")
 
     def image_exists_docker_hub(self, image: DockerImage, _edition: str) -> bool:
         sys.stdout.write(f"Test if {image.full_name()} is available...")
@@ -193,44 +195,32 @@ class Registry:
             return True
         return False
 
-    def image_exists_and_can_be_pulled_enterprise(self, image: DockerImage, edition: str) -> bool:
-        if not self.image_exists_enterprise(image, edition):
-            return False
-        return self.image_can_be_pulled_enterprise(image, edition)
-
-    def image_exists_enterprise(self, image: DockerImage, _edition: str) -> bool:
+    def image_exists_internal(self, image: DockerImage, _edition: str) -> bool:
         url = f"{self.url}/v2/{image.image_name}/tags/list"
         sys.stdout.write(f"Test if {image.tag} can be found in {url}...")
-        exists = (
-            image.tag
-            in requests.get(
-                url,
-                auth=(self.credentials.username, self.credentials.password),
-                timeout=30,
-            ).json()["tags"]
-        )
+        exists = image.tag in self._get_existing_tags(url)
         if not exists:
             sys.stdout.write(" NO!\n")
             return False
         sys.stdout.write(" OK\n")
         return True
 
-    def image_can_be_pulled_enterprise(self, image: DockerImage, edition: str) -> bool:
-        repository = f"{urlparse(self.url).netloc}/{edition}/check-mk-{edition}"
-        sys.stdout.write(f"Test if {image.tag} can be pulled from {repository}...")
-        # Be sure we don't have the image locally... there is no force pull
-        with suppress(docker.errors.ImageNotFound):
-            self.client.images.remove(f"{repository}:{image.tag}")
-        try:
-            self.client.images.pull(
-                tag=image.tag,
-                repository=repository,
+    def _get_existing_tags(self, url: str) -> list[DockerTag]:
+        response = requests.get(
+            url,
+            auth=(self.credentials.username, self.credentials.password),
+            timeout=30,
+        )
+
+        if not response.ok:
+            raise RuntimeError(
+                f"Failed to communicate with registry: HTTP status {response.status_code}"
+                + (f"- {response.content.decode()}" if response.content else "")
             )
-        except docker.errors.APIError as e:
-            sys.stdout.write(f" NO! Error was: {e}\n")
-            return False
-        sys.stdout.write(" OK\n")
-        return True
+
+        tags: list[DockerTag] = response.json()["tags"]
+
+        return tags
 
     def get_previous_release_tag(self, image: DockerImage, edition: str) -> str:
         """
@@ -241,24 +231,55 @@ class Registry:
         Example:
         - 2.3.0p24 -> 2.3.0p23
         - 2.3.0-2024.02.26 -> 2.3.0-2024.02.25
+        - 3.0.5 -> 3.0.4
+        - 3.0.5-daily.20260226 -> 3.0.5-daily.20260225
+        - 3.0.0-beta.3 -> 3.0.0-beta.2
+        - 3.0.0-beta.3.daily.20260226 -> 3.0.0-beta.3.daily.20260225
         """
 
         current_version = Version.from_str(image.tag)
         if current_version.release.is_unspecified():
             raise ValueError(f"{image.tag} misses build information (e.g. p12, 2024.04.03, b4).")
+        if current_version.semver is not None and (
+            current_version.release.release_type,
+            current_version.release.value,
+        ) in ((ReleaseType.b, 1), (ReleaseType.p, 0)):
+            # 3.0.0 follows the last beta, whose number is unknown here
+            raise ValueError(
+                f"{image.tag} is the first (beta) release of its branch,"
+                " there is no previous one of the same kind."
+            )
 
         def create_image(suffix: int | date) -> DockerImage:
+            base = current_version.base
+            semver = current_version.semver
             match suffix:
+                case int() if semver is not None and current_version.release.release_type is (
+                    ReleaseType.b
+                ):
+                    return DockerImage(
+                        image.image_name,
+                        str(dataclasses.replace(semver, prerelease=f"beta.{suffix}", build=None)),
+                    )
+                case int() if semver is not None:
+                    return DockerImage(
+                        image.image_name, str(dataclasses.replace(semver, patch=suffix, build=None))
+                    )
                 case int():
                     return DockerImage(
                         image.image_name,
-                        f"{current_version}{current_version.release.release_type.name}{suffix}",
+                        f"{base}{current_version.release.release_type.name}{suffix}",
                     )
-                case date():
+                case date() if semver is not None:
+                    # keep the next release, e.g. "beta.3" of "beta.3.daily.20260226"
+                    release_parts = (semver.prerelease or "").split(".")[:-2]
+                    prerelease = ".".join([*release_parts, "daily", f"{suffix:%Y%m%d}"])
                     return DockerImage(
                         image.image_name,
-                        f"{current_version}-{suffix.year}.{suffix.month}.{suffix.day}",
+                        str(dataclasses.replace(semver, prerelease=prerelease, build=None)),
                     )
+                case date():
+                    return DockerImage(image.image_name, f"{base}-{suffix:%Y.%m.%d}")
 
         def decrease_value(tag: int | date) -> int | date:
             match tag:
@@ -307,14 +328,16 @@ class Registry:
             raise ValueError(f"Please supply a tag as the target version, not {new_tag.strip()!r}")
 
         # We want to make sure that we have the path to the registry included,
-        # so that we have a proper FQIN.
+        # so that we have a proper FQIN. Not for Docker Hub: hub.docker.com is only its API,
+        # its images are named without a registry host.
         registry_addr = urlparse(self.url).netloc
-        if registry_addr not in source:
+        if registry_addr != "hub.docker.com" and registry_addr not in source:
             source = f"{registry_addr}/{source}"
 
         source_docker_image = DockerImage.from_str(source)
 
-        image = self.client.images.get(source_docker_image.full_name())
+        # The source image (e.g. the previous release) is usually not on this machine
+        image = self.client.images.pull(source_docker_image.image_name, tag=source_docker_image.tag)
         image.tag(
             repository=source_docker_image.image_name,
             tag=new_tag,
@@ -331,37 +354,35 @@ class Registry:
         )
         for line in resp:
             print(line)
+            if "error" in line:
+                raise RuntimeError(
+                    f"Could not push {source_docker_image.image_name}:{new_tag}: {line}"
+                )
 
     def __post_init__(self) -> None:
-        kwargs = {"timeout": self.timeout} if self.timeout else {}
-        self.client = docker.client.from_env(**kwargs)
+        self.client = (
+            docker.client.from_env(timeout=self.timeout)
+            if self.timeout
+            else docker.client.from_env()
+        )
         self.credentials = get_credentials()
+
+        # Since self.editions is a list, we have to match the complete list contents
         match self.editions:
-            case ["enterprise"]:
-                self.url = "https://registry.checkmk.com"
-                # Asking why we're also pulling? -> CMK-14567
-                self.image_exists = self.image_exists_and_can_be_pulled_enterprise
-                self.get_image_tags = self._get_image_tags_enterprise
-                self.client.login(
-                    registry=self.url,
-                    username=self.credentials.username,
-                    password=self.credentials.password,
-                )
-            case ["raw", "cloud", "managed"]:
+            case ["community", "ultimate", "ultimatemt", "pro"]:
                 self.url = "https://hub.docker.com/"
                 self.image_exists = self.image_exists_docker_hub
                 self.get_image_tags = self._get_image_tags_docker_hub
-            case ["saas"]:
-                self.url = "https://artifacts.lan.tribe29.com:4000"
-                self.image_exists = self.image_exists_enterprise
-                # For nexus, d-intern is not authorized
+            case ["cloud"]:
+                # Internal Harbor registry. Images live in the project
+                # "ci-build-images", which has to be part of the image name.
+                self.url = "https://int-registry.lan.checkmk.net"
+                self.image_exists = self.image_exists_internal
                 self.credentials = Credentials(
-                    username=environ["NEXUS_USER"],
-                    password=environ["NEXUS_PASSWORD"],
+                    username=environ["HARBOR_USERNAME"],
+                    password=environ["HARBOR_PASSWORD"],
                 )
-                # According to https://community.sonatype.com/t/api-get-latest-tags-of-all-docker-images/7837/3
-                # it looks like we can simply reuse how we talk to our enterprise repo
-                self.get_image_tags = self._get_image_tags_enterprise
+                self.get_image_tags = self._get_image_tags_internal
             case _:
                 raise RuntimeError(f"Cannnot match editions to registry: {self.editions}")
 
@@ -373,14 +394,10 @@ def get_credentials() -> Credentials:
 def get_default_registries() -> list[Registry]:
     return [
         Registry(
-            editions=["enterprise"],
-            timeout=300,  # Our enterprise registry is a bit _slow_, let's give it some more time
+            editions=["community", "ultimate", "ultimatemt", "pro"],
         ),
         Registry(
-            editions=["raw", "cloud", "managed"],
-        ),
-        Registry(
-            editions=["saas"],
+            editions=["cloud"],
         ),
     ]
 

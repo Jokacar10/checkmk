@@ -27,8 +27,8 @@ class Section:
 
 
 def parse_win_os(string_table: StringTable) -> Section:
-    ((_cryptic_name, name, kernel_version, arch, service_pack_maj, service_pack_min, date_str),) = (
-        string_table
+    _cryptic_name, name, kernel_version, arch, service_pack_maj, service_pack_min, date_str = (
+        string_table[0]
     )
 
     if "+" in date_str:
@@ -55,7 +55,7 @@ agent_section_win_os = AgentSection(
 )
 
 
-def inventory_win_os(section: Section) -> InventoryResult:
+def inventorize_win_os(section: Section) -> InventoryResult:
     yield Attributes(
         path=["software", "os"],
         inventory_attributes={
@@ -68,5 +68,5 @@ def inventory_win_os(section: Section) -> InventoryResult:
 
 inventory_plugin_win_os = InventoryPlugin(
     name="win_os",
-    inventory_function=inventory_win_os,
+    inventory_function=inventorize_win_os,
 )

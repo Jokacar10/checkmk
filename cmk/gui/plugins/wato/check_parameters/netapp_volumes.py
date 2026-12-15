@@ -10,10 +10,10 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersStorage,
 )
-from cmk.gui.valuespec import ListChoice, TextInput
+from cmk.gui.valuespec import Dictionary, ListChoice, TextInput
 
 
-def _parameter_valuespec_netapp_volumes():
+def _parameter_valuespec_netapp_volumes() -> Dictionary:
     return vs_filesystem(
         elements=[
             FilesystemElements.levels,
@@ -25,8 +25,8 @@ def _parameter_valuespec_netapp_volumes():
             (
                 "perfdata",
                 ListChoice(
-                    title=_("Performance data for protocols"),
-                    help=_("Specify for which protocol performance data should get recorded."),
+                    title=_("Metrics for protocols"),
+                    help=_("Specify for which protocol metrics should get recorded."),
                     choices=[
                         ("", _("Summarized data of all protocols")),
                         ("nfs", _("NFS")),

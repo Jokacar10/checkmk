@@ -3,11 +3,16 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.gui.dashboard.dashlet.base import Dashlet
+from typing import override
+
+from cmk.gui.dashboard.dashlet.base import (
+    Dashlet,
+    RelativeLayoutConstraints,
+    ResponsiveLayoutConstraints,
+    WidgetSize,
+)
 from cmk.gui.dashboard.type_defs import DashletConfig
-from cmk.gui.htmllib.html import html
 from cmk.gui.i18n import _
-from cmk.gui.valuespec import TextInput
 
 
 class StaticTextDashletConfig(DashletConfig):
@@ -18,45 +23,31 @@ class StaticTextDashlet(Dashlet[StaticTextDashletConfig]):
     """Dashlet that displays a static text"""
 
     @classmethod
-    def type_name(cls):
+    @override
+    def type_name(cls) -> str:
         return "nodata"
 
     @classmethod
-    def title(cls):
+    @override
+    def title(cls) -> str:
         return _("Static text")
 
     @classmethod
-    def description(cls):
+    @override
+    def description(cls) -> str:
         return _("Displays a static text to the user.")
 
     @classmethod
+    @override
     def sort_index(cls) -> int:
         return 100
 
     @classmethod
-    def initial_size(cls):
-        return (30, 18)
+    @override
+    def relative_layout_constraints(cls) -> RelativeLayoutConstraints:
+        return RelativeLayoutConstraints(initial_size=WidgetSize(width=30, height=18))
 
     @classmethod
-    def vs_parameters(cls):
-        return [
-            (
-                "text",
-                TextInput(
-                    title=_("Text"),
-                    size=50,
-                    help=_(
-                        "You can enter a text here that will be displayed in the element when "
-                        "viewing the dashboard. It is also possible to insert a limited set of HTML "
-                        "tags, some of them are: h2, b, tt, i, br, pre, a, sup, p, li, ul and ol."
-                    ),
-                ),
-            ),
-        ]
-
-    def show(self):
-        html.open_div(class_="nodata")
-        html.open_div(class_="msg")
-        html.write_text_permissive(self._dashlet_spec.get("text", ""))
-        html.close_div()
-        html.close_div()
+    @override
+    def responsive_layout_constraints(cls) -> ResponsiveLayoutConstraints:
+        return ResponsiveLayoutConstraints().with_minimum_height(1)

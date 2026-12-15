@@ -13,14 +13,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Tuple
 
 
-def _parameter_valuespec_kernel_performance():
+def _parameter_valuespec_kernel_performance() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "ctxt",
                 Levels(
                     unit=_("events per second"),
-                    title=_("Context Switches"),
+                    title=_("Context switches"),
                     default_levels=(1000, 5000),
                     default_difference=(500.0, 1000.0),
                     default_value=None,

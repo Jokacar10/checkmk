@@ -2,9 +2,14 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 import json
+from http import HTTPStatus
 from typing import get_args
 
+import pytest
+from pytest_mock import MockerFixture
 from werkzeug.test import create_environ
 
 import cmk.gui.openapi.restful_objects.decorators
@@ -18,8 +23,11 @@ from cmk.gui.openapi.restful_objects.constructors import (
     object_collection,
 )
 from cmk.gui.openapi.restful_objects.type_defs import StatusCode, StatusCodeInt
-from cmk.gui.utils.script_helpers import application_and_request_context
-from cmk.utils.livestatus_helpers.testing import MockLiveStatusConnection
+from cmk.gui.wsgi.app import application_and_request_context
+from cmk.livestatus_client.testing import MockLiveStatusConnection
+from tests.testlib.unit.gui.web_test_app import WebTestAppForCMK
+
+pytestmark = pytest.mark.usefixtures("load_plugins")
 
 
 def test_absolute_url_http() -> None:
@@ -197,52 +205,13 @@ def test_status_codes_match() -> None:
     assert set(get_args(StatusCodeInt)) == {int(sc) for sc in get_args(StatusCode)}
 
 
-def test_no_config_generation_on_get(
-    aut_user_auth_wsgi_app,
-    with_host,
-    monkeypatch,
-    mocker,
-):
-    """
-    update_config_generation should only be called on posts, not on gets: SUP-8793
-    """
-    base = "/NO_SITE/check_mk/api/1.0"
-
-    mock = mocker.Mock()
-    monkeypatch.setattr(
-        cmk.gui.openapi.restful_objects.decorators,
-        "activate_changes_update_config_generation",
-        mock,
-    )
-
-    aut_user_auth_wsgi_app.call_method(
-        "get",
-        base + "/objects/host_config/heute",
-        status=200,
-        headers={"Accept": "application/json"},
-    )
-    # we have a get request, so we expect update_config not to be called
-    mock.assert_not_called()
-
-    aut_user_auth_wsgi_app.call_method(
-        "post",
-        base + "/domain-types/host_config/collections/all",
-        params='{"host_name": "foobar", "folder": "/"}',
-        status=200,
-        content_type="application/json",
-        headers={"Accept": "application/json"},
-    )
-    # we have a post request, so we expect update_config to be called
-    mock.assert_called_once()
-
-
+@pytest.mark.usefixtures("with_host")
 def test_no_config_generation_on_certain_posts(
-    aut_user_auth_wsgi_app,
-    mock_livestatus,
-    with_host,
-    monkeypatch,
-    mocker,
-):
+    aut_user_auth_wsgi_app: WebTestAppForCMK,
+    mock_livestatus: MockLiveStatusConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
     """
     update_config_generation should not be called on certain posts: SUP-8793
     """
@@ -261,8 +230,7 @@ def test_no_config_generation_on_certain_posts(
     )
 
     live.expect_query("GET hosts\nColumns: name\nFilter: name = heute")
-    live.expect_query("GET hosts\nColumns: state\nFilter: name = heute")
-    live.expect_query("GET hosts\nColumns: name\nFilter: name = heute")
+    live.expect_query("GET hosts\nColumns: name state\nFilter: name = heute")
     live.expect_query(
         "COMMAND [...] ACKNOWLEDGE_HOST_PROBLEM;heute;2;1;0;test123-...;unittesting;",
         match_type="ellipsis",
@@ -288,7 +256,7 @@ def test_no_config_generation_on_certain_posts(
                 }
             ),
             headers={"Accept": "application/json"},
-            status=204,
+            status=HTTPStatus.NO_CONTENT,
         )
     # we have a post request, but explitily said so in the endpoint to not update_config,
     # so we expect update_config not to be called

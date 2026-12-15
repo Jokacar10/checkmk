@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -16,14 +17,14 @@ from cmk.gui.valuespec import (
     Checkbox,
     Dictionary,
     Integer,
-    Migrate,
     Percentage,
     TextInput,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_inventory_multipath_rules():
+def _valuespec_inventory_multipath_rules() -> Dictionary:
     return Dictionary(
         title=_("Linux Multipath Inventory"),
         elements=[
@@ -33,9 +34,9 @@ def _valuespec_inventory_multipath_rules():
                     title=_("Use the multipath alias as service name, if one is set"),
                     label=_("use alias"),
                     help=_(
-                        "If a multipath device has an alias then you can use it for specifying "
+                        "If a multipath device has an alias, then you can use it for specifying "
                         "the device instead of the UUID. The alias will then be part of the service "
-                        "description. The UUID will be displayed in the plug-in output."
+                        "name. The UUID will be displayed in the plug-in output."
                     ),
                 ),
             ),
@@ -51,13 +52,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="inventory_multipath_rules",
+        name=RuleGroup.DiscoveryParameters("inventory_multipath_rules"),
         valuespec=_valuespec_inventory_multipath_rules,
     )
 )
 
 
-def _item_spec_multipath():
+def _item_spec_multipath() -> TextInput:
     return TextInput(
         title=_("Name of the MP LUN"),
         help=_(
@@ -68,7 +69,7 @@ def _item_spec_multipath():
     )
 
 
-def _multipath_lower_levels():
+def _multipath_lower_levels() -> Alternative:
     return Alternative(
         title=_("Expected number of active paths"),
         elements=[
@@ -84,18 +85,16 @@ def _multipath_lower_levels():
     )
 
 
-def _parameter_valuespec_multipath():
-    return Migrate(
-        valuespec=Dictionary(
-            help=_(
-                "This rules sets the expected number of active paths for a multipath LUN "
-                "on Linux and Solaris hosts"
-            ),
-            elements=[
-                ("levels", _multipath_lower_levels()),
-            ],
+def _parameter_valuespec_multipath() -> Dictionary:
+    return Dictionary(
+        help=_(
+            "This rules sets the expected number of active paths for a multipath LUN "
+            "on Linux and Solaris hosts"
         ),
-        migrate=lambda p: p if isinstance(p, dict) else {"levels": p},
+        elements=[
+            ("levels", _multipath_lower_levels()),
+        ],
+        ignored_keys=["discovered_paths"],
     )
 
 

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+
 import socket
 from collections.abc import Mapping, Sequence
 
@@ -145,5 +147,5 @@ def test_ac_check_uniserv_check_job(
     expected_result: tuple[int, str],
 ) -> None:
     job, s, sid, street, street_nr, city, regex = args
-    monkeypatch.setattr(check_uniserv, "send_and_receive", lambda x, y: parsed)
+    monkeypatch.setattr(check_uniserv, "send_and_receive", lambda x, y: parsed)  # noqa: ARG005
     assert check_uniserv.check_job(job, s, sid, street, street_nr, city, regex) == expected_result

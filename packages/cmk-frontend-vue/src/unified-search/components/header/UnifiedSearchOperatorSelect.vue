@@ -4,17 +4,14 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
-import { ref, useTemplateRef } from 'vue'
+import CmkMultitoneIcon from 'cmk-ui-library/components/CmkIcon/CmkMultitoneIcon.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import useClickOutside from 'cmk-ui-library/lib/useClickOutside'
+import { computed, ref, useTemplateRef } from 'vue'
 
-import usei18n from '@/lib/i18n'
-import useClickOutside from '@/lib/useClickOutside'
-
-import CmkIcon from '@/components/CmkIcon.vue'
-
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
 import type { FilterOption } from '@/unified-search/providers/search-utils.types'
 
-import { getSearchUtils } from '../../providers/search-utils'
-import DropDownIndicator from './DropDownIndicator.vue'
 import { availableFilterOptions } from './QueryOptions'
 import SearchOperatorOptionEntry from './SearchOperatorOptionEntry.vue'
 
@@ -22,17 +19,20 @@ const { _t } = usei18n()
 const searchUtils = getSearchUtils()
 const operatorDropdownBtn = useTemplateRef('unified-search-operator-btn')
 const filterOptions = ref<FilterOption[]>(availableFilterOptions)
+const lastHostOptionIdx = computed(
+  () => filterOptions.value.findIndex((opt) => opt.value === 's:') - 1
+)
 const props = defineProps<{
   disabled?: boolean | undefined
 }>()
 
 const vClickOutside = useClickOutside()
 function handleOperatorSelect(selected: FilterOption): void {
-  let newInput = searchUtils.query.input.value
+  let newInput = searchUtils.query.input.value.trim()
   if (newInput.length === 0) {
     newInput = selected.value
   } else {
-    newInput = newInput.concat(selected.value)
+    newInput = newInput.concat(' ').concat(selected.value)
   }
 
   searchUtils.input.setInputValue(newInput)
@@ -104,36 +104,45 @@ function toggleOperatorOptions() {
 </script>
 
 <template>
-  <div class="unified-search-operator-switch" :class="{ disabled: props.disabled }">
+  <div
+    class="unified-search-operator-select__switch"
+    :class="{ 'unified-search-operator-select__disabled': props.disabled }"
+    role="group"
+    :aria-label="_t('Search operators')"
+  >
     <button
       ref="unified-search-operator-btn"
-      class="unified-search-operator-switch-button"
-      :class="{ active: searchUtils.input.searchOperatorSelectActive.value }"
+      class="unified-search-operator-select__switch-button"
+      :class="{
+        'unified-search-operator-select__active': searchUtils.input.searchOperatorSelectActive.value
+      }"
       :disabled="props.disabled"
       :title="props.disabled ? _t('Only available for \'Monitoring\' and \'All\'') : ''"
       @click.stop="toggleOperatorOptions"
       @keydown.enter.stop="toggleOperatorOptions"
     >
-      <CmkIcon name="info" size="small" class="unified-search-operator-info-icon"></CmkIcon>
-      <span class="unified-search-operator-switch-selected">{{ _t('Search operators') }}</span>
-      <DropDownIndicator
-        class="unified-search-operator-switch-indicator"
-        :active="searchUtils.input.searchOperatorSelectActive.value"
-      ></DropDownIndicator>
+      <CmkMultitoneIcon
+        name="help"
+        class="unified-search-operator-select__info-icon"
+        primary-color="others"
+      />
     </button>
     <div
       v-if="searchUtils.input.searchOperatorSelectActive.value"
-      v-click-outside="hideOperatorOptions"
-      class="unified-search-operator-options"
+      v-click-outside="{ open: true, close: hideOperatorOptions }"
+      class="unified-search-operator-select__options"
     >
-      <ul class="unified-search-operator-option-list">
-        <li class="unified-search-operator-option-list-section-title">
+      <ul class="unified-search-operator-select__option-list">
+        <li class="unified-search-operator-select__option-list-section-title">
           {{ _t('Type "/" to use search operator') }}
         </li>
         <SearchOperatorOptionEntry
           v-for="(opt, idx) in filterOptions"
           :key="opt.type.concat(opt.value)"
-          :class="[opt.type, { separator: idx === 5 }]"
+          :class="[
+            opt.type,
+            { 'unified-search-operator-select__separator': idx === lastHostOptionIdx }
+          ]"
           :focus="isFocused(idx)"
           :idx="idx"
           :option="opt"
@@ -146,20 +155,19 @@ function toggleOperatorOptions() {
 </template>
 
 <style scoped>
-/* stylelint-disable checkmk/vue-bem-naming-convention */
-.unified-search-operator-switch {
+.unified-search-operator-select__switch {
   border-radius: var(--border-radius);
   border: 1px solid transparent;
   height: 27px;
 
   &:hover,
-  &.active {
+  &.unified-search-operator-select__active {
     background: var(--ux-theme-5);
   }
 
-  .unified-search-operator-switch-button {
+  .unified-search-operator-select__switch-button {
     height: 100%;
-    padding: 0 var(--dimension-3) 0 var(--dimension-4);
+    padding: 0;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -173,60 +181,58 @@ function toggleOperatorOptions() {
       border: 1px solid var(--success);
     }
 
-    .unified-search-operator-switch-selected {
+    .unified-search-operator-select__switch-selected {
       &::first-letter {
         text-transform: capitalize;
       }
     }
 
-    .unified-search-operator-switch-indicator {
+    .unified-search-operator-select__switch-indicator {
       padding: 0 0 0 var(--dimension-4);
     }
 
-    .unified-search-operator-info-icon {
-      background: var(--color-dark-blue-50);
-      border-radius: 99px;
+    .unified-search-operator-select__info-icon {
       padding: var(--dimension-3);
-      margin-right: var(--dimension-4);
     }
   }
 
-  &.disabled {
+  &.unified-search-operator-select__disabled {
     background: transparent;
 
-    .unified-search-operator-switch-indicator,
-    .unified-search-operator-info-icon,
-    .unified-search-operator-info-icon:hover {
-      opacity: 0.5 !important;
+    .unified-search-operator-select__switch-indicator,
+    .unified-search-operator-select__info-icon,
+    .unified-search-operator-select__info-icon:hover {
+      display: none;
     }
   }
 }
 
-.unified-search-operator-options {
+.unified-search-operator-select__options {
   position: absolute;
   margin-top: var(--dimension-2);
   right: var(--spacing-double);
   padding: 0;
   background: var(--default-form-element-bg-color);
   height: auto;
-  border-bottom-left-radius: var(--border-radius-half);
-  border-bottom-right-radius: var(--border-radius-half);
+  border-bottom-left-radius: var(--border-radius);
+  border-bottom-right-radius: var(--border-radius);
 }
 
-.unified-search-operator-option-list-section-title {
+.unified-search-operator-select__option-list-section-title {
   opacity: 0.5;
   font-weight: var(--font-weight-bold);
   padding: var(--dimension-2) var(--dimension-3) !important;
+  list-style-type: none;
 }
 
-.unified-search-operator-option-list {
+.unified-search-operator-select__option-list {
   position: relative;
   border: 1px solid var(--ux-theme-6);
   padding: 0;
   margin: 0;
 }
 
-.separator {
+.unified-search-operator-select__separator {
   border-bottom: 1px solid var(--ux-theme-6);
 }
 </style>

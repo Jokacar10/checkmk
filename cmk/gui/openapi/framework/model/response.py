@@ -17,7 +17,7 @@ type TypedResponse[T] = T | ApiResponse[T]
 @dataclass(slots=True)  # this isn't an api model, and we want positional arguments
 class ApiResponse[T]:
     body: T
-    status_code: int = 200
+    status_code: int
     headers: dict[str, str] = field(default_factory=dict)
     etag: InitVar[ETag | None] = None
 
@@ -49,7 +49,7 @@ class ApiErrorDataclass:
         description="Detailed error messages on all fields failing validation.",
         example={"field": "error message"},
     )
-    ext: dict[str, str] | ApiOmitted = api_field(
+    ext: dict[str, str] | object | ApiOmitted = api_field(
         default_factory=ApiOmitted,
         title="Error extensions",
         description="Additional information about the error.",

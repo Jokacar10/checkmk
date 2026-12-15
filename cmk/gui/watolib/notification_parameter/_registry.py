@@ -3,43 +3,59 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 from collections.abc import Callable
+from typing import override
 
 import cmk.gui.watolib.rulespecs as _rulespecs
 from cmk.ccc.i18n import _
 from cmk.ccc.plugin_registry import Registry
 from cmk.ccc.version import edition
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.form_specs.converter import TransformDataForLegacyFormatOrRecomposeFunction
-from cmk.gui.form_specs.private import (
+from cmk.gui.form_specs import DefaultValue
+from cmk.gui.form_specs.unstable import (
     Catalog,
     CommentTextArea,
-    DictionaryExtended,
     LegacyValueSpec,
-    ListOfStrings,
     not_empty,
     TopicElement,
 )
-from cmk.gui.form_specs.private import Topic as TopicExtended
-from cmk.gui.form_specs.vue import DefaultValue
-from cmk.gui.utils.rule_specs.loader import LoadedRuleSpec
+from cmk.gui.form_specs.unstable import Topic as TopicExtended
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
+)
+from cmk.gui.rule_specs.loader import LoadedRuleSpec
 from cmk.gui.valuespec import Dictionary as ValueSpecDictionary
 from cmk.gui.valuespec import Migrate as ValueSpecMigrate
 from cmk.gui.watolib.notification_parameter._base import NotificationParameter
 from cmk.gui.watolib.rulespec_groups import RulespecGroupMonitoringConfigurationNotifications
 from cmk.gui.watolib.users import notification_script_choices, notification_script_title
+from cmk.ruleset_matcher.definition import RuleGroup
+from cmk.rulesets.internal.form_specs import DictionaryExtended, ListOfStrings
 from cmk.rulesets.v1 import Help, Title
 from cmk.rulesets.v1.form_specs import DictElement, Dictionary, FieldSize, String
 from cmk.rulesets.v1.rule_specs import NotificationParameters, Topic
 from cmk.utils.paths import omd_root
-from cmk.utils.rulesets.definition import RuleGroup
+
+RegisterPluginCallback = Callable[["_rulespecs.RulespecRegistry", LoadedRuleSpec], None]
 
 
 class NotificationParameterRegistry(Registry[NotificationParameter | NotificationParameters]):
+    """Registry for notification parameters.
+
+    The `register_form_spec_plugin` callback must be set before registering
+    NotificationParameter plugins that use FormSpecs. It is injected at
+    startup to avoid a circular dependency on rule_specs.registering.
+    """
+
+    register_form_spec_plugin: RegisterPluginCallback | None = None
+
+    @override
     def plugin_name(self, instance: NotificationParameter | NotificationParameters) -> str:
         return instance.ident if isinstance(instance, NotificationParameter) else instance.name
 
+    @override
     def registration_hook(self, instance: NotificationParameter | NotificationParameters) -> None:
         plugin = instance
         if isinstance(plugin, NotificationParameters):
@@ -59,20 +75,20 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
                 )
             )
         else:
-            from cmk.gui.utils.rule_specs.registering import register_plugin
-
             # legacy NotificationParameter with new FormSpec
             # We create a v1 RuleSpec around the FormSpec that gets converted to a legacy RuleSpec
             # for registration into the rulespec_registry.
             # Directly creating a legacy rulespec here would necessitate calling the
             # plugin._form_spec -> "RuntimeError: Working outside of request context."
+            if self.register_form_spec_plugin is None:
+                return
             loaded_rulespec = NotificationParameters(
-                title=Title("%s") % notification_script_title(plugin.ident),
+                title=Title("%(title)s") % {"title": notification_script_title(plugin.ident)},
                 name=plugin.ident,
                 topic=Topic.NOTIFICATIONS,
                 parameter_form=plugin.form_spec,
             )
-            register_plugin(
+            self.register_form_spec_plugin(
                 _rulespecs.rulespec_registry,
                 LoadedRuleSpec(rule_spec=loaded_rulespec, edition_only=edition(omd_root)),
             )
@@ -88,18 +104,21 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
                         help_text=Help(
                             "The given parameters are available in scripts as NOTIFY_PARAMETER_1, NOTIFY_PARAMETER_2, etc."
                         ),
-                        string_spec=String(),
+                        string_spec=String(field_size=FieldSize.LARGE),
                     ),
                 )
             },
         )
 
-    def _parameter_form_spec(self, method: str) -> Dictionary | DictionaryExtended:
+    def parameter_form_spec(self, method: str) -> Dictionary | DictionaryExtended:
         instance = self._entries.get(method)
         if not instance:
             if any(method == script_name for script_name, _title in notification_script_choices()):
                 return self.parameter_called()
-            raise MKUserError(None, _("No notification parameters for method '%s' found") % method)
+            raise MKUserError(
+                None,
+                _("No notification parameters for method '%(method)s' found") % {"method": method},
+            )
         if isinstance(instance, NotificationParameters):
             return instance.parameter_form()
         if instance.form_spec:
@@ -109,7 +128,8 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
         except Exception as e:
             raise MKUserError(
                 None,
-                _("Error on creating FormSpec from old ValueSpec for method %s: %s") % (method, e),
+                _("Error on creating FormSpec from old ValueSpec for method %(method)s: %(e)s")
+                % {"method": method, "e": e},
             )
 
     def form_spec(self, method: str) -> TransformDataForLegacyFormatOrRecomposeFunction:
@@ -130,12 +150,13 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
         def _remove_method_key(value: object) -> object:
             if not isinstance(value, dict):
                 return value
-            if parameter_properties := value.get("parameter_properties"):
-                if "method_parameters" in parameter_properties:
-                    value["parameter_properties"] = parameter_properties["method_parameters"]
+            if (
+                parameter_properties := value.get("parameter_properties")
+            ) and "method_parameters" in parameter_properties:
+                value["parameter_properties"] = parameter_properties["method_parameters"]
             return value
 
-        param_form_spec = self._parameter_form_spec(method)
+        param_form_spec = self.parameter_form_spec(method)
 
         return TransformDataForLegacyFormatOrRecomposeFunction(
             from_disk=_add_method_key,
@@ -164,10 +185,10 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
                                 parameter_form=String(
                                     title=Title("Documentation URL"),
                                     help_text=Help(
-                                        "An optional URL pointing to documentation or any other page. This will be "
-                                        "displayed as an icon and open "
+                                        "An optional URL pointing to the documentation or any other page. "
+                                        "It will be displayed as an icon and opens "
                                         "a new page when clicked. You can use either global URLs (beginning with "
-                                        "<tt>http://</tt>), absolute local urls (beginning with <tt>/</tt>) or relative "
+                                        "<tt>http://</tt>), absolute local URLs (beginning with <tt>/</tt>) or relative "
                                         "URLs (that are relative to <tt>check_mk/</tt>)."
                                     ),
                                 ),
@@ -198,19 +219,20 @@ class NotificationParameterRegistry(Registry[NotificationParameter | Notificatio
         """
         migrate: Callable | None = None
         if isinstance((valuespec := notification_parameter.spec()), ValueSpecMigrate):
-            if isinstance(valuespec._valuespec, ValueSpecDictionary):
-                valuespec_elements = valuespec._valuespec._elements()
-                required_keys = valuespec._valuespec._required_keys
+            if isinstance(valuespec._valuespec, ValueSpecDictionary):  # noqa: SLF001
+                valuespec_elements = valuespec._valuespec._elements()  # noqa: SLF001
+                required_keys = valuespec._valuespec._required_keys  # noqa: SLF001
                 migrate = valuespec.to_valuespec
             else:
                 raise MKUserError(
                     None,
-                    _("No Dictionary ValueSpec within Migrate: %s") % valuespec._valuespec,
+                    _("No Dictionary ValueSpec within Migrate: %(valuespec)s")
+                    % {"valuespec": valuespec._valuespec},  # noqa: SLF001
                 )
         else:
             # Dictionary
-            valuespec_elements = valuespec._elements()
-            required_keys = valuespec._required_keys
+            valuespec_elements = valuespec._elements()  # noqa: SLF001
+            required_keys = valuespec._required_keys  # noqa: SLF001
 
         new_elements: dict[str, DictElement] = {}
         for entry in valuespec_elements:

@@ -5,10 +5,19 @@
 
 import functools
 
-from cmk.gui.search.sorting import get_sorter
-from cmk.gui.search.type_defs import UnifiedSearchResultItem
+from cmk.gui.search._sorting import get_sorter
+from cmk.shared_typing.unified_search import (
+    ProviderName,
+    SortType,
+    UnifiedSearchResultItem,
+    UnifiedSearchResultTarget,
+)
 
-I = functools.partial(UnifiedSearchResultItem, url="", provider="setup")
+I = functools.partial(
+    UnifiedSearchResultItem,
+    target=UnifiedSearchResultTarget(url=""),
+    provider=ProviderName.setup,
+)
 
 
 def get_results_alphabetically() -> list[UnifiedSearchResultItem]:
@@ -21,26 +30,26 @@ def get_results_alphabetically() -> list[UnifiedSearchResultItem]:
         I(title="Couchbase Node: Size of spacial views", topic="Enforced services"),
         I(title="Couchbase Node: Size of spacial views", topic="Service monitoring rules"),
         I(title="Hide hosttags in Setup folder view", topic="Global settings"),
-        I(title="Limit the number of rows in View tables", topic="Global settings"),
+        I(title="Row limit in view tables", topic="Global settings"),
         I(title="Sounds in Views", topic="Global settings"),
         I(title="Threshold for slow views", topic="Global settings"),
-        I(title="Views", topic="Visualization", provider="customize"),
+        I(title="Views", topic="Visualization", provider=ProviderName.customize),
     ]
 
 
 def test_weighted_index_sorting_with_view_query() -> None:
     results = get_results_alphabetically()
-    get_sorter("weighted_index", query="view")(results)
+    get_sorter(SortType.weighted_index, query="view")(results)
 
     value = [(result.title, result.topic) for result in results]
     expected = [
-        ("Views", "Visualization"),  # customize
         ("Certificate overview", "Setup"),
         ("Cisco Meraki Organisation Licenses Overview", "Service monitoring rules"),
         ("Couchbase Node: Size of couch views", "Service monitoring rules"),
         ("Couchbase Node: Size of spacial views", "Service monitoring rules"),
+        ("Views", "Visualization"),  # customize
         ("Hide hosttags in Setup folder view", "Global settings"),
-        ("Limit the number of rows in View tables", "Global settings"),
+        ("Row limit in view tables", "Global settings"),
         ("Sounds in Views", "Global settings"),
         ("Threshold for slow views", "Global settings"),
         ("Cisco Meraki Organisation Licenses Overview", "Enforced services"),

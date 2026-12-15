@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
+
 # Please have a look at doc/Notifications.png:
 #
 # There are two types of contexts:
@@ -15,7 +17,9 @@
 #    => These already bear all information about the contact, the plug-in
 #       to call and its parameters.
 
+import contextlib
 import datetime
+import hashlib
 import io
 import itertools
 import logging
@@ -26,44 +30,48 @@ import sys
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import cast, Literal
 
-import cmk.ccc.debug
+import cmk.ccc.version as cmk_version
 import cmk.utils.paths
 from cmk.base import events
-from cmk.ccc import store
-from cmk.ccc.exceptions import MKGeneralException
+from cmk.base.configlib.notify import NotifyConfigFields
+from cmk.ccc import fileio, store
+from cmk.ccc.exceptions import MKGeneralException, MKTimeout
 from cmk.ccc.hostaddress import HostName
-from cmk.ccc.timeout import MKTimeout, Timeout
+from cmk.ccc.regex import regex
+from cmk.ccc.timeout import Timeout
+from cmk.ccc.version import Edition
 from cmk.events.event_context import EnrichedEventContext, EventContext
 from cmk.events.log_to_history import (
     log_to_history,
     notification_message,
     notification_result_message,
 )
-from cmk.events.notification_result import NotificationPluginName, NotificationResultCode
+from cmk.events.notification_result import (
+    NotificationContext,
+    NotificationPluginName,
+    NotificationResultCode,
+)
 from cmk.events.notification_spool_file import (
     create_spool_file,
     NotificationForward,
     NotificationViaPlugin,
 )
-from cmk.utils import log
-from cmk.utils.http_proxy_config import HTTPProxyConfig
-from cmk.utils.log import console
-from cmk.utils.macros import replace_macros_in_str
-from cmk.utils.notify import find_wato_folder
-from cmk.utils.notify_types import (
+from cmk.events.notify import find_wato_folder
+from cmk.events.notify_types import (
+    ConditionEventConsoleAlertsType,
     Contact,
     ContactName,
     EventRule,
     HostEventType,
     is_always_bulk,
     is_timeperiod_bulk,
-    NotificationContext,
     NotificationParameterSpecs,
     NotificationPluginNameStr,
     NotifyAnalysisInfo,
@@ -76,10 +84,14 @@ from cmk.utils.notify_types import (
     ServiceEventType,
     UUIDs,
 )
-from cmk.utils.regex import regex
+from cmk.livestatus_client import MKLivestatusException
+from cmk.ruleset_matcher.labels import LabelManager
+from cmk.ruleset_matcher.matcher import RulesetMatcher, RuleSpec
+from cmk.utils import log
+from cmk.utils.log import console
+from cmk.utils.macros import replace_macros_in_str
 from cmk.utils.timeperiod import (
     is_timeperiod_active,
-    timeperiod_active,
     TimeperiodName,
     TimeperiodSpecs,
 )
@@ -91,21 +103,147 @@ notify_mode = "notify"
 
 _ContactgroupName = str
 
-NotificationTableEntry = dict[str, NotificationPluginNameStr | list]
-NotificationTable = list[NotificationTableEntry]
-
 Event = str
 
 
 Contacts = list[Contact]
-ConfigContacts = dict[ContactName, Contact]
+ConfigContacts = Mapping[ContactName, Contact]
 ContactNames = frozenset[ContactName]  # Must be hasable
 
-NotificationKey = tuple[ContactNames, NotificationPluginNameStr]
-NotificationValue = tuple[bool, NotifyPluginParamsDict, NotifyBulkParameters | None]
-Notifications = dict[NotificationKey, NotificationValue]
+
+# Keys injected per matching rule by _rbn_finalize_plugin_parameters.
+# These differ per rule and must be excluded when comparing notifications
+# for deduplication.
+_PER_RULE_PARAM_KEYS = frozenset({"matching_rule_nr", "matching_rule_text"})
+
+
+def _strip_per_rule_metadata(parameters: NotifyPluginParamsDict) -> NotifyPluginParamsDict:
+    return {k: v for k, v in parameters.items() if k not in _PER_RULE_PARAM_KEYS}
+
+
+@dataclass
+class NotificationEntry:
+    """A single notification to be sent: one unique combination of
+    (plugin, locked, parameters, bulk) with accumulated contacts."""
+
+    plugin_name: NotificationPluginNameStr
+    locked: bool
+    parameters: NotifyPluginParamsDict
+    bulk: NotifyBulkParameters | None
+    contacts: set[ContactName] = field(default_factory=set)
+    # parameters without per-rule metadata, used for deduplication only
+    comparable_parameters: NotifyPluginParamsDict | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.comparable_parameters is None:
+            self.comparable_parameters = _strip_per_rule_metadata(self.parameters)
+
+
+Notifications = list[NotificationEntry]
 
 _FallbackFormat = tuple[NotificationPluginNameStr, NotifyPluginParamsDict]
+
+
+@dataclass(frozen=True, kw_only=True)
+class NotificationConfig:
+    rules: Sequence[EventRule]
+    parameters: NotificationParameterSpecs
+    backlog_size: int
+    bulk_interval: int
+    fallback_email: str
+    fallback_format: _FallbackFormat
+    plugin_timeout: int
+    spooling: Literal["local", "remote", "both", "off"]
+    logging_level: int
+    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]]
+
+
+def make_notification_parameters_config(
+    notification_parameters: Mapping[str, Sequence[RuleSpec[Mapping[str, object]]]],
+    matcher: RulesetMatcher,
+    label_manager: LabelManager,
+) -> Callable[[HostName, str], Mapping[str, object]]:
+    """Create a callback returning the merged notification plug-in parameters for a host."""
+    cache: dict[tuple[HostName, str], Mapping[str, object]] = {}
+
+    def get_notification_plugin_parameters(
+        host_name: HostName, plugin_name: str
+    ) -> Mapping[str, object]:
+        with contextlib.suppress(KeyError):
+            return cache[(host_name, plugin_name)]
+
+        default: Sequence[RuleSpec[Mapping[str, object]]] = []
+        return cache.setdefault(
+            (host_name, plugin_name),
+            matcher.get_host_values_merged(
+                host_name,
+                notification_parameters.get(plugin_name, default),
+                label_manager.labels_of_host,
+            ),
+        )
+
+    return get_notification_plugin_parameters
+
+
+def resolve_logging_level(notification_logging: int) -> int:
+    # The former values 1 and 2 are mapped to the values 20 (default) and 10 (debug)
+    # which agree with the values used in cmk/utils/log.py.
+    # The deprecated value 0 is transformed to the default logging value.
+    if notification_logging in (0, 1):
+        return 20
+    if notification_logging == 2:
+        return 10
+    return notification_logging
+
+
+def resolve_spooling(
+    edition: cmk_version.Edition,
+    notification_spooling: bool | Literal["local", "remote", "both", "off"] | None,
+    notification_spool_to: object,
+) -> Literal["local", "remote", "both", "off"]:
+    if notification_spool_to:
+        # Legacy tuple format: (remote_host, tcp_port, also_local)
+        if (
+            isinstance(notification_spool_to, tuple)
+            and len(notification_spool_to) >= 3
+            and notification_spool_to[2]
+        ):
+            return "both"
+        return "remote"
+
+    if notification_spooling and isinstance(notification_spooling, str):
+        return notification_spooling
+
+    # Edition-aware default value
+    return "off" if edition is Edition.COMMUNITY else "local"
+
+
+def make_notification_config(
+    edition: cmk_version.Edition,
+    base_config: NotifyConfigFields,
+    matcher: RulesetMatcher,
+    label_manager: LabelManager,
+) -> NotificationConfig:
+    return NotificationConfig(
+        rules=base_config.notification_rules,
+        parameters=base_config.notification_parameter,
+        backlog_size=base_config.notification_backlog,
+        bulk_interval=base_config.notification_bulk_interval,
+        fallback_email=base_config.notification_fallback_email,
+        fallback_format=base_config.notification_fallback_format,
+        plugin_timeout=base_config.notification_plugin_timeout,
+        spooling=resolve_spooling(
+            edition, base_config.notification_spooling, base_config.notification_spool_to
+        ),
+        logging_level=resolve_logging_level(base_config.notification_logging),
+        host_parameters_cb=make_notification_parameters_config(
+            base_config.notification_parameters, matcher, label_manager
+        ),
+    )
+
+
+type _CoreTimeperiodsActive = Mapping[str, bool]
+
 
 #   .--Configuration-------------------------------------------------------.
 #   |    ____             __ _                       _   _                 |
@@ -124,33 +262,6 @@ notification_spooldir = cmk.utils.paths.var_dir / "notify/spool"
 notification_bulkdir = str(cmk.utils.paths.var_dir / "notify/bulk")
 notification_log = cmk.utils.paths.log_dir / "notify.log"
 
-notification_log_template = (
-    "$CONTACTNAME$ - $NOTIFICATIONTYPE$ - $HOSTNAME$ $HOSTSTATE$ - $SERVICEDESC$ $SERVICESTATE$ "
-)
-
-notification_host_subject = "Check_MK: $HOSTNAME$ - $NOTIFICATIONTYPE$"
-notification_service_subject = "Check_MK: $HOSTNAME$/$SERVICEDESC$ $NOTIFICATIONTYPE$"
-
-notification_common_body = """Host:     $HOSTNAME$
-Alias:    $HOSTALIAS$
-Address:  $HOSTADDRESS$
-"""
-
-notification_host_body = """State:    $LASTHOSTSTATE$ -> $HOSTSTATE$ ($NOTIFICATIONTYPE$)
-Command:  $HOSTCHECKCOMMAND$
-Output:   $HOSTOUTPUT$
-Perfdata: $HOSTPERFDATA$
-$LONGHOSTOUTPUT$
-"""
-
-notification_service_body = """Service:  $SERVICEDESC$
-State:    $LASTSERVICESTATE$ -> $SERVICESTATE$ ($NOTIFICATIONTYPE$)
-Command:  $SERVICECHECKCOMMAND$
-Output:   $SERVICEOUTPUT$
-Perfdata: $SERVICEPERFDATA$
-$LONGSERVICEOUTPUT$
-"""
-
 # .
 #   .--helper--------------------------------------------------------------.
 #   |                    _          _                                      |
@@ -163,6 +274,12 @@ $LONGSERVICEOUTPUT$
 
 
 def _initialize_logging(logging_level: int) -> None:
+    # Replacing the logger's handlers here is intentional and separate from the
+    # generic `--log-file` option of the `cmk` CLI: `--notify` is also the
+    # monitoring core's notification command (invoked for every notification,
+    # not just from cron), so it must always log to its dedicated
+    # var/log/notify.log at the `notification_logging` level, regardless of how
+    # it was called.
     log.logger.setLevel(logging_level)
     log.setup_watched_file_logging_handler(notification_log)
 
@@ -173,7 +290,7 @@ def make_ensure_nagios(monitoring_core: Literal["nagios", "cmc"]) -> Callable[[s
     Otherwise, return a function that raises a RuntimeError with the given message.
     """
     if monitoring_core == "nagios":
-        return lambda msg: None
+        return lambda msg: None  # noqa: ARG005
 
     def ensure_nagios(msg: str) -> None:
         raise RuntimeError(msg)
@@ -219,32 +336,26 @@ Available commands:
 # keepalive mode (used by CMC), sends out one notifications from
 # several possible sources or sends out all ripe bulk notifications.
 def do_notify(
-    options: dict[str, bool],
     args: list[str],
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    omd_root: Path,
+    log_to_stdout: bool,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    bulk_interval: int,
-    plugin_timeout: int,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
-    logging_level: int,
     keepalive: bool,
     all_timeperiods: TimeperiodSpecs,
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> int | None:
     global _log_to_stdout, notify_mode
-    _log_to_stdout = options.get("log-to-stdout", _log_to_stdout)
+    _log_to_stdout = log_to_stdout
 
     notification_logdir.mkdir(parents=True, exist_ok=True)
     notification_spooldir.mkdir(parents=True, exist_ok=True)
-    _initialize_logging(logging_level)
+    _initialize_logging(notification_config.logging_level)
 
     try:
         notify_mode = "notify"
@@ -266,120 +377,88 @@ def do_notify(
         # -> mknotifyd deletes this file
         if notify_mode == "spoolfile":
             filename = args[1]
-            return handle_spoolfile(
+            return _handle_spoolfile(
                 filename,
-                host_parameters_cb,
                 get_http_proxy,
-                rules=rules,
-                parameters=parameters,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
                 all_timeperiods=all_timeperiods,
-                spooling=spooling,
-                backlog_size=backlog_size,
+                timeperiods_active=timeperiods_active,
+                debug=debug,
             )
 
         if keepalive:
-            notify_keepalive(
-                host_parameters_cb,
+            _notify_keepalive(
                 get_http_proxy,
                 ensure_nagios,
-                rules=rules,
-                parameters=parameters,
+                omd_root=omd_root,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
-                bulk_interval=bulk_interval,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
                 config_contacts=config_contacts,
-                spooling=spooling,
-                backlog_size=backlog_size,
-                logging_level=logging_level,
                 all_timeperiods=all_timeperiods,
+                debug=debug,
             )
         elif notify_mode == "replay":
             try:
                 replay_nr = int(args[1])
-            except (IndexError, ValueError):
+            except IndexError, ValueError:
                 replay_nr = 0
-            notify_notify(
+            _notify_notify(
                 raw_context_from_backlog(replay_nr),
-                host_parameters_cb,
+                timeperiods_active,
                 get_http_proxy,
                 ensure_nagios,
-                rules=rules,
-                parameters=parameters,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
-                spooling=spooling,
-                backlog_size=backlog_size,
-                logging_level=logging_level,
                 all_timeperiods=all_timeperiods,
+                debug=debug,
             )
         elif notify_mode == "test":
-            assert isinstance(args[0], dict)
-            notify_notify(
+            assert isinstance(args[0], dict)  # type: ignore[unreachable]
+            _notify_notify(  # type: ignore[unreachable]
                 EventContext(args[0]),
-                host_parameters_cb,
+                timeperiods_active,
                 get_http_proxy,
                 ensure_nagios,
-                rules=rules,
-                parameters=parameters,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
-                spooling=spooling,
-                backlog_size=backlog_size,
-                logging_level=logging_level,
                 all_timeperiods=all_timeperiods,
+                debug=debug,
             )
         elif notify_mode == "stdin":
-            notify_notify(
-                events.raw_context_from_string(sys.stdin.read()),
-                host_parameters_cb,
+            _notify_notify(
+                events.raw_context_from_string(sys.stdin.read(), debug=debug),
+                timeperiods_active,
                 get_http_proxy,
                 ensure_nagios,
-                rules=rules,
-                parameters=parameters,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
-                spooling=spooling,
-                backlog_size=backlog_size,
-                logging_level=logging_level,
                 all_timeperiods=all_timeperiods,
+                debug=debug,
             )
         elif notify_mode == "send-bulks":
-            send_ripe_bulks(
-                get_http_proxy, bulk_interval=bulk_interval, plugin_timeout=plugin_timeout
+            _send_ripe_bulks(
+                get_http_proxy,
+                timeperiods_active,
+                bulk_interval=notification_config.bulk_interval,
+                plugin_timeout=notification_config.plugin_timeout,
+                debug=debug,
             )
         else:
-            notify_notify(
+            _notify_notify(
                 raw_context_from_env(os.environ),
-                host_parameters_cb,
+                timeperiods_active,
                 get_http_proxy,
                 ensure_nagios,
-                rules=rules,
-                parameters=parameters,
+                notification_config=notification_config,
                 define_servicegroups=define_servicegroups,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
-                fallback_format=fallback_format,
-                plugin_timeout=plugin_timeout,
-                spooling=spooling,
-                backlog_size=backlog_size,
-                logging_level=logging_level,
                 all_timeperiods=all_timeperiods,
+                debug=debug,
             )
 
     except Exception:
@@ -393,25 +472,19 @@ def do_notify(
     return None
 
 
-def notify_notify(
+def _notify_notify(
     raw_context: EventContext,
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    timeperiods_active: _CoreTimeperiodsActive,
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    spooling: Literal["local", "remote", "both", "off"],
-    plugin_timeout: int,
-    backlog_size: int,
-    logging_level: int,
     all_timeperiods: TimeperiodSpecs,
     analyse: bool = False,
     dispatch: str = "",
+    debug: bool,
 ) -> NotifyAnalysisInfo | None:
     """
     This function processes one raw notification and decides wether it should be spooled or not.
@@ -426,26 +499,31 @@ def notify_notify(
     enriched_context = events.complete_raw_context(
         raw_context,
         ensure_nagios,
-        with_dump=logging_level <= 10,
+        with_dump=notification_config.logging_level <= 10,
         contacts_needed=True,
         analyse=analyse,
+        debug=debug,
     )
 
     if not analyse:
-        store_notification_backlog(raw_context, backlog_size=backlog_size)
+        store_notification_backlog(enriched_context, backlog_size=notification_config.backlog_size)
 
     logger.info("----------------------------------------------------------------------")
     if analyse:
         logger.info(
-            "Analysing notification (%s) context with %s variables",
-            events.find_host_service_in_context(enriched_context),
-            len(enriched_context),
+            "Analysing notification (%(host_service)s) context with %(num_variables)s variables",
+            {
+                "host_service": events.find_host_service_in_context(enriched_context),
+                "num_variables": len(enriched_context),
+            },
         )
     else:
         logger.info(
-            "Got raw notification (%s) context with %s variables",
-            events.find_host_service_in_context(raw_context),
-            len(raw_context),
+            "Got raw notification (%(host_service)s) context with %(num_variables)s variables",
+            {
+                "host_service": events.find_host_service_in_context(enriched_context),
+                "num_variables": len(enriched_context),
+            },
         )
 
     # Add some further variable for the conveniance of the plugins
@@ -455,71 +533,59 @@ def notify_notify(
     enriched_context["LOGDIR"] = str(notification_logdir)
 
     # Spool notification to remote host, if this is enabled
-    if spooling in ("remote", "both"):
+    if notification_config.spooling in ("remote", "both"):
         create_spool_file(
             logger,
             notification_spooldir,
             NotificationForward({"context": enriched_context, "forward": True}),
         )
 
-    if spooling != "remote":
-        return locally_deliver_raw_context(
+    if notification_config.spooling != "remote":
+        return _locally_deliver_raw_context(
             enriched_context,
-            host_parameters_cb,
             get_http_proxy,
-            rules=rules,
-            parameters=parameters,
+            notification_config=notification_config,
             define_servicegroups=define_servicegroups,
-            spooling=spooling,
             config_contacts=config_contacts,
-            fallback_email=fallback_email,
-            fallback_format=fallback_format,
-            plugin_timeout=plugin_timeout,
             all_timeperiods=all_timeperiods,
             analyse=analyse,
             dispatch=dispatch,
+            timeperiods_active=timeperiods_active,
+            debug=debug,
         )
     return None
 
 
-def locally_deliver_raw_context(
+def _locally_deliver_raw_context(
     enriched_context: EnrichedEventContext,
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
-    spooling: Literal["local", "remote", "both", "off"],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
     all_timeperiods: TimeperiodSpecs,
     analyse: bool = False,
     dispatch: str = "",
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> NotifyAnalysisInfo | None:
     try:
         logger.debug("Preparing rule based notifications")
-        return notify_rulebased(
+        return _notify_rulebased(
             enriched_context,
-            host_parameters_cb,
             get_http_proxy,
+            notification_config=notification_config,
             define_servicegroups=define_servicegroups,
-            spooling=spooling,
             config_contacts=config_contacts,
-            fallback_email=fallback_email,
-            fallback_format=fallback_format,
-            plugin_timeout=plugin_timeout,
-            rules=rules,
-            parameters=parameters,
             all_timeperiods=all_timeperiods,
             analyse=analyse,
             dispatch=dispatch,
+            timeperiods_active=timeperiods_active,
+            debug=debug,
         )
 
     except Exception:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
         logger.exception("ERROR:")
 
@@ -527,110 +593,80 @@ def locally_deliver_raw_context(
 
 
 def notification_replay_backlog(
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     nr: int,
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
-    logging_level: int,
     all_timeperiods: TimeperiodSpecs,
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> None:
     global notify_mode
     notify_mode = "replay"
-    _initialize_logging(logging_level)
+    _initialize_logging(notification_config.logging_level)
     raw_context = raw_context_from_backlog(nr)
-    notify_notify(
+    _notify_notify(
         raw_context,
-        host_parameters_cb,
+        timeperiods_active,
         get_http_proxy,
         ensure_nagios,
-        rules=rules,
-        parameters=parameters,
+        notification_config=notification_config,
         define_servicegroups=define_servicegroups,
         config_contacts=config_contacts,
-        fallback_email=fallback_email,
-        fallback_format=fallback_format,
-        plugin_timeout=plugin_timeout,
-        spooling=spooling,
-        backlog_size=backlog_size,
-        logging_level=logging_level,
         all_timeperiods=all_timeperiods,
+        debug=debug,
     )
 
 
 def notification_analyse_backlog(
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     nr: int,
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
-    logging_level: int,
     all_timeperiods: TimeperiodSpecs,
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> NotifyAnalysisInfo | None:
     global notify_mode
     notify_mode = "replay"
-    _initialize_logging(logging_level)
+    _initialize_logging(notification_config.logging_level)
     raw_context = raw_context_from_backlog(nr)
-    return notify_notify(
+    return _notify_notify(
         raw_context,
-        host_parameters_cb,
+        timeperiods_active,
         get_http_proxy,
         ensure_nagios,
-        rules=rules,
-        parameters=parameters,
+        notification_config=notification_config,
         define_servicegroups=define_servicegroups,
         config_contacts=config_contacts,
-        fallback_email=fallback_email,
-        fallback_format=fallback_format,
-        plugin_timeout=plugin_timeout,
-        spooling=spooling,
-        backlog_size=backlog_size,
-        logging_level=logging_level,
         all_timeperiods=all_timeperiods,
         analyse=True,
+        debug=debug,
     )
 
 
 def notification_test(
     raw_context: NotificationContext,
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
-    logging_level: int,
     all_timeperiods: TimeperiodSpecs,
     dispatch: str = "",
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> NotifyAnalysisInfo | None:
     global notify_mode
     notify_mode = "test"
-    _initialize_logging(logging_level)
+    _initialize_logging(notification_config.logging_level)
 
     contact_list = raw_context["CONTACTS"].split(",")
     if "check-mk-notify" in contact_list:
@@ -639,24 +675,18 @@ def notification_test(
 
     plugin_context = EventContext({})
     plugin_context.update(cast(EventContext, raw_context))
-    return notify_notify(
+    return _notify_notify(
         plugin_context,
-        host_parameters_cb,
+        timeperiods_active,
         get_http_proxy,
         ensure_nagios,
-        rules=rules,
-        parameters=parameters,
+        notification_config=notification_config,
         define_servicegroups=define_servicegroups,
         config_contacts=config_contacts,
-        fallback_email=fallback_email,
-        fallback_format=fallback_format,
-        plugin_timeout=plugin_timeout,
-        spooling=spooling,
-        backlog_size=backlog_size,
-        logging_level=logging_level,
         all_timeperiods=all_timeperiods,
         analyse=True,
         dispatch=dispatch,
+        debug=debug,
     )
 
 
@@ -675,49 +705,38 @@ def notification_test(
 
 
 # TODO: Make use of the generic do_keepalive() mechanism?
-def notify_keepalive(
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+def _notify_keepalive(
+    get_http_proxy: events.ProxyGetter,
     ensure_nagios: Callable[[str], object],
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    omd_root: Path,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
     config_contacts: ConfigContacts,
-    plugin_timeout: int,
-    bulk_interval: int,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
-    logging_level: int,
     all_timeperiods: TimeperiodSpecs,
+    debug: bool,
 ) -> None:
     events.event_keepalive(
+        omd_root=omd_root,
         event_function=partial(
-            notify_notify,
-            define_servicegroups=define_servicegroups,
-            host_parameters_cb=host_parameters_cb,
+            _notify_notify,
             get_http_proxy=get_http_proxy,
             ensure_nagios=ensure_nagios,
-            rules=rules,
-            parameters=parameters,
-            fallback_email=fallback_email,
-            fallback_format=fallback_format,
+            notification_config=notification_config,
+            define_servicegroups=define_servicegroups,
             config_contacts=config_contacts,
-            plugin_timeout=plugin_timeout,
-            spooling=spooling,
-            backlog_size=backlog_size,
-            logging_level=logging_level,
             all_timeperiods=all_timeperiods,
+            debug=debug,
         ),
         call_every_loop=partial(
-            send_ripe_bulks,
+            _send_ripe_bulks,
             get_http_proxy,
-            bulk_interval=bulk_interval,
-            plugin_timeout=plugin_timeout,
+            bulk_interval=notification_config.bulk_interval,
+            plugin_timeout=notification_config.plugin_timeout,
+            debug=debug,
         ),
-        loop_interval=bulk_interval,
+        loop_interval=notification_config.bulk_interval,
+        debug=debug,
     )
 
 
@@ -734,53 +753,47 @@ def notify_keepalive(
 #   '----------------------------------------------------------------------'
 
 
-def notify_rulebased(
+def _notify_rulebased(
     enriched_context: EnrichedEventContext,
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     *,
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
-    spooling: Literal["local", "remote", "both", "off"],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
     all_timeperiods: TimeperiodSpecs,
     analyse: bool = False,
     dispatch: str = "",
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> NotifyAnalysisInfo:
-    # First step: go through all rules and construct our table of
-    # notification plugins to call. This is a dict from (users, plugin) to
-    # a triple of (locked, parameters, bulk). If locked is True, then a user
-    # cannot cancel this notification via his personal notification rules.
-    # Example:
-    # notifications = {
-    #  ( frozenset({"aa", "hh", "ll"}), "email" ) : ( False, [], None ),
-    #  ( frozenset({"hh"}), "sms"   ) : ( True, [ "0171737337", "bar", {
-    #       'groupby': 'host', 'interval': 60} ] ),
-    # }
+    # First step: go through all rules and construct our list of
+    # notification entries. Each entry identifies a unique notification
+    # by (plugin, locked, parameters, bulk) and accumulates the contacts
+    # that should receive it. If locked is True, then a user cannot
+    # cancel this notification via his personal notification rules.
 
-    notifications: Notifications = {}
+    notifications: Notifications = []
     num_rule_matches = 0
     rule_info = []
 
     for nr, rule in enumerate(
-        itertools.chain(rules, user_notification_rules(config_contacts=config_contacts))
+        itertools.chain(
+            notification_config.rules, user_notification_rules(config_contacts=config_contacts)
+        )
     ):
         contact_info = _get_contact_info_text(rule)
 
-        why_not = rbn_match_rule(
+        why_not = _rbn_match_rule(
             rule,
             enriched_context,
             define_servicegroups=define_servicegroups,
             analyse=analyse,
             all_timeperiods=all_timeperiods,
+            timeperiods_active=timeperiods_active,
         )
         if why_not:
             logger.log(log.VERBOSE, contact_info)
-            logger.log(log.VERBOSE, " -> does not match: %s", why_not)
+            logger.log(log.VERBOSE, " -> does not match: %(why_not)s", {"why_not": why_not})
             rule_info.append(("miss", rule, why_not))
         else:
             logger.info(contact_info)
@@ -790,29 +803,32 @@ def notify_rulebased(
             notifications, rule_info = _create_notifications(
                 enriched_context,
                 rule,
-                parameters,
+                notification_config.parameters,
                 notifications,
                 rule_info,
-                host_parameters_cb,
+                notification_config.host_parameters_cb,
                 config_contacts=config_contacts,
-                fallback_email=fallback_email,
+                fallback_email=notification_config.fallback_email,
                 rule_nr=nr,
+                timeperiods_active=timeperiods_active,
+                debug=debug,
             )
 
     plugin_info = _process_notifications(
         enriched_context,
         notifications,
-        parameters,
+        notification_config.parameters,
         num_rule_matches,
-        host_parameters_cb,
+        notification_config.host_parameters_cb,
         get_http_proxy,
         config_contacts=config_contacts,
-        fallback_email=fallback_email,
-        fallback_format=fallback_format,
-        plugin_timeout=plugin_timeout,
-        spooling=spooling,
+        fallback_email=notification_config.fallback_email,
+        fallback_format=notification_config.fallback_format,
+        plugin_timeout=notification_config.plugin_timeout,
+        spooling=notification_config.spooling,
         analyse=analyse,
         dispatch=dispatch,
+        debug=debug,
     )
 
     return rule_info, plugin_info
@@ -822,6 +838,63 @@ def _get_contact_info_text(rule: EventRule) -> str:
     if "contact" in rule:
         return "User {}'s rule '{}'...".format(rule["contact"], rule["description"])
     return "Global rule '%s'..." % rule["description"]
+
+
+def _add_or_merge_notification(
+    notifications: Notifications,
+    *,
+    plugin_name: NotificationPluginNameStr,
+    locked: bool,
+    parameters: NotifyPluginParamsDict,
+    bulk: NotifyBulkParameters | None,
+    contacts: ContactNames,
+    comparable_parameters: NotifyPluginParamsDict,
+    is_user_rule: bool,
+    contactstxt: str,
+    plugintxt: str,
+) -> None:
+    """Find a matching notification entry and merge contacts, or create a new one.
+
+    Locked entries cannot be modified by user rules. Contacts already covered
+    by a locked entry are excluded when creating a new entry for a user rule.
+    """
+    locked_contacts: set[ContactName] = set()
+    for entry in notifications:
+        if (
+            entry.plugin_name == plugin_name
+            and entry.bulk == bulk
+            and entry.comparable_parameters == comparable_parameters
+        ):
+            if entry.locked and is_user_rule:
+                logger.info(
+                    "   - cannot modify notification of %(contacts)s via %(plugin)s: it is locked",
+                    {"contacts": contactstxt, "plugin": plugintxt},
+                )
+                locked_contacts |= entry.contacts
+                continue
+            logger.info(
+                "   - merging contacts into notification of %(contacts)s via %(plugin)s",
+                {"contacts": contactstxt, "plugin": plugintxt},
+            )
+            entry.contacts |= contacts
+            break
+    else:
+        remaining_contacts = set(contacts) - locked_contacts
+        if remaining_contacts:
+            logger.info(
+                "   - adding notification of %(contacts)s via %(plugin)s",
+                {"contacts": contactstxt, "plugin": plugintxt},
+            )
+            notifications.append(
+                NotificationEntry(
+                    plugin_name=plugin_name,
+                    locked=locked,
+                    parameters=parameters,
+                    bulk=bulk,
+                    contacts=remaining_contacts,
+                    comparable_parameters=comparable_parameters,
+                )
+            )
 
 
 def _create_notifications(
@@ -835,6 +908,8 @@ def _create_notifications(
     config_contacts: ConfigContacts,
     fallback_email: str,
     rule_nr: int,
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> tuple[Notifications, list[NotifyRuleInfo]]:
     contacts = rbn_rule_contacts(
         rule,
@@ -848,60 +923,37 @@ def _create_notifications(
 
     plugintxt = plugin_name
 
-    key = contacts, plugin_name
     if plugin_parameter_id is None:  # cancelling
-        # FIXME: In Python 2, notifications.keys() already produces a
-        # copy of the keys, while in Python 3 it is only a view of the
-        # underlying dict (modifications would result in an exception).
-        # To be explicit and future-proof, we make this hack explicit.
-        # Anyway, this is extremely ugly and an anti-patter, and it
-        # should be rewritten to something more sane.
-        for notify_key in list(notifications):
-            notify_contacts, notify_plugin = notify_key
-
-            overlap = notify_contacts.intersection(contacts)
-            if plugin_name != notify_plugin or not overlap:
+        for entry in notifications:
+            if entry.plugin_name != plugin_name:
                 continue
 
-            locked, _plugin_parameters, bulk = notifications[notify_key]
+            overlap = entry.contacts & contacts
+            if not overlap:
+                continue
 
-            if locked and "contact" in rule:
+            if entry.locked and "contact" in rule:
                 logger.info(
-                    "   - cannot cancel notification of %s via %s: it is locked",
-                    contactstxt,
-                    plugintxt,
+                    "   - cannot cancel notification of %(contacts)s via %(plugin)s: it is locked",
+                    {"contacts": contactstxt, "plugin": plugintxt},
                 )
                 continue
 
-            logger.info("   - cancelling notification of %s via %s", ", ".join(overlap), plugintxt)
+            logger.info(
+                "   - cancelling notification of %(contacts)s via %(plugin)s",
+                {"contacts": ", ".join(overlap), "plugin": plugintxt},
+            )
+            entry.contacts -= overlap
 
-            remaining = notify_contacts.difference(contacts)
-            if not remaining:
-                del notifications[notify_key]
-            else:
-                new_key = remaining, plugin_name
-                notifications[new_key] = notifications.pop(notify_key)
+        notifications[:] = [e for e in notifications if e.contacts]
     elif contacts:
-        if key in notifications:
-            locked = notifications[key][0]
-            if locked and "contact" in rule:
-                logger.info(
-                    "   - cannot modify notification of %s via %s: it is locked",
-                    contactstxt,
-                    plugintxt,
-                )
-                return notifications, rule_info
-            logger.info("   - modifying notification of %s via %s", contactstxt, plugintxt)
-        else:
-            logger.info("   - adding notification of %s via %s", contactstxt, plugintxt)
-
-        bulk = rbn_get_bulk_params(rule)
+        bulk = _rbn_get_bulk_params(rule, timeperiods_active, debug=debug)
 
         # TODO CMK-20135 use old format for user notifications for now
         plugin_parameters = (
             parameters[plugin_name][plugin_parameter_id]["parameter_properties"]
-            if isinstance(plugin_parameter_id, str)
-            else plugin_parameter_id
+            if isinstance(plugin_parameter_id, str)  # type: ignore[redundant-expr]
+            else {"params": plugin_parameter_id}
         )
 
         final_parameters: NotifyPluginParamsDict = _rbn_finalize_plugin_parameters(
@@ -912,7 +964,21 @@ def _create_notifications(
             rule_matching_nr=rule_nr,
             rule_matching_text=rule["description"],
         )
-        notifications[key] = (not rule.get("allow_disable"), final_parameters, bulk)
+        locked = not rule.get("allow_disable")
+        comparable_parameters = _strip_per_rule_metadata(final_parameters)
+
+        _add_or_merge_notification(
+            notifications,
+            plugin_name=plugin_name,
+            locked=locked,
+            parameters=final_parameters,
+            bulk=bulk,
+            contacts=contacts,
+            comparable_parameters=comparable_parameters,
+            is_user_rule="contact" in rule,
+            contactstxt=contactstxt,
+            plugintxt=plugintxt,
+        )
 
     rule_info.append(("match", rule, ""))
     return notifications, rule_info
@@ -921,10 +987,10 @@ def _create_notifications(
 def _process_notifications(
     enriched_context: EnrichedEventContext,
     notifications: Notifications,
-    parameters: NotificationParameterSpecs,
+    parameters: NotificationParameterSpecs,  # noqa: ARG001
     num_rule_matches: int,
     host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     *,
     config_contacts: ConfigContacts,
     fallback_email: str,
@@ -933,12 +999,16 @@ def _process_notifications(
     spooling: Literal["local", "remote", "both", "off"],
     analyse: bool,
     dispatch: str = "",
+    debug: bool,
 ) -> list[NotifyPluginInfo]:
     plugin_info: list[NotifyPluginInfo] = []
 
     if not notifications:
         if num_rule_matches:
-            logger.info("%d rules matched, but no notification has been created.", num_rule_matches)
+            logger.info(
+                "%(num_rule_matches)d rules matched, but no notification has been created.",
+                {"num_rule_matches": num_rule_matches},
+            )
         elif not analyse:
             fallback_contacts = rbn_fallback_contacts(
                 config_contacts=config_contacts, fallback_email=fallback_email
@@ -946,7 +1016,7 @@ def _process_notifications(
             if fallback_contacts:
                 logger.info("No rule matched, notifying fallback contacts")
                 fallback_emails = [fc["email"] for fc in fallback_contacts]
-                logger.info("  Sending email to %s", fallback_emails)
+                logger.info("  Sending email to %(emails)s", {"emails": fallback_emails})
 
                 plugin_name, fallback_params = fallback_format
                 fallback_params = _rbn_finalize_plugin_parameters(
@@ -972,35 +1042,42 @@ def _process_notifications(
                 logger.info("No rule matched, would notify fallback contacts, but none configured")
     else:
         # Now do the actual notifications
-        logger.info("Executing %d notifications:", len(notifications))
-        for (contacts, plugin_name), (_locked, params, bulk) in sorted(notifications.items()):
-            would_notify = analyse and plugin_name != dispatch
+        logger.info(
+            "Executing %(num_notifications)d notifications:",
+            {"num_notifications": len(notifications)},
+        )
+        for entry in sorted(notifications, key=lambda e: (e.plugin_name, sorted(e.contacts))):
+            would_notify = analyse and entry.plugin_name != dispatch
             verb = "would notify" if would_notify else "notifying"
-            contactstxt = ", ".join(contacts)
-            plugintxt = plugin_name
+            contactstxt = ", ".join(entry.contacts)
             # Hack for "Call with the following..." find a better solution
+            params = entry.parameters
             if (called_parameter := params.get("params")) is not None:
                 params = called_parameter  # type: ignore[assignment]
             paramtxt = ", ".join(params) if params else "(no parameters)"
-            bulktxt = "yes" if bulk else "no"
+            bulktxt = "yes" if entry.bulk else "no"
             logger.info(
-                "  * %s %s via %s, parameters: %s, bulk: %s",
-                verb,
-                contactstxt,
-                plugintxt,
-                paramtxt,
-                bulktxt,
+                "  * %(verb)s %(contacts)s via %(plugin)s, parameters: %(parameters)s, bulk: %(bulk)s",
+                {
+                    "verb": verb,
+                    "contacts": contactstxt,
+                    "plugin": entry.plugin_name,
+                    "parameters": paramtxt,
+                    "bulk": bulktxt,
+                },
             )
 
             try:
                 plugin_context = create_plugin_context(enriched_context, params, get_http_proxy)
-                rbn_add_contact_information(plugin_context, contacts, config_contacts)
+                rbn_add_contact_information(
+                    plugin_context, frozenset(entry.contacts), config_contacts
+                )
 
                 # params can be a list (e.g. for custom notificatios)
                 split_contexts = (
-                    plugin_name not in ["", "mail", "asciimail", "slack"]
-                    or (isinstance(params, dict) and params.get("disable_multiplexing"))
-                    or bulk
+                    entry.plugin_name not in ["", "mail", "asciimail", "slack"]
+                    or (isinstance(params, dict) and params.get("disable_multiplexing"))  # type: ignore[redundant-expr]
+                    or entry.bulk
                 )
                 if not split_contexts:
                     plugin_contexts = [plugin_context]
@@ -1008,33 +1085,43 @@ def _process_notifications(
                     plugin_contexts = rbn_split_plugin_context(plugin_context)
 
                 for context in plugin_contexts:
-                    plugin_info.append((context["CONTACTNAME"], plugin_name, params, bulk))
+                    plugin_info.append(
+                        (context["CONTACTNAME"], entry.plugin_name, params, entry.bulk)
+                    )
 
                     if analyse and would_notify:
                         continue
-                    if bulk:
-                        do_bulk_notify(plugin_name, params, context, bulk)
+                    if entry.bulk:
+                        do_bulk_notify(
+                            entry.plugin_name,
+                            params,
+                            context,
+                            entry.bulk,
+                            bulk_root=Path(notification_bulkdir),
+                        )
                     elif spooling in ("local", "both"):
                         create_spool_file(
                             logger,
                             notification_spooldir,
-                            NotificationViaPlugin({"context": context, "plugin": plugin_name}),
+                            NotificationViaPlugin(
+                                {"context": context, "plugin": entry.plugin_name}
+                            ),
                         )
                     else:
-                        if dispatch and plugin_name != dispatch:
+                        if dispatch and entry.plugin_name != dispatch:
                             continue
                         call_notification_script(
-                            plugin_name, context, plugin_timeout=plugin_timeout
+                            entry.plugin_name, context, plugin_timeout=plugin_timeout
                         )
 
             except Exception as e:
-                if cmk.ccc.debug.enabled():
+                if debug:
                     raise
                 logger.exception("    ERROR:")
                 log_to_history(
                     notification_result_message(
-                        plugin=NotificationPluginName(plugin_name),
-                        context=plugin_context,
+                        plugin=NotificationPluginName(entry.plugin_name),
+                        context=plugin_context,  # type: ignore[possibly-undefined]
                         exit_code=NotificationResultCode(2),
                         output=[str(e)],
                     )
@@ -1075,7 +1162,8 @@ def _rbn_finalize_plugin_parameters(
     if plugin_name == "mail":
         parameters.setdefault("graphs_per_notification", 5)
         parameters.setdefault("notifications_with_graphs", 5)
-        # Added in 2.4.0 for HTML Mail templates
+        # Added in 2.4.0 for HTML Mail templates.
+        # When adding keys here, also update _PER_RULE_PARAM_KEYS.
         parameters.setdefault("matching_rule_nr", rule_matching_nr)
         parameters.setdefault("matching_rule_text", rule_matching_text)
 
@@ -1105,10 +1193,14 @@ def user_notification_rules(config_contacts: ConfigContacts) -> list[EventRule]:
             user_rules.append(rule)
 
             authorized_sites = contact.get("authorized_sites")
-            if authorized_sites is not None and "match_site" not in rule:
-                rule["match_site"] = authorized_sites
+            if authorized_sites is not None:
+                rule["match_site"] = (
+                    [site for site in rule["match_site"] if site in authorized_sites]
+                    if "match_site" in rule
+                    else list(authorized_sites)
+                )
 
-    logger.debug("Found %d user specific rules", len(user_rules))
+    logger.debug("Found %(num_rules)d user specific rules", {"num_rules": len(user_rules)})
     return user_rules
 
 
@@ -1175,7 +1267,9 @@ def rbn_split_plugin_context(plugin_context: NotificationContext) -> list[Notifi
     return contexts
 
 
-def rbn_get_bulk_params(rule: EventRule) -> NotifyBulkParameters | None:
+def _rbn_get_bulk_params(
+    rule: EventRule, timeperiods_active: _CoreTimeperiodsActive, *, debug: bool
+) -> NotifyBulkParameters | None:
     bulk = rule.get("bulk")
 
     if not bulk:
@@ -1184,7 +1278,7 @@ def rbn_get_bulk_params(rule: EventRule) -> NotifyBulkParameters | None:
     if isinstance(bulk, tuple):
         method, params = bulk
     else:
-        method, params = (
+        method, params = (  # type: ignore[unreachable]
             "always",
             bulk,
         )  # old format: treat as "Always Bulk" - typing says this can't ever be the case. Can it be removed?
@@ -1192,54 +1286,68 @@ def rbn_get_bulk_params(rule: EventRule) -> NotifyBulkParameters | None:
     if is_always_bulk(params) or method == "always":
         return params
 
-    if is_timeperiod_bulk(params):
-        try:
-            active = timeperiod_active(params["timeperiod"])
-        except Exception:
-            if cmk.ccc.debug.enabled():
-                raise
-            # If a livestatus connection error appears we will bulk the
-            # notification in the first place. When the connection is available
-            # again and the period is not active the notifications will be sent.
-            logger.info(
-                "   - Error checking activity of time period %s: assuming active",
-                params["timeperiod"],
-            )
-            active = True
+    try:
+        active = timeperiods_active.get(params["timeperiod"], False)
+    except MKLivestatusException:
+        if debug:
+            raise
+        # If a livestatus connection error appears we will bulk the
+        # notification in the first place. When the connection is available
+        # again and the period is not active the notifications will be sent.
+        logger.info(
+            "   - Error checking activity of time period %(timeperiod)s: assuming active",
+            {"timeperiod": params["timeperiod"]},
+        )
+        active = True
 
-        if active:
-            return params
-        return params.get("bulk_outside")
-
-    logger.info("   - Unknown bulking method: assuming bulking is disabled")
-    return None
+    if active:
+        return params
+    return params.get("bulk_outside")
 
 
-def rbn_match_rule(
+def _rbn_event_match_rule(
+    define_servicegroups: Mapping[str, str],
+    timeperiods_active: _CoreTimeperiodsActive,
+) -> events.Matcher:
+    def match(
+        rule: EventRule,
+        context: EnrichedEventContext | EventContext,
+        analyse: bool,
+        all_timeperiods: TimeperiodSpecs,
+    ) -> str | None:
+        return events.event_match_rule(
+            rule,
+            context,
+            define_servicegroups=define_servicegroups,
+            all_timeperiods=all_timeperiods,
+            analyse=analyse,
+            timeperiods_active=timeperiods_active,
+        )
+
+    return match
+
+
+def _rbn_match_rule(
     rule: EventRule,
     enriched_context: EnrichedEventContext,
     all_timeperiods: TimeperiodSpecs,
     *,
     define_servicegroups: Mapping[str, str],
-    analyse: bool = False,
+    analyse: bool,
+    timeperiods_active: _CoreTimeperiodsActive,
 ) -> str | None:
     return events.apply_matchers(
         [
             rbn_match_rule_disabled,
-            lambda rule, context, analyse, all_timeperiods: events.event_match_rule(
-                rule,
-                context,
-                define_servicegroups=define_servicegroups,
-                all_timeperiods=all_timeperiods,
-                analyse=analyse,
-            ),
+            _rbn_event_match_rule(define_servicegroups, timeperiods_active),
             rbn_match_escalation,
-            rbn_match_escalation_throtte,
+            rbn_match_escalation_throttle,
             rbn_match_host_event,
             rbn_match_service_event,
             rbn_match_notification_comment,
             rbn_match_event_console,
             rbn_match_timeperiod,
+            rbn_match_personal_rule_scope,
         ],
         rule,
         enriched_context,
@@ -1274,12 +1382,28 @@ def rbn_match_timeperiod(
 
     if not is_timeperiod_active(
         timestamp=timestamp,
-        timeperiod_name=timeperiod_name,
+        timeperiod_name=TimeperiodName(timeperiod_name),
         all_timeperiods=all_timeperiods,
     ):
         return f"The notification does not match the timeperiod '{timeperiod_name}'"
 
     return None
+
+
+def rbn_match_personal_rule_scope(
+    rule: EventRule,
+    context: EventContext,
+    _analyse: bool,
+    _all_timeperiods: TimeperiodSpecs,
+) -> str | None:
+    # A cancelling rule only removes recipients, so a user may still opt out of anything.
+    if (
+        (owner := rule.get("contact")) is None
+        or rule["notify_plugin"][1] is None
+        or owner in _determined_object_contact_names(context)
+    ):
+        return None
+    return f"User {owner} is not a contact of this host or service"
 
 
 def rbn_match_rule_disabled(
@@ -1312,7 +1436,7 @@ def rbn_match_escalation(
     return None
 
 
-def rbn_match_escalation_throtte(
+def rbn_match_escalation_throttle(
     rule: EventRule,
     context: EventContext,
     _analyse: bool,
@@ -1347,6 +1471,8 @@ def rbn_match_host_event(
 ) -> str | None:
     if "match_host_event" in rule:
         if context["WHAT"] != "HOST":
+            if "EC_ID" in context:
+                return None  # handled by rbn_match_event_console
             if "match_service_event" not in rule:
                 return "This is a service notification, but the rule just matches host events"
             return None  # Let this be handled by match_service_event
@@ -1355,7 +1481,7 @@ def rbn_match_host_event(
         state = context["HOSTSTATE"]
         last_state = context["PREVIOUSHOSTHARDSTATE"]
         event_map = {"UP": "r", "DOWN": "d", "UNREACHABLE": "u"}
-        return rbn_match_event(context, state, last_state, event_map, allowed_events)
+        return _rbn_match_event(context, state, last_state, event_map, allowed_events)
     return None
 
 
@@ -1375,11 +1501,11 @@ def rbn_match_service_event(
         state = context["SERVICESTATE"]
         last_state = context["PREVIOUSSERVICEHARDSTATE"]
         event_map = {"OK": "r", "WARNING": "w", "CRITICAL": "c", "UNKNOWN": "u"}
-        return rbn_match_event(context, state, last_state, event_map, allowed_events)
+        return _rbn_match_event(context, state, last_state, event_map, allowed_events)
     return None
 
 
-def rbn_match_event(
+def _rbn_match_event(
     context: EventContext,
     state: str,
     last_state: str,
@@ -1398,10 +1524,7 @@ def rbn_match_event(
         event = "x"
     elif notification_type.startswith("ALERTHANDLER ("):
         handler_state = notification_type[14:-1]
-        if handler_state == "OK":
-            event = "as"
-        else:
-            event = "af"
+        event = "as" if handler_state == "OK" else "af"
     else:
         event = event_map.get(last_state, "?") + event_map.get(state, "?")
 
@@ -1460,30 +1583,32 @@ def rbn_rule_contacts(
                 start, end = disable_notifications_opts.get("timerange", (None, None))
                 if start is None or end is None:
                     logger.info(
-                        "   - skipping contact %s: he/she has disabled notifications", contactname
+                        "   - skipping contact %(contact)s: he/she has disabled notifications",
+                        {"contact": contactname},
                     )
                     continue
                 if start <= time.time() <= end:
                     logger.info(
-                        "   - skipping contact %s: he/she has disabled notifications from %s to %s.",
-                        contactname,
-                        start,
-                        end,
+                        "   - skipping contact %(contact)s: he/she has disabled notifications from %(start)s to %(end)s.",
+                        {"contact": contactname, "start": start, "end": end},
                     )
                     continue
 
-            reason = rbn_match_contact_macros(
+            reason = _rbn_match_contact_macros(
                 rule, contactname, contact
-            ) or rbn_match_contact_groups(rule, contactname, contact)
+            ) or _rbn_match_contact_groups(rule, contactname, contact)
 
             if reason:
-                logger.info("   - skipping contact %s: %s", contactname, reason)
+                logger.info(
+                    "   - skipping contact %(contact)s: %(reason)s",
+                    {"contact": contactname, "reason": reason},
+                )
                 continue
 
         else:
             logger.info(
-                "Warning: cannot get information about contact %s: ignoring restrictions",
-                contactname,
+                "Warning: cannot get information about contact %(contact)s: ignoring restrictions",
+                {"contact": contactname},
             )
 
         all_enabled.append(contactname)
@@ -1491,8 +1616,10 @@ def rbn_rule_contacts(
     return frozenset(all_enabled)  # has to be hashable
 
 
-def rbn_match_contact_macros(
-    rule: EventRule, contactname: ContactName, contact: Contact
+def _rbn_match_contact_macros(
+    rule: EventRule,
+    contactname: ContactName,  # noqa: ARG001
+    contact: Contact,
 ) -> str | None:
     if "contact_match_macros" in rule:
         for macro_name, regexp in rule["contact_match_macros"]:
@@ -1511,13 +1638,14 @@ def rbn_match_contact_macros(
     return None
 
 
-def rbn_match_contact_groups(
+def _rbn_match_contact_groups(
     rule: EventRule, contactname: ContactName, contact: Contact
 ) -> str | None:
     if "contact_match_groups" in rule:
         if "contactgroups" not in contact:
             logger.info(
-                "Warning: cannot determine contact groups of %s: skipping restrictions", contactname
+                "Warning: cannot determine contact groups of %(contact)s: skipping restrictions",
+                {"contact": contactname},
             )
             return None
 
@@ -1549,6 +1677,52 @@ def rbn_match_notification_comment(
     return None
 
 
+def _rbn_match_ec_rule_id(
+    options: ConditionEventConsoleAlertsType, context: EventContext
+) -> str | None:
+    if "match_rule_id" in options and context["EC_RULE_ID"] not in options["match_rule_id"]:
+        return "EC Event has rule ID '{}', but '{}' is required".format(
+            context["EC_RULE_ID"],
+            options["match_rule_id"],
+        )
+    return None
+
+
+def _rbn_match_ec_priority(
+    options: ConditionEventConsoleAlertsType, context: EventContext
+) -> str | None:
+    if "match_priority" in options:
+        prio_from, prio_to = sorted(options["match_priority"])
+        p = int(context["EC_PRIORITY"])
+        if p < prio_from or p > prio_to:
+            return f"Event has priority {p}, but matched range is {prio_from} .. {prio_to}"
+    return None
+
+
+def _rbn_match_ec_facility(
+    options: ConditionEventConsoleAlertsType, context: EventContext
+) -> str | None:
+    if "match_facility" in options and options["match_facility"] != int(context["EC_FACILITY"]):
+        return "Wrong syslog facility {}, required is {}".format(
+            context["EC_FACILITY"],
+            options["match_facility"],
+        )
+    return None
+
+
+def _rbn_match_ec_comment(
+    options: ConditionEventConsoleAlertsType, context: EventContext
+) -> str | None:
+    if "match_comment" in options and not regex(options["match_comment"]).search(
+        context["EC_COMMENT"]
+    ):
+        return "The event comment '{}' does not match the regular expression '{}'".format(
+            context["EC_COMMENT"],
+            options["match_comment"],
+        )
+    return None
+
+
 def rbn_match_event_console(
     rule: EventRule,
     context: EventContext,
@@ -1557,59 +1731,34 @@ def rbn_match_event_console(
 ) -> str | None:
     """
     match_ec options:
-    missing -> do not match on Event Console notifications
-    empty dict -> match on all Event Console notifications
-    dict with keys -> match on specific Event Console notifications
+    missing or None, without match_host_event and match_service_event -> match all events
+    missing or None, with match_host_event and/or match_service_event -> do not match Event Console alerts
+    False -> do not match Event Console alerts
+    empty dict -> match all Event Console alerts
+    dict with keys -> exclusively matches Event Console alerts passing these filters
     """
-    is_ec_notification = "EC_ID" in context
-    if "match_ec" not in rule and is_ec_notification:
-        return "Notification has been created by the Event Console."
+    match_ec = rule.get("match_ec")
+    ec_alerts_selected = match_ec is not None and match_ec is not False
+    other_events_selected = "match_host_event" in rule or "match_service_event" in rule
+    all_events_selected = match_ec is None and not other_events_selected
 
-    if "match_ec" in rule:
-        match_ec_options = rule["match_ec"]
-        if match_ec_options and not is_ec_notification:
-            return "Notification has not been created by the Event Console."
+    matches_ec_alerts = ec_alerts_selected or all_events_selected
+    matches_only_ec_alerts = ec_alerts_selected and (bool(match_ec) or not other_events_selected)
 
-        if match_ec_options:
-            # Match Event Console rule ID
-            if (
-                "match_rule_id" in match_ec_options
-                and context["EC_RULE_ID"] not in match_ec_options["match_rule_id"]
-            ):
-                return "EC Event has rule ID '{}', but '{}' is required".format(
-                    context["EC_RULE_ID"],
-                    match_ec_options["match_rule_id"],
-                )
+    if "EC_ID" in context:
+        if not matches_ec_alerts:
+            return "Notification has been created by the Event Console."
+        if not match_ec:
+            return None
+        return (
+            _rbn_match_ec_rule_id(match_ec, context)
+            or _rbn_match_ec_priority(match_ec, context)
+            or _rbn_match_ec_facility(match_ec, context)
+            or _rbn_match_ec_comment(match_ec, context)
+        )
 
-            # Match syslog priority of event
-            if "match_priority" in match_ec_options:
-                prio_from, prio_to = match_ec_options["match_priority"]
-                if prio_from > prio_to:
-                    prio_to, prio_from = prio_from, prio_to
-                    p = int(context["EC_PRIORITY"])
-                    if p < prio_from or p > prio_to:
-                        return (
-                            f"Event has priority {p}, but matched range is {prio_from} .. {prio_to}"
-                        )
-
-            # Match syslog facility of event
-            if "match_facility" in match_ec_options:
-                if match_ec_options["match_facility"] != int(context["EC_FACILITY"]):
-                    return "Wrong syslog facility {}, required is {}".format(
-                        context["EC_FACILITY"],
-                        match_ec_options["match_facility"],
-                    )
-
-            # Match event comment
-            if "match_comment" in match_ec_options:
-                r = regex(match_ec_options["match_comment"])
-                if not r.search(context["EC_COMMENT"]):
-                    return (
-                        "The event comment '{}' does not match the regular expression '{}'".format(
-                            context["EC_COMMENT"],
-                            match_ec_options["match_comment"],
-                        )
-                    )
+    if matches_only_ec_alerts:
+        return "Notification has not been created by the Event Console."
     return None
 
 
@@ -1619,11 +1768,10 @@ def rbn_object_contact_names(
     config_contacts: ConfigContacts,
     fallback_email: str,
 ) -> list[ContactName]:
-    commasepped = context.get("CONTACTS")
-    if commasepped == "?":
+    if context.get("CONTACTS") == "?":
         logger.info(
-            "Warning: Contacts of %s cannot be determined. Using fallback contacts",
-            events.find_host_service_in_context(context),
+            "Warning: Contacts of %(host_service)s cannot be determined. Using fallback contacts",
+            {"host_service": events.find_host_service_in_context(context)},
         )
         return [
             str(contact["name"])
@@ -1631,11 +1779,14 @@ def rbn_object_contact_names(
                 config_contacts=config_contacts, fallback_email=fallback_email
             )
         ]
+    return _determined_object_contact_names(context)
 
-    if commasepped:
-        return commasepped.split(",")
 
-    return []
+def _determined_object_contact_names(context: EventContext) -> list[ContactName]:
+    commasepped = context.get("CONTACTS")
+    if not commasepped or commasepped == "?":
+        return []
+    return commasepped.split(",")
 
 
 def rbn_all_contacts(
@@ -1701,13 +1852,10 @@ def rbn_emails_contacts(emails: list[str]) -> list[str]:
 def create_plugin_context(
     enriched_context: EnrichedEventContext,
     params: NotifyPluginParamsDict,
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
 ) -> NotificationContext:
     plugin_context = NotificationContext({})
     plugin_context.update(cast(Mapping[str, str], enriched_context))  # Make a real copy
-
-    if "proxy_url" in params:
-        params = events.convert_proxy_params(params)
 
     events.add_to_event_context(plugin_context, "PARAMETER", params, get_http_proxy)
     return plugin_context
@@ -1715,7 +1863,7 @@ def create_plugin_context(
 
 def create_bulk_parameter_context(
     params: NotifyPluginParamsDict,
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
 ) -> list[str]:
     dict_context = create_plugin_context({}, params, get_http_proxy)
     return [
@@ -1731,15 +1879,12 @@ def path_to_notification_script(plugin_name: NotificationPluginNameStr) -> str |
 
     # Call actual script without any arguments
     local_path = cmk.utils.paths.local_notifications_dir / plugin_name
-    if local_path.exists():
-        path = local_path
-    else:
-        path = cmk.utils.paths.notifications_dir / plugin_name
+    path = local_path if local_path.exists() else cmk.utils.paths.notifications_dir / plugin_name
 
     if not path.exists():
-        logger.info("Notification plug-in '%s' not found", plugin_name)
-        logger.info("  not in %s", cmk.utils.paths.notifications_dir)
-        logger.info("  and not in %s", cmk.utils.paths.local_notifications_dir)
+        logger.info("Notification plug-in '%(plugin)s' not found", {"plugin": plugin_name})
+        logger.info("  not in %(dir)s", {"dir": cmk.utils.paths.notifications_dir})
+        logger.info("  and not in %(dir)s", {"dir": cmk.utils.paths.local_notifications_dir})
         return None
 
     return str(path)
@@ -1768,7 +1913,7 @@ def call_notification_script(
     )
 
     def plugin_log(s: str) -> None:
-        logger.info("     %s", s)
+        logger.info("     %(msg)s", {"msg": s})
 
     # Call actual script without any arguments
     path = path_to_notification_script(plugin_name)
@@ -1877,46 +2022,48 @@ def notification_script_env(plugin_context: NotificationContext) -> PluginNotifi
 # 2. Notifications for async local delivery. Contain key "plugin"
 # 3. Notifications that *were* forwarded (e.g. received from a slave). Contain neither of both.
 # Spool files of type 1 are not handled here!
-def handle_spoolfile(
+def _handle_spoolfile(
     spoolfile: str,
-    host_parameters_cb: Callable[[HostName, NotificationPluginNameStr], Mapping[str, object]],
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
-    rules: Iterable[EventRule],
-    parameters: NotificationParameterSpecs,
+    get_http_proxy: events.ProxyGetter,
+    *,
+    notification_config: NotificationConfig,
     define_servicegroups: Mapping[str, str],
     config_contacts: ConfigContacts,
-    fallback_email: str,
-    fallback_format: _FallbackFormat,
-    plugin_timeout: int,
     all_timeperiods: TimeperiodSpecs,
-    spooling: Literal["local", "remote", "both", "off"],
-    backlog_size: int,
+    timeperiods_active: _CoreTimeperiodsActive,
+    debug: bool,
 ) -> int:
     notif_uuid = spoolfile.rsplit("/", 1)[-1]
     logger.info("----------------------------------------------------------------------")
     data = None
+    spoolfile_path = Path(spoolfile)
     try:
-        if not Path(spoolfile).exists():
-            logger.warning("Skipping missing spoolfile %s.", notif_uuid[:8])
+        if not spoolfile_path.exists():
+            logger.warning("Skipping missing spoolfile %(uuid)s.", {"uuid": notif_uuid[:8]})
             return 2
-        data = store.load_object_from_file(Path(spoolfile), default={}, lock=True)
+
+        with fileio.locked(spoolfile_path):
+            data = store.load_object_from_file(spoolfile_path, default={}, debug=False)
+
         if not data:
-            logger.warning("Skipping empty spool file %s", notif_uuid[:8])
+            logger.warning("Skipping empty spool file %(uuid)s", {"uuid": notif_uuid[:8]})
             return 2
 
         if "plugin" in data:
             plugin_context = data["context"]
             plugin_name = data["plugin"]
             logger.info(
-                "Got spool file %s (%s) for local delivery via %s",
-                notif_uuid[:8],
-                events.find_host_service_in_context(plugin_context),
-                (plugin_name),
+                "Got spool file %(uuid)s (%(host_service)s) for local delivery via %(plugin)s",
+                {
+                    "uuid": notif_uuid[:8],
+                    "host_service": events.find_host_service_in_context(plugin_context),
+                    "plugin": (plugin_name),
+                },
             )
             return call_notification_script(
                 plugin_name=plugin_name,
                 plugin_context=plugin_context,
-                plugin_timeout=plugin_timeout,
+                plugin_timeout=notification_config.plugin_timeout,
                 is_spoolfile=True,
             )
 
@@ -1925,25 +2072,23 @@ def handle_spoolfile(
         # several or no actual plugins.
         raw_context = data["context"]
         logger.info(
-            "Got spool file %s (%s) from remote host for local delivery.",
-            notif_uuid[:8],
-            events.find_host_service_in_context(raw_context),
+            "Got spool file %(uuid)s (%(host_service)s) from remote host for local delivery.",
+            {
+                "uuid": notif_uuid[:8],
+                "host_service": events.find_host_service_in_context(raw_context),
+            },
         )
 
-        store_notification_backlog(raw_context, backlog_size=backlog_size)
-        locally_deliver_raw_context(
+        store_notification_backlog(raw_context, backlog_size=notification_config.backlog_size)
+        _locally_deliver_raw_context(
             raw_context,
-            host_parameters_cb,
             get_http_proxy,
-            rules=rules,
-            parameters=parameters,
+            notification_config=notification_config,
             define_servicegroups=define_servicegroups,
             config_contacts=config_contacts,
-            plugin_timeout=plugin_timeout,
-            fallback_email=fallback_email,
-            fallback_format=fallback_format,
-            spooling=spooling,
             all_timeperiods=all_timeperiods,
+            timeperiods_active=timeperiods_active,
+            debug=debug,
         )
         # TODO: It is a bug that we don't transport result information and monitoring history
         # entries back to the origin site. The intermediate or final results should be sent back to
@@ -1955,8 +2100,10 @@ def handle_spoolfile(
         return 0  # No error handling for async delivery
 
     except Exception:
-        logger.exception("ERROR while processing %s:", spoolfile)
-        logger.error("Content: %r", data)
+        logger.exception(
+            "ERROR while processing %(spoolfile)s. Content: %(content)r",
+            {"spoolfile": spoolfile, "content": data},
+        )
         return 2
 
 
@@ -1979,6 +2126,8 @@ def do_bulk_notify(
     params: NotifyPluginParamsDict,
     plugin_context: NotificationContext,
     bulk: NotifyBulkParameters,
+    *,
+    bulk_root: Path,
 ) -> None:
     # First identify the bulk. The following elements identify it:
     # 1. contact
@@ -2088,27 +2237,67 @@ def do_bulk_notify(
             ]
         )
 
-    logger.info("    --> storing for bulk notification %s", "|".join(bulk_path))
-    bulk_dir = _create_bulk_dir(bulk_path)
+    logger.info(
+        "    --> storing for bulk notification %(bulk_path)s",
+        {"bulk_path": "|".join(bulk_path)},
+    )
+    bulk_dir = _create_bulk_dir(bulk_root, _bulk_dirname(bulk_path), bulk_path)
     notify_uuid = str(uuid.uuid4())
     filename_new = bulk_dir / f"{notify_uuid}.new"
     filename_final = bulk_dir / notify_uuid
     filename_new.write_text(f"{(params, plugin_context)!r}\n")
     filename_new.rename(filename_final)  # We need an atomic creation!
-    logger.info("        - stored in %s", filename_final)
+    logger.info("        - stored in %(filename)s", {"filename": filename_final})
+
+    # Only now, so that a sender that removed it while the notification was being
+    # stored cannot leave the bulk without it
+    if bulk_dir.name != (readable := _readable_bulk_dirname(bulk_path)):
+        try:
+            _ensure_bulk_id_file(bulk_dir, readable)
+        except OSError:
+            # The notification is stored, only the GUI shows the hashed name
+            logger.exception(
+                "        - cannot write bulk ID to %(bulk_dir)s:", {"bulk_dir": bulk_dir}
+            )
 
 
-def _create_bulk_dir(bulk_path: Sequence[str]) -> Path:
-    bulk_dir = Path(
-        notification_bulkdir,
-        bulk_path[0],
-        bulk_path[1],
-        ",".join([b.replace("/", "\\") for b in bulk_path[2:]]),
-    )
+# Longest file name most file systems allow (NAME_MAX)
+_MAX_BULK_DIRNAME_BYTES = 255
+_BULK_ID_FILE = ".bulk_id"
+
+
+def _readable_bulk_dirname(bulk_path: Sequence[str]) -> str:
+    return ",".join([b.replace("/", "\\") for b in bulk_path[2:]])
+
+
+def _bulk_dirname(bulk_path: Sequence[str]) -> str:
+    # The interval or time period and the count stay readable, bulk_parts() parses them.
+    # The grouping values are replaced by a hash if they would make the name too long.
+    # A time period name long enough to exceed the limit on its own still fails, the
+    # notification is then reported as failed.
+    readable = _readable_bulk_dirname(bulk_path)
+    if len(os.fsencode(readable)) <= _MAX_BULK_DIRNAME_BYTES:
+        return readable
+    interval_and_count = ",".join([b.replace("/", "\\") for b in bulk_path[2:4]])
+    digest = hashlib.sha256(repr(tuple(bulk_path[4:])).encode("utf-8")).hexdigest()
+    return f"{interval_and_count},sha256:{digest}"
+
+
+def _create_bulk_dir(bulk_root: Path, dirname: str, bulk_path: Sequence[str]) -> Path:
+    bulk_dir = bulk_root / bulk_path[0] / bulk_path[1] / dirname
     if not bulk_dir.exists():
-        bulk_dir.mkdir(parents=True)
-        logger.info("        - created bulk directory %s", bulk_dir)
+        bulk_dir.mkdir(parents=True, exist_ok=True)
+        logger.info("        - created bulk directory %(bulk_dir)s", {"bulk_dir": bulk_dir})
     return bulk_dir
+
+
+def _ensure_bulk_id_file(bulk_dir: Path, readable: str) -> None:
+    # Lets admins map the hashed directory back to its bulk
+    if (bulk_id_file := bulk_dir / _BULK_ID_FILE).exists():
+        return
+    tmp_file = bulk_dir / f"{_BULK_ID_FILE}.{uuid.uuid4()}.new"
+    tmp_file.write_text(readable, encoding="utf-8", errors="surrogateescape")
+    tmp_file.rename(bulk_id_file)
 
 
 def bulk_parts(method_dir: str, bulk: str) -> tuple[int | None, str | None, int] | None:
@@ -2122,13 +2311,15 @@ def bulk_parts(method_dir: str, bulk: str) -> tuple[int | None, str | None, int]
         if entry[0] == "timeperiod" and len(entry) == 2:
             interval, timeperiod = None, entry[1]
         else:
-            logger.info("Skipping invalid bulk directory %s", method_dir)
+            logger.info(
+                "Skipping invalid bulk directory %(method_dir)s", {"method_dir": method_dir}
+            )
             return None
 
     try:
         count = int(parts[1])
     except ValueError:
-        logger.info("Skipping invalid bulk directory %s", method_dir)
+        logger.info("Skipping invalid bulk directory %(method_dir)s", {"method_dir": method_dir})
         return None
 
     return interval, timeperiod, count
@@ -2137,11 +2328,12 @@ def bulk_parts(method_dir: str, bulk: str) -> tuple[int | None, str | None, int]
 def bulk_uuids(bulk_dir: str) -> tuple[UUIDs, float]:
     uuids, oldest = [], time.time()
     for notify_uuid in os.listdir(bulk_dir):  # 4ded0fa2-f0cd-4b6a-9812-54374a04069f
-        if notify_uuid.endswith(".new"):
+        if notify_uuid.endswith(".new") or notify_uuid.startswith("."):
             continue
         if len(notify_uuid) != 36:
             logger.info(
-                "Skipping invalid notification file %s", os.path.join(bulk_dir, notify_uuid)
+                "Skipping invalid notification file %(path)s",
+                {"path": os.path.join(bulk_dir, notify_uuid)},
             )
             continue
 
@@ -2158,15 +2350,53 @@ def remove_if_orphaned(bulk_dir: str, max_age: float, ref_time: float | None = N
 
     dirage = ref_time - os.stat(bulk_dir).st_mtime
     if dirage > max_age:
-        logger.info("Warning: removing orphaned empty bulk directory %s", bulk_dir)
+        logger.info(
+            "Warning: removing orphaned empty bulk directory %(bulk_dir)s",
+            {"bulk_dir": bulk_dir},
+        )
         try:
-            os.rmdir(bulk_dir)
+            _remove_bulk_dir(bulk_dir)
         except Exception as e:
-            logger.info("    -> Error removing it: %s", e)
+            logger.info("    -> Error removing it: %(error)s", {"error": e})
 
 
-def find_bulks(only_ripe: bool, *, bulk_interval: int) -> NotifyBulks:
-    if not os.path.exists(notification_bulkdir):
+def _remove_bulk_dir(bulk_dir: str) -> None:
+    try:
+        os.rmdir(bulk_dir)
+    except OSError:
+        # Only remove the bulk ID file (and leftovers of writing it) if no
+        # notification is left or being stored
+        entries = os.listdir(bulk_dir)
+        if not entries or any(not e.startswith(".") for e in entries):
+            raise
+        for entry in entries:
+            with suppress(FileNotFoundError):
+                os.remove(os.path.join(bulk_dir, entry))
+        os.rmdir(bulk_dir)
+
+
+def _readable_bulk_id(bulk_dir: str, dirname: str) -> str:
+    # Only hashed directory names have a bulk ID file, see _bulk_dirname()
+    if ",sha256:" not in dirname:
+        return dirname
+    try:
+        return (
+            Path(bulk_dir, _BULK_ID_FILE).read_text(encoding="utf-8", errors="surrogateescape")
+            or dirname
+        )
+    except OSError:
+        # Only cosmetic, must not keep the bulk from being sent
+        return dirname
+
+
+def find_bulks(
+    only_ripe: bool,
+    *,
+    bulk_root: Path,
+    bulk_interval: int,
+    timeperiods_active: _CoreTimeperiodsActive,
+) -> NotifyBulks:
+    if not bulk_root.exists():
         return []
 
     def listdir_visible(path: str) -> list[str]:
@@ -2174,8 +2404,8 @@ def find_bulks(only_ripe: bool, *, bulk_interval: int) -> NotifyBulks:
 
     bulks: NotifyBulks = []
     now = time.time()
-    for contact in listdir_visible(notification_bulkdir):
-        contact_dir = os.path.join(notification_bulkdir, contact)
+    for contact in listdir_visible(str(bulk_root)):
+        contact_dir = os.path.join(bulk_root, contact)
         for method in listdir_visible(contact_dir):
             method_dir = os.path.join(contact_dir, method)
             for bulk in listdir_visible(method_dir):
@@ -2195,32 +2425,46 @@ def find_bulks(only_ripe: bool, *, bulk_interval: int) -> NotifyBulks:
 
                 if interval is not None:
                     if age >= interval:
-                        logger.info("Bulk %s is ripe: age %d >= %d", bulk_dir, age, interval)
+                        logger.info(
+                            "Bulk %(bulk_dir)s is ripe: age %(age)d >= %(interval)d",
+                            {"bulk_dir": bulk_dir, "age": age, "interval": interval},
+                        )
                     elif len(uuids) >= count:
-                        logger.info("Bulk %s is ripe: count %d >= %d", bulk_dir, len(uuids), count)
+                        logger.info(
+                            "Bulk %(bulk_dir)s is ripe: count %(count)d >= %(threshold)d",
+                            {"bulk_dir": bulk_dir, "count": len(uuids), "threshold": count},
+                        )
                     else:
                         logger.info(
-                            "Bulk %s is not ripe yet (age: %d, count: %d)!",
-                            bulk_dir,
-                            age,
-                            len(uuids),
+                            "Bulk %(bulk_dir)s is not ripe yet (age: %(age)d, count: %(count)d)!",
+                            {"bulk_dir": bulk_dir, "age": age, "count": len(uuids)},
                         )
                         if only_ripe:
                             continue
 
-                    bulks.append((bulk_dir, age, interval, "n.a.", count, uuids))
+                    bulks.append(
+                        (
+                            bulk_dir,
+                            age,
+                            interval,
+                            "n.a.",
+                            count,
+                            uuids,
+                            _readable_bulk_id(bulk_dir, bulk),
+                        )
+                    )
                 else:
                     assert timeperiod is not None  # TODO: Improve typing of bulk_parts()
                     try:
-                        active = timeperiod_active(TimeperiodName(timeperiod))
+                        active = timeperiods_active.get(TimeperiodName(timeperiod))
                     except Exception:
                         # This prevents sending bulk notifications if a
                         # livestatus connection error appears. It also implies
                         # that an ongoing connection error will hold back bulk
                         # notifications.
                         logger.info(
-                            "Error while checking activity of time period %s: assuming active",
-                            timeperiod,
+                            "Error while checking activity of time period %(timeperiod)s: assuming active",
+                            {"timeperiod": timeperiod},
                         )
                         active = True
 
@@ -2229,60 +2473,88 @@ def find_bulks(only_ripe: bool, *, bulk_interval: int) -> NotifyBulks:
                         # can be very long (The default would be 10s).
                         if now % 600 <= bulk_interval:
                             logger.info(
-                                "Bulk %s is not ripe yet (time period %s: active, count: %d)",
-                                bulk_dir,
-                                timeperiod,
-                                len(uuids),
+                                "Bulk %(bulk_dir)s is not ripe yet (time period %(timeperiod)s: active, count: %(count)d)",
+                                {
+                                    "bulk_dir": bulk_dir,
+                                    "timeperiod": timeperiod,
+                                    "count": len(uuids),
+                                },
                             )
 
                         if only_ripe:
                             continue
                     elif active is False:
                         logger.info(
-                            "Bulk %s is ripe: time period %s has ended", bulk_dir, timeperiod
+                            "Bulk %(bulk_dir)s is ripe: time period %(timeperiod)s has ended",
+                            {"bulk_dir": bulk_dir, "timeperiod": timeperiod},
                         )
                     elif len(uuids) >= count:
-                        logger.info("Bulk %s is ripe: count %d >= %d", bulk_dir, len(uuids), count)
+                        logger.info(
+                            "Bulk %(bulk_dir)s is ripe: count %(count)d >= %(threshold)d",
+                            {"bulk_dir": bulk_dir, "count": len(uuids), "threshold": count},
+                        )
                     else:
                         logger.info(
-                            "Bulk %s is ripe: time period %s is not known anymore",
-                            bulk_dir,
-                            timeperiod,
+                            "Bulk %(bulk_dir)s is ripe: time period %(timeperiod)s is not known anymore",
+                            {"bulk_dir": bulk_dir, "timeperiod": timeperiod},
                         )
 
-                    bulks.append((bulk_dir, age, "n.a.", timeperiod, count, uuids))
+                    bulks.append(
+                        (
+                            bulk_dir,
+                            age,
+                            "n.a.",
+                            timeperiod,
+                            count,
+                            uuids,
+                            _readable_bulk_id(bulk_dir, bulk),
+                        )
+                    )
     return bulks
 
 
-def send_ripe_bulks(
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+def _send_ripe_bulks(
+    get_http_proxy: events.ProxyGetter,
+    timeperiods_active: _CoreTimeperiodsActive,
     *,
     bulk_interval: int,
     plugin_timeout: int,
+    debug: bool,
 ) -> None:
-    ripe = find_bulks(True, bulk_interval=bulk_interval)
+    ripe = find_bulks(
+        True,
+        bulk_root=Path(notification_bulkdir),
+        bulk_interval=bulk_interval,
+        timeperiods_active=timeperiods_active,
+    )
     if ripe:
-        logger.info("Sending out %d ripe bulk notifications", len(ripe))
-        for bulk in ripe:
+        logger.info("Sending out %(num_ripe)d ripe bulk notifications", {"num_ripe": len(ripe)})
+        for bulk_dir, _age, _interval, _timeperiod, _count, uuids, _bulk_id in ripe:
             try:
-                notify_bulk(bulk[0], bulk[-1], get_http_proxy, plugin_timeout=plugin_timeout)
+                notify_bulk(
+                    bulk_dir, uuids, get_http_proxy, plugin_timeout=plugin_timeout, debug=debug
+                )
             except Exception:
-                if cmk.ccc.debug.enabled():
+                if debug:
                     raise
-                logger.exception("Error sending bulk %s:", bulk[0])
+                logger.exception("Error sending bulk %(bulk)s:", {"bulk": bulk_dir})
 
 
 def notify_bulk(
     dirname: str,
     uuids: UUIDs,
-    get_http_proxy: Callable[[tuple[str, str]], HTTPProxyConfig],
+    get_http_proxy: events.ProxyGetter,
     *,
     plugin_timeout: int,
+    debug: bool,
 ) -> None:
     parts = dirname.split("/")
     contact = parts[-3]
     plugin_name = cast(NotificationPluginNameStr, parts[-2])
-    logger.info("   -> %s/%s %s", contact, plugin_name, dirname)
+    logger.info(
+        "   -> %(contact)s/%(plugin)s %(dirname)s",
+        {"contact": contact, "plugin": plugin_name, "dirname": dirname},
+    )
     # If new entries are created in this directory while we are working
     # on it, nothing bad happens. It's just that we cannot remove
     # the directory after our work. It will be the starting point for
@@ -2292,12 +2564,15 @@ def notify_bulk(
     unhandled_uuids: UUIDs = []
     for mtime, notify_uuid in uuids:
         try:
-            params, context = store.load_object_from_file(Path(dirname) / notify_uuid, default=None)
+            params, context = store.load_object_from_file(
+                Path(dirname) / notify_uuid, default=None, debug=False
+            )
         except Exception as e:
-            if cmk.ccc.debug.enabled():
+            if debug:
                 raise
             logger.info(
-                "    Deleting corrupted or empty bulk file %s/%s: %s", dirname, notify_uuid, e
+                "    Deleting corrupted or empty bulk file %(dirname)s/%(uuid)s: %(error)s",
+                {"dirname": dirname, "uuid": notify_uuid, "error": e},
             )
             continue
 
@@ -2356,18 +2631,23 @@ def notify_bulk(
             try:
                 os.remove(path)
             except Exception as e:
-                logger.info("Cannot remove %s: %s", path, e)
+                logger.info("Cannot remove %(path)s: %(error)s", {"path": path, "error": e})
 
     # Repeat with unhandled uuids (due to different parameters)
     if unhandled_uuids:
-        notify_bulk(dirname, unhandled_uuids, get_http_proxy, plugin_timeout=plugin_timeout)
+        notify_bulk(
+            dirname, unhandled_uuids, get_http_proxy, plugin_timeout=plugin_timeout, debug=debug
+        )
 
     # Remove directory. Not necessary if emtpy
     try:
-        os.rmdir(dirname)
+        _remove_bulk_dir(dirname)
     except Exception as e:
         if not unhandled_uuids:
-            logger.info("Warning: cannot remove directory %s: %s", dirname, e)
+            logger.info(
+                "Warning: cannot remove directory %(dirname)s: %(error)s",
+                {"dirname": dirname, "error": e},
+            )
 
 
 def call_bulk_notification_script(
@@ -2396,8 +2676,8 @@ def call_bulk_notification_script(
             )
         except subprocess.TimeoutExpired:
             logger.info(
-                "Notification plug-in did not finish within %d seconds. Terminating.",
-                plugin_timeout,
+                "Notification plug-in did not finish within %(timeout)d seconds. Terminating.",
+                {"timeout": plugin_timeout},
             )
             p.kill()
             stdout, stderr = p.communicate()
@@ -2405,14 +2685,13 @@ def call_bulk_notification_script(
 
     if exitcode := 1 if timed_out else p.returncode:
         logger.info(
-            "ERROR: script %s --bulk returned with exit code %s",
-            path,
-            exitcode,
+            "ERROR: script %(path)s --bulk returned with exit code %(exitcode)s",
+            {"path": path, "exitcode": exitcode},
         )
 
     output_lines = (stdout + stderr).splitlines()
     for line in output_lines:
-        logger.info("%s: %s", plugin_name, line.rstrip())
+        logger.info("%(plugin)s: %(line)s", {"plugin": plugin_name, "line": line.rstrip()})
 
     return NotificationResultCode(exitcode), output_lines
 
@@ -2441,18 +2720,21 @@ def store_notification_backlog(raw_context: EventContext, *, backlog_size: int) 
         path,
         default=[],
         lock=True,
+        debug=False,
     )[: backlog_size - 1]
     store.save_object_to_file(path, [raw_context] + backlog, pprint_value=False)
 
 
 def raw_context_from_backlog(nr: int) -> EventContext:
-    backlog = store.load_object_from_file(notification_logdir / "backlog.mk", default=[])
+    backlog = store.load_object_from_file(
+        notification_logdir / "backlog.mk", default=[], debug=False
+    )
 
     if nr < 0 or nr >= len(backlog):
         console.error(f"No notification number {nr} in backlog.", file=sys.stderr)
         sys.exit(2)
 
-    logger.info("Replaying notification %d from backlog...\n", nr)
+    logger.info("Replaying notification %(nr)d from backlog...\n", {"nr": nr})
     return backlog[nr]
 
 
@@ -2515,7 +2797,4 @@ def dead_nagios_variable(value: str) -> bool:
         return False
     if value[0] != "$" or value[-1] != "$":
         return False
-    for c in value[1:-1]:
-        if not c.isupper() and c != "_":
-            return False
-    return True
+    return all(c.isupper() or c == "_" for c in value[1:-1])

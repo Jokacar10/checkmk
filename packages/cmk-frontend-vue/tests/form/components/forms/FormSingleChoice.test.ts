@@ -6,9 +6,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormSingleChoice from '@/form/components/forms/FormSingleChoice.vue'
+import FormSingleChoice from '@/form/private/forms/FormSingleChoice.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const spec: FormSpec.SingleChoice = {
   type: 'single_choice',
@@ -52,11 +52,48 @@ test('FormSingleChoice renders something when noting is selected', () => {
   const element = screen.getByLabelText<HTMLInputElement>('fooLabel')
 
   expect(element).toHaveAccessibleName('fooLabel')
-  expect(element).toHaveTextContent('some input hint(required)')
+  expect(element).toHaveTextContent('some input hint')
+})
+
+test('FormSingleChoice marks required next to its label', () => {
+  const { container } = render(FormSingleChoice, {
+    props: {
+      spec,
+      data: null,
+      backendValidation: []
+    }
+  })
+
+  expect(screen.getByLabelText<HTMLInputElement>('fooLabel')).toHaveTextContent(/^some input hint$/)
+  expect(container.querySelector('label')).toHaveTextContent(/^fooLabel\s*\(required\)$/)
+})
+
+test('FormSingleChoice does not mark a dropdown with a default value required', () => {
+  render(FormSingleChoice, {
+    props: {
+      spec: { ...spec, has_default_value: true },
+      data: 'choice1',
+      backendValidation: []
+    }
+  })
+
+  expect(screen.queryByText('(required)')).not.toBeInTheDocument()
+})
+
+test('FormSingleChoice marks required in the dropdown without label and title', () => {
+  render(FormSingleChoice, {
+    props: {
+      spec: { ...spec, label: null, title: '' },
+      data: null,
+      backendValidation: []
+    }
+  })
+
+  expect(screen.getByRole('combobox')).toHaveTextContent('some input hint(required)')
 })
 
 test('FormSingleChoice updates data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: 'choice1',
     backendValidation: []
@@ -86,4 +123,20 @@ test('FormSingleChoice renders backend validation messages', async () => {
   })
 
   await screen.findByText('Backend error message')
+})
+
+test('FormSingleChoice displays no_elements_text when elements are empty', async () => {
+  const noElementsSpec = {
+    ...spec,
+    elements: []
+  }
+  render(FormSingleChoice, {
+    props: {
+      spec: noElementsSpec,
+      data: null,
+      backendValidation: []
+    }
+  })
+
+  await screen.findByText('no_text')
 })

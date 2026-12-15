@@ -8,15 +8,12 @@ import os
 import pwd
 import shlex
 import subprocess
-from typing import TYPE_CHECKING
-
-import psutil
-
-if TYPE_CHECKING:
-    from omdlib.contexts import SiteContext
-    from omdlib.version_info import VersionInfo
+from collections.abc import Callable, Sequence
+from typing import IO, Literal, overload
 
 from omdlib.site_paths import SitePaths
+lazy from omdlib.contexts import SiteContext
+lazy from omdlib.version_info import VersionInfo
 
 from cmk.ccc import tty
 from cmk.ccc.exceptions import MKTerminate
@@ -32,6 +29,14 @@ from cmk.ccc.exceptions import MKTerminate
 #   +----------------------------------------------------------------------+
 #   |  Helper functions for dealing with Linux users and groups            |
 #   '----------------------------------------------------------------------'
+
+# TERM: Tells command line tools (ls, grep, vim, etc.) how to use colors, move cursors, etc...
+# CMK_CONTAINERIZED: Detect when running inside container (e.g. used for omd update)
+KEEP = ["TERM", "CMK_CONTAINERIZED"]
+
+
+class UserDeletionError(Exception):
+    """The system user or group of a site could not be deleted."""
 
 
 def find_processes_of_user(username: str) -> list[str]:
@@ -49,30 +54,36 @@ def find_processes_of_user(username: str) -> list[str]:
         return []
 
 
-def groupdel(groupname: str) -> None:
+def _run_quietly(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def groupdel(
+    groupname: str,
+    run: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_quietly,
+) -> None:
+    """Raises UserDeletionError if the group cannot be deleted."""
     try:
-        completed_process = subprocess.run(
-            ["groupdel", groupname],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            close_fds=True,
-            encoding="utf-8",
-            check=False,
-        )
+        completed_process = run(["groupdel", groupname])
     except OSError as e:
-        raise MKTerminate("\n" + tty.error + f": Failed to delete group '{groupname}': {e}")
+        raise UserDeletionError(f"Failed to delete group '{groupname}': {e}") from e
 
     if completed_process.returncode:
-        raise MKTerminate(
-            "\n" + tty.error + f": Failed to delete group '{groupname}': {completed_process.stderr}"
-        )
+        raise UserDeletionError(f"Failed to delete group '{groupname}': {completed_process.stderr}")
 
 
 # TODO: Cleanup: Change uid/gid to int
 def useradd(
-    version_info: "VersionInfo",
-    site: "SiteContext",
+    version_info: VersionInfo,
+    site: SiteContext,
     uid: str | None = None,
     gid: str | None = None,
 ) -> None:
@@ -108,35 +119,29 @@ def _groupadd(groupname: str, gid: str | None = None) -> None:
         raise MKTerminate("Cannot create group for site user.")
 
 
-def _add_user_to_group(version_info: "VersionInfo", user: str, group: str) -> bool:
+def _add_user_to_group(version_info: VersionInfo, user: str, group: str) -> bool:
     cmd = version_info.ADD_USER_TO_GROUP % {"user": user, "group": group}
     return subprocess.call(shlex.split(cmd), stdout=subprocess.DEVNULL) == 0
 
 
-def userdel(name: str) -> None:
+def userdel(
+    name: str,
+    run: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_quietly,
+) -> None:
+    """Raises UserDeletionError if the user or its group cannot be deleted."""
     if user_exists(name):
         try:
-            completed_process = subprocess.run(
-                ["userdel", "-r", name],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                close_fds=True,
-                encoding="utf-8",
-                check=False,
-            )
+            completed_process = run(["userdel", "-r", name])
         except OSError as e:
-            raise MKTerminate("\n" + tty.error + f": Failed to delete user '{name}': {e}")
+            raise UserDeletionError(f"Failed to delete user '{name}': {e}") from e
 
         if completed_process.returncode:
-            raise MKTerminate(
-                "\n" + tty.error + f": Failed to delete user '{name}': {completed_process.stderr}"
-            )
+            raise UserDeletionError(f"Failed to delete user '{name}': {completed_process.stderr}")
 
     # On some OSes (e.g. debian) the group is automatically removed if
     # it bears the same name as the user. So first check for the group.
     if group_exists(name):
-        groupdel(name)
+        groupdel(name, run)
 
 
 def user_id(name: str) -> bool | int:
@@ -166,13 +171,8 @@ def group_id(name: str) -> int:
     return grp.getgrnam(name).gr_gid
 
 
-def user_logged_in(name: str) -> bool:
-    """Check if processes of named user are existing"""
-    return any(p for p in psutil.process_iter() if p.username() == name)
-
-
 def user_verify(
-    version_info: "VersionInfo", site: "SiteContext", allow_populated: bool = False
+    version_info: VersionInfo, site: SiteContext, allow_populated: bool = False
 ) -> bool:
     name = site.name
     site_home = SitePaths.from_site_name(site.name).home
@@ -203,7 +203,7 @@ def user_verify(
         )
 
     group = _group_by_id(user.pw_gid)
-    if group is None or group.gr_name != name:
+    if group.gr_name != name:
         raise MKTerminate(tty.error + ": primary group for siteuser must be %s" % name)
 
     if not _user_has_group(version_info.APACHE_USER, name):
@@ -234,9 +234,7 @@ def _user_has_group(user: str, group: str) -> bool:
         if g.gr_name == group:
             return True
         g = _group_by_id(group_id(group))
-        if user in g.gr_mem:
-            return True
-        return False
+        return user in g.gr_mem
     except Exception:
         return False
 
@@ -249,8 +247,8 @@ def _group_by_id(id_: int) -> grp.struct_group:
     return grp.getgrgid(id_)
 
 
-def switch_to_site_user(site: "SiteContext") -> None:
-    p = pwd.getpwnam(site.name)
+def switch_to_site_user(site_name: str) -> None:
+    p = pwd.getpwnam(site_name)
     uid = p.pw_uid
     gid = p.pw_gid
     os.chdir(p.pw_dir)
@@ -262,9 +260,87 @@ def switch_to_site_user(site: "SiteContext") -> None:
     # If you know something better, that does not rely on an external
     # command (and that does not try to parse around /etc/group, of
     # course), then please tell mk -> mk@mathias-kettner.de.
-    os.setgroups(_groups_of(site.name))
+    os.setgroups(_groups_of(site_name))
     os.setuid(uid)
     os.umask(0o077)
+
+
+def run_as_site_user(
+    user: str,
+    command: list[str],
+    capture_output: bool,
+    stdin: int | IO[bytes] | None = None,
+    pass_fds: Sequence[int] = (),
+) -> subprocess.CompletedProcess[str]:
+    passwd = pwd.getpwnam(user)
+    return subprocess.run(
+        command,
+        capture_output=capture_output,
+        check=False,
+        close_fds=True,
+        cwd=passwd.pw_dir,
+        encoding="utf-8",
+        env={key: value for key in KEEP if (value := os.environ.get(key)) is not None},
+        extra_groups=os.getgrouplist(user, passwd.pw_gid),
+        group=passwd.pw_gid,
+        pass_fds=pass_fds,
+        stdin=stdin,
+        umask=0o077,
+        user=user,
+    )
+
+
+@overload
+def popen_as_site_user(
+    user: str,
+    command: list[str],
+    encoding: Literal["utf-8"],
+    stdin: int | IO[str] | None,
+    stdout: int | IO[str] | None,
+    stderr: int | IO[str] | None,
+    pass_fds: Sequence[int] = (),
+) -> subprocess.Popen[str]: ...
+
+
+@overload
+def popen_as_site_user(
+    user: str,
+    command: list[str],
+    encoding: Literal[None],
+    stdin: int | IO[str] | None,
+    stdout: int | IO[str] | None,
+    stderr: int | IO[str] | None,
+    pass_fds: Sequence[int] = (),
+) -> subprocess.Popen[bytes]: ...
+
+
+def popen_as_site_user(
+    user: str,
+    command: Sequence[str],
+    encoding: Literal["utf-8", None],
+    stdin: int | IO[str] | None,
+    stdout: int | IO[str] | None,
+    stderr: int | IO[str] | None,
+    pass_fds: Sequence[int] = (),
+) -> subprocess.Popen[str] | subprocess.Popen[bytes]:
+    # This function should really have a context manager. We don't touch this functionality here for
+    # stability of the 2.4., but please don't add new call sites.
+    passwd = pwd.getpwnam(user)
+    return subprocess.Popen(
+        command,
+        close_fds=True,
+        cwd=passwd.pw_dir,
+        encoding=encoding,
+        env={key: value for key in KEEP if (value := os.environ.get(key)) is not None},
+        extra_groups=os.getgrouplist(user, passwd.pw_gid),
+        group=passwd.pw_gid,
+        pass_fds=pass_fds,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        umask=0o077,
+        user=user,
+    )
 
 
 def _groups_of(username: str) -> list[int]:

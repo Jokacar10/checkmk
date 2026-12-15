@@ -21,13 +21,18 @@ mod cli;
 mod pwstore;
 mod version;
 
-const DEFAULT_USER_AGENT: &str = "checkmk-active-httpv2/2.4.0";
+const DEFAULT_USER_AGENT: &str = "checkmk-active-httpv2/2.6.0";
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = Cli::parse();
 
     init_tracing(args.logging_level(), args.debug_headers, args.debug_content);
+
+    if let Err(e) = args.validate() {
+        eprintln!("Error: {}", e);
+        std::process::exit(3);
+    }
 
     let (client_cfg, request_cfg, request_information, check_params) = make_configs(args);
     let output = Output::from_check_results(
@@ -157,6 +162,7 @@ fn make_configs(
                 .map(map_tls_version)
                 .or(args.tls_version.as_ref().map(map_tls_version)),
             max_tls_version: args.tls_version.as_ref().map(map_tls_version),
+            tls_compatibility_mode: args.tls_compatibility_mode,
             collect_tls_info: args.certificate_levels.is_some(),
             ignore_proxy_env: args.ignore_proxy_env,
             proxy_url: args.proxy_url,
@@ -247,6 +253,11 @@ fn make_configs(
                 (x, Some(y)) => LowerLevels::warn_crit(x, y),
             }),
             disable_certificate_verification: args.disable_certificate_verification,
+            content_search_fail_state: args
+                .content_search_fail_state
+                .as_ref()
+                .map(map_content_search_fail_state)
+                .unwrap_or(State::Crit),
         },
     )
 }
@@ -257,6 +268,15 @@ fn map_tls_version(tls_version: &cli::TlsVersion) -> TlsVersion {
         cli::TlsVersion::Tls11 => TlsVersion::TLS_1_1,
         cli::TlsVersion::Tls12 => TlsVersion::TLS_1_2,
         cli::TlsVersion::Tls13 => TlsVersion::TLS_1_3,
+    }
+}
+
+fn map_content_search_fail_state(fail_state: &cli::ContentSearchFailState) -> State {
+    match *fail_state {
+        cli::ContentSearchFailState::Ok => State::Ok,
+        cli::ContentSearchFailState::Warning => State::Warn,
+        cli::ContentSearchFailState::Critical => State::Crit,
+        cli::ContentSearchFailState::Unknown => State::Unknown,
     }
 }
 

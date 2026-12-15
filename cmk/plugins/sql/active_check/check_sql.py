@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="no-untyped-call"
+
 # DB2 support requires installation of the IBM Data Server Client:
 #  http://www-01.ibm.com/support/docview.wss?uid=swg27016878
 # as well as the ibm_db2 Python DBI driver for DB2:
@@ -11,19 +15,29 @@
 # SQLAnywhere support requires installation of the SAP SQL Anywhere binaries, the `sqlanydb` python
 # package, and certain environment variables set in the site's runtime environment. See the checkman
 # documentation for more information.
-"""Checkmk SQL Database Request Check"""
+"""check_sql
+
+Checkmk SQL Database Request Check
+"""
 
 import argparse
 import logging
 import os
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any, NoReturn
 
-from cmk.utils.password_store import lookup as password_store_lookup
+lazy import oracledb  # type: ignore[import-not-found]
+lazy import psycopg2
+lazy import pymssql
+lazy import pymysql
+
+from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option
+from cmk.server_side_programs.v1 import configure_logging
 
 LOG = logging.getLogger(__name__)
+
+PASSWORD_OPTION = "password"
 
 DEFAULT_PORTS = {
     "postgres": 5432,
@@ -54,7 +68,8 @@ def sql_cmd_piece(values: str) -> str:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse commandline arguments (incl password store and logging set up)"""
     help_fmt = argparse.RawDescriptionHelpFormatter
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=help_fmt)
+    prog, description = __doc__.split("\n\n")
+    parser = argparse.ArgumentParser(prog=prog, description=description, formatter_class=help_fmt)
     # flags
     parser.add_argument(
         "-v",
@@ -72,9 +87,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "-m",
         "--metrics",
-        nargs="?",
+        default=None,
         metavar="METRIC_NAME",
-        const="performance_data",
         help="""Add performance data to the output. Store data with metric_name in RRD.""",
     )
     parser.add_argument(
@@ -156,21 +170,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         required=True,
         help="""Username for database access""",
     )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "--password-reference",
-        help="Password store reference of the password for the database access.",
-    )
-    group.add_argument(
-        "-p",
-        "--password",
-        help="""Password for database access""",
+    parser_add_secret_option(
+        parser, long=f"--{PASSWORD_OPTION}", help="Password for database access.", required=False
     )
     parser.add_argument(
-        "cmd",
+        "--sql-statement",
+        dest="cmd",
         metavar="SQL-Statement|Procedure",
         type=sql_cmd_piece,
-        nargs="+",
+        required=True,
         help="""Valid SQL-Statement for the selected database.
                              The statement must return at least a number and a
                              string, plus optional performance data.
@@ -183,21 +191,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                              output of the SQL-Statement""",
     )
     args = parser.parse_args(argv[1:])
-    args.cmd = " ".join(args.cmd)
 
     # LOGGING
-    fmt = "%(message)s"
-    if args.verbose > 1:
-        fmt = "%(levelname)s: %(lineno)s: " + fmt
-        if args.dbms == "mssql":
-            os.environ["TDSDUMP"] = "stdout"
-    logging.basicConfig(level=max(30 - 10 * args.verbose, 0), format=fmt)
+    if args.verbose > 1 and args.dbms == "mssql":
+        os.environ["TDSDUMP"] = "stdout"
+    configure_logging(max(30 - 10 * args.verbose, 0))
 
     # V-VERBOSE INFO
-    for key, val in args.__dict__.items():
-        if key in ("user", "password"):
-            val = "****"
-        LOG.debug("argparse: %s = %r", key, val)
+    for key, val in vars(args).items():
+        LOG.debug("argparse: %(key)s = %(value)r", {"key": key, "value": val})
     return args
 
 
@@ -218,20 +220,18 @@ def _default_execute(
     cursor: Any, cmd: str, inpt: Sequence[str], procedure: str
 ) -> list[tuple[Any, ...]]:
     if procedure:
-        LOG.info("SQL Procedure Name: %s", cmd)
-        LOG.info("Input Values: %s", inpt)
+        LOG.info("SQL Procedure Name: %(cmd)s", {"cmd": cmd})
+        LOG.info("Input Values: %(input)s", {"input": inpt})
         cursor.callproc(cmd, inpt)
-        LOG.debug("inpt after 'callproc' = %r", inpt)
+        LOG.debug("inpt after 'callproc' = %(input)r", {"input": inpt})
     else:
-        LOG.info("SQL Statement: %s", cmd)
+        LOG.info("SQL Statement: %(cmd)s", {"cmd": cmd})
         cursor.execute(cmd)
 
     return cursor.fetchall()
 
 
 def postgres_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> Any:
-    import psycopg2
-
     return psycopg2.connect(host=host, port=port, database=db_name, user=user, password=pwd)
 
 
@@ -242,9 +242,7 @@ def postgres_execute(
 
 
 def mysql_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> Any:
-    import pymysql
-
-    return pymysql.connect(host=host, port=port, db=db_name, user=user, passwd=pwd)
+    return pymysql.connect(host=host, port=port, db=db_name, user=user, passwd=pwd)  # type: ignore[deprecated]
 
 
 def mysql_execute(
@@ -254,8 +252,6 @@ def mysql_execute(
 
 
 def mssql_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> Any:
-    import pymssql
-
     return pymssql.connect(host=host, port=str(port), database=db_name, user=user, password=pwd)
 
 
@@ -263,10 +259,10 @@ def mssql_execute(
     cursor: Any, cmd: str, _inpt: Sequence[str], procedure: bool
 ) -> list[tuple[Any, ...]]:
     if procedure:
-        LOG.info("SQL Procedure Name: %s", cmd)
+        LOG.info("SQL Procedure Name: %(cmd)s", {"cmd": cmd})
         cmd = "EXEC " + cmd
     else:
-        LOG.info("SQL Statement: %s", cmd)
+        LOG.info("SQL Statement: %(cmd)s", {"cmd": cmd})
 
     cursor.execute(cmd)
 
@@ -274,11 +270,10 @@ def mssql_execute(
 
 
 def oracle_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> Any:
+    # Before the first use of the lazily imported oracledb, which is when it is looked up.
     sys.path.append(
         f"/usr/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
     )
-    import oracledb  # type: ignore[import-not-found]
-
     try:
         oracledb.init_oracle_client()
     except oracledb.DatabaseError as dbe:
@@ -299,11 +294,9 @@ def oracle_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> A
 def oracle_execute(
     cursor: Any, cmd: str, inpt: Sequence[str], procedure: bool
 ) -> list[tuple[Any, ...]]:
-    import oracledb
-
     if procedure:
-        LOG.info("SQL Procedure Name: %s", cmd)
-        LOG.info("Input Values: %s", inpt)
+        LOG.info("SQL Procedure Name: %(cmd)s", {"cmd": cmd})
+        LOG.info("Input Values: %(input)s", {"input": inpt})
 
         # In an earlier version, this code-branch
         # had been executed regardles of the dbms.
@@ -313,19 +306,19 @@ def oracle_execute(
         parameters = [*inpt, outvar]
         cursor.callproc(cmd, parameters)
 
-        LOG.debug("parameters after 'callproc' = %r", parameters)
-        LOG.debug("outvar = %r", outvar)
+        LOG.debug("parameters after 'callproc' = %(parameters)r", {"parameters": parameters})
+        LOG.debug("outvar = %(outvar)r", {"outvar": outvar})
 
         # for empty input this is just
         #  _res = outvar.getvalue()
         _res = ",".join(i.getvalue() for i in parameters)
 
-        LOG.debug("outvar.getvalue() = %r", _res)
+        LOG.debug("outvar.getvalue() = %(result)r", {"result": _res})
         params_result = _res.split(",")
-        LOG.debug("params_result = %r", params_result)
+        LOG.debug("params_result = %(params_result)r", {"params_result": params_result})
 
     else:
-        LOG.info("SQL Statement: %s", cmd)
+        LOG.info("SQL Statement: %(cmd)s", {"cmd": cmd})
         cursor.execute(cmd)
 
     return cursor.fetchall()
@@ -334,8 +327,8 @@ def oracle_execute(
 def db2_connect(host: str, port: int, db_name: str, user: str, pwd: str) -> Any:
     # IBM data server driver
     try:
-        import ibm_db  # type: ignore[import-untyped]
-        import ibm_db_dbi  # type: ignore[import-not-found]
+        import ibm_db  # type: ignore[import-untyped]  # ruff: ignore[import-outside-top-level]
+        import ibm_db_dbi  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
     except ImportError as exc:
         bail_out(3, "%s. Please install it via pip." % exc)
 
@@ -370,7 +363,7 @@ def sqlanywhere_connect(host: str, port: int, db_name: str, user: str, pwd: str)
         bail_out(3, message)
 
     try:
-        import sqlanydb  # type: ignore[import-not-found]
+        import sqlanydb  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
     except ImportError as exc:
         bail_out(3, f"{exc}. Please install via `omd[{site}]$ pip3 install sqlanydb`.")
 
@@ -428,7 +421,7 @@ def execute(
         cursor.close()
         connection.close()
 
-    LOG.info("SQL Result:\n%r", result)
+    LOG.info("SQL Result:\n%(result)r", {"result": result})
     return result
 
 
@@ -453,10 +446,7 @@ def process_result(
     number = float(row0[0])
 
     # handle case where sql query only results in one column
-    if len(row0) == 1:
-        text = "%s" % row0[0]
-    else:
-        text = "%s" % row0[1]
+    text = "%s" % row0[0] if len(row0) == 1 else "%s" % row0[1]
 
     perf = ""
     if metrics:
@@ -481,21 +471,18 @@ def process_result(
     return state, text + perf
 
 
-def _make_secret(args: argparse.Namespace) -> str:
-    if (ref := args.password_reference) is None:
-        return args.password
-
-    pw_id, pw_file = ref.split(":", 1)
-    return password_store_lookup(Path(pw_file), pw_id)
-
-
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv or sys.argv)
 
     msg = "connecting to database"
     try:
         conn = connect(
-            args.dbms, args.hostname, args.port, args.name, args.user, _make_secret(args)
+            args.dbms,
+            args.hostname,
+            args.port,
+            args.name,
+            args.user,
+            resolve_secret_option(args, PASSWORD_OPTION).reveal(),
         )
 
         msg = "executing SQL command"

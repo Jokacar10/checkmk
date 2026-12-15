@@ -11,197 +11,74 @@ import pytest
 import cmk.gui.config
 import cmk.utils.paths
 from cmk.gui.config import active_config, Config
-from tests.testlib.common.repo import is_enterprise_repo, is_managed_repo
 
 
-def test_default_config_from_plugins() -> None:
-    expected = [
-        "roles",
-        "debug",
-        "screenshotmode",
-        "profile",
-        "user_online_maxage",
-        "log_levels",
-        "slow_views_duration_threshold",
-        "multisite_users",
-        "multisite_hostgroups",
-        "multisite_servicegroups",
-        "multisite_contactgroups",
-        "sidebar",
-        "sidebar_update_interval",
-        "sidebar_show_scrollbar",
-        "sidebar_notify_interval",
-        "quicksearch_dropdown_limit",
-        "quicksearch_search_order",
-        "failed_notification_horizon",
-        "soft_query_limit",
-        "hard_query_limit",
-        "sound_url",
-        "enable_sounds",
-        "sounds",
-        "view_option_refreshes",
-        "view_option_columns",
-        "doculink_urlformat",
-        "acknowledge_problems",
-        "custom_links",
-        "debug_livestatus_queries",
-        "show_livestatus_errors",
-        "liveproxyd_enabled",
-        "visible_views",
-        "hidden_views",
-        "service_view_grouping",
-        "custom_style_sheet",
-        "ui_theme",
-        "show_mode",
-        "start_url",
-        "page_heading",
-        "login_screen",
-        "reschedule_timeout",
-        "snmp_walk_download_timeout",
-        "filter_columns",
-        "default_language",
-        "default_ts_format",
-        "selection_livetime",
-        "auth_by_http_header",
-        "table_row_limit",
-        "multisite_draw_ruleicon",
-        "adhoc_downtime",
-        "pagetitle_date_format",
-        "staleness_threshold",
-        "escape_plugin_output",
-        "virtual_host_trees",
-        "crash_report_url",
-        "crash_report_target",
-        "guitests_enabled",
-        "bulk_discovery_default_settings",
-        "use_siteicons",
-        "graph_timeranges",
-        "agent_controller_certificates",
-        "userdb_automatic_sync",
-        "user_login",
-        "user_connections",
-        "default_user_profile",
-        "log_logon_failures",
-        "lock_on_logon_failures",
-        "single_user_session",
-        "password_policy",
-        "user_localizations",
-        "user_icons_and_actions",
-        "custom_service_attributes",
-        "user_downtime_timeranges",
-        "builtin_icon_visibility",
-        "trusted_certificate_authorities",
-        "user_security_notification_duration",
-        "mkeventd_enabled",
-        "mkeventd_pprint_rules",
-        "mkeventd_notify_contactgroup",
-        "mkeventd_notify_facility",
-        "mkeventd_notify_remotehost",
-        "mkeventd_connect_timeout",
-        "log_level",
-        "log_rulehits",
-        "rule_optimizer",
-        "session_mgmt",
-        "mkeventd_service_levels",
-        "wato_host_tags",
-        "wato_aux_tags",
-        "wato_tags",
-        "wato_enabled",
-        "wato_hide_filenames",
-        "wato_hide_hosttags",
-        "wato_hide_varnames",
-        "wato_hide_help_in_lists",
-        "wato_max_snapshots",
-        "wato_num_hostspecs",
-        "wato_num_itemspecs",
-        "wato_activation_method",
-        "wato_write_nagvis_auth",
-        "wato_use_git",
-        "wato_hidden_users",
-        "wato_user_attrs",
-        "wato_host_attrs",
-        "wato_read_only",
-        "wato_hide_folders_without_read_permissions",
-        "wato_pprint_config",
-        "wato_icon_categories",
-        "wato_activate_changes_comment_mode",
-        "rest_api_etag_locking",
-        "aggregation_rules",
-        "aggregations",
-        "host_aggregations",
-        "bi_packs",
-        "default_bi_layout",
-        "bi_layouts",
-        "bi_compile_log",
-        "bi_precompile_on_demand",
-        "bi_use_legacy_compilation",
-        "broker_connections",
-        "sites",
-        "config_storage_format",
-        "tags",
-        "enable_login_via_get",
-        "enable_deprecated_automation_user_authentication",
-        "default_temperature_unit",
-        "vue_experimental_features",
-        "inject_js_profiling_code",
-        "load_frontend_vue",
-        "configuration_bundles",
-        "default_dynamic_visual_permission",
-        "require_two_factor_all_users",
-        "inventory_cleanup",
-    ]
-
-    # The below lines are confusing and incorrect. The reason we need them is
-    # because our test environments do not reflect our Checkmk editions properly.
-    # We cannot fix that in the short (or even mid) term because the
-    # precondition is a more cleanly separated structure.
-
-    if is_enterprise_repo():
-        # CEE plug-ins are added when the CEE plug-ins for WATO are available, i.e.
-        # when the "enterprise/" path is present.
-        expected += [
-            "agent_deployment_enabled",
-            "agent_deployment_host_selection",
-            "agent_deployment_central",
-            "agent_deployment_remote",
-            "agent_signature_keys",
-            "have_combined_graphs",
-            "licensing_settings",
-            "reporting_use",
-            "reporting_rangespec",
-            "reporting_filename",
-            "reporting_view_limit",
-            "reporting_font_size",
-            "reporting_lineheight",
-            "reporting_font_family",
-            "reporting_pagesize",
-            "reporting_margins",
-            "reporting_mirror_margins",
-            "reporting_date_format",
-            "reporting_time_format",
-            "reporting_table_layout",
-            "reporting_graph_layout",
-            "reporting_email_options",
-            "subscription_settings",
-            "ntop_connection",
-        ]
-
-    if is_managed_repo():
-        # CME plug-ins are added when the CEE plug-ins for WATO are available, i.e.
-        # when the "managed/" path is present.
-        expected += [
-            "customers",
-            "current_customer",
-        ]
-
-    default_config = cmk.gui.config.get_default_config()
-    assert sorted(list(default_config.keys())) == sorted(expected)
-
-    default_config2 = asdict(cmk.gui.config.make_config_object(default_config))
-    assert sorted(default_config2.keys()) == sorted(expected)
+def test_raw_config_stored_by_make_config_object() -> None:
+    raw = cmk.gui.config.get_default_config()
+    config = cmk.gui.config.make_config_object(raw)
+    assert config.raw is raw
 
 
-def test_load_config(request_context: None) -> None:
+def test_raw_config_returns_mapping() -> None:
+    raw = cmk.gui.config.get_default_config()
+    config = cmk.gui.config.make_config_object(raw)
+    assert config.raw["quicksearch_dropdown_limit"] == raw["quicksearch_dropdown_limit"]
+
+
+def test_raw_config_default_is_empty_dict() -> None:
+    config = Config()
+    assert config.raw == {}
+
+
+def test_raw_config_with_custom_keys() -> None:
+    raw = cmk.gui.config.get_default_config()
+    raw["my_custom_plugin_var"] = "hello"
+    config = cmk.gui.config.make_config_object(raw)
+    assert config.raw is raw
+    assert config.raw["my_custom_plugin_var"] == "hello"
+
+
+def test_custom_keys_become_config_fields() -> None:
+    raw = {**asdict(Config()), "my_custom_plugin_var": "hello"}
+
+    config = cmk.gui.config.make_config_object(raw)
+
+    assert asdict(config).keys() == raw.keys()
+
+
+def test_feature_config_defaults_appear_in_default_config() -> None:
+    cmk.gui.config.register_feature_config_defaults({"_test_feature_var": 42})
+    try:
+        default_config = cmk.gui.config.get_default_config()
+        assert default_config["_test_feature_var"] == 42
+
+        config = cmk.gui.config.make_config_object(default_config)
+        assert config.raw["_test_feature_var"] == 42
+    finally:
+        cmk.gui.config._feature_config_defaults.pop("_test_feature_var", None)  # noqa: SLF001
+
+
+def test_feature_config_defaults_not_mutated_by_config_loading() -> None:
+    """Verify that get_default_config() deep-copies mutable values from _feature_config_defaults.
+
+    Without deep-copying, exec-based config loading (e.g. agent_signature_keys.update({...}))
+    mutates the module-level defaults, causing stale data to persist across requests (CMK-33375).
+    """
+    cmk.gui.config.register_feature_config_defaults({"_test_mutable_var": {}})
+    try:
+        default_config = cmk.gui.config.get_default_config()
+        default_config["_test_mutable_var"]["injected_key"] = "injected_value"
+
+        assert cmk.gui.config._feature_config_defaults["_test_mutable_var"] == {}  # noqa: SLF001
+
+        default_config_2 = cmk.gui.config.get_default_config()
+        assert default_config_2["_test_mutable_var"] == {}
+    finally:
+        cmk.gui.config._feature_config_defaults.pop("_test_mutable_var", None)  # noqa: SLF001
+
+
+@pytest.mark.usefixtures("request_context")
+def test_load_config() -> None:
     config_path = cmk.utils.paths.default_config_dir / "multisite.mk"
     config_path.unlink(missing_ok=True)
 
@@ -219,21 +96,21 @@ def test_load_config(request_context: None) -> None:
 
 
 @pytest.fixture()
-def local_config_plugin():
+def local_config_plugin() -> None:
     config_plugin = cmk.utils.paths.local_web_dir / "plugins" / "config" / "test.py"
     config_plugin.parent.mkdir(parents=True)
     with config_plugin.open("w") as f:
         f.write("ding = 'dong'\n")
 
 
-@pytest.mark.usefixtures("local_config_plugin")
-def test_load_config_respects_local_plugin(request_context: None) -> None:
+@pytest.mark.usefixtures("local_config_plugin", "request_context")
+def test_load_config_respects_local_plugin() -> None:
     config = cmk.gui.config.load_config()
     assert config.ding == "dong"  # type: ignore[attr-defined, unused-ignore]
 
 
-@pytest.mark.usefixtures("local_config_plugin")
-def test_load_config_allows_local_plugin_setting(request_context: None) -> None:
+@pytest.mark.usefixtures("local_config_plugin", "request_context")
+def test_load_config_allows_local_plugin_setting() -> None:
     with (cmk.utils.paths.default_config_dir / "multisite.mk").open("w") as f:
         f.write("ding = 'ding'\n")
     config = cmk.gui.config.load_config()
@@ -287,7 +164,8 @@ def test_default_aux_tags(load_config: Config) -> None:
     )
 
 
-def test_config_initialize_updates_active_config(request_context: None) -> None:
+@pytest.mark.usefixtures("request_context")
+def test_config_initialize_updates_active_config() -> None:
     config_path = cmk.utils.paths.default_config_dir / "multisite.mk"
 
     assert active_config.quicksearch_dropdown_limit == 80

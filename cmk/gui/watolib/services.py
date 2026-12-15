@@ -3,7 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="type-arg"
+
 
 import ast
 import dataclasses
@@ -12,25 +13,33 @@ import hashlib
 import json
 import sys
 import time
-from collections.abc import Callable, Container, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Callable,
+    Container,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from pathlib import Path
-from typing import assert_never, Final, Literal, NamedTuple
+from typing import assert_never, Final, Literal, NamedTuple, override
 
 from pydantic import BaseModel
 
-import cmk.gui.watolib.changes as _changes
+from cmk import trace
 from cmk.automations.results import (
-    SerializedResult,
     ServiceDiscoveryPreviewResult,
     SetAutochecksInput,
+    SourceResult,
 )
+from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.fileio import ObjectStore, TextSerializer
 from cmk.ccc.hostaddress import HostName
-from cmk.ccc.store import ObjectStore, TextSerializer
 from cmk.ccc.version import __version__, Version
 from cmk.checkengine.discovery import CheckPreviewEntry, DiscoverySettings
 from cmk.checkengine.plugins import AutocheckEntry, CheckPluginName
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     BackgroundJob,
     BackgroundProcessInterface,
     InitialStatusArgs,
@@ -40,12 +49,12 @@ from cmk.gui.background_job import (
 )
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
+from cmk.gui.permissions import all_permissions
+from cmk.gui.utils.roles import UserPermissions, UserPermissionSerializableConfig
 from cmk.gui.watolib.activate_changes import sync_changes_before_remote_automation
 from cmk.gui.watolib.automations import (
     AnnotatedHostName,
     do_remote_automation,
-    LocalAutomationConfig,
-    RemoteAutomationConfig,
 )
 from cmk.gui.watolib.check_mk_automations import (
     local_discovery,
@@ -54,17 +63,25 @@ from cmk.gui.watolib.check_mk_automations import (
     update_host_labels,
 )
 from cmk.gui.watolib.config_domain_name import (
-    config_domain_registry,
-    generate_hosts_to_update_settings,
-)
-from cmk.gui.watolib.config_domain_name import (
     CORE as CORE_DOMAIN,
 )
-from cmk.gui.watolib.hosts_and_folders import Host
+from cmk.gui.watolib.config_domain_name import (
+    generate_hosts_to_update_settings,
+)
+from cmk.gui.watolib.hosts_and_folders import FolderTree, Host
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    PendingChanges,
+)
 from cmk.gui.watolib.rulesets import EnabledDisabledServicesEditor, may_edit_ruleset
-from cmk.utils.labels import HostLabel, HostLabelValueDict
+from cmk.ruleset_matcher.conditions import ServiceID
+from cmk.ruleset_matcher.labels import HostLabel, HostLabelValueDict
+from cmk.utils.automation_config import LocalAutomationConfig, RemoteAutomationConfig
 from cmk.utils.object_diff import make_diff_text
 from cmk.utils.servicename import Item, ServiceName
+
+tracer = trace.get_tracer()
 
 
 # Would rather use an Enum for this, but this information is exported to javascript
@@ -90,8 +107,18 @@ class DiscoveryState:
     CLUSTERED_NEW = "clustered_new"
     CLUSTERED_VANISHED = "clustered_vanished"
     CLUSTERED_IGNORED = "clustered_ignored"
-    ACTIVE_IGNORED = "active_ignored"
-    CUSTOM_IGNORED = "custom_ignored"
+    ACTIVE_IGNORED = "ignored_active"
+    CUSTOM_IGNORED = "ignored_custom"
+
+    @classmethod
+    def is_clustered(cls, table_source: str) -> bool:
+        """Whether the row is a service of a cluster, shown on one of its nodes"""
+        return table_source in (
+            cls.CLUSTERED_OLD,
+            cls.CLUSTERED_NEW,
+            cls.CLUSTERED_VANISHED,
+            cls.CLUSTERED_IGNORED,
+        )
 
     @classmethod
     def is_discovered(cls, table_source: str) -> bool:
@@ -110,12 +137,7 @@ class DiscoveryState:
 
 
 class DiscoveryAction(enum.StrEnum):
-    """This is exported to javascript, so it has to be json serializable
-
-    >>> import json
-    >>> [json.dumps(a) for a in DiscoveryAction]
-    ['""', '"stop"', '"fix_all"', '"refresh"', '"tabula_rasa"', '"single_update"', '"bulk_update"', '"update_host_labels"', '"update_services"', '"update_service_labels"', '"update_discovery_parameters"', '"single_update_service_properties"']
-    """
+    """This is exported to javascript, so it has to be json serializable"""
 
     NONE = ""  # corresponds to Full Scan in WATO
     STOP = "stop"
@@ -140,6 +162,11 @@ class UpdateType(enum.Enum):
     REMOVED = "removed"
 
 
+#: The `table_target` values that name a command a caller may ask for: the four states a service can be *moved to*.
+#: Every other `DiscoveryState` is a classification the discovery run produces, not a target.
+COMMAND_TARGETS: Final[frozenset[str]] = frozenset(update_type.value for update_type in UpdateType)
+
+
 class DiscoveryResult(NamedTuple):
     job_status: dict
     check_table_created: int
@@ -150,46 +177,39 @@ class DiscoveryResult(NamedTuple):
     vanished_labels: Mapping[str, HostLabelValueDict]
     changed_labels: Mapping[str, HostLabelValueDict]
     labels_by_host: Mapping[HostName, Sequence[HostLabel]]
-    sources: Mapping[str, tuple[int, str]]
+    sources: Sequence[SourceResult]
+    config_warnings: Sequence[str]
 
     def serialize(self, for_cmk_version: Version) -> str:
-        if for_cmk_version < Version.from_str("2.4.0b1"):
-            return repr(
-                (
-                    self.job_status,
-                    self.check_table_created,
-                    [dataclasses.astuple(cpe) for cpe in self.check_table],
-                    self.host_labels,
-                    self.new_labels,
-                    self.vanished_labels,
-                    self.changed_labels,
-                    {
-                        str(host_name): [label.serialize() for label in host_labels]
-                        for host_name, host_labels in self.labels_by_host.items()
-                    },
-                    self.sources,
-                )
-            )
-        return repr(
+        raw_tuple = (
+            self.job_status,
+            self.check_table_created,
+            [dataclasses.astuple(cpe) for cpe in self.check_table],
+            {
+                h: [dataclasses.astuple(cpe) for cpe in entries]
+                for h, entries in self.nodes_check_table.items()
+            },
+            self.host_labels,
+            self.new_labels,
+            self.vanished_labels,
+            self.changed_labels,
+            {
+                str(host_name): [label.serialize() for label in host_labels]
+                for host_name, host_labels in self.labels_by_host.items()
+            },
+            # Before 3.0 sources was a Mapping keyed by source ident. The ident
+            # is no longer available here; emit synthetic keys so an older peer's
+            # value-only consumers keep working.
             (
-                self.job_status,
-                self.check_table_created,
-                [dataclasses.astuple(cpe) for cpe in self.check_table],
-                {
-                    h: [dataclasses.astuple(cpe) for cpe in entries]
-                    for h, entries in self.nodes_check_table.items()
-                },
-                self.host_labels,
-                self.new_labels,
-                self.vanished_labels,
-                self.changed_labels,
-                {
-                    str(host_name): [label.serialize() for label in host_labels]
-                    for host_name, host_labels in self.labels_by_host.items()
-                },
-                self.sources,
-            )
+                dict(enumerate(self.sources))
+                if for_cmk_version.base is not None and for_cmk_version.base.major < 3
+                else self.sources
+            ),
+            self.config_warnings,
         )
+        if for_cmk_version < Version.from_str("2.5.0b1"):
+            return repr(raw_tuple[:10])
+        return repr(raw_tuple)
 
     @classmethod
     def deserialize(cls, raw: str) -> DiscoveryResult:
@@ -204,6 +224,7 @@ class DiscoveryResult(NamedTuple):
             changed_labels,
             raw_labels_by_host,
             sources,
+            config_warnings,
         ) = ast.literal_eval(raw)
         return cls(
             job_status,
@@ -223,7 +244,10 @@ class DiscoveryResult(NamedTuple):
                 ]
                 for raw_host_name, raw_host_labels in raw_labels_by_host.items()
             },
-            sources,
+            # An older peer (< 3.0) sends a Mapping keyed by source ident; the
+            # key was never consumed, so we only keep the values.
+            list(sources.values()) if isinstance(sources, dict) else sources,
+            config_warnings,
         )
 
     def is_active(self) -> bool:
@@ -244,8 +268,12 @@ class DiscoveryTransition:
     """Describes the computed transition of the discovery state"""
 
     need_sync: bool
-    remove_disabled_rule: set[str]
-    add_disabled_rule: set[str]
+    # The services to enable resp. disable, keyed by the description the rules name,
+    # with the identity to ask the matcher with.  Discovery will name identities in
+    # its own rules one day (CMK-32562); until then it needs them only to ask.
+    # A description two plug-ins render names no single service, and so no identity.
+    remove_disabled_rule: Mapping[ServiceName, ServiceID | None]
+    add_disabled_rule: Mapping[ServiceName, ServiceID | None]
     old_autochecks: SetAutochecksInput
     new_autochecks: SetAutochecksInput
 
@@ -261,12 +289,32 @@ class Discovery:
         selected_services: Container[tuple[str, Item]],
         user_need_permission: Callable[[str], None],
     ) -> None:
+        if update_target is not None and update_target not in COMMAND_TARGETS:
+            # A target that is not a command cannot be applied to any service: no `_case_*` handler
+            # writes for it, so `compute_discovery_transition` would silently drop the service from
+            # the rebuilt autochecks (CMK-38588). The REST endpoint rejects these with a 400 before
+            # reaching here; this guard is the domain-level backstop that keeps the transition from
+            # ever deleting a service in the name of moving it.
+            raise MKGeneralException(
+                f"{update_target!r} is not a service discovery command; "
+                f"expected one of {sorted(COMMAND_TARGETS)}"
+            )
         self._host = host
         self._action = action
         self._update_source = update_source
         self._update_target = update_target
         self._selected_services = selected_services
         self.user_need_permission: Final = user_need_permission
+
+    def _get_selected_descriptions(
+        self, discovery_result: DiscoveryResult, hostname: HostName
+    ) -> Iterator[str]:
+        for nodename, check_table in self._get_effective_check_tables(
+            discovery_result, hostname
+        ).items():
+            for entry in check_table:
+                if (entry.check_plugin_name, entry.item) in self._selected_services:
+                    yield entry.description
 
     def do_discovery(
         self,
@@ -276,7 +324,8 @@ class Discovery:
         automation_config: LocalAutomationConfig | RemoteAutomationConfig,
         pprint_value: bool,
         debug: bool,
-        use_git: bool,
+        use_git: bool,  # noqa: ARG002
+        pending_changes: PendingChanges,
     ) -> None:
         if (
             transition := self.compute_discovery_transition(discovery_result, target_host_name)
@@ -284,24 +333,26 @@ class Discovery:
             return
 
         if transition.need_sync:
-            self._save_host_service_enable_disable_rules(
-                transition.remove_disabled_rule,
-                transition.add_disabled_rule,
-                automation_config=automation_config,
-                pprint_value=pprint_value,
-                debug=debug,
-                use_git=use_git,
-            )
+            with tracer.span("save_host_service_rules"):
+                self._save_host_service_enable_disable_rules(
+                    transition.remove_disabled_rule,
+                    transition.add_disabled_rule,
+                    automation_config=automation_config,
+                    pprint_value=pprint_value,
+                    debug=debug,
+                    pending_changes=pending_changes,
+                )
 
-        self._save_services(
-            target_host_name,
-            transition.old_autochecks,
-            transition.new_autochecks,
-            need_sync=transition.need_sync,
-            automation_config=automation_config,
-            debug=debug,
-            use_git=use_git,
-        )
+        with tracer.span("save_services"):
+            self._save_services(
+                target_host_name,
+                transition.old_autochecks,
+                transition.new_autochecks,
+                need_sync=transition.need_sync,
+                automation_config=automation_config,
+                debug=debug,
+                pending_changes=pending_changes,
+            )
 
     def compute_discovery_transition(
         self, discovery_result: DiscoveryResult, target_host_name: HostName
@@ -317,6 +368,8 @@ class Discovery:
         remove_disabled_rule: set[str] = set()
         add_disabled_rule: set[str] = set()
         saved_services: set[str] = set()
+        selected_services: set[str] = set()
+        service_ids: dict[ServiceName, ServiceID | None] = {}
         apply_changes: bool = False
 
         for autochecks_host_name, check_table in self._get_effective_check_tables(
@@ -324,8 +377,25 @@ class Discovery:
         ).items():
             unchanged_services: MutableMapping[ServiceName, AutocheckEntry] = {}
             changed_services: MutableMapping[ServiceName, AutocheckEntry] = {}
+            selected_services |= set(
+                self._get_selected_descriptions(discovery_result, autochecks_host_name)
+            )
             for entry in check_table:
+                if autochecks_host_name == target_host_name and DiscoveryState.is_clustered(
+                    entry.check_source
+                ):
+                    # A node leaves the services of its cluster alone: only the discovery of the
+                    # cluster decides about them, and writing the node's services keeps their
+                    # entries as they are.
+                    continue
                 key = ServiceName(entry.description)
+                service_id = (entry.check_plugin_name, entry.item)
+                # Two plug-ins may render one description (werk 6708).  The rule names
+                # the description, so it names both services and neither identity
+                # describes what it disables.
+                service_ids[key] = (
+                    None if service_ids.get(key, service_id) != service_id else service_id
+                )
                 table_target = self._get_table_target(entry)
                 self._verify_permissions(table_target, entry)
                 unchanged_value, changed_value = self._get_autochecks_values(table_target, entry)
@@ -334,15 +404,15 @@ class Discovery:
                     apply_changes = True
 
                 _apply_state_change(
-                    entry.check_source,
-                    table_target,
-                    key,
-                    changed_value,
-                    entry.description,
-                    changed_services,
-                    saved_services,
-                    add_disabled_rule,
-                    remove_disabled_rule,
+                    table_source=entry.check_source,
+                    table_target=table_target,
+                    key=key,
+                    value=changed_value,
+                    descr=entry.description,
+                    autochecks_to_save=changed_services,
+                    saved_services=saved_services,
+                    add_disabled_rule=add_disabled_rule,
+                    remove_disabled_rule=remove_disabled_rule,
                 )
 
                 # Vanished services have to be added here because of audit log entries.
@@ -370,8 +440,18 @@ class Discovery:
             need_sync=bool(
                 remove_disabled_rule or add_disabled_rule
             ),  # Watch out! Can't be derived form the next two!
-            remove_disabled_rule=remove_disabled_rule,
-            add_disabled_rule=add_disabled_rule - remove_disabled_rule - saved_services,
+            remove_disabled_rule={
+                description: service_ids[description] for description in remove_disabled_rule
+            },
+            # Caveats for duplicate service descriptions:
+            # 1. If a plugin is disabled, we don't want to create "disabled services" rules for its services.
+            # 2. If a user wants to disable a service, the "disabled services" rule must be created.
+            add_disabled_rule={
+                description: service_ids[description]
+                for description in (
+                    add_disabled_rule - remove_disabled_rule - (saved_services - selected_services)
+                )
+            },
             old_autochecks=SetAutochecksInput(
                 target_host_name, unchanged_target_services, unchanged_nodes_services
             ),
@@ -382,13 +462,13 @@ class Discovery:
 
     def _save_host_service_enable_disable_rules(
         self,
-        remove_disabled_rule: set[str],
-        add_disabled_rule: set[str],
+        remove_disabled_rule: Mapping[ServiceName, ServiceID | None],
+        add_disabled_rule: Mapping[ServiceName, ServiceID | None],
         *,
         automation_config: LocalAutomationConfig | RemoteAutomationConfig,
         pprint_value: bool,
         debug: bool,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
         EnabledDisabledServicesEditor(self._host).save_host_service_enable_disable_rules(
             remove_disabled_rule,
@@ -396,12 +476,12 @@ class Discovery:
             automation_config=automation_config,
             pprint_value=pprint_value,
             debug=debug,
-            use_git=use_git,
+            pending_changes=pending_changes,
         )
 
     def _verify_permissions(self, table_target: str, entry: CheckPreviewEntry) -> None:
         if entry.check_source != table_target:
-            match table_target:
+            match table_target:  # type: ignore[exhaustive-match]
                 case DiscoveryState.UNDECIDED:
                     self.user_need_permission("wato.service_discovery_to_undecided")
                 case (
@@ -426,7 +506,7 @@ class Discovery:
             entry.old_labels,
         )
         if entry.check_source != table_target:
-            match table_target:
+            match table_target:  # type: ignore[exhaustive-match]
                 case (
                     DiscoveryState.MONITORED
                     | DiscoveryState.CHANGED
@@ -469,14 +549,18 @@ class Discovery:
         need_sync: bool,
         automation_config: LocalAutomationConfig | RemoteAutomationConfig,
         debug: bool,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
-        message = _("Saved check configuration of host '%s' with %d services") % (
-            affected_host_name,
-            len(autochecks_table.target_services),
-        )
+        message = _("Saved check configuration of host '%(host_name)s' with %(count)d services") % {
+            "host_name": affected_host_name,
+            "count": len(autochecks_table.target_services),
+        }
         self._add_service_change(
-            message, need_sync, old_autochecks, autochecks_table, use_git=use_git
+            message,
+            need_sync,
+            old_autochecks,
+            autochecks_table,
+            pending_changes=pending_changes,
         )
         set_autochecks_v2(automation_config, autochecks_table, debug=debug)
 
@@ -487,22 +571,24 @@ class Discovery:
         old_autochecks: SetAutochecksInput,
         autochecks_table: SetAutochecksInput,
         *,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
-        _changes.add_service_change(
-            action_name="set-autochecks",
-            text=message,
-            user_id=user.id,
-            object_ref=self._host.object_ref(),
-            domains=[config_domain_registry[CORE_DOMAIN]],
-            domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([self._host.name()])},
-            site_id=self._host.site_id(),
-            need_sync=need_sync,
-            diff_text=make_diff_text(
-                _make_host_audit_log_object(old_autochecks),
-                _make_host_audit_log_object(autochecks_table),
+        pending_changes.add(
+            Change(
+                action_name="set-autochecks",
+                text=message,
+                object_ref=self._host.object_ref(),
+                diff_text=make_diff_text(
+                    _make_host_audit_log_object(old_autochecks),
+                    _make_host_audit_log_object(autochecks_table),
+                ),
+                domains=[CORE_DOMAIN],
+                domain_settings={
+                    CORE_DOMAIN: generate_hosts_to_update_settings([self._host.name()])
+                },
+                force_sync=need_sync,
             ),
-            use_git=use_git,
+            ChangeScope.sites([self._host.site_id()]),
         )
 
     def _get_table_target(self, entry: CheckPreviewEntry) -> str:
@@ -512,20 +598,23 @@ class Discovery:
         ):
             if entry.check_source == DiscoveryState.VANISHED:
                 return DiscoveryState.REMOVED
-            if entry.check_source == DiscoveryState.IGNORED:
-                return DiscoveryState.IGNORED
+            if entry.check_source in (DiscoveryState.IGNORED, DiscoveryState.CLUSTERED_IGNORED):
+                return entry.check_source
             # entry.check_source in [DiscoveryState.MONITORED, DiscoveryState.UNDECIDED]
             return DiscoveryState.MONITORED
 
-        if self._action == DiscoveryAction.UPDATE_SERVICE_LABELS and self._update_target:
-            if entry.check_source == DiscoveryState.IGNORED:
-                return DiscoveryState.IGNORED
-            return self._update_target
-
-        if self._action == DiscoveryAction.UPDATE_DISCOVERY_PARAMETERS and self._update_target:
-            if entry.check_source == DiscoveryState.IGNORED:
-                return DiscoveryState.IGNORED
-            return self._update_target
+        if self._action in (
+            DiscoveryAction.UPDATE_SERVICE_LABELS,
+            DiscoveryAction.UPDATE_DISCOVERY_PARAMETERS,
+        ):
+            # Refresh the discovered values of services that are already monitored
+            # (CMK-38599). `clustered_old` is included because when the action targets
+            # a cluster, the node autochecks are rebuilt from the node tables processed
+            # alongside the cluster table, so the node row must be retargeted or the
+            # refresh never reaches the node's file.
+            if entry.check_source in (DiscoveryState.CHANGED, DiscoveryState.CLUSTERED_OLD):
+                return DiscoveryState.MONITORED
+            return entry.check_source
 
         if not self._update_target:
             return entry.check_source
@@ -542,12 +631,15 @@ class Discovery:
             if (entry.check_plugin_name, entry.item) in self._selected_services:
                 return self._update_target
 
-        if self._action in [
-            DiscoveryAction.SINGLE_UPDATE,
-            DiscoveryAction.SINGLE_UPDATE_SERVICE_PROPERTIES,
-        ]:
-            if (entry.check_plugin_name, entry.item) in self._selected_services:
-                return self._update_target
+        if (
+            self._action
+            in [
+                DiscoveryAction.SINGLE_UPDATE,
+                DiscoveryAction.SINGLE_UPDATE_SERVICE_PROPERTIES,
+            ]
+            and (entry.check_plugin_name, entry.item) in self._selected_services
+        ):
+            return self._update_target
 
         return entry.check_source
 
@@ -598,7 +690,7 @@ def _service_discovery_context(host: Host, *, pprint_value: bool) -> Iterator[No
     yield
 
     if not host.locked():
-        host.clear_discovery_failed(pprint_value=pprint_value)
+        host.clear_discovery_failed(pprint_value=pprint_value, acting_user=user)
 
 
 def perform_fix_all(
@@ -607,19 +699,25 @@ def perform_fix_all(
     host: Host,
     raise_errors: bool,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    user_permission_config: UserPermissionSerializableConfig,
     pprint_value: bool,
     debug: bool,
     use_git: bool,
+    pending_changes: PendingChanges,
 ) -> DiscoveryResult:
     """
     Handle fix all ('Accept All' on UI) discovery action
     """
-    with _service_discovery_context(host, pprint_value=pprint_value):
+    with (
+        _service_discovery_context(host, pprint_value=pprint_value),
+        tracer.span("perform_fix_all", attributes={"cmk.host_name": str(host.name())}),
+    ):
         _perform_update_host_labels(
+            host.folder().tree,
             discovery_result.labels_by_host,
             automation_config=automation_config,
             debug=debug,
-            use_git=use_git,
+            pending_changes=pending_changes,
         )
         Discovery(
             host,
@@ -635,16 +733,18 @@ def perform_fix_all(
             pprint_value=pprint_value,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
-        discovery_result = get_check_table(
+        return get_check_table(
             host,
             DiscoveryAction.FIX_ALL,
             automation_config=automation_config,
+            user_permission_config=user_permission_config,
             raise_errors=raise_errors,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
-    return discovery_result
 
 
 def perform_host_label_discovery(
@@ -654,27 +754,31 @@ def perform_host_label_discovery(
     host: Host,
     raise_errors: bool,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    user_permission_config: UserPermissionSerializableConfig,
     pprint_value: bool,
     debug: bool,
     use_git: bool,
+    pending_changes: PendingChanges,
 ) -> DiscoveryResult:
     """Handle update host labels discovery action"""
     with _service_discovery_context(host, pprint_value=pprint_value):
         _perform_update_host_labels(
+            host.folder().tree,
             discovery_result.labels_by_host,
             automation_config=automation_config,
             debug=debug,
-            use_git=use_git,
+            pending_changes=pending_changes,
         )
-        discovery_result = get_check_table(
+        return get_check_table(
             host,
             action,
             automation_config=automation_config,
+            user_permission_config=user_permission_config,
             raise_errors=raise_errors,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
-    return discovery_result
 
 
 def perform_service_discovery(
@@ -687,9 +791,11 @@ def perform_service_discovery(
     selected_services: Container[tuple[str, Item]],
     raise_errors: bool,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    user_permission_config: UserPermissionSerializableConfig,
     pprint_value: bool,
     debug: bool,
     use_git: bool,
+    pending_changes: PendingChanges,
 ) -> DiscoveryResult:
     """
     Handle discovery action for Update Services, Single Update & Bulk Update
@@ -709,16 +815,18 @@ def perform_service_discovery(
             pprint_value=pprint_value,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
-        discovery_result = get_check_table(
+        return get_check_table(
             host,
             action,
             automation_config=automation_config,
+            user_permission_config=user_permission_config,
             raise_errors=raise_errors,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
-    return discovery_result
 
 
 def has_discovery_action_specific_permissions(
@@ -791,18 +899,22 @@ def initial_discovery_result(
     previous_discovery_result: DiscoveryResult | None,
     *,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    user_permission_config: UserPermissionSerializableConfig,
     raise_errors: bool,
     debug: bool,
     use_git: bool,
+    pending_changes: PendingChanges,
 ) -> DiscoveryResult:
     return (
         get_check_table(
             host,
             action,
             automation_config=automation_config,
+            user_permission_config=user_permission_config,
             raise_errors=raise_errors,
             debug=debug,
             use_git=use_git,
+            pending_changes=pending_changes,
         )
         if previous_discovery_result is None or previous_discovery_result.is_active()
         else previous_discovery_result
@@ -810,29 +922,30 @@ def initial_discovery_result(
 
 
 def _perform_update_host_labels(
+    tree: FolderTree,
     labels_by_nodes: Mapping[HostName, Sequence[HostLabel]],
     *,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
     debug: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     for host_name, host_labels in labels_by_nodes.items():
-        if (host := Host.host(host_name)) is None:
+        if (host := tree.host(host_name)) is None:
             raise ValueError(f"no such host: {host_name!r}")
 
-        message = _("Updated discovered host labels of '%s' with %d labels") % (
-            host_name,
-            len(host_labels),
-        )
-        _changes.add_service_change(
-            action_name="update-host-labels",
-            text=message,
-            user_id=user.id,
-            object_ref=host.object_ref(),
-            domains=[config_domain_registry[CORE_DOMAIN]],
-            domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
-            site_id=host.site_id(),
-            use_git=use_git,
+        message = _("Updated discovered host labels of '%(host_name)s' with %(count)d labels") % {
+            "host_name": host_name,
+            "count": len(host_labels),
+        }
+        pending_changes.add(
+            Change(
+                action_name="update-host-labels",
+                text=message,
+                object_ref=host.object_ref(),
+                domains=[CORE_DOMAIN],
+                domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
+            ),
+            ChangeScope.sites([host.site_id()]),
         )
         update_host_labels(automation_config, host.name(), host_labels, debug=debug)
 
@@ -848,7 +961,7 @@ def _apply_state_change(
     add_disabled_rule: set[str],
     remove_disabled_rule: set[str],
 ) -> None:
-    match table_source:
+    match table_source:  # type: ignore[exhaustive-match]
         case DiscoveryState.UNDECIDED:
             _case_undecided(
                 table_target,
@@ -912,6 +1025,7 @@ def _apply_state_change(
             | DiscoveryState.CLUSTERED_IGNORED
         ):
             _case_clustered(
+                table_target,
                 key,
                 value,
                 descr,
@@ -1014,30 +1128,35 @@ def _case_ignored(
         DiscoveryState.VANISHED,
     ]:
         remove_disabled_rule.add(descr)
-    if table_target in [
-        DiscoveryState.MONITORED,
-        DiscoveryState.IGNORED,
-    ]:
+    if table_target == DiscoveryState.MONITORED:
         autochecks_to_save[key] = value
+    # Note: disabled services must not be written to the autochecks file (CMK-33299), hence
+    # they are excluded from autochecks_to_save above. They must, however, still be registered
+    # in saved_services: this set is what cancels already-disabled, unchanged services out of
+    # add_disabled_rule in compute_discovery_transition. Omitting them here would push every
+    # already-disabled service of the host into add_disabled_rule on each save, causing one
+    # rule-match automation per service in EnabledDisabledServicesEditor (automation timeout).
+    if table_target in [DiscoveryState.MONITORED, DiscoveryState.IGNORED]:
         saved_services.add(descr)
     if table_target == DiscoveryState.IGNORED:
         add_disabled_rule.add(descr)
 
 
 def _case_clustered(
+    table_target: str,
     key: ServiceName,
     value: AutocheckEntry,
     descr: str,
     autochecks_to_save: MutableMapping[ServiceName, AutocheckEntry],
     saved_services: set[str],
 ) -> None:
-    # We keep VANISHED clustered services on the node with the following reason:
-    # If a service is mapped to a cluster then there are already operations
-    # for adding, removing, etc. of this service on the cluster. Therefore we
-    # do not allow any operation for this clustered service on the related node.
-    # We just display the clustered service state (OLD, NEW, VANISHED).
-    autochecks_to_save[key] = value
-    saved_services.add(descr)
+    # Only the rows of the nodes' tables on the page of a cluster get here: the page of a node
+    # skips the services of its clusters. Such a row holds a node's entry for a service of the
+    # cluster. The entry is written unless the service is disabled. Then the page of the cluster
+    # drops it from the node, as any page drops a disabled service (CMK-33299).
+    if table_target not in (DiscoveryState.IGNORED, DiscoveryState.CLUSTERED_IGNORED):
+        autochecks_to_save[key] = value
+        saved_services.add(descr)
 
 
 def _make_host_audit_log_object(
@@ -1097,9 +1216,11 @@ def get_check_table(
     action: DiscoveryAction,
     *,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    user_permission_config: UserPermissionSerializableConfig,
     raise_errors: bool,
     debug: bool,
-    use_git: bool,
+    use_git: bool,  # noqa: ARG001
+    pending_changes: PendingChanges,
 ) -> DiscoveryResult:
     """Gathers the check table using a background job
 
@@ -1124,26 +1245,28 @@ def get_check_table(
     get_check_table()
     """
     if action == DiscoveryAction.TABULA_RASA:
-        _changes.add_service_change(
-            action_name="refresh-autochecks",
-            text=_("Refreshed check configuration of host '%s'") % host.name(),
-            user_id=user.id,
-            object_ref=host.object_ref(),
-            domains=[config_domain_registry[CORE_DOMAIN]],
-            domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
-            site_id=host.site_id(),
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name="refresh-autochecks",
+                text=_("Refreshed check configuration of host '%(host_name)s'")
+                % {"host_name": host.name()},
+                object_ref=host.object_ref(),
+                domains=[CORE_DOMAIN],
+                domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
+            ),
+            ChangeScope.sites([host.site_id()]),
         )
 
     if isinstance(automation_config, LocalAutomationConfig):
         return execute_discovery_job(
             host.name(),
             action,
+            user_permission_config=user_permission_config,
             raise_errors=raise_errors,
             debug=debug,
         )
 
-    sync_changes_before_remote_automation(host.site_id(), debug)
+    sync_changes_before_remote_automation(host.folder().tree, host.site_id(), debug)
 
     return DiscoveryResult.deserialize(
         str(
@@ -1170,6 +1293,7 @@ def get_check_table(
 
 
 class ServiceDiscoveryJobArgs(BaseModel, frozen=True):
+    user_permission_config: UserPermissionSerializableConfig
     host_name: AnnotatedHostName
     action: DiscoveryAction
     raise_errors: bool
@@ -1181,7 +1305,12 @@ def discovery_job_entry_point(
     args: ServiceDiscoveryJobArgs,
 ) -> None:
     job = ServiceDiscoveryBackgroundJob(args.host_name)
-    with job_interface.gui_context():
+    with job_interface.gui_context(
+        UserPermissions.from_serialized_config(
+            args.user_permission_config,
+            all_permissions(),
+        )
+    ):
         job.discover(args.action, raise_errors=args.raise_errors, debug=args.debug)
 
 
@@ -1189,6 +1318,7 @@ def execute_discovery_job(
     host_name: HostName,
     action: DiscoveryAction,
     *,
+    user_permission_config: UserPermissionSerializableConfig,
     raise_errors: bool,
     debug: bool,
 ) -> DiscoveryResult:
@@ -1196,17 +1326,21 @@ def execute_discovery_job(
     based on the currently cached data"""
     job = ServiceDiscoveryBackgroundJob(host_name)
 
-    if not job.is_active() and action in [
-        DiscoveryAction.REFRESH,
-        DiscoveryAction.TABULA_RASA,
-    ]:
-        if (
+    if (
+        not job.is_active()
+        and action
+        in [
+            DiscoveryAction.REFRESH,
+            DiscoveryAction.TABULA_RASA,
+        ]
+        and (
             result := job.start(
                 JobTarget(
                     callable=discovery_job_entry_point,
                     args=ServiceDiscoveryJobArgs(
                         host_name=host_name,
                         action=action,
+                        user_permission_config=user_permission_config,
                         raise_errors=raise_errors,
                         debug=debug,
                     ),
@@ -1219,8 +1353,9 @@ def execute_discovery_job(
                     user=str(user.id) if user.id else None,
                 ),
             )
-        ).is_error():
-            raise result.error
+        ).is_error()
+    ):
+        raise result.error
 
     if job.is_active() and action == DiscoveryAction.STOP:
         job.stop()
@@ -1236,6 +1371,7 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
     housekeeping_max_count = 20
 
     @classmethod
+    @override
     def gui_title(cls) -> str:
         return _("Service discovery")
 
@@ -1257,23 +1393,24 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
                 new_labels={},
                 vanished_labels={},
                 changed_labels={},
-                source_results={},
+                source_results=[],
                 labels_by_host={},
+                config_warnings=[],
             ),
         )
 
     def _store_last_preview(self, result: ServiceDiscoveryPreviewResult) -> None:
-        self._preview_store.write_obj(result.serialize(Version.from_str(__version__)))
+        self._preview_store.write_obj(result.serialize(__version__))
 
     def _load_last_preview(self) -> tuple[int, ServiceDiscoveryPreviewResult] | None:
         try:
             return (
                 int(self._preview_store.path.stat().st_mtime),
                 ServiceDiscoveryPreviewResult.deserialize(
-                    SerializedResult(self._preview_store.read_obj(default=""))
+                    self._preview_store.read_obj(default="", debug=False)
                 ),
             )
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError, ValueError:
             return None
         finally:
             self._preview_store.path.unlink(missing_ok=True)
@@ -1295,7 +1432,7 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
             self._perform_automatic_refresh(debug=debug)
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
         sys.stdout.write("Completed.\n")
 
     def _perform_service_scan(self, *, raise_errors: bool, debug: bool) -> None:
@@ -1318,7 +1455,7 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
             DiscoverySettings(
                 update_host_labels=True,
                 add_new_services=True,
-                remove_vanished_services=False,
+                remove_vanished_services=True,
                 update_changed_service_labels=True,
                 update_changed_service_parameters=True,
             ),
@@ -1337,9 +1474,8 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
         """Executed from the outer world to report about the job state"""
         job_status = self.get_status()
         job_status.is_active = self.is_active()
-        if not job_status.is_active:
-            if job_status.state == JobStatusStates.EXCEPTION:
-                job_status = self._cleaned_up_status(job_status)
+        if not job_status.is_active and job_status.state == JobStatusStates.EXCEPTION:
+            job_status = self._cleaned_up_status(job_status)
 
         if job_status.is_active:
             check_table_created, result = self._pre_discovery_preview
@@ -1361,6 +1497,7 @@ class ServiceDiscoveryBackgroundJob(BackgroundJob):
             changed_labels=result.changed_labels,
             labels_by_host=result.labels_by_host,
             sources=result.source_results,
+            config_warnings=result.config_warnings,
         )
 
     def _get_discovery_preview(

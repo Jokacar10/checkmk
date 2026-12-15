@@ -1,0 +1,11 @@
+type = "Component"
+has_support_component = true
+members_required = 3
+tier = 1
+description = """
+- Security related issues
+
+Goes elsewhere:
+- Vulnerability findings in third-party dependencies → the component owning the
+  dependency, such as Basic Vue Functionality for npm
+"""

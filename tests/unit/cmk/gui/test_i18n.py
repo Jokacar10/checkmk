@@ -6,6 +6,7 @@
 
 import gettext
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import flask
@@ -13,7 +14,8 @@ import pytest
 
 import cmk.utils.paths
 from cmk.gui import i18n
-from cmk.gui.utils.script_helpers import application_and_request_context
+from cmk.gui.i18n import _u
+from cmk.gui.wsgi.app import application_and_request_context
 from tests.testlib.common.repo import repo_path
 
 LOCAL_DE_TRANSLATIONS = {
@@ -28,14 +30,14 @@ def locale_base_dir() -> Path:
     return repo_path() / "locale"
 
 
-@pytest.fixture(autouse=True)
-def locale_paths(tmp_path, monkeypatch, locale_base_dir):
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
+def locale_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locale_base_dir: Path) -> None:
     monkeypatch.setattr(cmk.utils.paths, "locale_dir", locale_base_dir)
     monkeypatch.setattr(cmk.utils.paths, "local_locale_dir", tmp_path / "locale")
 
 
-@pytest.fixture(autouse=True, scope="session")
-def compile_builtin_po_files(locale_base_dir):
+@pytest.fixture(autouse=True, scope="session")  # ruff: ignore[pytest-fixture-autouse]
+def compile_builtin_po_files(locale_base_dir: Path) -> None:
     builtin_dir = locale_base_dir / "de" / "LC_MESSAGES"
     po_file = builtin_dir / "multisite.po"
     mo_file = builtin_dir / "multisite.mo"
@@ -51,7 +53,7 @@ def local_translation() -> None:
     _add_local_translation("packages/pkg_name/de", "pkg_name German", texts={"pkg1": "lala"})
 
 
-def _add_local_translation(lang, alias, texts):
+def _add_local_translation(lang: str, alias: str, texts: Mapping[str, str]) -> None:
     local_dir = cmk.utils.paths.local_locale_dir / lang / "LC_MESSAGES"
     local_dir.mkdir(parents=True)
     po_file = local_dir / "multisite.po"
@@ -99,13 +101,13 @@ def test_underscore_without_localization(flask_app: flask.Flask) -> None:
 @pytest.mark.usefixtures("local_translation")
 def test_underscore_localization() -> None:
     with application_and_request_context():
-        i18n.localize("de")
+        i18n.localize("de", {})
         assert i18n.get_current_language() == "de"
         assert i18n._("Age") == "Alter"
         assert i18n._("") == ""
 
     with application_and_request_context():
-        i18n._unlocalize()
+        i18n._unlocalize()  # noqa: SLF001
         assert i18n._("Age") == "Age"
         assert i18n.get_current_language() == "en"
 
@@ -113,40 +115,54 @@ def test_underscore_localization() -> None:
 @pytest.mark.usefixtures("local_translation")
 def test_lazy_localization() -> None:
     with application_and_request_context():
-        lazy_str = i18n._l("Age")
+        lazy_str = i18n._l("Age")  # noqa: SLF001
         assert lazy_str == "Age"
 
     with application_and_request_context():
-        i18n.localize("de")
+        i18n.localize("de", {})
         assert lazy_str == "Alter"
 
     with application_and_request_context():
-        i18n._unlocalize()
+        i18n._unlocalize()  # noqa: SLF001
         assert lazy_str == "Age"
 
 
 @pytest.mark.usefixtures("local_translation")
 def test_lazy_with_args() -> None:
     with application_and_request_context():
-        lazy_str = i18n._l("Edit foreign %s") % "zeugs"
+        lazy_str = i18n._l("Edit foreign %s") % "zeugs"  # noqa: SLF001
         assert lazy_str == "Edit foreign zeugs"
 
     with application_and_request_context():
-        i18n.localize("de")
+        i18n.localize("de", {})
         assert lazy_str == "Fremde(n) zeugs editieren"
 
     with application_and_request_context():
-        i18n._unlocalize()
+        i18n._unlocalize()  # noqa: SLF001
         assert lazy_str == "Edit foreign zeugs"
 
 
+@pytest.mark.usefixtures("local_translation")
+def test_user_localization_of_current_language() -> None:
+    with application_and_request_context():
+        i18n.localize("de", {"My text": {"de": "Mein Text"}})
+        assert _u("My text") == "Mein Text"
+
+
+@pytest.mark.usefixtures("local_translation")
+def test_user_localization_not_used_for_english() -> None:
+    with application_and_request_context():
+        i18n.localize("en", {"My text": {"en": "Other text"}})
+        assert _u("My text") == "My text"
+
+
 def test_init_language_not_existing() -> None:
-    assert i18n._init_language("xz") is None
+    assert i18n._init_language("xz") is None  # noqa: SLF001
 
 
 @pytest.mark.usefixtures("local_translation", "request_context")
 def test_init_language_with_local_modification() -> None:
-    trans = i18n._init_language("de")
+    trans = i18n._init_language("de")  # noqa: SLF001
     assert isinstance(trans, gettext.GNUTranslations)
     assert trans.info()["language"] == "de"
     assert trans.info()["project-id-version"] == "Locally modified Check_MK translation"
@@ -158,7 +174,7 @@ def test_init_language_with_local_modification() -> None:
 
 @pytest.mark.usefixtures("local_translation", "request_context")
 def test_init_language_with_package_localization() -> None:
-    trans = i18n._init_language("de")
+    trans = i18n._init_language("de")  # noqa: SLF001
     assert trans is not None
     translated = trans.gettext("pkg1")
     assert isinstance(translated, str)

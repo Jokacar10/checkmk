@@ -16,7 +16,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import CascadingDropdown, Dictionary, Float, Percentage, Tuple
 
 
-def valuespec_percentual(title: str, maxvalue: None | float = 101.0) -> CascadingDropdown:
+def valuespec_percentual(title: str, maxvalue: None | float = 101.0) -> CascadingDropdown:  # noqa: ARG001
     return wrap_with_no_levels_dropdown(
         title=title,
         value_spec=Tuple(
@@ -30,8 +30,11 @@ def valuespec_percentual(title: str, maxvalue: None | float = 101.0) -> Cascadin
 
 def _parameter_valuespec_memory(
     valuespec_help: str,
-    options: Sequence[Literal["usage", "request", "request_lower", "limit", "cluster", "node"]] = (
+    options: Sequence[
+        Literal["usage", "swap", "request", "request_lower", "limit", "cluster", "node"]
+    ] = (
         "usage",
+        "swap",
         "request",
         "request_lower",
         "limit",
@@ -46,6 +49,15 @@ def _parameter_valuespec_memory(
                 "usage",
                 wrap_with_no_levels_dropdown(
                     title=_("Upper levels for usage"), value_spec=UsedSize()
+                ),
+            )
+        )
+    if "swap" in options:
+        elements.append(
+            (
+                "swap",
+                wrap_with_no_levels_dropdown(
+                    title=_("Upper levels for swap usage"), value_spec=UsedSize()
                 ),
             )
         )
@@ -87,7 +99,7 @@ rulespec_registry.register(
         match_type="dict",
         parameter_valuespec=lambda: _parameter_valuespec_memory(
             valuespec_help=_(
-                "Here you can configure levels for usage, requests "
+                "Here, you can configure levels for usage, requests "
                 "utilization, limits utilization and node utilization, respectively."
             )
         ),
@@ -103,7 +115,7 @@ rulespec_registry.register(
         match_type="dict",
         parameter_valuespec=lambda: _parameter_valuespec_memory(
             valuespec_help=_(
-                "Here you can configure levels for usage, requests "
+                "Here, you can configure levels for usage, requests "
                 "utilization and limits utilization, respectively."
             ),
             options=["usage", "request", "request_lower", "limit"],
@@ -178,7 +190,7 @@ rulespec_registry.register(
         match_type="dict",
         parameter_valuespec=lambda: _parameter_valuespec_cpu(
             valuespec_help=_(
-                "Here you can configure levels for usage, requests "
+                "Here, you can configure levels for usage, requests "
                 "utilization, limits utilization and node utilization, respectively."
             )
         ),
@@ -194,11 +206,11 @@ rulespec_registry.register(
         match_type="dict",
         parameter_valuespec=lambda: _parameter_valuespec_cpu(
             valuespec_help=_(
-                "Here you can configure levels for usage, requests "
+                "Here, you can configure levels for usage, requests "
                 "utilization and limits utilization, respectively."
             ),
             options=["usage", "request", "request_lower", "limit"],
         ),
-        title=lambda: _("Kubernetes resource quota cpu utilization"),
+        title=lambda: _("Kubernetes resource quota CPU utilization"),
     )
 )

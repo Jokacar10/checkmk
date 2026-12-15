@@ -1,0 +1,6 @@
+{
+  "homepage": "https://redis.io/",
+  "maintainers": [],
+  "repository": ["github:redis/redis"],
+  "versions": ["8.6.3.cmk.1"]
+}

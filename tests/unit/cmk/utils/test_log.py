@@ -8,13 +8,13 @@ import contextlib
 import logging
 import queue
 from collections.abc import Iterator, Mapping
-from pathlib import Path
 
+import pytest
 from pytest import CaptureFixture
 
+from cmk.ccc.jsontype import JsonSerializable
 from cmk.utils import log
-from cmk.utils.jsontype import JsonSerializable
-from cmk.utils.log.security_event import log_security_event, SecurityEvent
+from cmk.utils.security_event import log_security_event, SecurityEvent
 
 
 @contextlib.contextmanager
@@ -31,13 +31,13 @@ def test_get_logger() -> None:
 
 def test_setup_console_logging(capsys: CaptureFixture[str]) -> None:
     logging.getLogger("cmk.test").info("test123")
-    assert ("", "") == capsys.readouterr()
+    assert capsys.readouterr() == ("", "")
 
     old_handlers = list(log.logger.handlers)
     try:
         log.setup_console_logging()
         logging.getLogger("cmk.test").warning("test123")
-        assert ("test123\n", "") == capsys.readouterr()
+        assert capsys.readouterr() == ("test123\n", "")
     finally:
         log.logger.handlers = old_handlers
 
@@ -82,17 +82,17 @@ def queue_log_sink(logger: logging.Logger) -> Iterator[queue.Queue[logging.LogRe
         logger.removeHandler(queue_handler)
 
 
-def test_security_event(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("tmp_path")
+def test_security_event() -> None:
     details: Mapping[str, JsonSerializable] = {"a": ["serialize", "me"], "b": {"b.1": 42.23}}
     event = SecurityEvent("test security event", details, SecurityEvent.Domain.auth)
 
     logger = logging.getLogger("cmk_security")
-    with set_log_level(logger, logging.INFO):
-        with queue_log_sink(logger) as log_queue:
-            log_security_event(event)
-            entry = log_queue.get_nowait()
-            assert entry.name == "cmk_security.auth"
-            assert (
-                entry.getMessage() == '{"summary": "test security event", '
-                '"details": {"a": ["serialize", "me"], "b": {"b.1": 42.23}}}'
-            )
+    with set_log_level(logger, logging.INFO), queue_log_sink(logger) as log_queue:
+        log_security_event(event)
+        entry = log_queue.get_nowait()
+        assert entry.name == "cmk_security.auth"
+        assert (
+            entry.getMessage() == '{"summary": "test security event", '
+            '"details": {"a": ["serialize", "me"], "b": {"b.1": 42.23}}}'
+        )

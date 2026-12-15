@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "title": "dialog",
+  "properties": {
+    "title": { "type": "string" },
+    "message": { "type": "string" },
+    "main_button": { "$ref": "#/$defs/main_button" },
+    "optional_button": { "$ref": "#/$defs/optional_button" }
+  },
+  "required": ["message"],
+  "$defs": {
+    "main_button": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "action": { "$ref": "#/$defs/dialog_action" }
+      },
+      "required": ["title", "action"]
+    },
+    "optional_button": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "action": { "$ref": "#/$defs/dialog_action" },
+        "dismissal": { "$ref": "#/$defs/dismissal" }
+      },
+      "required": ["title"]
+    },
+    "dismissal": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Also declared as DismissableWarning in cmk/gui/type_defs.py, which the REST API and the user config use. Nothing generates one list from the other, so add a warning to both. tests/unit/cmk/gui/test_type_defs.py guards against drift.",
+          "enum": [
+            "notification_fallback",
+            "immediate_slideout_change",
+            "changes-info",
+            "agent_slideout",
+            "automatic_crash_report_upload"
+          ]
+        }
+      },
+      "required": ["key"]
+    },
+    "dialog_action": {
+      "oneOf": [{ "$ref": "#/$defs/redirect_action" }]
+    },
+    "redirect_action": {
+      "type": "object",
+      "properties": {
+        "type": { "const": "redirect" },
+        "url": { "type": "string" }
+      },
+      "required": ["type", "url"]
+    }
+  }
+}

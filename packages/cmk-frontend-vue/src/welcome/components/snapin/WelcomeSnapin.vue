@@ -5,42 +5,38 @@ conditions defined in the file COPYING, which is part of this source code packag
 -->
 
 <script setup lang="ts">
-import type { StageInformation, WelcomeUrls } from 'cmk-shared-typing/typescript/welcome'
+import type { StageInformation, WelcomeCards } from 'cmk-shared-typing/typescript/welcome'
+import CmkBadge from 'cmk-ui-library/components/CmkBadge.vue'
+import CmkButton from 'cmk-ui-library/components/CmkButton'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import CmkParagraph from 'cmk-ui-library/components/typography/CmkParagraph.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import { computed, ref } from 'vue'
 
-import usei18n from '@/lib/i18n'
-
-import CmkBadge from '@/components/CmkBadge.vue'
-import CmkButton from '@/components/CmkButton.vue'
-import CmkIcon from '@/components/CmkIcon.vue'
-import CmkParagraph from '@/components/typography/CmkParagraph.vue'
-
+import { useSharedStageInformation } from '../../composables/useSharedStageInformation'
 import StepsProgressBar from '../StepsProgressBar.vue'
-import { totalSteps } from '../steps/stepComponents'
+import { countCompletedSteps, totalSteps } from '../steps/stepComponents'
+import WelcomeSnapinSlideout from './WelcomeSnapinSlideout.vue'
 
 const { _t } = usei18n()
 
 const props = defineProps<{
-  urls: WelcomeUrls
+  cards: WelcomeCards
   stage_information: StageInformation
 }>()
 
-interface CmkWindow extends Window {
-  main: Window
+const currentStageInformation = useSharedStageInformation(props.stage_information)
+const completedSteps = computed(() => countCompletedSteps(currentStageInformation.value.finished))
+const completed = computed(() => completedSteps.value === totalSteps)
+const slideoutOpen = ref<boolean>(false)
+
+async function openSlideIn() {
+  slideoutOpen.value = true
 }
 
-const completedSteps = props.stage_information.finished.length
-
-function openSlideIn() {
-  const event = new CustomEvent('open-welcome-slide-in', {
-    detail: {
-      urls: props.urls,
-      stage_information: props.stage_information
-    }
-  })
-  ;(top!.frames as CmkWindow).main.dispatchEvent(event)
+async function closeSlideIn() {
+  slideoutOpen.value = false
 }
-
-const completed = completedSteps === totalSteps
 </script>
 
 <template>
@@ -60,17 +56,23 @@ const completed = completedSteps === totalSteps
     size="small"
     class="welcome-snapin__progress-wrapper"
   />
+
   <CmkButton
-    v-if="!completed"
-    variant="secondary"
+    v-if="!slideoutOpen"
+    variant="success"
     class="welcome-snapin__continue"
     @click="openSlideIn"
   >
-    {{ _t('Continue setup') }}
+    {{ completed ? _t("What's next") : _t('Continue exploration') }}
   </CmkButton>
-  <CmkButton v-else variant="secondary" class="welcome-snapin__continue" @click="openSlideIn">
-    {{ _t("What's next") }}
+  <CmkButton v-else variant="success" class="welcome-snapin__continue" @click="closeSlideIn">
+    {{ _t('Close') }}
   </CmkButton>
+  <WelcomeSnapinSlideout
+    v-model:slide-in-open="slideoutOpen"
+    v-model:stage-information="currentStageInformation"
+    :cards="cards"
+  ></WelcomeSnapinSlideout>
 </template>
 
 <style scoped>
@@ -87,18 +89,7 @@ const completed = completedSteps === totalSteps
 
 .welcome-snapin__continue {
   display: flex;
-  height: var(--dimension-10);
-  background: var(--success);
-  color: var(--black);
   width: 100%;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--border-radius);
   margin-top: var(--spacing);
-  font-weight: var(--font-weight-bold);
-
-  &:hover {
-    background: var(--color-corporate-green-40);
-  }
 }
 </style>

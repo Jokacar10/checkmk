@@ -3,8 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
-# mypy: disable-error-code="arg-type"
+# mypy: disable-error-code="explicit-any"
 
 import time
 from collections.abc import Mapping
@@ -16,14 +15,13 @@ from cmk.agent_based.v1 import (
 from cmk.agent_based.v2 import (
     CheckPlugin,
     CheckResult,
-    DiscoveryResult,
     Result,
-    Service,
     SimpleSNMPSection,
     SNMPTree,
     State,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 from cmk.plugins.liebert.agent_based.lib import (
     DETECT_LIEBERT,
     parse_liebert_without_unit,
@@ -43,10 +41,6 @@ def parse_liebert_maintenence(string_table: StringTable) -> Section | None:
     return parse_liebert_without_unit([string_table], int) or None
 
 
-def inventory_liebert_maintenance(section: Section) -> DiscoveryResult:
-    yield Service()
-
-
 def check_liebert_maintenance(params: Mapping[str, Any], section: Section) -> CheckResult:
     month, year = None, None
     for key, value in section.items():
@@ -60,7 +54,7 @@ def check_liebert_maintenance(params: Mapping[str, Any], section: Section) -> Ch
 
     yield Result(state=State.OK, summary=f"Next maintenance: {month}/{year}")
 
-    time_left_seconds = time.mktime((year, month, 0, 0, 0, 0, 0, 0, 0)) - time.time()
+    time_left_seconds = time.mktime((year, month, 0, 0, 0, 0, 0, 0, 0)) - time.time()  # type: ignore[arg-type]
 
     warn_days, crit_days = params["levels"]
     yield from check_levels_v1(
@@ -89,7 +83,7 @@ snmp_section_liebert_maintenance = SimpleSNMPSection(
 check_plugin_liebert_maintenance = CheckPlugin(
     name="liebert_maintenance",
     service_name="Maintenance",
-    discovery_function=inventory_liebert_maintenance,
+    discovery_function=discover_one_service,
     check_function=check_liebert_maintenance,
     check_default_parameters={"levels": (10, 5)},
 )

@@ -217,13 +217,8 @@ std::string FindWinPerfExe(std::string_view exe_name) {
 
     XLOG::t.i("Looking for default agent");
     const fs::path f{cfg::GetRootDir()};
-    std::vector names{f / cfg::kDefaultAppFileName};
-
-    if constexpr (tgt::Is64bit()) {
-        names.emplace_back(f / "check_mk_service64.exe");
-    }
-
-    names.emplace_back(f / "check_mk_service32.exe");
+    const std::array names{f / cfg::kDefaultAppFileName,
+                           f / "check_mk_service.exe"};
 
     for (const auto &name : names) {
         std::error_code ec;
@@ -345,17 +340,10 @@ void ServiceProcessor::preStartBinaries() {
     auto &plugins = plugins_provider_.getEngine();
     plugins.registerOwner(this);
     plugins.preStart();
-    plugins.detachedStart();
 
     auto &local = local_provider_.getEngine();
     local.preStart();
     XLOG::d.i("Pre Start actions ended");
-}
-
-void ServiceProcessor::detachedPluginsStart() {
-    XLOG::t.i("Detached Start");
-    auto &plugins = plugins_provider_.getEngine();
-    plugins.detachedStart();
 }
 
 void ServiceProcessor::resetOhm() noexcept {
@@ -487,6 +475,8 @@ int ServiceProcessor::startProviders(AnswerId answer_id,
     tryToKick(spool_provider_, answer_id, ip_addr);
     tryToKick(ohm_provider_, answer_id, ip_addr);
     tryToKick(agent_plugins_, answer_id, ip_addr);
+    tryToKick(w32time_status_provider_, answer_id, ip_addr);
+    tryToKick(w32time_peers_provider_, answer_id, ip_addr);
 
     checkMaxWaitTime();
 
@@ -521,7 +511,6 @@ void ServiceProcessor::prepareAnswer(const std::string &ip_from,
     ohm_started_ = conditionallyStartOhm();  // start may happen when
                                              // config changed
 
-    detachedPluginsStart();  // cmk agent update
     informDevice(rt_device, ip_from);
 }
 
@@ -665,10 +654,10 @@ void WaitForNetwork(std::chrono::seconds period) noexcept {
 std::optional<ServiceProcessor::ControllerParam> OptionallyStartAgentController(
     std::chrono::milliseconds validate_process_delay) {
     if (ac ::IsRunController(cfg::GetLoadedConfig())) {
+        OpenFirewall(FirewallController::with);
         if (const auto pid = ac::StartAgentController()) {
             std::this_thread::sleep_for(validate_process_delay);
             if (!wtools::GetProcessPath(*pid).empty()) {
-                OpenFirewall(FirewallController::with);
                 return ServiceProcessor::ControllerParam{
                     .port = ac::GetConfiguredAgentChannelPort(GetModus()),
                     .pid = *pid,
@@ -743,15 +732,9 @@ void ServiceProcessor::mainThread(world::ExternalPort *ex_port,
                                            : wtools::SecurityLevel::standard);
         ON_OUT_OF_SCOPE(mailbox.DismantleThread());
 
-        auto controller_params = OptionallyStartAgentController(1000ms);
-
-        ON_OUT_OF_SCOPE(ac::KillAgentController());
-        if (cap_installed) {
-            ac::CreateArtifacts(fs::path{tools::win::GetSomeSystemFolder(
-                                    FOLDERID_ProgramData)} /
-                                    ac::kCmkAgentUninstall,
-                                controller_params.has_value());
-        }
+        // Install Modules (containing Python interpreter) before running agent
+        // controller. Python is required since the controller may invoke agent
+        // updater registration.
         if (is_service) {
             mc_.InstallDefault(cfg::modules::InstallMode::normal);
             install::ClearPostInstallFlag();
@@ -759,6 +742,22 @@ void ServiceProcessor::mainThread(world::ExternalPort *ex_port,
         } else {
             mc_.LoadDefault();
         }
+
+        // The controller reads 'allow-legacy-pull' exactly once, at its
+        // startup. The artifacts must therefore exist before it is spawned,
+        // otherwise a fresh installation leaves it with neither a registration
+        // nor the marker and it keeps the pull port closed until the service is
+        // restarted.
+        if (cap_installed) {
+            ac::CreateArtifacts(fs::path{tools::win::GetSomeSystemFolder(
+                                    FOLDERID_ProgramData)} /
+                                    ac::kCmkAgentUninstall,
+                                ac::IsRunController(cfg::GetLoadedConfig()));
+        }
+
+        auto controller_params = OptionallyStartAgentController(1000ms);
+
+        ON_OUT_OF_SCOPE(ac::KillAgentController());
 
         auto to_load = is_service
                            ? cfg::extensions::GetAll(cfg::GetLoadedConfig())

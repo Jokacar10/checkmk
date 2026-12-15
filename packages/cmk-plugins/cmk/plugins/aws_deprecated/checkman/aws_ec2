@@ -1,0 +1,23 @@
+title: AWS EC2: Instance Status (deprecated)
+agents: aws
+catalog: cloud/aws
+license: GPLv2
+distribution: check_mk
+description:
+ This check and the associated special agent (agent_aws) are deprecated
+ and will be removed in a future version.
+
+ Please configure the new special agent using the
+ "Amazon Web Services (AWS)" ruleset.
+
+ This check monitors the instance and system status.
+
+ To make this check work you have to configure the related
+ special agent {Amazon Web Services (AWS) (deprecated)}.
+
+ If both tests (system and instance) have passed the check is {OK} otherwise {CRIT}.
+ AWS runs both status checks once per minute. The check reports a test
+ as failed if it failed at least once in the last ten minutes.
+
+discovery:
+ One service is created if all required metrics (StatusCheckFailed_System, StatusCheckFailed_Instance) are given.

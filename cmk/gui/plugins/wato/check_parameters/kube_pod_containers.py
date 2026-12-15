@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState, TextInput
 
 
-def _parameter_valuespec():
+def _parameter_valuespec() -> Dictionary:
     return Dictionary(
         elements=[
             (

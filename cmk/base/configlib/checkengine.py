@@ -3,12 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 import dataclasses
-from collections.abc import Callable, Container, Mapping, Sequence
-from typing import (
-    assert_never,
-)
+from collections.abc import Callable, Mapping, Sequence
+from typing import assert_never, override
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
@@ -21,13 +18,13 @@ from cmk.checkengine.discovery import (
 from cmk.checkengine.plugins import (
     RuleSetTypeName,
 )
-from cmk.utils.labels import Labels
-from cmk.utils.rulesets import RuleSetName
-from cmk.utils.rulesets.ruleset_matcher import (
+from cmk.ruleset_matcher.labels import Labels
+from cmk.ruleset_matcher.matcher import (
     RulesetMatcher,
     RulesetName,
     RuleSpec,
 )
+from cmk.ruleset_matcher.ruleset_name import RuleSetName
 from cmk.utils.servicename import Item
 
 
@@ -37,13 +34,12 @@ class CheckingConfig(ABCCheckingConfig):
         matcher: RulesetMatcher,
         labels_of_host: Callable[[HostName], Labels],
         parameter_rules: Mapping[str, Sequence[RuleSpec[Mapping[str, object]]]],
-        service_rule_names: Container[str],
     ) -> None:
         self._matcher = matcher
         self._parameter_rules = parameter_rules
         self._labels_of_host = labels_of_host
-        self._service_rule_names = service_rule_names
 
+    @override
     def __call__(
         self, host_name: HostName, item: Item, service_labels: Labels, ruleset_name: RulesetName
     ) -> Sequence[Mapping[str, object]]:
@@ -52,7 +48,7 @@ class CheckingConfig(ABCCheckingConfig):
             return []
 
         try:
-            if item is None and ruleset_name not in self._service_rule_names:
+            if item is None:
                 return self._matcher.get_host_values_all(host_name, rules, self._labels_of_host)
 
             # checks with an item need service-specific rules
@@ -69,8 +65,9 @@ class DiscoveryConfig(ABCDiscoveryConfig):
 
     matcher: RulesetMatcher
     labels_of_host: Callable[[HostName], Labels]
-    rules: Mapping[RuleSetName, Sequence[RuleSpec[Mapping[str, object]]]]
+    rules: Mapping[str, Sequence[RuleSpec[Mapping[str, object]]]]
 
+    @override
     def __call__(
         self, host_name: HostName, rule_set_name: RuleSetName, rule_set_type: RuleSetTypeName
     ) -> Mapping[str, object] | Sequence[Mapping[str, object]]:

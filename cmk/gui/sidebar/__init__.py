@@ -2,53 +2,73 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 """Status sidebar rendering"""
 
-from __future__ import annotations
-
+import contextlib
 import copy
+import functools
 import json
-import textwrap
 import traceback
 from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, override, Protocol, runtime_checkable
 
-import cmk.utils.paths
+import cmk.gui.plugins.sidebar as legacy_plugin_api  # astrein: disable=module-layers
+import cmk.gui.plugins.sidebar.utils as legacy_plugin_utils  # astrein: disable=module-layers
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.ccc.site import SiteId
+from cmk.ccc.site import omd_site, SiteId
 from cmk.gui import hooks, pagetypes, sites
-from cmk.gui.breadcrumb import Breadcrumb, make_simple_page_breadcrumb
-from cmk.gui.config import Config
+from cmk.gui.config import Config, get_page_heading
 from cmk.gui.dashboard import DashletRegistry
+from cmk.gui.dashboard.type_defs import SnapinDashletConfig as SnapinDashletConfig
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.header import make_header
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
+from cmk.gui.legacy_plugins import load_web_plugins
 from cmk.gui.log import logger
 from cmk.gui.logged_in import LoggedInUser, user
-from cmk.gui.main_menu import main_menu_registry, MainMenuRegistry
-from cmk.gui.page_menu import PageMenu, PageMenuDropdown, PageMenuTopic
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
-from cmk.gui.permissions import permission_registry, PermissionSectionRegistry
+from cmk.gui.main_menu import MainMenuRegistry
+from cmk.gui.main_navigation import MainNavigation
+from cmk.gui.openapi.framework.registry import VersionedEndpointRegistry
+from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamilyRegistry
+from cmk.gui.pages import (
+    AjaxPage,
+    page_registry,
+    PageContext,
+    PageEndpoint,
+    PageRegistry,
+    PageResult,
+)
+from cmk.gui.permissions import PermissionSectionRegistry
+from cmk.gui.product_usage_analytics.popup import render_product_usage_analytics_popup
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import MainMenuTopic
 from cmk.gui.user_sites import get_configured_site_choices
-from cmk.gui.utils import load_web_plugins
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
+from cmk.gui.userdb import get_saml_connections_for_current_site, load_custom_attr
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.roles import UserPermissions
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.gui.werks import may_acknowledge
+from cmk.gui.utils.session import session
+from cmk.shared_typing.main_menu import NavItemTopic
+from cmk.shared_typing.session_expired import SamlConnection, SessionExpired
+from cmk.shared_typing.sidebar import SidebarConfig, SidebarSnapinComponent
+from cmk.shared_typing.sidebar import SidebarSnapin as SidebarSnapinConfig
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.escaping import escape_text
+from cmk.web.utils.html import HTML
 
 from . import _snapin
+from ._openapi.registration import register as register_openapi_endpoints
 from ._snapin import all_snapins as all_snapins
 from ._snapin import begin_footnote_links as begin_footnote_links
 from ._snapin import bulletlink as bulletlink
 from ._snapin import CustomizableSidebarSnapin as CustomizableSidebarSnapin
-from ._snapin import CustomSnapins, PERMISSION_SECTION_SIDEBAR_SNAPINS
+from ._snapin import CustomSnapins as CustomSnapins
 from ._snapin import default_view_menu_topics as default_view_menu_topics
 from ._snapin import end_footnote_links as end_footnote_links
 from ._snapin import footnotelinks as footnotelinks
@@ -56,25 +76,32 @@ from ._snapin import heading as heading
 from ._snapin import iconlink as iconlink
 from ._snapin import link as link
 from ._snapin import make_main_menu as make_main_menu
+from ._snapin import merge_registered_monitor_topics as merge_registered_monitor_topics
+from ._snapin import monitor_menu_topic_registry as monitor_menu_topic_registry
+from ._snapin import MonitorMenuTopicContributor as MonitorMenuTopicContributor
+from ._snapin import MonitorMenuTopicRegistry as MonitorMenuTopicRegistry
 from ._snapin import PageHandlers as PageHandlers
+from ._snapin import PERMISSION_SECTION_SIDEBAR_SNAPINS, RenderedSnapin, SnapinCache
+from ._snapin import registered_monitor_menu_topics as registered_monitor_menu_topics
 from ._snapin import render_link as render_link
 from ._snapin import show_main_menu as show_main_menu
 from ._snapin import SidebarSnapin as SidebarSnapin
 from ._snapin import snapin_registry as snapin_registry
 from ._snapin import snapin_site_choice as snapin_site_choice
+from ._snapin import snapin_site_choice_variant as snapin_site_choice_variant
 from ._snapin import snapin_width as snapin_width
 from ._snapin import SnapinRegistry as SnapinRegistry
 from ._snapin import view_menu_items as view_menu_items
+from ._snapin import VisualItem as VisualItem
+from ._snapin import VisualMenuItem as VisualMenuItem
+from ._snapin import VueSidebarSnapin as VueSidebarSnapin
 from ._snapin import write_snapin_exception as write_snapin_exception
 from ._snapin._bookmarks import BookmarkList
-from ._snapin_dashlet import SnapinDashlet
-from ._snapin_dashlet import SnapinDashletConfig as SnapinDashletConfig
+from ._snapin_dashlet import SnapinDashlet, SnapinWidgetIFramePage
 from .main_menu import (
-    ajax_message_read,
-    MainMenuRenderer,
+    MainMenuConfigCreator,
     PageAjaxSidebarChangesMenu,
     PageAjaxSidebarGetMessages,
-    PageAjaxSidebarGetUnackIncompWerks,
     PageAjaxSitesAndChanges,
 )
 
@@ -88,27 +115,28 @@ def register(
     snapin_registry_: SnapinRegistry,
     dashlet_registry: DashletRegistry,
     main_menu_registry_: MainMenuRegistry,
-    view_menu_topics: Callable[[], list[MainMenuTopic]],
+    view_menu_topics: Callable[[UserPermissions], list[NavItemTopic]],
+    versioned_endpoint_registry: VersionedEndpointRegistry,
+    endpoint_family_registry: EndpointFamilyRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("sidebar_fold", AjaxFoldSnapin))
-    page_registry.register(PageEndpoint("sidebar_openclose", AjaxOpenCloseSnapin))
-    page_registry.register(PageEndpoint("sidebar_ajax_add_snapin", AjaxAddSnapin))
+    page_registry.register(PageEndpoint("sidebar_fold", AjaxFoldSnapin()))
+    page_registry.register(PageEndpoint("sidebar_openclose", AjaxOpenCloseSnapin()))
+    page_registry.register(PageEndpoint("sidebar_ajax_add_snapin", AjaxAddSnapin()))
+    page_registry.register(
+        PageEndpoint("sidebar_ajax_get_available_snapins", AjaxGetAvialableSnapins())
+    )
     page_registry.register(PageEndpoint("side", page_side))
     page_registry.register(PageEndpoint("sidebar_snapin", ajax_snapin))
     page_registry.register(PageEndpoint("sidebar_move_snapin", move_snapin))
-    page_registry.register(PageEndpoint("sidebar_add_snapin", page_add_snapin))
     page_registry.register(PageEndpoint("sidebar_ajax_set_snapin_site", ajax_set_snapin_site))
-    page_registry.register(PageEndpoint("sidebar_message_read", ajax_message_read))
-    page_registry.register(PageEndpoint("ajax_sidebar_get_messages", PageAjaxSidebarGetMessages))
+    page_registry.register(PageEndpoint("ajax_sidebar_get_messages", PageAjaxSidebarGetMessages()))
     page_registry.register(
-        PageEndpoint("ajax_sidebar_get_unack_incomp_werks", PageAjaxSidebarGetUnackIncompWerks)
+        PageEndpoint("ajax_sidebar_get_number_of_pending_changes", PageAjaxSidebarChangesMenu())
     )
     page_registry.register(
-        PageEndpoint("ajax_sidebar_get_number_of_pending_changes", PageAjaxSidebarChangesMenu)
+        PageEndpoint("ajax_sidebar_get_sites_and_changes", PageAjaxSitesAndChanges())
     )
-    page_registry.register(
-        PageEndpoint("ajax_sidebar_get_sites_and_changes", PageAjaxSitesAndChanges)
-    )
+    page_registry.register(PageEndpoint("widget_iframe_sidebar", SnapinWidgetIFramePage()))
     permission_section_registry.register(PERMISSION_SECTION_SIDEBAR_SNAPINS)
     _snapin.register(
         snapin_registry_,
@@ -120,9 +148,11 @@ def register(
     pagetypes.declare(CustomSnapins)
     pagetypes.declare(BookmarkList)
 
+    register_openapi_endpoints(
+        versioned_endpoint_registry=versioned_endpoint_registry,
+        endpoint_family_registry=endpoint_family_registry,
+    )
 
-def load_plugins() -> None:
-    """Plug-in initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
     _register_pre_21_plugin_api()
     load_web_plugins("sidebar", globals())
     transform_old_dict_based_snapins()
@@ -141,10 +171,6 @@ def _register_pre_21_plugin_api() -> None:
 
     CMK-12228
     """
-    # Needs to be a local import to not influence the regular plug-in loading order
-    import cmk.gui.plugins.sidebar as api_module  # pylint: disable=cmk-module-layer-violation
-    import cmk.gui.plugins.sidebar.utils as plugin_utils  # pylint: disable=cmk-module-layer-violation
-
     for name, value in [
         ("SidebarSnapin", SidebarSnapin),
         ("CustomizableSidebarSnapin", CustomizableSidebarSnapin),
@@ -164,7 +190,7 @@ def _register_pre_21_plugin_api() -> None:
         ("snapin_width", snapin_width),
         ("write_snapin_exception", write_snapin_exception),
     ]:
-        api_module.__dict__[name] = plugin_utils.__dict__[name] = value
+        legacy_plugin_api.__dict__[name] = legacy_plugin_utils.__dict__[name] = value
 
 
 # Pre Checkmk 1.5 the snapins were declared with dictionaries like this:
@@ -187,33 +213,41 @@ def transform_old_dict_based_snapins() -> None:
             _spec = snapin
 
             @classmethod
-            def type_name(cls):
+            @override
+            def type_name(cls) -> str:
                 return cls._type_name
 
             @classmethod
-            def title(cls):
+            @override
+            def title(cls) -> str:
                 return cls._spec["title"]
 
             @classmethod
-            def description(cls):
+            @override
+            def description(cls) -> str:
                 return cls._spec.get("description", "")
 
+            @override
             def show(self, config: Config) -> None:
                 return self._spec["render"]()
 
             @classmethod
-            def refresh_regularly(cls):
+            @override
+            def refresh_regularly(cls) -> bool:
                 return cls._spec.get("refresh", False)
 
             @classmethod
-            def refresh_on_restart(cls):
+            @override
+            def refresh_on_restart(cls) -> bool:
                 return cls._spec.get("restart", False)
 
             @classmethod
-            def allowed_roles(cls):
+            @override
+            def allowed_roles(cls) -> list[str]:
                 return cls._spec["allowed"]
 
-            def styles(self):
+            @override
+            def styles(self) -> str | None:
                 return self._spec.get("styles")
 
         snapin_registry.register(LegacySnapin)
@@ -273,8 +307,20 @@ class UserSidebarConfig:
         return self._config["snapins"]
 
     def _initial_config(self) -> dict[str, bool | list[dict[str, Any]]]:
+        # Filter default config based on each snapin's included_in_default_sidebar() method
+        # This allows snapins to control whether they appear in the default configuration
+        # based on user attributes or other conditions
+        # Custom snap-ins are not part of the static snapin_registry (they are loaded
+        # lazily via all_snapins()), so a direct lookup would raise a KeyError here. Keep
+        # snap-ins that are not in the registry and let the all_snapins() filter in _load()
+        # validate them, instead of crashing the whole sidebar.
         return {
-            "snapins": self._transform_legacy_tuples(self._default_config),
+            "snapins": [
+                snapin
+                for snapin in self._transform_legacy_tuples(self._default_config)
+                if snapin["snapin_type_id"] not in snapin_registry
+                or snapin_registry[snapin["snapin_type_id"]].included_in_default_sidebar()
+            ],
             "fold": False,
         }
 
@@ -302,7 +348,9 @@ class UserSidebarConfig:
         user_config = self._from_config(user_config, user_permissions)
 
         # Remove entries the user is not allowed for
-        user_config["snapins"] = [e for e in user_config["snapins"] if e.snapin_type.may_see()]
+        user_config["snapins"] = [
+            e for e in user_config["snapins"] if e.snapin_type.may_see(user_permissions)
+        ]
 
         return user_config
 
@@ -319,10 +367,22 @@ class UserSidebarConfig:
         return [e for e in snapins if e["visibility"] != "off"]
 
     def _transform_legacy_tuples(self, snapins: Any) -> list[dict[str, Any]]:
-        return [
-            {"snapin_type_id": e[0], "visibility": e[1]} if isinstance(e, tuple) else e
-            for e in snapins
-        ]
+        return [entry for entry in (self._snapin_entry(e) for e in snapins) if entry is not None]
+
+    def _snapin_entry(self, snapin: Any) -> dict[str, Any] | None:
+        """Normalize one persisted snap-in entry, dropping shapes we cannot interpret.
+
+        A hand-written or otherwise malformed ``sidebar`` entry must not take the whole
+        sidebar down, so anything that is neither a legacy ``(id, visibility)`` pair nor a
+        complete new-format dictionary is skipped.
+        """
+        if isinstance(snapin, tuple | list):
+            return (
+                {"snapin_type_id": snapin[0], "visibility": snapin[1]} if len(snapin) == 2 else None
+            )
+        if isinstance(snapin, dict) and {"snapin_type_id", "visibility"} <= snapin.keys():
+            return snapin
+        return None
 
     def save(self) -> None:
         if self._user.may("general.configure_sidebar"):
@@ -378,12 +438,14 @@ class UserSidebarSnapin:
             "visibility": self.visible.value,
         }
 
+    @override
     def __eq__(self, other: Any) -> bool:
         if not isinstance(other, UserSidebarSnapin):
             return False
 
         return self.snapin_type == other.snapin_type and self.visible == other.visible
 
+    @override
     def __ne__(self, other: Any) -> bool:
         return not self.__eq__(other)
 
@@ -394,7 +456,6 @@ class SidebarRenderer:
         *,
         config: Config,
         user_permissions: UserPermissions,
-        title: str | None,
         content: HTML | None,
         sidebar_config: Sequence[tuple[str, str]],
         screenshot_mode: bool,
@@ -402,50 +463,102 @@ class SidebarRenderer:
         start_url: str,
         show_scrollbar: bool,
         sidebar_update_interval: float,
+        kiosk: bool,
     ) -> None:
-        # TODO: Right now the method renders the full HTML page, i.e.
-        # the header, sidebar, and page content. Ideally we should
-        # split this up. Possible solutions might be:
-        #
-        #     1. If we remove the page side.py the code for the header
-        #        and the page content can be moved to the page index.py.
-        #     2. Alternatively, we could extract a helper function that
-        #        provides the header and body (without content). Then
-        #        helper could then be used by index.py and side.py.
-        #
-        # In both cases this method would only render the sidebar
-        # content afterwards.
+        self.render_main_navigation_with_open_content_area(
+            nav=MainNavigation(
+                config=config,
+                user_permissions=user_permissions,
+                sidebar_config=sidebar_config,
+                start_url=start_url,
+                screenshot_mode=screenshot_mode,
+                sidebar_notify_interval=sidebar_notify_interval,
+                show_scrollbar=show_scrollbar,
+                sidebar_update_interval=sidebar_update_interval,
+                kiosk=kiosk,
+            ),
+        )
+        if content is not None:
+            html.write_html(content)
+        self.render_main_navigation_close()
 
-        html.html_head(title or _("Checkmk Sidebar"), main_javascript="side")
+    def render_main_navigation_with_open_content_area(
+        self,
+        *,
+        nav: MainNavigation,
+    ) -> None:
+        """Render html_head, body open, and the main navigation + sidebar.
+
+        Opens an empty ``#content_area`` div for the page body to render
+        into. The caller renders content and then calls
+        :meth:`render_main_navigation_close`, which closes ``#content_area``
+        and the document.
+
+        The document title is always the configured page heading (global
+        setting "Page title"), not the title of the individual page.
+        """
+        html.html_head(
+            get_page_heading(nav.config, omd_site()),
+            lang=user.language,
+            inject_js_profiling_code=nav.config.inject_js_profiling_code,
+            load_frontend_vue=nav.config.load_frontend_vue,
+            custom_style_sheet=nav.config.custom_style_sheet,
+        )
 
         self._show_body_start(
-            screenshot_mode=screenshot_mode, sidebar_notify_interval=sidebar_notify_interval
+            screenshot_mode=nav.screenshot_mode,
+            sidebar_notify_interval=nav.sidebar_notify_interval,
+            kiosk=nav.kiosk,
         )
-        self._show_sidebar(
-            config,
-            user_permissions,
-            sidebar_config,
-            start_url,
-            show_scrollbar=show_scrollbar,
-            sidebar_update_interval=sidebar_update_interval,
-        )
-        self._show_page_content(content)
+        if not nav.kiosk:
+            self._show_sidebar(
+                nav.config,
+                nav.user_permissions,
+                nav.sidebar_config,
+                nav.start_url,
+                show_scrollbar=nav.show_scrollbar,
+                sidebar_update_interval=nav.sidebar_update_interval,
+            )
+        html.open_div(id_="content_area")
+        html._main_navigation_open = True  # noqa: SLF001
+        if not nav.kiosk:
+            hooks.call("content-area-started")
 
+    def render_main_navigation_close(self) -> None:
+        """Close the page started by :meth:`render_main_navigation_open`.
+
+        ``#content_area`` is closed by :meth:`HTMLGenerator.body_end` based
+        on the ``_main_navigation_open`` flag, so pages that just call
+        :func:`html.footer` still produce balanced markup without knowing
+        the navigation is there.
+        """
         html.body_end()
 
     def _show_body_start(
-        self, *, screenshot_mode: bool, sidebar_notify_interval: int | None
+        self,
+        *,
+        screenshot_mode: bool,
+        sidebar_notify_interval: int | None,  # noqa: ARG002
+        kiosk: bool,
     ) -> None:
-        body_classes = ["side"] + (["screenshotmode"] if screenshot_mode else [])
+        # Chrome-bearing pages now host the main content in the same document as
+        # the sidebar, so the body needs both the sidebar's ``body.side`` shell
+        # styling and the ``body.main`` styling for the content area (link
+        # colors, warnings, the page-menu shortcut/suggestion de-duplication that
+        # used to live in the main iframe, ...). Kiosk pages (widget iframes,
+        # snapin previews embedded elsewhere) keep only the default ``body.main``.
+        # Both paths preserve extra body classes that the page registered via
+        # ``html.add_body_css_class`` (e.g. ``view``, ``dashlet``, ``inline``).
+        body_classes = list(html._body_classes) if kiosk else ["side", *html._body_classes]  # noqa: SLF001
+        if screenshot_mode:
+            body_classes.append("screenshotmode")
 
-        if not user.may("general.see_sidebar"):
+        if kiosk or not user.may("general.see_sidebar"):
             html.open_body(class_=body_classes, data_theme=theme.get())
             return
 
-        interval = sidebar_notify_interval if sidebar_notify_interval is not None else "null"
         html.open_body(
             class_=body_classes,
-            onload=f"cmk.sidebar.initialize_scroll_position(); cmk.sidebar.init_messages_and_werks({json.dumps(interval)}, {json.dumps(bool(may_acknowledge()))}); ",
             data_theme=theme.get(),
         )
 
@@ -461,6 +574,7 @@ class SidebarRenderer:
     ) -> None:
         if not user.may("general.see_sidebar"):
             html.div("", id_="check_mk_navigation")
+            self._show_session_expired()
             return
 
         user_config = UserSidebarConfig(user, sidebar_config, user_permissions)
@@ -469,18 +583,30 @@ class SidebarRenderer:
             id_="check_mk_navigation",
             class_="min" if user.get_attribute("nav_hide_icons_title") else None,
         )
-        self._show_sidebar_head(start_url)
+        self._show_main_menu(start_url, user_permissions)
+        self._show_session_expired()
+        render_product_usage_analytics_popup(
+            active_config=config, user=user, request=request, response=response
+        )
         html.close_div()
 
-        assert user.id is not None
-        sidebar_position = cmk.gui.userdb.load_custom_attr(
-            user_id=user.id,
-            key="ui_sidebar_position",
-            parser=lambda x: None if x == "None" else "left",
+        # InternalToken users (site secret) have no user id and thus no
+        # persisted sidebar position; fall back to the default.
+        sidebar_position = (
+            load_custom_attr(
+                user_id=user.id,
+                key="ui_sidebar_position",
+                parser=lambda x: None if x == "None" else "left",
+            )
+            if user.id is not None
+            else None
         )
+        sidebar_classes = [] if sidebar_position is None else [sidebar_position]
+        if user_config.folded:
+            sidebar_classes.append("folded")
         html.open_div(
             id_="check_mk_sidebar",
-            class_=[] if sidebar_position is None else [sidebar_position],
+            class_=sidebar_classes,
         )
 
         self._show_snapin_bar(
@@ -492,264 +618,165 @@ class SidebarRenderer:
 
         html.close_div()
 
-        if user_config.folded:
-            html.final_javascript("cmk.sidebar.fold_sidebar();")
+    def _migrate_to_vue_sidbar_snapin_config(
+        self, snapin: UserSidebarSnapin, cache: SnapinCache | None, config: Config
+    ) -> SidebarSnapinConfig:
+        name = snapin.snapin_type.type_name()
+        more_id = "sidebar_snapin_%s" % name
+
+        show_more_active = user.get_show_more_setting(more_id)
+        snapin_instance = snapin.snapin_type()
+        component = (
+            _build_snapin_component(snapin_instance, config)
+            if isinstance(snapin_instance, VueSidebarSnapin)
+            else None
+        )
+
+        return SidebarSnapinConfig(
+            name=name,
+            title=snapin.snapin_type.title(),
+            refresh_regularly=snapin.snapin_type.refresh_regularly(),
+            refresh_on_restart=snapin.snapin_type.refresh_on_restart(),
+            has_show_more_items=snapin.snapin_type.has_show_more_items(),
+            show_more_active=show_more_active,
+            open=snapin.visible == SnapinVisibility.OPEN,
+            content=(
+                component.content
+                if isinstance(component, _SnapinComponentError)
+                else self._cached_content(snapin, cache)
+            ),
+            component=component if isinstance(component, SidebarSnapinComponent) else None,
+        )
+
+    def _cached_content(self, snapin: UserSidebarSnapin, cache: SnapinCache | None) -> str | None:
+        if cache is None or not snapin.snapin_type.cache_rendered_content():
+            return None
+        snapin_instance = snapin.snapin_type()
+        return cache.cached(snapin_instance.type_name(), snapin_instance.cache_variant())
 
     def _show_snapin_bar(
         self,
         config: Config,
         user_config: UserSidebarConfig,
         *,
-        show_scrollbar: bool,
+        show_scrollbar: bool,  # noqa: ARG002
         sidebar_update_interval: float,
     ) -> None:
-        html.open_div(
-            class_="scroll" if show_scrollbar else None,
-            id_="side_content",
+        cache = (
+            SnapinCache.for_page_of_logged_in_user(config)
+            if any(s.snapin_type.cache_rendered_content() for s in user_config.snapins)
+            else None
         )
-
-        refresh_snapins, restart_snapins, static_snapins = self._show_snapins(config, user_config)
-        self._show_add_snapin_button()
-
-        html.close_div()
-
-        html.javascript(
-            "cmk.sidebar.initialize_sidebar(%0.2f, %s, %s, %s);\n"
-            % (
-                sidebar_update_interval,
-                json.dumps(refresh_snapins),
-                json.dumps(restart_snapins),
-                json.dumps(static_snapins),
-            )
-        )
-
-    def _show_snapins(
-        self, config: Config, user_config: UserSidebarConfig
-    ) -> tuple[list, list, list]:
-        refresh_snapins = []
-        restart_snapins = []
-        static_snapins = []
-
-        for snapin in user_config.snapins:
-            name = snapin.snapin_type.type_name()
-
-            # Performs the initial rendering and might return an optional refresh url,
-            # when the snapin contents are refreshed from an external source
-            refresh_url = self.render_snapin(config, snapin)
-
-            if snapin.snapin_type.refresh_regularly():
-                refresh_snapins.append([name, refresh_url])
-            elif snapin.snapin_type.refresh_on_restart():
-                refresh_snapins.append([name, refresh_url])
-                restart_snapins.append(name)
-            else:
-                static_snapins.append(name)
-
-        return refresh_snapins, restart_snapins, static_snapins
-
-    def _show_add_snapin_button(self) -> None:
-        html.open_div(id_="add_snapin")
-        html.open_a(
-            href=makeuri_contextless(request, [], filename="sidebar_add_snapin.py"),
-            target="main",
-        )
-        html.icon("add", title=_("Add elements to your sidebar"))
-        html.close_a()
-        html.close_div()
-
-    def render_snapin(self, config: Config, snapin: UserSidebarSnapin) -> str:
-        snapin_class = snapin.snapin_type
-        name = snapin_class.type_name()
-        snapin_instance = snapin_class()
-
-        more_id = "sidebar_snapin_%s" % name
-
-        show_more = user.get_show_more_setting(more_id)
-        html.open_div(
-            id_="snapin_container_%s" % name,
-            class_=["snapin", ("more" if show_more else "less")],
-        )
-
-        self._render_snapin_styles(snapin_instance)
-        # When not permitted to open/close snapins, the snapins are always opened
-        if snapin.visible == SnapinVisibility.OPEN or not user.may("general.configure_sidebar"):
-            style = None
-        else:
-            style = "display:none"
-
-        toggle_url = "sidebar_openclose.py?name=%s&state=" % name
-
-        # If the user may modify the sidebar then add code for dragging the snapin
-        head_actions: dict[str, str] = {}
-        if user.may("general.configure_sidebar"):
-            head_actions = {
-                "onmouseover": "document.body.style.cursor='move';",
-                "onmouseout ": "document.body.style.cursor='';",
-                "onmousedown": "cmk.sidebar.snapin_start_drag(event)",
-                "onmouseup": "cmk.sidebar.snapin_stop_drag(event)",
-            }
-
-        html.open_div(class_=["head", snapin.visible.value], **head_actions)
-
-        show_more = snapin_instance.has_show_more_items()
-        may_configure = user.may("general.configure_sidebar")
-
-        if show_more:
-            html.open_div()
-            html.open_span(
-                class_=["moresnapin"]
-                + (["hidden"] if snapin.visible == SnapinVisibility.CLOSED else [""])
-            )
-            html.more_button(more_id, dom_levels_up=4)
-            html.close_span()
-            html.close_div()
-
-        # The heading. A click on the heading mini/maximizes the snapin
-        toggle_actions: dict[str, str] = {}
-        img_id = f"treeangle.snapin.{name}"
-        onclick = f"cmk.sidebar.toggle_sidebar_snapin(this, {json.dumps(toggle_url)}, {json.dumps(img_id)})"
-        if user.may("general.configure_sidebar"):
-            toggle_actions = {
-                "onclick": onclick,
-                "onmouseover": "this.style.cursor='pointer'",
-                "onmouseout": "this.style.cursor='auto'",
-            }
-
-        if may_configure:
-            html.img(
-                id_=img_id,
-                title=_("Open/close this element"),
-                class_=[
-                    "treeangle",
-                    "open" if snapin.visible == SnapinVisibility.OPEN else "closed",
-                ],
-                src=theme.url("images/tree_closed.svg"),
-                onclick=onclick,
-            )
-        html.b(
-            textwrap.shorten(snapin_class.title(), width=27, placeholder="..."),
-            class_=["heading"],
-            **toggle_actions,
-        )
-        # End of header
-        html.close_div()
-
-        # Now comes the content
-        html.open_div(class_="content", id_="snapin_%s" % name, style=style)
-        refresh_url = ""
-        try:
-            # TODO: Refactor this confusing special case. Add deddicated method or something
-            # to let the snapins make the sidebar know that there is a URL to fetch.
-            url = snapin_instance.show(config)
-            if url is not None:
-                # Fetch the contents from an external URL. Don't render it on our own.
-                refresh_url = url
-                html.javascript(
-                    f'cmk.ajax.get_url("{refresh_url}", cmk.utils.update_contents, "snapin_{name}")'
+        html.vue_component(
+            component_name="cmk-sidebar",
+            data=asdict(
+                SidebarConfig(
+                    update_interval=sidebar_update_interval,
+                    snapins=[
+                        self._migrate_to_vue_sidbar_snapin_config(s, cache, config)
+                        for s in user_config.snapins
+                    ],
                 )
-        except Exception as e:
-            logger.exception("error rendering snapin %s", name)
-            write_snapin_exception(e)
-        html.close_div()
-        if may_configure:
-            # Button for closing (removing) a snapin
-            html.open_div(
-                class_=["closesnapin"]
-                + (["hidden"] if snapin.visible == SnapinVisibility.CLOSED else [""])
-            )
-            close_url = "sidebar_openclose.py?name=%s&state=off" % name
-            html.icon_button(
-                url=None,
-                title=_("Remove this element"),
-                icon="delete",
-                onclick="cmk.sidebar.remove_sidebar_snapin(this, '%s')" % close_url,
-            )
-            html.close_div()
-        html.close_div()
-        return refresh_url
-
-    def _render_snapin_styles(self, snapin_instance: SidebarSnapin) -> None:
-        styles = snapin_instance.styles()
-        if styles:
-            html.open_style()
-            html.write_text_permissive(styles)
-            html.close_style()
-
-    def _show_page_content(self, content: HTML | None) -> None:
-        html.open_div(id_="content_area")
-        if content is not None:
-            html.write_html(content)
-        html.close_div()
-
-    def _show_sidebar_head(self, start_url: str) -> None:
-        html.open_div(id_="side_header")
-        html.open_a(
-            href=user.start_url or start_url,
-            target="main",
-            title=_("Go to main page"),
+            ),
         )
-        _render_header_icon()
-        html.close_a()
-        html.close_div()
 
-        MainMenuRenderer().show()
-
-        hooks.call("show-main-menu-bottom")
-
-        html.open_div(
-            id_="side_fold",
-            title=_("Toggle the sidebar"),
-            onclick="cmk.sidebar.toggle_sidebar()",
+    def _show_main_menu(self, start_url: str, user_permissions: UserPermissions) -> None:
+        html.vue_component(
+            "cmk-main-menu",
+            data=asdict(
+                MainMenuConfigCreator(user_permissions=user_permissions, request=request).create(
+                    start_url=user.start_url or start_url, home_icon_path=_get_icon_path()
+                )
+            ),
         )
-        html.icon("sidebar_folded", class_=["folded"])
-        html.icon("sidebar")
-        if not user.get_attribute("nav_hide_icons_title"):
-            html.div(_("Sidebar"))
-        html.close_div()
+
+    def _show_session_expired(self) -> None:
+        if user.id is None:
+            return
+        html.vue_component(
+            "cmk-session-expired",
+            data=asdict(
+                SessionExpired(
+                    username=str(user.id),
+                    saml_connections=[
+                        SamlConnection(id=connection["id"], name=connection["name"])
+                        for connection in get_saml_connections_for_current_site().values()
+                    ],
+                    password_login=self._login_page_offers_password_login(),
+                )
+            ),
+        )
+
+    @staticmethod
+    def _login_page_offers_password_login() -> bool:
+        endpoint = page_registry.get("login")
+        if endpoint is None or not isinstance(endpoint.handler, _PasswordLoginOffer):
+            return True
+        return endpoint.handler.offers_password_login()
 
 
-def _render_header_icon() -> None:
+@runtime_checkable
+class _PasswordLoginOffer(Protocol):
+    def offers_password_login(self) -> bool: ...
+
+
+def _get_icon_path() -> str | None:
     if theme.has_custom_logo("navbar_logo"):
-        html.img(theme.detect_icon_path(icon_name="navbar_logo", prefix=""), class_="custom")
-    else:
-        html.icon("checkmk_logo" + ("_min" if user.get_attribute("nav_hide_icons_title") else ""))
+        return theme.detect_icon_path(icon_name="navbar_logo", prefix="")
+    return None
 
 
-def page_side(config: Config) -> None:
+def page_side(ctx: PageContext) -> None:
     SidebarRenderer().show(
-        config=config,
-        user_permissions=UserPermissions.from_config(config, permission_registry),
-        title=None,
+        config=ctx.config,
+        user_permissions=ctx.user_permissions,
         content=None,
-        sidebar_config=config.sidebar,
-        screenshot_mode=config.screenshotmode,
-        sidebar_notify_interval=config.sidebar_notify_interval,
-        start_url=config.start_url,
-        show_scrollbar=config.sidebar_show_scrollbar,
-        sidebar_update_interval=config.sidebar_update_interval,
+        sidebar_config=ctx.config.sidebar,
+        screenshot_mode=ctx.config.screenshotmode,
+        sidebar_notify_interval=ctx.config.sidebar_notify_interval,
+        start_url=ctx.config.start_url,
+        show_scrollbar=ctx.config.sidebar_show_scrollbar,
+        sidebar_update_interval=ctx.config.sidebar_update_interval,
+        kiosk=False,
     )
 
 
-def ajax_snapin(config: Config) -> None:
+def ajax_snapin(ctx: PageContext) -> None:
     """Renders and returns the contents of the requested sidebar snapin(s) in JSON format"""
     response.set_content_type("application/json")
     user_config = UserSidebarConfig(
-        user, config.sidebar, UserPermissions.from_config(config, permission_registry)
+        user,
+        ctx.config.sidebar,
+        ctx.user_permissions,
     )
 
     snapin_id = request.var("name")
     snapin_ids = (
         [snapin_id] if snapin_id else request.get_str_input_mandatory("names", "").split(",")
     )
+    dead_sites_before = (
+        frozenset(sites.live().dead_sites())
+        if any(
+            snapin.snapin_type.cache_rendered_content()
+            for snapin in user_config.snapins
+            if snapin.snapin_type.type_name() in snapin_ids
+        )
+        else frozenset[SiteId]()
+    )
 
-    snapin_code: list[str] = []
+    use_cached = request.var("cached") != "0"
+    snapin_code: list[str | None] = []
     for snapin_id in snapin_ids:
         try:
             snapin_instance = user_config.get_snapin(snapin_id).snapin_type()
         except KeyError:
             continue  # Skip not existing snapins
 
-        if not snapin_instance.may_see():
+        if not snapin_instance.may_see(ctx.user_permissions):
+            continue
+
+        if isinstance(snapin_instance, VueSidebarSnapin):
+            snapin_code.append("")
             continue
 
         # When restart snapins are about to be refreshed, only render
@@ -765,33 +792,94 @@ def ajax_snapin(config: Config) -> None:
                 snapin_code.append("")
                 continue
 
-        with output_funnel.plugged():
-            try:
-                snapin_instance.show(config)
-            except Exception as e:
-                write_snapin_exception(e)
-                e_message = (
-                    _("Exception during element refresh (element '%s')")
-                    % snapin_instance.type_name()
+        if snapin_instance.cache_rendered_content():
+            # Another request is rendering it: null leaves the client's content unchanged and
+            # tells it to ask again, unlike the "" of an unchanged restart snap-in.
+            snapin_code.append(
+                SnapinCache.for_logged_in_user(ctx.config).render(
+                    snapin_id,
+                    functools.partial(
+                        _render_cacheable_snapin, snapin_instance, ctx.config, dead_sites_before
+                    ),
+                    use_cached=use_cached,
+                    variant=snapin_instance.cache_variant(),
                 )
-                logger.error(
-                    "%s %s: %s",
-                    request.requested_url,
-                    e_message,
-                    traceback.format_exc(),
-                )
-            finally:
-                snapin_code.append(output_funnel.drain())
+            )
+        else:
+            snapin_code.append(_render_snapin(snapin_instance, ctx.config).content)
 
     response.set_data(json.dumps(snapin_code))
 
 
+def _render_snapin(snapin_instance: SidebarSnapin, config: Config) -> RenderedSnapin:
+    with output_funnel.plugged():
+        try:
+            snapin_instance.show(config)
+        except Exception as e:
+            write_snapin_exception(e)
+            e_message = _("Exception during element refresh (element '%(type_name)s')") % {
+                "type_name": snapin_instance.type_name()
+            }
+            logger.error(
+                "%(url)s %(message)s: %(traceback)s",
+                {
+                    "url": request.requested_url,
+                    "message": e_message,
+                    "traceback": traceback.format_exc(),
+                },
+            )
+            return RenderedSnapin(content=output_funnel.drain(), failed=True)
+        return RenderedSnapin(content=output_funnel.drain(), failed=False)
+
+
+@dataclass(frozen=True)
+class _SnapinComponentError:
+    content: str
+
+
+def _build_snapin_component(
+    snapin_instance: VueSidebarSnapin, config: Config
+) -> SidebarSnapinComponent | _SnapinComponentError:
+    try:
+        return snapin_instance.component(config)
+    except Exception as e:
+        with output_funnel.plugged():
+            write_snapin_exception(e)
+            e_message = _("Exception while collecting the data of element '%(type_name)s'") % {
+                "type_name": snapin_instance.type_name()
+            }
+            logger.error(
+                "%(url)s %(message)s: %(traceback)s",
+                {
+                    "url": request.requested_url,
+                    "message": e_message,
+                    "traceback": traceback.format_exc(),
+                },
+            )
+            return _SnapinComponentError(content=output_funnel.drain())
+
+
+def _render_cacheable_snapin(
+    snapin_instance: SidebarSnapin, config: Config, dead_sites_before: frozenset[SiteId]
+) -> RenderedSnapin:
+    rendered = _render_snapin(snapin_instance, config)
+    return RenderedSnapin(
+        content=rendered.content,
+        failed=rendered.failed
+        or snapin_instance.rendered_incompletely
+        or bool(set(sites.live().dead_sites()) - dead_sites_before),
+    )
+
+
 class AjaxFoldSnapin(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(session, request, i18n=_)
         response.set_content_type("application/json")
         user_config = UserSidebarConfig(
-            user, config.sidebar, UserPermissions.from_config(config, permission_registry)
+            user,
+            ctx.config.sidebar,
+            ctx.user_permissions,
         )
         user_config.folded = request.var("fold") == "yes"
         user_config.save()
@@ -799,8 +887,9 @@ class AjaxFoldSnapin(AjaxPage):
 
 
 class AjaxOpenCloseSnapin(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(session, request, i18n=_)
         response.set_content_type("application/json")
         if not user.may("general.configure_sidebar"):
             return None
@@ -818,7 +907,9 @@ class AjaxOpenCloseSnapin(AjaxPage):
             raise MKUserError("state", "Invalid state: %s" % state)
 
         user_config = UserSidebarConfig(
-            user, config.sidebar, UserPermissions.from_config(config, permission_registry)
+            user,
+            ctx.config.sidebar,
+            ctx.user_permissions,
         )
 
         try:
@@ -835,35 +926,35 @@ class AjaxOpenCloseSnapin(AjaxPage):
         return None
 
 
-def move_snapin(config: Config) -> None:
+def move_snapin(ctx: PageContext) -> None:
     response.set_content_type("application/json")
     if not user.may("general.configure_sidebar"):
-        return None
+        return
 
     snapin_id = request.var("name")
     if snapin_id is None:
-        return None
+        return
 
     user_config = UserSidebarConfig(
-        user, config.sidebar, UserPermissions.from_config(config, permission_registry)
+        user,
+        ctx.config.sidebar,
+        ctx.user_permissions,
     )
 
     try:
         snapin = user_config.get_snapin(snapin_id)
     except KeyError:
-        return None
+        return
 
     before_id = request.var("before")
     before_snapin: UserSidebarSnapin | None = None
     if before_id:
-        try:
+        with contextlib.suppress(KeyError):
             before_snapin = user_config.get_snapin(before_id)
-        except KeyError:
-            pass
 
     user_config.move_snapin_before(snapin, before_snapin)
     user_config.save()
-    return None
+    return
 
 
 # .
@@ -877,89 +968,109 @@ def move_snapin(config: Config) -> None:
 #   '----------------------------------------------------------------------'
 
 
-def page_add_snapin(config: Config) -> None:
-    user_permissions = UserPermissions.from_config(config, permission_registry)
-    if not user.may("general.configure_sidebar"):
-        raise MKGeneralException(_("You are not allowed to change the sidebar."))
-
-    title = _("Add sidebar element")
-    breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_customize(), title)
-    make_header(html, title, breadcrumb, _add_snapins_page_menu(breadcrumb))
-
-    used_snapins = _used_snapins(config, user_permissions)
-
-    html.open_div(class_=["add_snapin"])
-    for name, snapin_class in sorted(all_snapins(user_permissions).items()):
-        if name in used_snapins:
-            continue
-        if not snapin_class.may_see():
-            continue  # not allowed for this user
-
-        html.open_div(
-            class_="snapinadder",
-            onmouseover="this.style.cursor='pointer';",
-            onclick="window.top.cmk.sidebar.add_snapin('%s')" % name,
-        )
-
-        html.open_div(class_=["snapin_preview"])
-        html.div("", class_=["clickshield"])
-        SidebarRenderer().render_snapin(
-            config, UserSidebarSnapin.from_snapin_type_id(name, user_permissions)
-        )
-        html.close_div()
-        html.div(snapin_class.description(), class_=["description"])
-        html.close_div()
-
-    html.close_div()
-    html.footer()
-
-
-def _add_snapins_page_menu(breadcrumb: Breadcrumb) -> PageMenu:
-    return PageMenu(
-        dropdowns=[
-            PageMenuDropdown(
-                name="related",
-                title=_("Related"),
-                topics=[
-                    PageMenuTopic(
-                        title=_("Configure"),
-                        entries=list(CustomSnapins.page_menu_entry_list()),
-                    ),
-                ],
-            ),
-        ],
-        breadcrumb=breadcrumb,
-    )
-
-
 def _used_snapins(config: Config, user_permissions: UserPermissions) -> list[Any]:
     user_config = UserSidebarConfig(user, config.sidebar, user_permissions)
     return [snapin.snapin_type.type_name() for snapin in user_config.snapins]
 
 
+class AjaxGetAvialableSnapins(AjaxPage):
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        used_snapins = _used_snapins(ctx.config, ctx.user_permissions)
+
+        def get_snapin_content(name: str) -> str:
+            with output_funnel.plugged():
+                try:
+                    snapin = UserSidebarSnapin.from_snapin_type_id(name)
+                    html.open_div(class_=["sidebar-add-sidebar-snapin__preview-content"])
+                    snapin.snapin_type().show(ctx.config)
+                    html.close_div()
+                except Exception as e:
+                    write_snapin_exception(e)
+                    e_message = _("Exception during element refresh (element '%(name)s')") % {
+                        "name": name
+                    }
+                    logger.error(
+                        "%(url)s %(message)s: %(traceback)s",
+                        {
+                            "url": request.requested_url,
+                            "message": e_message,
+                            "traceback": traceback.format_exc(),
+                        },
+                    )
+                return output_funnel.drain()
+
+        def build_snapin_config(
+            name: str, snapin_class: type[SidebarSnapin]
+        ) -> SidebarSnapinConfig:
+            snapin_instance = snapin_class()
+            component: SidebarSnapinComponent | _SnapinComponentError | None
+            if isinstance(snapin_instance, VueSidebarSnapin):
+                component = _build_snapin_component(snapin_instance, ctx.config)
+                content = (
+                    component.content if isinstance(component, _SnapinComponentError) else None
+                )
+            else:
+                component = None
+                content = get_snapin_content(name)
+            return SidebarSnapinConfig(
+                name=name,
+                title=snapin_class.title(),
+                refresh_on_restart=snapin_class.refresh_on_restart(),
+                refresh_regularly=snapin_class.refresh_regularly(),
+                has_show_more_items=snapin_class.has_show_more_items(),
+                open=True,
+                show_more_active=user.get_show_more_setting("sidebar_snapin_%s" % name),
+                content=content,
+                description=escape_text(snapin_class.description(), escape_links=True),
+                component=component if isinstance(component, SidebarSnapinComponent) else None,
+            )
+
+        return [
+            asdict(build_snapin_config(name, snapin_class))
+            for name, snapin_class in sorted(all_snapins().items())
+            if name not in used_snapins and snapin_class.may_see(ctx.user_permissions)
+        ]
+
+
 class AjaxAddSnapin(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(session, request, i18n=_)
         if not user.may("general.configure_sidebar"):
             raise MKGeneralException(_("You are not allowed to change the sidebar."))
 
         addname = request.var("name")
 
-        user_permissions = UserPermissions.from_config(config, permission_registry)
-        if addname is None or addname not in all_snapins(user_permissions):
-            raise MKUserError(None, _("Invalid sidebar element %s") % addname)
+        if addname is None or addname not in all_snapins():
+            raise MKUserError(None, _("Invalid sidebar element %(addname)s") % {"addname": addname})
 
-        if addname in _used_snapins(config, user_permissions):
-            raise MKUserError(None, _("Element %s is already enabled") % addname)
+        if addname in _used_snapins(ctx.config, ctx.user_permissions):
+            raise MKUserError(
+                None, _("Element %(addname)s is already enabled") % {"addname": addname}
+            )
 
-        user_config = UserSidebarConfig(user, config.sidebar, user_permissions)
-        snapin = UserSidebarSnapin.from_snapin_type_id(addname, user_permissions)
+        user_config = UserSidebarConfig(user, ctx.config.sidebar, ctx.user_permissions)
+        snapin = UserSidebarSnapin.from_snapin_type_id(addname)
         user_config.add_snapin(snapin)
         user_config.save()
 
+        snapin_instance = snapin.snapin_type()
+        if isinstance(snapin_instance, VueSidebarSnapin):
+            match _build_snapin_component(snapin_instance, ctx.config):
+                case _SnapinComponentError(content=error):
+                    return {"name": addname, "url": None, "content": error, "component": None}
+                case component:
+                    return {
+                        "name": addname,
+                        "url": None,
+                        "content": "",
+                        "component": asdict(component),
+                    }
+
         with output_funnel.plugged():
             try:
-                url = SidebarRenderer().render_snapin(config, snapin)
+                url = snapin_instance.show(ctx.config)
             finally:
                 snapin_code = output_funnel.drain()
 
@@ -967,19 +1078,17 @@ class AjaxAddSnapin(AjaxPage):
             "name": addname,
             "url": url,
             "content": snapin_code,
-            "refresh": snapin.snapin_type.refresh_regularly(),
-            "restart": snapin.snapin_type.refresh_on_restart(),
         }
 
 
 # TODO: This is snapin specific. Move this handler to the snapin file
-def ajax_set_snapin_site(config: Config) -> None:
+def ajax_set_snapin_site(ctx: PageContext) -> None:
     response.set_content_type("application/json")
-    ident = request.var("ident")
-    if ident not in all_snapins(UserPermissions.from_config(config, permission_registry)):
+    ident = ctx.request.var("ident")
+    if ident not in all_snapins():
         raise MKUserError(None, _("Invalid ident"))
 
-    site = request.var("site")
+    site = ctx.request.var("site")
     site_choices = dict([(SiteId(""), _("All sites"))] + get_configured_site_choices())
 
     if site not in site_choices:

@@ -8,9 +8,12 @@ use check_cert::checker::certificate::{self, Config as CertChecks};
 use check_cert::checker::fetcher::{self as fetcher_check, Config as FetcherChecks};
 use check_cert::checker::info::{self, Config as InfoConfig};
 use check_cert::checker::verification::{self, Config as VerifChecks};
-use check_cert::fetcher::{self, Config as FetcherConfig};
+use check_cert::fetcher::{self, proxy_from_env, Config as FetcherConfig, ProxyAuth, ProxyConfig};
+use check_cert::pwstore::password_from_store;
 use check_cert::truststore;
 use clap::{Parser, ValueEnum};
+use log::{debug, info};
+use std::io::{self, Write};
 use std::mem;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
@@ -73,6 +76,17 @@ where
 }
 
 #[derive(Parser, Debug)]
+pub struct ProxyPassword {
+    /// Plain password for proxy server Basic Auth
+    #[arg(long, requires = "proxy_user")]
+    pub proxy_pw_plain: Option<String>,
+
+    /// Password for proxy server Basic Auth, provided as ID for password store lookup
+    #[arg(long, requires = "proxy_user", value_parser=password_from_store)]
+    pub proxy_pw_pwstore: Option<String>,
+}
+
+#[derive(Parser, Debug)]
 #[command(about = "check_cert", version = version::VERSION)]
 struct Args {
     /// DNS resolvable hostname or IP address to be checked
@@ -82,6 +96,10 @@ struct Args {
     /// Port
     #[arg(short, long, default_value_t = 443)]
     port: u16,
+
+    /// Connection type
+    #[arg(long, default_value = "tls")]
+    connection_type: fetcher::ConnectionType,
 
     /// Verbose output
     #[arg(short, long, action = clap::ArgAction::Count)]
@@ -162,12 +180,57 @@ struct Args {
     /// Allow self-signed certificates
     #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
     allow_self_signed: bool,
+
+    /// Disable automatic proxy detection from environment variables (http_proxy, https_proxy, etc.).
+    /// Only relevant if no explicit proxy URL is set.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
+    pub ignore_proxy_env: bool,
+
+    /// Proxy server URL. Must be combined with --proxy-port; any port in the URL is ignored.
+    #[arg(long, requires = "proxy_port")]
+    pub proxy_url: Option<String>,
+
+    /// Proxy server port. Must be combined with --proxy-url.
+    #[arg(long, requires = "proxy_url")]
+    pub proxy_port: Option<u16>,
+
+    /// Username for proxy server basic auth.
+    #[arg(long, requires = "ProxyPassword")]
+    pub proxy_user: Option<String>,
+
+    #[command(flatten)]
+    pub proxy_pw: ProxyPassword,
 }
 
-fn verbose(verbosity: u8, level: u8, header: &str, text: &str) {
-    if verbosity >= level {
-        eprintln!("{}{}", header, text)
+struct SimpleLogger {
+    level: log::LevelFilter,
+}
+
+impl log::Log for SimpleLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.level
     }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{}: {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {
+        let _ = io::stderr().flush();
+    }
+}
+
+fn init_logging(verbosity: u8) {
+    let level = match verbosity {
+        2.. => log::LevelFilter::Debug,
+        1 => log::LevelFilter::Info,
+        _ => log::LevelFilter::Warn,
+    };
+    log::set_boxed_logger(Box::new(SimpleLogger { level }))
+        .map(|()| log::set_max_level(level))
+        .unwrap_or_else(|_| eprintln!("Failed to initialize logging"));
 }
 
 fn to_pem(der: &[u8]) -> Vec<u8> {
@@ -185,10 +248,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
 
-    let info = |text: &str| verbose(args.verbose, 1, "INFO: ", text);
-    let debug = |text: &str| verbose(args.verbose, 2, "DEBUG: ", text);
+    init_logging(args.verbose);
 
-    info("start check-cert");
+    info!("start check-cert");
 
     let response_time = args
         .response_time
@@ -197,43 +259,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .not_after
         .map(|na| parse_levels(LevelsStrategy::Lower, na, Duration::seconds));
 
-    info("load trust store...");
+    info!("load trust store...");
     let Ok(trust_store) = (match args.ca_store {
         Some(ca_store) => truststore::load_store(&ca_store),
         None => truststore::system(),
     }) else {
         check::abort("Failed to load trust store")
     };
-    info(&format!("loaded {} certificates", trust_store.len()));
+    info!("loaded {} certificates", trust_store.len());
 
-    info("contact host...");
+    info!("contact host...");
     let start = Instant::now();
+    let connection_type = args.connection_type;
+
     let chain = match fetcher::fetch_server_cert(
         &args.hostname,
         args.port,
         FetcherConfig::builder()
             .timeout((args.timeout != 0).then_some(StdDuration::new(args.timeout, 0)))
+            .connection_type(connection_type)
+            .proxy(match (args.proxy_url, args.proxy_port) {
+                (Some(proxy_url), Some(proxy_port)) => Some(
+                    ProxyConfig::builder()
+                        .url(proxy_url)
+                        .port(proxy_port)
+                        .auth(
+                            match (
+                                args.proxy_user,
+                                args.proxy_pw.proxy_pw_plain,
+                                args.proxy_pw.proxy_pw_pwstore,
+                            ) {
+                                (Some(proxy_user), Some(proxy_pw_plain), None) => Some(
+                                    ProxyAuth::builder()
+                                        .username(proxy_user)
+                                        .password(proxy_pw_plain)
+                                        .build(),
+                                ),
+                                (Some(proxy_user), None, Some(proxy_pw_pwstore)) => Some(
+                                    ProxyAuth::builder()
+                                        .username(proxy_user)
+                                        .password(proxy_pw_pwstore)
+                                        .build(),
+                                ),
+                                (_, _, _) => None,
+                            },
+                        )
+                        .build(),
+                ),
+                (None, None) if !args.ignore_proxy_env => proxy_from_env(&args.hostname),
+                _ => None,
+            })
             .build(),
     ) {
         Ok(chain) => chain,
-        Err(err) => check::abort(format!("{:?}", err)),
+        Err(err) => check::abort_with_details(format!("{err}"), format!("{err:?}")),
     };
     let elapsed = start.elapsed();
-    info(&format!(
-        "received chain of {} certificates from host",
-        chain.len()
-    ));
+    info!("received chain of {} certificates from host", chain.len());
 
     if chain.is_empty() {
         check::abort("Empty or invalid certificate chain on host")
     }
 
-    info("check certificate...");
-    debug(&format!(
+    info!("check certificate...");
+    debug!(
         "\n{}",
         std::str::from_utf8(&to_pem(&chain[0])).expect("valid utf8")
-    ));
-    info(" 1/3 - check fetching process");
+    );
+    info!(" 1/3 - check fetching process");
     let mut check = info::collect(
         InfoConfig::builder()
             .server(&args.hostname)
@@ -246,7 +339,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .response_time(response_time)
             .build(),
     ));
-    info(" 2/3 - verify certificate with trust store");
+    info!(" 2/3 - verify certificate with trust store");
     check.join(&mut verification::check(
         &chain,
         VerifChecks::builder()
@@ -254,7 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .allow_self_signed(args.allow_self_signed)
             .build(),
     ));
-    info(" 3/3 - check certificate");
+    info!(" 3/3 - check certificate");
     check.join(&mut certificate::check(
         &chain[0],
         CertChecks::builder()
@@ -275,7 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .max_validity(args.max_validity.map(|x| Duration::days(x.into())))
             .build(),
     ));
-    info("check certificate... done");
+    info!("check certificate... done");
 
     println!("{}", check);
     std::process::exit(check::exit_code(&check))

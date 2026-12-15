@@ -12,11 +12,10 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, FixedValue, ListOf, MonitoringState, TextInput
+from cmk.ruleset_matcher.definition import RuleGroup
 
-_STATE = {0: "OK", 1: "WARN", 2: "CRIT"}
 
-
-def _parameter_valuespec_windows_tasks():
+def _parameter_valuespec_windows_tasks() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -67,9 +66,9 @@ def _parameter_valuespec_windows_tasks():
                         " This will overwrite the default mapping used by the check plug-in."
                         " You can also decide to only partially overwrite the default mapping by only specifying the new monitoring state."
                         " The default text will be kept as the summary, then.\n\n"
-                        " The defaults are shown in the checks man page (see <i>%s</i>)."
+                        " The defaults are shown in the checks manual page (see <i>%(catalog)s</i>)."
                     )
-                    % _("Catalog of check plug-ins"),
+                    % {"catalog": _("Catalog of check plug-ins")},
                 ),
             ),
             (
@@ -98,7 +97,7 @@ rulespec_registry.register(
 )
 
 
-def _valuespec_windows_tasks_discovery():
+def _valuespec_windows_tasks_discovery() -> Dictionary:
     return Dictionary(
         title=_("Windows Tasks"),
         elements=[
@@ -118,7 +117,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="windows_tasks_discovery",
+        name=RuleGroup.DiscoveryParameters("windows_tasks_discovery"),
         valuespec=_valuespec_windows_tasks_discovery,
     )
 )

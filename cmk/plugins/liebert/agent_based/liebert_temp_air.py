@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import MutableMapping, Sequence
 from typing import Any
 
@@ -47,7 +49,7 @@ def parse_liebert_temp_air(string_table: Sequence[StringTable]) -> ParsedSection
 
 def discover_liebert_temp_air(
     section_liebert_temp_air: ParsedSection | None,
-    section_liebert_system: SystemSection | None,
+    section_liebert_system: SystemSection | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if not section_liebert_temp_air:
         return

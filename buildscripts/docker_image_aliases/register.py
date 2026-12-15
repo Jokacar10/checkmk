@@ -3,13 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: T201  # It's OK for scripts to print()
+
 """This script stores a given Docker image in our internal registry and creates a textual
 docker image alias (in form of a Dockerfile file containing the provided data and a new SHA
 based image name) referencing the remotly stored image via unique ID
 
 run
 
-  >> docker login artifacts.lan.tribe29.com:4000 --username USER.NAME
+  >> docker login int-registry.lan.checkmk.net --username USER.NAME
   >> ./register.py IMAGE_DEBIAN_DEFAULT debian:buster-slim
 
 to create an (internally used) Dockerfile inside `IMAGE_DEBIAN_DEFAULT/`:
@@ -28,14 +30,18 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import docker  # type: ignore[import-untyped]
+import docker
 import yaml
 
+type Registry = str
+type ImageName = str
+type Tags = list[str]
+
 LOG = logging.getLogger("register-dia")
-REGISTRY = "artifacts.lan.tribe29.com:4000"
+REGISTRY = "int-registry.lan.checkmk.net/ci-build-images"
 
 
-def split_source_name(raw_source: str) -> tuple[str, str, list[str]]:
+def split_source_name(raw_source: str) -> tuple[Registry, ImageName, Tags]:
     """
     >>> split_source_name("artifacts.lan.tribe29.com:4000/debian:latest")
     ('artifacts.lan.tribe29.com:4000', 'debian', ['latest'])
@@ -45,6 +51,8 @@ def split_source_name(raw_source: str) -> tuple[str, str, list[str]]:
     ('', 'debian', ['latest'])
     >>> split_source_name("artifacts.lan.tribe29.com:4000/hadolint/hadolint")
     ('artifacts.lan.tribe29.com:4000/hadolint', 'hadolint', ['latest'])
+    >>> split_source_name("int-registry.lan.checkmk.net/ci-build-images/hadolint")
+    ('int-registry.lan.checkmk.net/ci-build-images', 'hadolint', ['latest'])
     """
     *registry_name, image_name = raw_source.split("/")
     base_name, *tags = image_name.split(":")
@@ -67,7 +75,7 @@ def commit_id(directory: str) -> str:
 
 def cmk_branch(directory: str) -> str:
     return min(
-        ("master", "2.4.0", "2.3.0", "2.2.0", "2.1.0", "2.0.0", "1.6.0", "1.5.0"),
+        ("master", "2.5.0", "2.4.0", "2.3.0", "2.2.0", "2.1.0", "2.0.0", "1.6.0", "1.5.0"),
         key=lambda b: int(
             cmd_result(f" git rev-list --max-count=1000 --count HEAD...origin/{b}", cwd=directory)[
                 0
@@ -83,7 +91,7 @@ def git_info() -> list[str]:
 
 
 def main() -> None:
-    logging.basicConfig(
+    logging.basicConfig(  # astrein: disable=logging-formatter
         level=logging.DEBUG if "-v" in sys.argv else logging.WARNING,
         format="%(name)s %(levelname)s: %(message)s",
     )
@@ -91,7 +99,10 @@ def main() -> None:
     alias_name, source_name = sys.argv[1], sys.argv[2]
 
     client = docker.from_env(timeout=1200)
-    LOG.info("Docker version: %r", client.info()["ServerVersion"])
+    LOG.info(
+        "Docker version: %(server_version)r",
+        {"server_version": client.info()["ServerVersion"]},
+    )
 
     print(f"pull image {source_name}")
     image = client.images.pull(source_name)
@@ -102,7 +113,7 @@ def main() -> None:
         f"{REGISTRY}/{source_base_name}:{'-'.join(source_tags + ['image-alias'] + git_info())}"
     )
 
-    LOG.info("tag image as %s", name_in_registry)
+    LOG.info("tag image as %(name_in_registry)s", {"name_in_registry": name_in_registry})
     result = image.tag(name_in_registry)
     assert result
 
@@ -122,7 +133,10 @@ def main() -> None:
 
     remote_image_name = f"{REGISTRY}/{source_base_name}@{digest}"
 
-    LOG.info("pull sha %s (for verification)", remote_image_name)
+    LOG.info(
+        "pull sha %(remote_image_name)s (for verification)",
+        {"remote_image_name": remote_image_name},
+    )
     repulled = client.images.pull(remote_image_name)
 
     new_digests = [d for d in repulled.attrs["RepoDigests"] if d.startswith(REGISTRY)]

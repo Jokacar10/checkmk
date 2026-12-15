@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_rabbitmq_vhosts():
+def _parameter_valuespec_rabbitmq_vhosts() -> Dictionary:
     return Dictionary(
         elements=[
             (

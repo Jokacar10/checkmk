@@ -3,12 +3,19 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import pytest
+# mypy: disable-error-code="comparison-overlap"
 
-from cmk.agent_based.v1.type_defs import StringTable
+from datetime import datetime, timedelta, UTC
+
+import pytest
+import time_machine
+
+from cmk.agent_based.v2 import render, Result, State, StringTable
 from cmk.plugins.checkmk.agent_based.mkbackup import (
+    check_mkbackup,
     check_mkbackup_site,
     check_mkbackup_system,
+    JobData,
     parse_mkbackup,
 )
 
@@ -248,3 +255,165 @@ def test_mkbackup(info: StringTable, expect_check_result: bool) -> None:
     if expect_check_result:
         assert check_result is not None
         list(check_result)
+
+
+def test_check_mkbackup_ok_when_started() -> None:
+    now = datetime(1970, 1, 1, tzinfo=UTC)
+    started = now - timedelta(minutes=5)
+    with time_machine.travel(now, tick=False):
+        results = list(
+            check_mkbackup(
+                JobData(state="started", started=started.timestamp(), bytes_per_second=10)
+            )
+        )
+    assert (
+        Result(
+            state=State.OK,
+            summary="The job is running for 5 minutes 0 seconds since 1969-12-31 23:55:00",
+        )
+        in results
+    )
+
+
+def test_check_mkbackup_ok_when_running() -> None:
+    now = datetime(1970, 1, 1, tzinfo=UTC)
+    started = now - timedelta(minutes=5)
+    job_state = JobData(state="running", started=started.timestamp(), bytes_per_second=10)
+    with time_machine.travel(now, tick=False):
+        results = list(check_mkbackup(job_state))
+
+    assert (
+        Result(
+            state=State.OK,
+            summary="The job is running for 5 minutes 0 seconds since 1969-12-31 23:55:00",
+        )
+        in results
+    )
+
+
+def test_check_mkbackup_ok_when_finished_and_successful() -> None:
+    started = datetime(1970, 1, 1, tzinfo=UTC)
+    finished = started + timedelta(minutes=5)
+    results = list(
+        check_mkbackup(
+            JobData(
+                state="finished",
+                started=started.timestamp(),
+                finished=finished.timestamp(),
+                bytes_per_second=10,
+                success=True,
+                next_schedule="disabled",
+            )
+        )
+    )
+    assert Result(state=State.OK, summary="Backup completed") in results
+
+
+def test_check_mkbackup_crit_when_finished_and_failed() -> None:
+    started = datetime(1970, 1, 1, tzinfo=UTC)
+    finished = started + timedelta(minutes=5)
+    results = list(
+        check_mkbackup(
+            JobData(
+                state="finished",
+                started=started.timestamp(),
+                finished=finished.timestamp(),
+                bytes_per_second=10,
+                success=False,
+                next_schedule="disabled",
+            )
+        )
+    )
+    assert Result(state=State.CRIT, summary="Backup failed") in results
+
+
+def test_check_mkbackup_warn_when_finished_and_disabled() -> None:
+    started = datetime(1970, 1, 1, tzinfo=UTC)
+    finished = started + timedelta(minutes=5)
+    results = list(
+        check_mkbackup(
+            JobData(
+                state="finished",
+                started=started.timestamp(),
+                finished=finished.timestamp(),
+                bytes_per_second=10,
+                success=True,
+                next_schedule="disabled",
+            )
+        )
+    )
+    assert Result(state=State.WARN, summary="Schedule is currently disabled") in results
+
+
+@pytest.mark.parametrize(
+    "next_schedule",
+    [
+        datetime(1970, 1, 1, tzinfo=UTC),
+        datetime(1970, 1, 1, 0, 1, tzinfo=UTC),
+        datetime(1970, 1, 1, 0, 2, tzinfo=UTC),
+        datetime(1970, 1, 2, 0, 0, tzinfo=UTC),
+        datetime(1970, 1, 8, 0, 0, tzinfo=UTC),
+    ],
+)
+def test_check_mkbackup_ok_when_finished_and_next_schedule_is_on_time(
+    next_schedule: datetime,
+) -> None:
+    started = datetime(1970, 1, 1, tzinfo=UTC)
+    finished = started + timedelta(seconds=30)
+
+    with time_machine.travel(started, tick=False):
+        results = list(
+            check_mkbackup(
+                JobData(
+                    state="finished",
+                    started=started.timestamp(),
+                    finished=finished.timestamp(),
+                    bytes_per_second=10,
+                    success=True,
+                    next_schedule=next_schedule.timestamp(),
+                )
+            )
+        )
+        assert (
+            Result(
+                state=State.OK, summary=f"Next run: {render.datetime(next_schedule.timestamp())}"
+            )
+            in results
+        )
+
+
+@pytest.mark.parametrize(
+    "next_schedule",
+    [
+        datetime(1969, 12, 31, 23, 57, 59, tzinfo=UTC),
+        datetime(1969, 12, 31, 23, 57, tzinfo=UTC),
+        datetime(1969, 12, 30, 0, 0, tzinfo=UTC),
+        datetime(1969, 12, 24, 0, 0, tzinfo=UTC),
+    ],
+)
+def test_check_mkbackup_crit_when_finished_and_next_schedule_is_late(
+    next_schedule: datetime,
+) -> None:
+    now = datetime(1970, 1, 1, tzinfo=UTC)
+    started = now - timedelta(days=7)
+    finished = started + timedelta(seconds=30)
+
+    with time_machine.travel(now, tick=False):
+        results = list(
+            check_mkbackup(
+                JobData(
+                    state="finished",
+                    started=started.timestamp(),
+                    finished=finished.timestamp(),
+                    bytes_per_second=10,
+                    success=True,
+                    next_schedule=next_schedule.timestamp(),
+                )
+            )
+        )
+        assert (
+            Result(
+                state=State.CRIT, summary=f"Next run: {render.datetime(next_schedule.timestamp())}"
+            )
+            in results
+        )

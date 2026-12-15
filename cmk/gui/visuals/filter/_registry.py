@@ -4,6 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Mapping
+from typing import override
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.plugin_registry import Registry
@@ -17,6 +18,7 @@ class FilterRegistry(Registry[Filter]):
         super().__init__()
         self.htmlvars_to_filter: dict[str, FilterName] = {}
 
+    @override
     def registration_hook(self, instance: Filter) -> None:
         # Know Exceptions, to this rule
         # siteopt is indistinguishable from site with the difference it
@@ -25,7 +27,7 @@ class FilterRegistry(Registry[Filter]):
         # Because we use test first with may_add_site_hint. We set siteopt
         # over the filter menu, and there we already set the active flag.
         if instance.ident == "siteopt":
-            return None
+            return
 
         # host_metrics_hist & svc_metrics_hist. These filters work at the
         # filter_table instant. We actually only need host_metric_hist, because
@@ -36,7 +38,7 @@ class FilterRegistry(Registry[Filter]):
         # those is a single context. It would be better to have post-processing
         # on a separte filter, as they aren't based on context.
         if instance.ident == "svc_metrics_hist":
-            return None
+            return
 
         if any(
             self.htmlvars_to_filter.get(htmlvar, instance.ident) != instance.ident
@@ -47,14 +49,19 @@ class FilterRegistry(Registry[Filter]):
                 "Conflicting filter htmlvars: one of %r is already regitered" % instance.htmlvars
             )
 
-        htmlvars_to_filter: Mapping[str, FilterName] = {
-            htmlvar: instance.ident for htmlvar in instance.htmlvars
-        }
+        htmlvars_to_filter: Mapping[str, FilterName] = dict.fromkeys(
+            instance.htmlvars, instance.ident
+        )
         self.htmlvars_to_filter.update(htmlvars_to_filter)
-        return None
+        return
 
-    def plugin_name(self, instance):
+    @override
+    def plugin_name(self, instance: Filter) -> str:
         return instance.ident
+
+    def title_of(self, name: FilterName) -> str | None:
+        """The title of the filter ``name``, ``None`` if no such filter is registered."""
+        return None if (instance := self.get(name)) is None else instance.title
 
 
 filter_registry = FilterRegistry()

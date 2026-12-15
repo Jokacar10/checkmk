@@ -9,7 +9,7 @@ import pytest
 
 from cmk.agent_based.v2 import InventoryResult, StringTable, TableRow
 from cmk.plugins.windows.agent_based.inventory_win_wmi_software import (
-    inventory_win_wmi_software,
+    inventorize_win_wmi_software,
     parse_win_wmi_software,
 )
 
@@ -48,7 +48,7 @@ _INSTALLED_DATE = 123
                         "vendor": "Hewlett-Packard",
                         "install_date": None,
                         "language": "",
-                        "package_type": "wmi",
+                        "package_type": "installer",
                     },
                     status_columns={},
                 ),
@@ -62,7 +62,7 @@ _INSTALLED_DATE = 123
                         "vendor": "Adobe Systems Incorporated",
                         "install_date": _INSTALLED_DATE,
                         "language": "",
-                        "package_type": "wmi",
+                        "package_type": "installer",
                     },
                     status_columns={},
                 ),
@@ -75,8 +75,8 @@ _INSTALLED_DATE = 123
                         "version": "1.2.1",
                         "vendor": "Microsoft",
                         "install_date": _INSTALLED_DATE,
-                        "language": "1033",
-                        "package_type": "wmi",
+                        "language": "English (United States)",
+                        "package_type": "installer",
                     },
                     status_columns={},
                 ),
@@ -84,8 +84,37 @@ _INSTALLED_DATE = 123
         ),
     ],
 )
-def test_inventory_win_wmi_software(
+def test_inventorize_win_wmi_software(
     monkeypatch: pytest.MonkeyPatch, string_table: StringTable, expected_result: InventoryResult
 ) -> None:
-    monkeypatch.setattr(time, "mktime", lambda s: _INSTALLED_DATE)
-    assert list(inventory_win_wmi_software(parse_win_wmi_software(string_table))) == expected_result
+    monkeypatch.setattr(time, "mktime", lambda s: _INSTALLED_DATE)  # noqa: ARG005
+    assert (
+        list(inventorize_win_wmi_software(parse_win_wmi_software(string_table))) == expected_result
+    )
+
+
+def test_parse_win_wmi_software_dotted_install_date() -> None:
+    # Crash group 3833: one package reported its install date as "2021.6.1"
+    section = parse_win_wmi_software(
+        [
+            ["Dotted Date Tool", "Vendor", "1.0", "2021.6.1", "1033"],
+            ["Regular Tool", "Vendor", "2.0", "20170629", "1033"],
+        ]
+    )
+    assert [(p.name, p.install_date) for p in section] == [
+        ("Dotted Date Tool", int(time.mktime(time.strptime("20210601", "%Y%m%d")))),
+        ("Regular Tool", int(time.mktime(time.strptime("20170629", "%Y%m%d")))),
+    ]
+
+
+def test_parse_win_wmi_software_invalid_install_date() -> None:
+    section = parse_win_wmi_software(
+        [
+            ["Invalid Date Tool", "Vendor", "1.0", "2021.13.1", "1033"],
+            ["Regular Tool", "Vendor", "2.0", "20170629", "1033"],
+        ]
+    )
+    assert [(p.name, p.install_date) for p in section] == [
+        ("Invalid Date Tool", None),
+        ("Regular Tool", int(time.mktime(time.strptime("20170629", "%Y%m%d")))),
+    ]

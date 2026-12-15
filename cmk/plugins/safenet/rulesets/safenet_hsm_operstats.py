@@ -21,12 +21,12 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostCondition, Topic
 
 
-def _parameter_rulespec_safenet_hsm_operstats():
+def _parameter_rulespec_safenet_hsm_operstats() -> Dictionary:
     return Dictionary(
         elements={
             "error_rate": DictElement(
                 parameter_form=SimpleLevels(
-                    title=Title("Error Rate"),
+                    title=Title("Error rate"),
                     level_direction=LevelDirection.UPPER,
                     form_spec_template=Float(unit_symbol="1/s"),
                     prefill_levels_type=DefaultValue(LevelsType.FIXED),
@@ -36,7 +36,7 @@ def _parameter_rulespec_safenet_hsm_operstats():
             ),
             "request_rate": DictElement(
                 parameter_form=Levels(
-                    title=Title("Request Rate"),
+                    title=Title("Request rate"),
                     level_direction=LevelDirection.UPPER,
                     form_spec_template=Float(unit_symbol="1/s"),
                     prefill_levels_type=DefaultValue(LevelsType.FIXED),
@@ -50,7 +50,7 @@ def _parameter_rulespec_safenet_hsm_operstats():
             ),
             "operation_errors": DictElement(
                 parameter_form=SimpleLevels(
-                    title=Title("Operation Errors"),
+                    title=Title("Operation errors"),
                     help_text=Help(
                         "Sets levels on total operation errors since last counter reset."
                     ),

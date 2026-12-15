@@ -2,9 +2,12 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Self
+from typing import Literal, override, Self
 
 from pydantic import BaseModel
 
@@ -13,9 +16,10 @@ from cmk.gui import pagetypes
 from cmk.gui.i18n import _
 from cmk.gui.pages import page_registry, PageEndpoint
 from cmk.gui.permissions import Permission, permission_registry
-from cmk.gui.type_defs import Icon, PermissionName
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.valuespec import CascadingDropdown, CascadingDropdownChoice, Dictionary, ValueSpec
+from cmk.web.utils.icons import DynamicIcon, IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
 
 from ._base import CustomizableSidebarSnapin, SidebarSnapin
 from ._permission_section import PERMISSION_SECTION_SIDEBAR_SNAPINS
@@ -29,9 +33,11 @@ from ._permission_section import PERMISSION_SECTION_SIDEBAR_SNAPINS
 class SnapinRegistry(Registry[type[SidebarSnapin]]):
     """The management object for all available plugins."""
 
+    @override
     def plugin_name(self, instance: type[SidebarSnapin]) -> str:
         return instance.type_name()
 
+    @override
     def registration_hook(self, instance: type[SidebarSnapin]) -> None:
         permission_registry.register(
             Permission(
@@ -105,6 +111,7 @@ class CustomSnapinsConfig(pagetypes.OverridableConfig):
 
 class CustomSnapins(pagetypes.Overridable[CustomSnapinsConfig]):
     @classmethod
+    @override
     def deserialize(cls, page_dict: Mapping[str, object]) -> Self:
         _model = CustomSnapinsModel.model_validate(page_dict)
         return cls(
@@ -130,6 +137,7 @@ class CustomSnapins(pagetypes.Overridable[CustomSnapinsConfig]):
             )
         )
 
+    @override
     def serialize(self) -> dict[str, object]:
         return CustomSnapinsModel(
             name=self.config.name,
@@ -155,18 +163,22 @@ class CustomSnapins(pagetypes.Overridable[CustomSnapinsConfig]):
         ).model_dump()
 
     @classmethod
+    @override
     def type_name(cls) -> str:
         return "custom_snapin"
 
     @classmethod
-    def type_icon(cls) -> Icon:
-        return "custom_snapin"
+    @override
+    def type_icon(cls) -> StaticIcon | DynamicIcon:
+        return StaticIcon(IconNames.custom_snapin)
 
     @classmethod
+    @override
     def type_is_show_more(cls) -> bool:
         return True
 
     @classmethod
+    @override
     def phrase(cls, phrase: pagetypes.PagetypePhrase) -> str:
         return {
             "title": _("Custom sidebar element"),
@@ -179,6 +191,7 @@ class CustomSnapins(pagetypes.Overridable[CustomSnapinsConfig]):
         }.get(phrase, pagetypes.Base.phrase(phrase))
 
     @classmethod
+    @override
     def parameters(
         cls, mode: pagetypes.PageMode, user_permissions: UserPermissions
     ) -> list[tuple[str, list[tuple[float, str, ValueSpec]]]]:
@@ -221,6 +234,7 @@ class CustomSnapins(pagetypes.Overridable[CustomSnapinsConfig]):
         return choices
 
     @classmethod
+    @override
     def reserved_unique_ids(cls) -> list[str]:
         return list(snapin_registry)
 
@@ -254,19 +268,19 @@ def custom_snapin_classes(
                 return True
 
             @classmethod
-            def type_name(cls):
+            def type_name(cls) -> str:
                 return cls._custom_snapin.name()
 
             @classmethod
-            def title(cls):
+            def title(cls) -> str:
                 return cls._custom_snapin.title()
 
             @classmethod
-            def description(cls):
+            def description(cls) -> str:
                 return cls._custom_snapin.description()
 
             @classmethod
-            def parameters(cls):
+            def parameters(cls) -> CustomSnapinParamsConfig:
                 return cls._custom_snapin.config.custom_snapin[1]
 
             @classmethod

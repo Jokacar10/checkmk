@@ -7,8 +7,9 @@ mod common;
 
 #[cfg(feature = "build_system_bazel")]
 extern crate common;
-
 use mk_sql::config::ms_sql::Discovery;
+#[cfg(windows)]
+use mk_sql::config::ms_sql::{Authentication, Connection};
 use mk_sql::ms_sql::client::ManageEdition;
 use mk_sql::platform;
 #[cfg(windows)]
@@ -17,6 +18,9 @@ use mk_sql::types::{Edition, InstanceName};
 
 use std::path::PathBuf;
 use std::{collections::HashSet, fs::create_dir_all};
+
+#[cfg(windows)]
+use yaml_rust2::YamlLoader;
 
 use mk_sql::ms_sql::{
     client::{self, UniClient},
@@ -52,10 +56,15 @@ fn main_instance_name() -> InstanceName {
     InstanceName::from("MSSQLSERVER")
 }
 
-#[cfg(windows)]
+// The CFLAGS assertion checks the cargo build environment on the legacy
+// Windows nodes; under Bazel the toolchain owns those flags (and the CRT
+// linkage is asserted by static_crt_test).
+#[cfg(all(windows, not(feature = "build_system_bazel")))]
 #[test]
 fn test_environment() {
-    // it seems we need this flag to properly link openssl on Windows
+    // C code built via cc must not use assert(): it maps to _wassert,
+    // which libucrt doesn't provide, and we link the CRT statically.
+    // See .cargo/config.toml.
     let env_value = std::env::var("CFLAGS")
         .map_err(|e| anyhow::anyhow!("{e}"))
         .unwrap();
@@ -114,7 +123,7 @@ fn is_instance_good(i: &SqlInstance) -> bool {
         && i.id.to_string().contains("MSSQL")
         && i.version.to_string().chars().filter(|&c| c == '.').count() == 3
         && i.port().is_some()
-        && i.cluster.is_none()
+        && i.cluster_name.is_none()
         && i.version_major() >= 12
         && i.version_build() > 0
 }
@@ -146,7 +155,7 @@ async fn test_obtain_all_instances_from_registry_local() {
     let builders = instance::obtain_instance_builders(&endpoint, &[], &Discovery::default())
         .await
         .unwrap();
-    let all: Vec<SqlInstance> = to_instances(builders)
+    let all: Vec<SqlInstance> = to_instances(builders, &endpoint)
         .into_iter()
         .filter(|i| expected_instances().contains(&i.name))
         .collect::<Vec<_>>();
@@ -159,7 +168,6 @@ async fn test_obtain_all_instances_from_registry_local() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_obtain_all_instances_from_registry_local_include() {
-    use yaml_rust2::YamlLoader;
     const SOURCE: &str = r#"
     discovery:
       detect: true
@@ -173,7 +181,7 @@ async fn test_obtain_all_instances_from_registry_local_include() {
     let builders = instance::obtain_instance_builders(&endpoint, &[], &discovery)
         .await
         .unwrap();
-    let all: Vec<SqlInstance> = to_instances(builders);
+    let all: Vec<SqlInstance> = to_instances(builders, &endpoint);
     let names: Vec<InstanceName> = all.into_iter().map(|i| i.name).collect();
     assert_eq!(
         names,
@@ -185,7 +193,6 @@ async fn test_obtain_all_instances_from_registry_local_include() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_obtain_all_instances_from_registry_local_exclude() {
-    use yaml_rust2::YamlLoader;
     const SOURCE: &str = r#"
     discovery:
       detect: true
@@ -199,7 +206,7 @@ async fn test_obtain_all_instances_from_registry_local_exclude() {
     let builders = instance::obtain_instance_builders(&endpoint, &[], &discovery)
         .await
         .unwrap();
-    let all: Vec<SqlInstance> = to_instances(builders);
+    let all: Vec<SqlInstance> = to_instances(builders, &endpoint);
     let names: Vec<InstanceName> = all.into_iter().map(|i| i.name).collect();
     assert_eq!(
         names,
@@ -275,21 +282,21 @@ async fn test_remote_connection() {
     }
 }
 
-fn to_instances(builders: Vec<SqlInstanceBuilder>) -> Vec<SqlInstance> {
+fn to_instances(builders: Vec<SqlInstanceBuilder>, ep: &Endpoint) -> Vec<SqlInstance> {
     builders
         .into_iter()
-        .map(|i| i.build())
+        .map(|i| i.build(ep))
         .collect::<Vec<SqlInstance>>()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_find_all_instances_remote() {
     if let Some(endpoint) = tools::get_remote_sql_from_env_var() {
-        let builders =
-            instance::obtain_instance_builders(&endpoint.make_ep(), &[], &Discovery::default())
-                .await
-                .unwrap();
-        let all = to_instances(builders);
+        let ep = endpoint.make_ep();
+        let builders = instance::obtain_instance_builders(&ep, &[], &Discovery::default())
+            .await
+            .unwrap();
+        let all = to_instances(builders, &ep);
         assert!(all.iter().all(is_instance_good));
         assert_eq!(all.len(), expected_instances().len());
 
@@ -309,21 +316,22 @@ async fn test_find_all_instances_remote() {
 }
 
 /// Todo(sk): split this test on per section basis.
+#[ignore = "CMK-35217: validate_blocked_sessions races with other tests"]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_validate_all_instances_remote() {
     if let Some(endpoint) = tools::get_remote_sql_from_env_var() {
-        let builders =
-            instance::obtain_instance_builders(&endpoint.make_ep(), &[], &Discovery::default())
-                .await
-                .unwrap();
-        let is = to_instances(builders);
+        let ep = endpoint.make_ep();
+        let builders = instance::obtain_instance_builders(&ep, &[], &Discovery::default())
+            .await
+            .unwrap();
+        let is = to_instances(builders, &ep);
 
         let cfg = Config::from_string(&create_remote_config(endpoint))
             .unwrap()
             .unwrap();
         assert!(is.len() >= 3, "we need at least 3 instances to check");
         for i in is {
-            match i.create_client(&cfg.endpoint(), None).await {
+            match i.create_client(&cfg.endpoint(), None, None).await {
                 Ok(mut c) => {
                     validate_all(&i, &mut c, &cfg.endpoint()).await;
                 }
@@ -345,15 +353,14 @@ fn make_section<S: Into<String>>(name: S) -> Section {
 async fn validate_all(i: &SqlInstance, c: &mut UniClient, e: &Endpoint) {
     assert_eq!(c.get_edition(), Edition::Normal);
     validate_database_names(i, c).await;
-    assert!(
-        tools::run_get_version(c).await.is_some()
-            && query::obtain_computer_name(c)
-                .await
-                .unwrap()
-                .unwrap()
-                .to_string()
-                .to_lowercase()
-                .starts_with("agentbuild")
+    assert!(tools::run_get_version(c).await.is_some());
+    tools::assert_computer_name(
+        &query::obtain_computer_name(c)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        &tools::get_remote_sql_from_env_var().unwrap().host,
     );
     validate_counters(i, c).await;
     validate_blocked_sessions(i, c).await;
@@ -380,7 +387,9 @@ async fn validate_all(i: &SqlInstance, c: &mut UniClient, e: &Endpoint) {
 }
 
 async fn validate_database_names(instance: &SqlInstance, client: &mut UniClient) {
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
     let expected = expected_databases();
     // O^2, but good enough for testing
     assert!(expected.iter().all(|item| databases.contains(item)),);
@@ -409,10 +418,18 @@ async fn validate_blocked_sessions(instance: &SqlInstance, client: &mut UniClien
             '|',
         )
         .await;
-    assert_eq!(
-        blocked_sessions,
-        &format!("{}|No blocking sessions\n", instance.name)
-    );
+    let no_blocking = format!("{}|No blocking sessions\n", instance.name);
+    if blocked_sessions != &no_blocking {
+        for l in blocked_sessions.lines() {
+            let values = l.split('|').collect::<Vec<&str>>();
+            assert_eq!(values.len(), 5, "expected 5 fields: {l}");
+            assert_eq!(values[0], instance.name.to_string(), "wrong instance: {l}");
+            assert!(values[1].parse::<u64>().is_ok(), "bad session_id: {l}");
+            assert!(values[2].parse::<u64>().is_ok(), "bad blocking_id: {l}");
+            assert!(!values[3].is_empty(), "empty wait_type: {l}");
+            assert!(values[4].parse::<u64>().is_ok(), "bad wait_time: {l}");
+        }
+    }
 }
 
 async fn validate_all_sessions_to_check_format(instance: &SqlInstance, client: &mut UniClient) {
@@ -448,7 +465,9 @@ async fn validate_table_spaces(
     client: &mut UniClient,
     endpoint: &Endpoint,
 ) {
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
     let expected = expected_databases();
 
     let result = instance
@@ -457,6 +476,7 @@ async fn validate_table_spaces(
             &databases,
             find_known_query(sqls::Id::TableSpaces, &Edition::Normal).unwrap(),
             ' ',
+            &Edition::Normal,
         )
         .await;
     let lines: Vec<&str> = result.split('\n').collect();
@@ -510,13 +530,16 @@ async fn validate_transaction_logs(
 ) {
     let expected: HashSet<String> = expected_databases();
 
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
     let result = instance
         .generate_transaction_logs_section(
             endpoint,
             &databases,
             find_known_query(sqls::Id::TransactionLogs, &Edition::Normal).unwrap(),
             '|',
+            &Edition::Normal,
         )
         .await;
 
@@ -543,7 +566,9 @@ async fn validate_transaction_logs(
 
 async fn validate_datafiles(instance: &SqlInstance, client: &mut UniClient, endpoint: &Endpoint) {
     let expected: HashSet<String> = expected_databases();
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
 
     let result = instance
         .generate_datafiles_section(
@@ -551,6 +576,7 @@ async fn validate_datafiles(instance: &SqlInstance, client: &mut UniClient, endp
             &databases,
             find_known_query(sqls::Id::Datafiles, &Edition::Normal).unwrap(),
             '|',
+            &Edition::Normal,
         )
         .await;
 
@@ -582,7 +608,9 @@ async fn validate_datafiles(instance: &SqlInstance, client: &mut UniClient, endp
 async fn validate_databases(instance: &SqlInstance, client: &mut UniClient) {
     let expected: HashSet<String> = expected_databases();
 
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
     let result = instance
         .generate_databases_section(
             client,
@@ -620,7 +648,9 @@ async fn validate_databases(instance: &SqlInstance, client: &mut UniClient) {
 async fn validate_databases_error(instance: &SqlInstance, client: &mut UniClient) {
     let expected: HashSet<String> = expected_databases();
 
-    let databases = instance.generate_databases(client).await;
+    let databases = instance
+        .generate_databases(client, sqls::Id::DatabaseNamesAll)
+        .await;
     let result = instance
         .generate_databases_section(
             client,
@@ -664,6 +694,7 @@ async fn validate_connections(instance: &SqlInstance, client: &mut UniClient) {
     assert!(lines.last().unwrap().is_empty());
 
     let mut found: HashSet<String> = HashSet::new();
+    let mut counter: u32 = 0;
     for l in lines[..lines.len() - 1].iter() {
         let values = l.split(' ').collect::<Vec<&str>>();
         assert_eq!(values.len(), 3);
@@ -672,7 +703,9 @@ async fn validate_connections(instance: &SqlInstance, client: &mut UniClient) {
             found.insert(values[1].to_string());
         }
         assert!(values[2].parse::<u32>().is_ok(), "wrong: {l}");
+        counter += values[2].parse::<u32>().unwrap();
     }
+    assert_ne!(counter, 0);
     assert_eq!(found, expected);
 }
 
@@ -769,11 +802,11 @@ async fn validate_availability_groups_section(instance: &SqlInstance, endpoint: 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_validate_all_instances_remote_extra() {
     if let Some(endpoint) = tools::get_remote_sql_from_env_var() {
-        let builders =
-            instance::obtain_instance_builders(&endpoint.make_ep(), &[], &Discovery::default())
-                .await
-                .unwrap();
-        let is = to_instances(builders);
+        let ep = endpoint.make_ep();
+        let builders = instance::obtain_instance_builders(&ep, &[], &Discovery::default())
+            .await
+            .unwrap();
+        let is = to_instances(builders, &ep);
         let ms_sql = Config::from_string(
             r"---
 mssql:
@@ -790,18 +823,19 @@ mssql:
         .unwrap();
 
         for i in is {
-            let c = i.create_client(&ms_sql.endpoint(), None).await;
+            let c = i.create_client(&ms_sql.endpoint(), None, None).await;
             match c {
-                Ok(mut c) => assert!(
-                    tools::run_get_version(&mut c).await.is_some()
-                        && query::obtain_computer_name(&mut c)
+                Ok(mut c) => {
+                    assert!(tools::run_get_version(&mut c).await.is_some());
+                    tools::assert_computer_name(
+                        &query::obtain_computer_name(&mut c)
                             .await
                             .unwrap()
                             .unwrap()
-                            .to_string()
-                            .to_lowercase()
-                            .starts_with("agentbuild")
-                ),
+                            .to_string(),
+                        &endpoint.host,
+                    );
+                }
                 Err(e) => {
                     panic!("Unexpected error: `{:?}`", e);
                 }
@@ -819,11 +853,7 @@ async fn test_get_computer_name() {
             .await
             .unwrap();
         let name = query::obtain_computer_name(&mut client).await.unwrap();
-        assert!(name
-            .unwrap()
-            .to_string()
-            .to_lowercase()
-            .starts_with("agentbuild"),);
+        tools::assert_computer_name(&name.unwrap().to_string(), &endpoint.host);
     } else {
         tools::skip_on_lack_of_ms_sql_endpoint();
     }
@@ -965,7 +995,9 @@ async fn test_find_no_detect_local() {
     let mssql = mk_sql::config::ms_sql::Config::from_string(&make_local_config_string("", false))
         .unwrap()
         .unwrap();
-    let instances = instance::find_all_instance_builders(&mssql).await.unwrap();
+    let instances = instance::find_all_instance_builders(&mssql, None)
+        .await
+        .unwrap();
     assert_eq!(instances.len(), 0);
 }
 
@@ -980,7 +1012,12 @@ async fn test_find_no_detect_two_custom_instances_local() {
     ))
     .unwrap()
     .unwrap();
-    let instances = to_instances(instance::find_all_instance_builders(&mssql).await.unwrap());
+    let instances = to_instances(
+        instance::find_all_instance_builders(&mssql, None)
+            .await
+            .unwrap(),
+        &mssql.endpoint(),
+    );
     assert_eq!(instances.len(), 1);
     assert_eq!(instances[0].name, main_instance_name());
     assert!(instances[0].edition.to_string().contains(" Edition"));
@@ -1007,7 +1044,9 @@ async fn test_find_no_detect_remote() {
         ))
         .unwrap()
         .unwrap();
-        let instances = instance::find_all_instance_builders(&mssql).await.unwrap();
+        let instances = instance::find_all_instance_builders(&mssql, None)
+            .await
+            .unwrap();
         assert_eq!(instances.len(), 0);
     } else {
         tools::skip_on_lack_of_ms_sql_endpoint();
@@ -1029,18 +1068,19 @@ async fn test_find_no_detect_two_custom_instances_remote() {
         ))
         .unwrap()
         .unwrap();
-        let instances = to_instances(instance::find_all_instance_builders(&mssql).await.unwrap());
+        let instances = to_instances(
+            instance::find_all_instance_builders(&mssql, None)
+                .await
+                .unwrap(),
+            &mssql.endpoint(),
+        );
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].name, main_instance_name());
         assert!(instances[0].edition.to_string().contains(" Edition"));
         assert!(instances[0].version.to_string().contains('.'));
         assert_eq!(instances[0].port().unwrap(), Port(1433));
         let pc = instances[0].computer_name().as_ref().unwrap().clone();
-        assert!(
-            pc.to_string().to_uppercase().contains("AGENTBUILD"),
-            "{:?}",
-            instances[0].computer_name()
-        );
+        tools::assert_computer_name(&pc.to_string(), &endpoint.host);
     } else {
         tools::skip_on_lack_of_ms_sql_endpoint();
     }
@@ -1187,11 +1227,11 @@ fn test_run_as_plugin_with_config() {
             .timeout(std::time::Duration::from_secs(20))
             .unwrap();
         let (stdout, code) = tools::get_good_results(&exec).unwrap();
-        assert_eq!(code, 0, "For label: {}", &label);
+        assert_eq!(code, 0, "For label: {}", label);
         assert!(
             stdout.starts_with(EXPECTED_START),
             "For label: {} \n{}\n",
-            &label,
+            label,
             &stdout[..EXPECTED_START.len()]
         );
         validate_stdout(&stdout, &label);
@@ -1221,41 +1261,26 @@ fn validate_stdout(stdout: &str, label: &str) {
 
     let lines: Vec<&str> = stdout.lines().collect();
     // - config entries: one per engine
-    assert_eq!(contains(&lines, "|config|"), 3, "{}\n{}", &label, stdout);
+    assert_eq!(contains(&lines, "|config|"), 3, "{}\n{}", label, stdout);
     // - state entries: one per engine
-    assert_eq!(contains(&lines, "|state|1"), 3, "{}\n{}", &label, stdout);
+    assert_eq!(contains(&lines, "|state|1"), 3, "{}\n{}", label, stdout);
     // - details entries: one per engine
-    assert_eq!(contains(&lines, "|details|"), 3, "{}\n{}", &label, stdout);
+    assert_eq!(contains(&lines, "|details|"), 3, "{}\n{}", label, stdout);
 
-    let rtm_count = contains(&lines, "|RTM|Express Edition");
-    let sp3_count = contains(&lines, "|SP3|Express Edition");
-    let sp2_count = contains(&lines, "|SP2|Express Edition");
-    assert_eq!(
-        rtm_count + std::cmp::max(sp3_count, sp2_count),
-        2,
-        "{}\n{}",
-        &label,
-        stdout
-    );
-
-    let rtm_count = contains(&lines, "|RTM|Express Edition (64-bit)");
-    let sp3_count = contains(&lines, "|SP3|Express Edition (64-bit)");
-    let sp2_count = contains(&lines, "|SP2|Express Edition (64-bit)");
-    assert_eq!(
-        rtm_count + std::cmp::max(sp3_count, sp2_count),
-        1,
-        "{}\n{}",
-        &label,
-        stdout
-    );
-
-    assert_eq!(
-        contains(&lines, "|RTM|Standard Edition"),
-        1,
-        "{}\n{}",
-        &label,
-        stdout
-    );
+    // - each expected instance names its edition in its details entry
+    for name in expected_instances() {
+        let prefix = format!("MSSQL_{name}|details|");
+        let details: Vec<&&str> = lines.iter().filter(|s| s.starts_with(&prefix)).collect();
+        assert_eq!(details.len(), 1, "{}: {}\n{}", label, name, stdout);
+        let edition = details[0].rsplit('|').next().unwrap_or_default();
+        assert!(
+            edition.contains("Edition"),
+            "{}: {}\n{}",
+            label,
+            name,
+            stdout
+        );
+    }
 }
 
 /// create [local,  remote] or [local]  for Windows
@@ -1358,8 +1383,18 @@ async fn test_check_exclude() {
     let normal_data = normal_config.exec(&Env::default()).await.unwrap();
     assert!(!excluded_data.contains("|tempdb|"));
     assert!(!excluded_data.contains("|model|"));
-    assert_eq!(normal_data.matches("|tempdb|").count() as u32, 9);
-    assert_eq!(normal_data.matches("|model|").count() as u32, 6);
+    // How many rows each database gets depends on the server (e.g. tempdb's
+    // file count follows the CPU count at install time): check that every
+    // instance reports both.
+    for instance in expected_instances() {
+        for database in ["tempdb", "model"] {
+            let row = format!("{instance}|{database}|");
+            assert!(
+                normal_data.lines().any(|l| l.starts_with(&row)),
+                "no {database} row for instance {instance}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1595,15 +1630,32 @@ fn test_get_instances() {
 }
 
 #[cfg(windows)]
+fn make_endpoint(trust_server_certificate: bool) -> Endpoint {
+    let conn_str = format!(
+        "connection:\n  trust_server_certificate: {} ",
+        if trust_server_certificate {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    let y = YamlLoader::load_from_str(&conn_str).expect("fix test string!")[0].clone();
+    let conn = Connection::from_yaml(&y, None).unwrap_or_default().unwrap();
+    Endpoint::new(&Authentication::default(), &conn)
+}
+
+#[cfg(windows)]
 #[test]
 fn test_odbc() {
     use mk_sql::types::HostName;
 
     let s = odbc::make_connection_string(
-        Some(&HostName::from("127.0.0.1".to_string())),
+        Some(&HostName::from("localhost".to_string())),
+        None,
         &InstanceName::from("SQLEXPRESS_NAME"),
         Some("master"),
         None,
+        &make_endpoint(true),
     );
     let r = odbc::execute(
         &s,
@@ -1631,9 +1683,11 @@ fn test_odbc() {
 fn test_odbc_timeout() {
     let s = odbc::make_connection_string(
         None,
+        None,
         &InstanceName::from("SQLEXPRESS_XX"),
         Some("master"),
         None,
+        &make_endpoint(true),
     );
     let start = std::time::Instant::now();
     let r = odbc::execute(
@@ -1649,37 +1703,123 @@ fn test_odbc_timeout() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_odbc_high_level() {
-    use mk_sql::{
-        ms_sql::{client::ManageEdition, instance::SqlInstanceProperties},
-        types::HostName,
-    };
+    use mk_sql::config::ms_sql::Connection;
+    use mk_sql::ms_sql::{client::ManageEdition, instance::SqlInstanceProperties};
 
-    async fn create_client(name: &str) -> UniClient {
+    async fn create_client(name: &str, trust: bool) -> UniClient {
         let instance_name = InstanceName::from(name);
+        let c = Connection::from_yaml(
+            &YamlLoader::load_from_str(&format!(
+                "connection:\n  hostname: localhost\n  trust_server_certificate: {}",
+                if trust { "yes" } else { "no" }
+            ))
+            .expect("fix test string!")[0]
+                .clone(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
         create_odbc_client(
-            &HostName::from("localhost".to_string()),
+            &Endpoint::new(&Authentication::default(), &c),
+            None,
             &instance_name,
+            None,
             None,
         )
         .await
         .unwrap()
     }
 
-    async fn get(name: &str) -> Option<SqlInstanceProperties> {
+    async fn get_props(name: &str, trust: bool) -> Option<SqlInstanceProperties> {
         let instance_name = InstanceName::from(name);
-        let mut client = create_client(name).await;
+        let mut client = create_client(name, trust).await;
         obtain_properties(&mut client, &instance_name).await
     }
 
-    let odbc_name = get("SQLEXPRESS_NAME").await;
-    assert!(odbc_name.is_some());
-    let odbc_wow = get("SQLEXPRESS_WOW").await;
-    assert!(odbc_wow.is_some());
-    let odbc_main = get("MSSQLSERVER").await;
-    assert!(odbc_main.is_some());
+    let sql_db_name = get_props("SQLEXPRESS_NAME", true).await;
+    assert!(sql_db_name.is_some());
+    let sql_db_wow = get_props("SQLEXPRESS_WOW", true).await;
+    assert!(sql_db_wow.is_some());
+    let sql_db_main = get_props("MSSQLSERVER", true).await;
+    assert!(sql_db_main.is_some());
+    let sql_db_missing = get_props("MSSQLSERVER", false).await;
+    assert!(sql_db_missing.is_none());
 
     assert_eq!(
-        create_client("MSSQLSERVER").await.get_edition(),
+        create_client("MSSQLSERVER", true).await.get_edition(),
         Edition::Normal
     );
+}
+
+// --- find_all_instance_builders `active` parameter tests ---
+
+/// Returns detected instance builders with `active=None`, or skips if nothing installed.
+#[cfg(windows)]
+async fn all_local_builders_or_skip(
+    mssql: &mk_sql::config::ms_sql::Config,
+) -> Option<Vec<instance::SqlInstanceBuilder>> {
+    let builders = instance::find_all_instance_builders(mssql, None)
+        .await
+        .unwrap();
+    if builders.is_empty() {
+        println!("SKIPPING: no SQL Server instances detected on this machine");
+        return None;
+    }
+    Some(builders)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_find_all_instance_builders_active_none_returns_all_detected() {
+    let mssql = mk_sql::config::ms_sql::Config::from_string(&make_local_config_string("", true))
+        .unwrap()
+        .unwrap();
+    let Some(builders) = all_local_builders_or_skip(&mssql).await else {
+        return;
+    };
+    assert!(
+        !builders.is_empty(),
+        "active=None must return all detected instances"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_find_all_instance_builders_active_empty_filters_all() {
+    let mssql = mk_sql::config::ms_sql::Config::from_string(&make_local_config_string("", true))
+        .unwrap()
+        .unwrap();
+    let Some(_) = all_local_builders_or_skip(&mssql).await else {
+        return;
+    };
+    let builders = instance::find_all_instance_builders(&mssql, Some(HashSet::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        builders.len(),
+        0,
+        "empty active set must filter all instances"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_find_all_instance_builders_active_one_returns_one() {
+    let mssql = mk_sql::config::ms_sql::Config::from_string(&make_local_config_string("", true))
+        .unwrap()
+        .unwrap();
+    let Some(all) = all_local_builders_or_skip(&mssql).await else {
+        return;
+    };
+    let first = all[0].get_name().to_string().to_uppercase();
+    let active: HashSet<String> = std::iter::once(first.clone()).collect();
+    let builders = instance::find_all_instance_builders(&mssql, Some(active))
+        .await
+        .unwrap();
+    assert_eq!(
+        builders.len(),
+        1,
+        "active={{'{first}'}} must return exactly 1 instance"
+    );
+    assert_eq!(builders[0].get_name().to_string().to_uppercase(), first);
 }

@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 import datetime
 from collections.abc import Callable, Sequence
@@ -10,12 +11,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import time_machine
-from pytest import MonkeyPatch
 
+import cmk.gui.availability.annotations
 import cmk.utils.render
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
 from cmk.gui import availability
+from cmk.gui.availability.computation import reclassify_by_annotations
+from cmk.gui.availability.type_defs import AVAnnotationEntry, AVAnnotations, SiteHostSvc
 
 
 @pytest.mark.parametrize(
@@ -203,13 +206,11 @@ from cmk.gui import availability
     ],
 )
 def test_reclassify_by_annotations(
-    monkeypatch: MonkeyPatch,
     av_rawdata: availability.AVRawData,
-    annotations: availability.AVAnnotations,
+    annotations: AVAnnotations,
     result: availability.AVRawData,
 ) -> None:
-    monkeypatch.setattr(availability, "load_annotations", lambda: annotations)
-    assert availability.reclassify_by_annotations("service", av_rawdata) == result
+    assert reclassify_by_annotations("service", av_rawdata, annotations) == result
 
 
 @pytest.mark.parametrize(
@@ -230,7 +231,9 @@ def test_relevant_annotation_times(
 ) -> None:
     with time_machine.travel(datetime.datetime.fromtimestamp(1572253746, tz=ZoneInfo("CET"))):
         assert (
-            availability._annotation_affects_time_range(annotation_from, annotation_until, 30, 60)
+            cmk.gui.availability.annotations._annotation_affects_time_range(  # noqa: SLF001
+                annotation_from, annotation_until, 30, 60
+            )
             == result
         )
 
@@ -256,20 +259,17 @@ def test_relevant_annotation_times(
         ([(1543446000 + 82800, 1543446000 + 172800)], cmk.utils.render.date_and_time),
     ],
 )
-def test_get_annotation_date_render_function(
+def test_get_annotation_date_render_function(  # type: ignore[misc]
     annotation_times: Sequence[tuple[int, int]], result: Callable
 ) -> None:
-    annotations: list[tuple[availability.SiteHostSvc, availability.AVAnnotationEntry]] = [
+    annotations: list[tuple[SiteHostSvc, AVAnnotationEntry]] = [
         ((SiteId("foo"), HostName("checkmk.com"), None), {"from": s, "until": e})
         for s, e in annotation_times
     ]
+    avoptions = availability.get_default_avoptions()
+    avoptions["range"] = ((1543446000, 1543446000 + 86399), "bla")
     with time_machine.travel(datetime.datetime.fromtimestamp(1572253746, tz=ZoneInfo("CET"))):
-        assert (
-            availability.get_annotation_date_render_function(
-                annotations, {"range": ((1543446000, 1543446000 + 86399), "bla")}
-            )
-            == result
-        )
+        assert availability.get_annotation_date_render_function(annotations, avoptions) == result
 
 
 @pytest.mark.parametrize(
@@ -444,7 +444,7 @@ def test_get_annotation_date_render_function(
     ],
 )
 def test_get_relevant_annotations(
-    annotations: availability.AVAnnotations,
+    annotations: AVAnnotations,
     by_host: availability.AVRawData,
     avoptions: availability.AVOptions,
     result: Sequence[tuple[object, object]],
@@ -452,3 +452,14 @@ def test_get_relevant_annotations(
     assert (
         availability.get_relevant_annotations(annotations, by_host, "service", avoptions) == result
     )
+
+
+def test_find_annotation_matches_on_time_range_only() -> None:
+    key: SiteHostSvc = (SiteId("heute"), HostName("heute"), None)
+    matching: AVAnnotationEntry = {"from": 100.0, "until": 200.0, "text": "match"}
+    annotations: AVAnnotations = {key: [{"from": 0.0, "until": 50.0, "text": "other"}, matching]}
+
+    assert cmk.gui.availability.annotations.find_annotation(annotations, key, 100.0, 200.0) is (
+        matching
+    )
+    assert cmk.gui.availability.annotations.find_annotation(annotations, key, 100.0, 300.0) is None

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -50,6 +52,15 @@ class ATATableEntry(BaseModel, frozen=True):
     value: int
     thresh: int | None = None
     raw: ATARawValue
+
+    def raw16(self) -> int:
+        """Low word of the 48 bit raw value.
+
+        Suitable or smartmontools' `raw16(raw16)` format, where only the low word is the
+        counter. The upper two words are undocumented vendor data. Full implementation
+        https://github.com/smartmontools/smartmontools/blob/9f83095a631ff71df44f8065c7a4a00134d3d404/smartmontools/atacmds.cpp#L1979-L1980
+        """
+        return self.raw.value & 0xFFFF
 
 
 class ATATable(BaseModel, frozen=True):
@@ -100,7 +111,7 @@ class SCSITemperature(BaseModel, frozen=True):
     drive_trip: int
 
 
-class SCSIAll(BaseModel, frozen=True):
+class SCSIAll(BaseModel, frozen=True, validate_by_name=True):
     device: SCSIDevice
     model_name: str = Field(..., validation_alias=AliasChoices("model_name", "scsi_model_name"))
     serial_number: str
@@ -108,7 +119,7 @@ class SCSIAll(BaseModel, frozen=True):
     scsi_temperature: SCSITemperature | None = None
 
 
-class SCSIMissingModel(BaseModel, frozen=True):
+class SCSIMissingModel(BaseModel, frozen=True, validate_by_name=True):
     # `smartctl` only yields the model name if the vendor identification of the SCSI inquiry
     # starts with "ATA". We don't know why, but we can't discover the disk without the model name.
     # This appears to only happen if `-d scsi` is passed. This means only
@@ -152,7 +163,10 @@ class ParseSection(RootModel):
 
 def parse_smart_posix(string_table: StringTable) -> Section:
     # Each line contains the output of `smartctl --all --json`.
-    scans = [ParseSection.model_validate_json(line[0]).root for line in string_table]
+    scans = [
+        ParseSection.model_validate_json(line[0].removeprefix("Pending defect count:")).root
+        for line in string_table
+    ]
     failures: list[FailureAll | CantOpenDevice | SCSIMissingModel] = []
     devices: dict[str, NVMeAll | ATAAll | SCSIAll] = {}
     for scan in scans:

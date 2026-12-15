@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-untyped-def"
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,8 +23,8 @@ from cmk.gui.valuespec import (
     TextInput,
     Tuple,
 )
-from cmk.gui.wato import RulespecGroupActiveChecks
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.rulespec_groups import RulespecGroupActiveChecks
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _migrate(params: Mapping[str, Any] | tuple[str, Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -70,7 +73,7 @@ def _valuespec_active_checks_dns():
                 "server. This check uses <tt>check_dns</tt> from the standard "
                 "Nagios plug-ins. Note, that check_dns will always be executed in "
                 "the monitoring site. By default, the configured host(s) that "
-                "this rule applies to is used as DNS server. This behaviour can "
+                "this rule applies to is used as DNS server. This behavior can "
                 "be configured by using the option <tt>DNS Server</tt>. "
             ),
             elements=[
@@ -92,7 +95,7 @@ def _valuespec_active_checks_dns():
                 (
                     "server",
                     Alternative(
-                        title=_("DNS Server"),
+                        title=_("DNS server"),
                         help=_("The DNS server you want to use for the lookup"),
                         elements=[
                             FixedValue(
@@ -140,8 +143,8 @@ def _valuespec_active_checks_dns():
                     "expected_authority",
                     FixedValue(
                         value=True,
-                        title=_("Expect Authoritative DNS Server"),
-                        totext=_("Expect Authoritative"),
+                        title=_("Expect authoritative DNS server"),
+                        totext=_("Expect authoritative"),
                     ),
                 ),
                 (

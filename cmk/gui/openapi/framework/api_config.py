@@ -2,9 +2,10 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 import enum
 from collections.abc import Mapping, Sequence
-from typing import TypedDict
+from typing import override, TypedDict
 
 
 class DeprecationDetails(TypedDict):
@@ -27,7 +28,7 @@ class APIVersion(enum.Enum):
     INTERNAL = "internal"
 
     @staticmethod
-    def from_string(api_version_string: str) -> "APIVersion":
+    def from_string(api_version_string: str) -> APIVersion:
         return APIVersion(api_version_string)
 
     @property
@@ -52,6 +53,7 @@ class APIVersion(enum.Enum):
             return NotImplemented
         return self.numeric_value <= other.numeric_value
 
+    @override
     def __str__(self) -> str:
         return self.value
 
@@ -72,13 +74,9 @@ class APIConfig:
     @classmethod
     def is_version_available(cls, version: APIVersion, development_mode: bool = False) -> bool:
         """Check if a version is available in the current environment"""
-        if version in cls.RELEASED_VERSIONS_IN_ORDER:
-            return True
-
-        if development_mode and version in cls.DEVELOPMENT_VERSIONS:
-            return True
-
-        return False
+        return version in cls.RELEASED_VERSIONS_IN_ORDER or (
+            development_mode and version in cls.DEVELOPMENT_VERSIONS
+        )
 
     @classmethod
     def is_version_deprecated(cls, version: APIVersion) -> bool:

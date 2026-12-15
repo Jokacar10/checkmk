@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice
 
 
-def _parameter_valuespec_prism_remote_support():
+def _parameter_valuespec_prism_remote_support() -> Dictionary:
     return Dictionary(
         elements=[
             (

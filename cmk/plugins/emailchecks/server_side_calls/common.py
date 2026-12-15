@@ -4,10 +4,32 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Sequence
+from typing import assert_never
 
-from cmk.server_side_calls.v1 import HostConfig, replace_macros, Secret
+from cmk.server_side_calls.internal import OAuth2Connection
+from cmk.server_side_calls.v1 import (
+    EnvProxy,
+    HostConfig,
+    NoProxy,
+    replace_macros,
+    Secret,
+    URLProxy,
+)
 
-from .options_models import BasicAuthParameters, FetchingParameters
+from .options_models import FetchingParameters
+
+
+def proxy_to_args(proxy: URLProxy | EnvProxy | NoProxy, scope: str) -> Sequence[str]:
+    """Serialize the proxy of an OAuth2 connection for the check plug-ins."""
+    match proxy:
+        case URLProxy(url=url):
+            return [f"--{scope}-proxy={url}"]
+        case EnvProxy():
+            return [f"--{scope}-proxy=FROM_ENVIRONMENT"]
+        case NoProxy():
+            return [f"--{scope}-proxy=NO_PROXY"]
+        case other:
+            assert_never(other)
 
 
 def fetching_options_to_args(
@@ -15,11 +37,10 @@ def fetching_options_to_args(
     host_config: HostConfig,
 ) -> Sequence[str | Secret]:
     fetch_protocol, fetch_params = params
-    fetch_server = (
-        host_config.primary_ip_config.address
-        if fetch_params.server is None
-        else replace_macros(fetch_params.server, host_config.macros)
-    )
+    if fetch_params.server:
+        fetch_server = replace_macros(fetch_params.server, host_config.macros)
+    else:
+        fetch_server = host_config.primary_ip_config.address
 
     args: list[str | Secret] = [
         f"--fetch-protocol={fetch_protocol}",
@@ -35,21 +56,37 @@ def fetching_options_to_args(
     if (fetch_port := fetch_params.connection.port) is not None:
         args.append(f"--fetch-port={fetch_port}")
 
-    if isinstance(auth := fetch_params.auth[1], BasicAuthParameters):
-        args += [
-            "--fetch-username",
-            auth.username,
-            "--fetch-password-reference",
-            auth.password,
-        ]
-
-    else:
-        args += [
-            f"--fetch-client-id={auth.client_id}",
-            "--fetch-client-secret-reference",
-            auth.client_secret,
-            f"--fetch-tenant-id={auth.tenant_id}",
-        ]
+    match fetch_params.auth:
+        case OAuth2Connection() as oauth2:
+            args += [
+                "--fetch-initial-access-token-reference",
+                oauth2.access_token,
+                "--fetch-initial-refresh-token-reference",
+                oauth2.refresh_token,
+                "--fetch-authority",
+                oauth2.authority,
+                "--fetch-client-secret-reference",
+                oauth2.client_secret,
+                "--fetch-client-id",
+                oauth2.client_id,
+                "--fetch-tenant-id",
+                oauth2.tenant_id,
+            ]
+            args += proxy_to_args(oauth2.proxy, "fetch")
+        case ("basic", basic_auth):
+            args += [
+                "--fetch-username",
+                basic_auth.username,
+                "--fetch-password-reference",
+                basic_auth.password,
+            ]
+        case ("oauth2", oauth2_auth):
+            args += [
+                f"--fetch-client-id={oauth2_auth.client_id}",
+                "--fetch-client-secret-reference",
+                oauth2_auth.client_secret,
+                f"--fetch-tenant-id={oauth2_auth.tenant_id}",
+            ]
 
     if fetch_params.email_address:
         args.append(f"--fetch-email-address={fetch_params.email_address}")

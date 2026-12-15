@@ -6,7 +6,7 @@
 import { render, screen, waitFor } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormBooleanChoice from '@/form/components/forms/FormBooleanChoice.vue'
+import FormBooleanChoice from '@/form/private/forms/FormBooleanChoice.vue'
 
 function getBooleanChoice(withLabel = false): FormSpec.BooleanChoice {
   return {
@@ -63,27 +63,4 @@ test('FormBooleanChoice toggle checkbox', async () => {
   await waitFor(() => expect(checkbox.getAttribute('aria-checked')).toBe('true'))
   checkbox.click()
   await waitFor(() => expect(checkbox.getAttribute('aria-checked')).toBe('false'))
-})
-
-test('FormBooleanChoice renders checkbox without label', () => {
-  // With the absurd way of '::before'ing the checkbox we need to
-  // make sure that the label exists in the DOM even if no label is passed
-  const spec: FormSpec.BooleanChoice = {
-    type: 'boolean_choice',
-    title: '',
-    help: '',
-    validators: [],
-    label: null,
-    text_on: '',
-    text_off: ''
-  }
-  render(FormBooleanChoice, {
-    props: {
-      spec,
-      data: true,
-      backendValidation: []
-    }
-  })
-
-  screen.getByLabelText('')
 })

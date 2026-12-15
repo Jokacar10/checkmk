@@ -1,7 +1,10 @@
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//bazel/rules:define_from_flag.bzl", "define_from_flag")
-load("//bazel/rules:xcomp/cc.bzl", "cc_library", "cc_test")
+load("//bazel/rules:dependency_info.bzl", "dependency_info")
+load("//bazel/rules:patchelf.bzl", "set_runpath")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
+load("//bazel/rules:xcomp/cc.bzl", "cc_library", "cc_shared_library", "cc_test")
 
 define_from_flag(
     name = "cmk_version_define",
@@ -14,19 +17,46 @@ cc_library(
     name = "neb_version",
     srcs = ["src/CmkVersion.cc"],
     hdrs = ["include/neb/CmkVersion.h"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     strip_include_prefix = "include/",
     deps = [":cmk_version_define"],
 )
 
 # Our generated & patched headers for Nagios 3 & 4
+dependency_info(
+    name = "nagios3_dependency_info",
+    package_name = "nagios",
+    cpe_format_str = "cpe:2.3:a:nagios:nagios:%s:*:*:*:*:*:*:*",
+    license_kind = "@package_metadata//licenses/spdx:GPL-2.0-only",
+    purl_namespace = None,
+    purl_type = "generic",
+    version = "3.2.0",
+)
+
 cc_library(
-    name = "neb_nagios_headers",
-    hdrs = glob(
-        [
-            "third_party/include/nagios/*.h",
-            "third_party/include/nagios4/*.h",
-        ],
-    ),
+    name = "neb_nagios3_headers",
+    hdrs = glob(["third_party/include/nagios/*.h"]),
+    package_metadata = [":nagios3_dependency_info"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
+    strip_include_prefix = "third_party/include/",
+    tags = ["manual"],
+)
+
+dependency_info(
+    name = "nagios4_dependency_info",
+    package_name = "nagios",
+    cpe_format_str = "cpe:2.3:a:nagios:nagios:%s:*:*:*:*:*:*:*",
+    license_kind = "@package_metadata//licenses/spdx:GPL-2.0-only",
+    purl_namespace = None,
+    purl_type = "generic",
+    version = "4.0.2",
+)
+
+cc_library(
+    name = "neb_nagios4_headers",
+    hdrs = glob(["third_party/include/nagios4/*.h"]),
+    package_metadata = [":nagios4_dependency_info"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     strip_include_prefix = "third_party/include/",
     tags = ["manual"],
 )
@@ -67,9 +97,11 @@ cc_library(
         "-O3",
         "-std=c++20",
     ],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     strip_include_prefix = "include/",
     deps = [
-        ":neb_nagios_headers",
+        ":neb_nagios3_headers",
+        ":neb_nagios4_headers",
         ":neb_version",
         "//packages/livestatus:livestatus_headers",
         "@asio",
@@ -79,6 +111,7 @@ cc_library(
 cc_shared_library(
     name = "neb_shared",
     dynamic_deps = ["//packages/livestatus:livestatus_shared"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     visibility = ["//visibility:public"],
     deps = [
         ":neb_base",
@@ -86,16 +119,24 @@ cc_shared_library(
     ],
 )
 
+set_runpath(
+    name = "neb_shared_runpath",
+    srcs = [":neb_shared"],
+    rpaths = ["${ORIGIN}/../../lib"],
+    tags = ["manual"],
+)
+
 pkg_files(
     name = "neb_shared_files",
-    srcs = [":neb_shared"],
+    srcs = [":neb_shared_runpath"],
     prefix = "lib/mk-livestatus/",
-    renames = {":neb_shared": "livestatus.o"},
+    renames = {":neb_shared_runpath": "livestatus.o"},
 )
 
 pkg_tar(
     name = "neb_pkg",
     srcs = [":neb_shared_files"],
+    stamp = 1,
     visibility = ["//visibility:public"],
 )
 
@@ -112,6 +153,7 @@ cc_library(
         "test/test_utilities.cc",
     ],
     hdrs = ["test/test_utilities.h"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     deps = [
         ":neb_base",
         ":neb_version",
@@ -123,6 +165,7 @@ cc_library(
     name = "dummy_nagios",
     testonly = 1,
     srcs = ["test/DummyNagios.cc"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     deps = [
         ":neb_base",
         ":neb_version",
@@ -140,9 +183,27 @@ cc_test(
     copts = [
         "-std=c++20",
     ],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
+    tags = ["cpp"],
     deps = [
         ":dummy_nagios",
         ":test_utilities",
+        "//packages/livestatus:temporary_directory",
         "@gtest//:gtest_main",
+    ],
+)
+
+build_test(
+    name = "build_test",
+    tags = ["cpp"],
+    targets = [":neb_shared"],
+)
+
+sh_library(
+    name = "helpers",
+    srcs = [
+        ".do-it",
+        "run",
+        "test/.do-it",
     ],
 )

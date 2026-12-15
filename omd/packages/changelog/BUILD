@@ -1,139 +1,153 @@
-load("@aspect_rules_py//py:defs.bzl", "py_binary")
 load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
-load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
-write_file(
-    name = "werks_utils",
-    out = "werks_utils.py",
-    content = [
-        "import runpy",
-        "runpy.run_module('cmk.werks.utils', run_name=('__main__'))",
-    ],
-    tags = ["manual"],
-)
-
-py_binary(
-    name = "werks_utils_binary",
-    srcs = [":werks_utils.py"],
-    tags = ["manual"],
-    deps = ["//packages/cmk-werks"],
-)
-
-[run_binary(
-    name = "run_werks_precompile_" + edition,
-    srcs = [
-        # //.:werks warns for dependency checking of directories is unsound but
-        # we only use it to get the path with $location
-        # the real dependency is the //:werks_group filegroup
-        "//:werks_group",
-    ],
-    outs = ["werks_precompiled_" + edition],
+run_binary(
+    name = "run_werks_precompile_community",
+    srcs = ["//:werks_group"],
+    outs = ["werks_precompiled_community"],
     args = [
         "precompile",
-        "$(location //:werks_group)",
+        "$(location //:werks_group)/werks",
         "--filter-by-edition",
-        edition,
-        "$(location werks_precompiled_%s)" % edition,
+        "community",
+        "$(location werks_precompiled_community)",
     ],
     tags = ["manual"],
-    tool = ":werks_utils_binary",
-) for edition in [
-    "cre",
-    "cce",
-    "cee",
-    "cme",
-    "cse",
-]]
+    tool = "//packages/cmk-werks:utils-bin",
+)
 
-[run_binary(
-    name = "run_changelog_" + edition,
-    srcs = ["werks_precompiled_" + edition],
-    outs = ["changelog_" + edition],
+run_binary(
+    name = "run_werks_precompile_pro",
+    srcs = ["//:werks_group"],
+    outs = ["werks_precompiled_pro"],
     args = [
-        "changelog",
-        "$(location changelog_%s)" % edition,
-        "$(location werks_precompiled_%s)" % edition,
+        "precompile",
+        "$(location //:werks_group)/werks",
+        "--filter-by-edition",
+        "pro",
+        "$(location werks_precompiled_pro)",
     ],
     tags = ["manual"],
-    tool = ":werks_utils_binary",
-    visibility = ["@@//omd:__subpackages__"],
-) for edition in [
-    "cre",
-    "cce",
-    "cee",
-    "cme",
-    "cse",
-]]
+    tool = "//packages/cmk-werks:utils-bin",
+)
 
-[pkg_files(
-    name = "changelog_pkg_" + edition,
-    srcs = [":changelog_" + edition],
-    prefix = "share/doc/check_mk" + postfix,
-    renames = {":changelog_" + edition: "ChangeLog"},
+run_binary(
+    name = "run_werks_precompile_ultimate",
+    srcs = ["//:werks_group"],
+    outs = ["werks_precompiled_ultimate"],
+    args = [
+        "precompile",
+        "$(location //:werks_group)/werks",
+        "--filter-by-edition",
+        "ultimate",
+        "$(location werks_precompiled_ultimate)",
+    ],
     tags = ["manual"],
-) for (edition, postfix) in [
-    ("cre", ""),
-    ("cce", "_cloud"),
-    ("cee", "_enterprise"),
-    ("cme", "_managed"),
-    ("cse", "_saas"),
-]]
+    tool = "//packages/cmk-werks:utils-bin",
+)
 
+run_binary(
+    name = "run_werks_precompile_cloud",
+    srcs = ["//:werks_group"],
+    outs = ["werks_precompiled_cloud"],
+    args = [
+        "precompile",
+        "$(location //:werks_group)/werks",
+        "--filter-by-edition",
+        "cloud",
+        "$(location werks_precompiled_cloud)",
+    ],
+    tags = ["manual"],
+    tool = "//packages/cmk-werks:utils-bin",
+)
+
+run_binary(
+    name = "run_werks_precompile_ultimatemt",
+    srcs = ["//:werks_group"],
+    outs = ["werks_precompiled_ultimatemt"],
+    args = [
+        "precompile",
+        "$(location //:werks_group)/werks",
+        "--filter-by-edition",
+        "ultimatemt",
+        "$(location werks_precompiled_ultimatemt)",
+    ],
+    tags = ["manual"],
+    tool = "//packages/cmk-werks:utils-bin",
+)
+
+# One pkg_files per edition, each ships only that edition's werks under its own filename.
+# The pkg_tar select below composes the right set for each edition (layering).
 pkg_files(
-    name = "werks_pkg_cre",
-    srcs = [":werks_precompiled_cre"],
+    name = "werks_pkg_community",
+    srcs = [":werks_precompiled_community"],
     prefix = "share/check_mk/werks",
-    renames = {":werks_precompiled_cre": "werks"},
+    renames = {":werks_precompiled_community": "werks"},
     tags = ["manual"],
 )
 
-[pkg_files(
-    name = "werks_pkg_" + edition,
-    srcs = [":werks_precompiled_" + edition],
+pkg_files(
+    name = "werks_pkg_pro",
+    srcs = [":werks_precompiled_pro"],
     prefix = "share/check_mk/werks",
-    renames = {":werks_precompiled_" + edition: "werks_" + edition},
+    renames = {":werks_precompiled_pro": "werks-pro"},
     tags = ["manual"],
-) for edition in [
-    "cce",
-    "cee",
-    "cme",
-    "cse",
-]]
+)
 
-pkg_mklink(
-    name = "changelog_link",
-    link_name = "share/doc/ChangeLog",
+pkg_files(
+    name = "werks_pkg_ultimate",
+    srcs = [":werks_precompiled_ultimate"],
+    prefix = "share/check_mk/werks",
+    renames = {":werks_precompiled_ultimate": "werks-ultimate"},
     tags = ["manual"],
-    target = "check_mk/ChangeLog",
+)
+
+pkg_files(
+    name = "werks_pkg_cloud",
+    srcs = [":werks_precompiled_cloud"],
+    prefix = "share/check_mk/werks",
+    renames = {":werks_precompiled_cloud": "werks-cloud"},
+    tags = ["manual"],
+)
+
+pkg_files(
+    name = "werks_pkg_ultimatemt",
+    srcs = [":werks_precompiled_ultimatemt"],
+    prefix = "share/check_mk/werks",
+    renames = {":werks_precompiled_ultimatemt": "werks-ultimatemt"},
+    tags = ["manual"],
 )
 
 pkg_tar(
     name = "changelog",
-    srcs = [
-        "changelog_link",
-        "changelog_pkg_cre",
-        "werks_pkg_cre",
-    ] + select({
-        "@cmk//edition:cre": [],
-        "@cmk//edition:cee": [
-            "changelog_pkg_cee",
-            "werks_pkg_cee",
+    srcs = select({
+        "@cmk//edition:cloud": [
+            "werks_pkg_cloud",
+            "werks_pkg_community",
+            "werks_pkg_pro",
+            "werks_pkg_ultimate",
         ],
-        "@cmk//edition:cce": [
-            "changelog_pkg_cce",
-            "werks_pkg_cce",
+        "@cmk//edition:community": [
+            "werks_pkg_community",
         ],
-        "@cmk//edition:cme": [
-            "changelog_pkg_cme",
-            "werks_pkg_cme",
+        "@cmk//edition:pro": [
+            "werks_pkg_community",
+            "werks_pkg_pro",
         ],
-        "@cmk//edition:cse": [
-            "changelog_pkg_cse",
-            "werks_pkg_cse",
+        "@cmk//edition:ultimate": [
+            "werks_pkg_community",
+            "werks_pkg_pro",
+            "werks_pkg_ultimate",
+        ],
+        "@cmk//edition:ultimatemt": [
+            "werks_pkg_community",
+            "werks_pkg_pro",
+            "werks_pkg_ultimate",
+            "werks_pkg_ultimatemt",
         ],
     }),
+    stamp = 1,
     tags = ["manual"],
     visibility = ["@@//omd:__subpackages__"],
 )

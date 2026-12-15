@@ -91,9 +91,18 @@ metric_omd_otel_collector_size = metrics.Metric(
     color=metrics.Color.LIGHT_BLUE,
 )
 
+metric_omd_data_backend_size = metrics.Metric(
+    name="omd_data_backend_size",
+    # weblate-flags: read-only, domain-specific
+    title=Title("Size of data backend"),
+    unit=UNIT_BYTES,
+    color=metrics.Color.DARK_RED,
+)
+
+
 graph_omd_fileusage = graphs.Graph(
     name="omd_fileusage",
-    title=Title("OMD filesystem usage"),
+    title=Title("OMD file system usage"),
     compound_lines=[
         "omd_log_size",
         "omd_rrd_size",
@@ -106,6 +115,7 @@ graph_omd_fileusage = graphs.Graph(
         "omd_inventory_size",
         "omd_crashes_size",
         "omd_otel_collector_size",
+        "omd_data_backend_size",
     ],
     simple_lines=["omd_size"],
     optional=[
@@ -119,6 +129,6 @@ graph_omd_fileusage = graphs.Graph(
         "omd_core_size",
         "omd_inventory_size",
         "omd_crashes_size",
-        "omd_otel_collector_size",
+        "omd_data_backend_size",
     ],
 )

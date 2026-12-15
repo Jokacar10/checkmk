@@ -6,7 +6,6 @@
 #include "livestatus/TableStateHistory.h"
 
 #include <bitset>
-#include <chrono>
 #include <compare>
 #include <cstdlib>
 #include <stdexcept>
@@ -67,17 +66,17 @@ void TableStateHistory::addColumns(Table *table, const std::string &prefix,
         prefix + "state",
         "The state of the host or service in question - OK(0) / WARNING(1) / CRITICAL(2) / UNKNOWN(3) / UNMONITORED(-1)",
         offsets, [](const row_type &row) { return row._state; }));
-    table->addColumn(std::make_unique<IntColumn<row_type>>(
+    table->addColumn(std::make_unique<BoolColumn<row_type>>(
         prefix + "host_down", "Shows if the host of this service is down",
         offsets, [](const row_type &row) { return row._host_down; }));
-    table->addColumn(std::make_unique<IntColumn<row_type>>(
+    table->addColumn(std::make_unique<BoolColumn<row_type>>(
         prefix + "in_downtime", "Shows if the host or service is in downtime",
-        offsets, [](const row_type &row) { return row._in_downtime; }));
-    table->addColumn(std::make_unique<IntColumn<row_type>>(
+        offsets, [](const row_type &row) { return row._downtime_depth > 0; }));
+    table->addColumn(std::make_unique<BoolColumn<row_type>>(
         prefix + "in_host_downtime",
         "Shows if the host of this service is in downtime", offsets,
-        [](const row_type &row) { return row._in_host_downtime; }));
-    table->addColumn(std::make_unique<IntColumn<row_type>>(
+        [](const row_type &row) { return row._host_downtime_depth > 0; }));
+    table->addColumn(std::make_unique<BoolColumn<row_type>>(
         prefix + "is_flapping", "Shows if the host or service is flapping",
         offsets, [](const row_type &row) { return row._is_flapping; }));
     table->addColumn(std::make_unique<IntColumn<row_type>>(
@@ -349,7 +348,9 @@ void TableStateHistory::answerQueryInternal(Query &query, const User &user,
     // Notification periods information, name: active(1)/inactive(0)
     TimePeriods time_periods;
 
-    while (LogEntry *entry = it.getNextLogentry()) {
+    bool log_has_been_rotated{false};
+
+    while (const LogEntry *entry = it.getNextLogentry()) {
         if (abort_query_ || entry->time() >= period.until) {
             break;
         }
@@ -365,25 +366,37 @@ void TableStateHistory::answerQueryInternal(Query &query, const User &user,
         }
 
         switch (entry->kind()) {
-            case LogEntryKind::none:
-            case LogEntryKind::core_starting:
-            case LogEntryKind::core_stopping:
             case LogEntryKind::log_version:
-            case LogEntryKind::acknowledge_alert_host:
-            case LogEntryKind::acknowledge_alert_service:
+                log_has_been_rotated = true;
                 if (in_nagios_initial_states) {
                     set_unknown_to_unmonitored(state_info);
                 }
                 in_nagios_initial_states = false;
                 break;
-            case LogEntryKind::state_service_initial:
+            case LogEntryKind::core_starting:
+                log_has_been_rotated = false;
+                if (in_nagios_initial_states) {
+                    set_unknown_to_unmonitored(state_info);
+                }
+                in_nagios_initial_states = false;
+                break;
+            case LogEntryKind::none:
+            case LogEntryKind::core_stopping:
+            case LogEntryKind::host_acknowledge_alert:
+            case LogEntryKind::service_acknowledge_alert:
+                if (in_nagios_initial_states) {
+                    set_unknown_to_unmonitored(state_info);
+                }
+                in_nagios_initial_states = false;
+                break;
+            case LogEntryKind::initial_service_state:
                 handle_state_entry(processor, core, entry, only_update,
                                    time_periods, state_info, blacklist);
                 break;
-            case LogEntryKind::alert_service:
-            case LogEntryKind::state_service:
-            case LogEntryKind::downtime_alert_service:
-            case LogEntryKind::flapping_service:
+            case LogEntryKind::service_alert:
+            case LogEntryKind::current_service_state:
+            case LogEntryKind::service_downtime_alert:
+            case LogEntryKind::service_flapping_alert:
                 if (in_nagios_initial_states) {
                     set_unknown_to_unmonitored(state_info);
                 }
@@ -391,14 +404,14 @@ void TableStateHistory::answerQueryInternal(Query &query, const User &user,
                                    time_periods, state_info, blacklist);
                 in_nagios_initial_states = false;
                 break;
-            case LogEntryKind::state_host_initial:
+            case LogEntryKind::initial_host_state:
                 handle_state_entry(processor, core, entry, only_update,
                                    time_periods, state_info, blacklist);
                 break;
-            case LogEntryKind::alert_host:
-            case LogEntryKind::state_host:
-            case LogEntryKind::downtime_alert_host:
-            case LogEntryKind::flapping_host:
+            case LogEntryKind::host_alert:
+            case LogEntryKind::current_host_state:
+            case LogEntryKind::host_downtime_alert:
+            case LogEntryKind::host_flapping_alert:
                 if (in_nagios_initial_states) {
                     set_unknown_to_unmonitored(state_info);
                 }
@@ -415,11 +428,20 @@ void TableStateHistory::answerQueryInternal(Query &query, const User &user,
                                              state_info);
                 in_nagios_initial_states = false;
                 break;
-            case LogEntryKind::log_initial_states:
+            case LogEntryKind::logging_initial_states:
                 if (in_nagios_initial_states) {
                     set_unknown_to_unmonitored(state_info);
                 }
                 handle_log_initial_states(state_info, entry->time());
+                // This kind log line comes very early after starting the core
+                // or rotating the logfile. As a safeguard, we reset all
+                // downtime depths to zero after a rotation. If there are
+                // already active downtimes, we will see downtime alert lines
+                // soon (but only after a rotation, not a restart).
+                if (log_has_been_rotated) {
+                    reset_downtime_depths(processor, only_update, entry->time(),
+                                          state_info);
+                }
                 in_nagios_initial_states = true;
                 break;
         }
@@ -427,6 +449,23 @@ void TableStateHistory::answerQueryInternal(Query &query, const User &user,
 
     if (!abort_query_) {
         final_reports(processor, state_info);
+    }
+}
+
+void TableStateHistory::reset_downtime_depths(
+    Processor &processor, bool only_update,
+    std::chrono::system_clock::time_point entry_time,
+    const state_info_t &state_info) {
+    for (const auto &[_, hss] : state_info) {
+        if (hss->_downtime_depth != 0 || hss->_host_downtime_depth != 0) {
+            hss->_until = entry_time;
+            if (!only_update) {
+                abort_query_ = processor.process(*hss);
+            }
+            hss->_debug_info = "RESET DOWNTIME DEPTHS";
+            hss->_downtime_depth = 0;
+            hss->_host_downtime_depth = 0;
+        }
     }
 }
 
@@ -443,9 +482,9 @@ void TableStateHistory::handle_state_entry(
     auto state_changed = updateHostServiceState(processor, entry, *hss,
                                                 only_update, time_periods);
     // Host downtime or state changes also affect its services
-    if (entry->kind() == LogEntryKind::alert_host ||
-        entry->kind() == LogEntryKind::state_host ||
-        entry->kind() == LogEntryKind::downtime_alert_host) {
+    if (entry->kind() == LogEntryKind::host_alert ||
+        entry->kind() == LogEntryKind::current_host_state ||
+        entry->kind() == LogEntryKind::host_downtime_alert) {
         if (state_changed == ModificationStatus::changed) {
             for (auto &svc : hss->_services) {
                 updateHostServiceState(processor, entry, *svc, only_update,
@@ -489,6 +528,7 @@ HostServiceState *TableStateHistory::get_state_for_entry(
         hss->_host_name = entry->host_name();
         hss->_service_description = entry->service_description();
         hss->_from = period.since;
+        hss->_log_output = "No information about that period of time available";
 
         // No state found. Now check if this host/services is filtered out.
         // Note: we currently do not filter out hosts since they might be needed
@@ -549,7 +589,7 @@ void TableStateHistory::fill_new_state(HostServiceState *hss,
     if (!hss->_is_host) {
         auto my_host = state_info.find(hss->_host->handleForStateHistory());
         if (my_host != state_info.end()) {
-            hss->_in_host_downtime = my_host->second->_in_host_downtime;
+            hss->_host_downtime_depth = my_host->second->_host_downtime_depth;
             hss->_host_down = my_host->second->_host_down;
         }
     }
@@ -667,10 +707,10 @@ TableStateHistory::ModificationStatus TableStateHistory::updateHostServiceState(
         // Set absent state
         hss._state = -1;
         hss._debug_info = "UNMONITORED";
-        hss._in_downtime = 0;
+        hss._downtime_depth = 0;
         hss._in_notification_period = 0;
         hss._in_service_period = 0;
-        hss._is_flapping = 0;
+        hss._is_flapping = false;
         hss._log_output = "";
         hss._long_log_output = "";
 
@@ -692,38 +732,38 @@ TableStateHistory::ModificationStatus TableStateHistory::updateHostServiceState(
         case LogEntryKind::core_starting:
         case LogEntryKind::core_stopping:
         case LogEntryKind::log_version:
-        case LogEntryKind::log_initial_states:
-        case LogEntryKind::acknowledge_alert_host:
-        case LogEntryKind::acknowledge_alert_service:
+        case LogEntryKind::logging_initial_states:
+        case LogEntryKind::host_acknowledge_alert:
+        case LogEntryKind::service_acknowledge_alert:
         case LogEntryKind::timeperiod_transition:
             abort();  // should not happen
             break;
-        case LogEntryKind::state_host:
-        case LogEntryKind::state_host_initial:
-        case LogEntryKind::alert_host: {
+        case LogEntryKind::current_host_state:
+        case LogEntryKind::initial_host_state:
+        case LogEntryKind::host_alert: {
             if (hss._is_host) {
                 if (hss._state != entry->state()) {
                     if (!only_update) {
                         abort_query_ = processor.process(hss);
                     }
                     hss._state = entry->state();
-                    hss._host_down = static_cast<int>(entry->state() > 0);
+                    hss._host_down = entry->state() > 0;
                     hss._debug_info = "HOST STATE";
                 } else {
                     state_changed = ModificationStatus::unchanged;
                 }
-            } else if (hss._host_down != static_cast<int>(entry->state() > 0)) {
+            } else if (hss._host_down != (entry->state() > 0)) {
                 if (!only_update) {
                     abort_query_ = processor.process(hss);
                 }
-                hss._host_down = static_cast<int>(entry->state() > 0);
+                hss._host_down = entry->state() > 0;
                 hss._debug_info = "SVC HOST STATE";
             }
             break;
         }
-        case LogEntryKind::state_service:
-        case LogEntryKind::state_service_initial:
-        case LogEntryKind::alert_service: {
+        case LogEntryKind::current_service_state:
+        case LogEntryKind::initial_service_state:
+        case LogEntryKind::service_alert: {
             if (hss._state != entry->state()) {
                 if (!only_update) {
                     abort_query_ = processor.process(hss);
@@ -733,41 +773,36 @@ TableStateHistory::ModificationStatus TableStateHistory::updateHostServiceState(
             }
             break;
         }
-        case LogEntryKind::downtime_alert_host: {
-            const int downtime_active =
-                entry->state_type().starts_with("STARTED") ? 1 : 0;
-
-            if (hss._in_host_downtime != downtime_active) {
+        case LogEntryKind::host_downtime_alert: {
+            const bool started = entry->state_type().starts_with("STARTED");
+            if ((hss._host_downtime_depth > 0) != started) {
                 if (!only_update) {
                     abort_query_ = processor.process(hss);
                 }
                 hss._debug_info =
                     hss._is_host ? "HOST DOWNTIME" : "SVC HOST DOWNTIME";
-                hss._in_host_downtime = downtime_active;
-                if (hss._is_host) {
-                    hss._in_downtime = downtime_active;
-                }
-            } else {
-                state_changed = ModificationStatus::unchanged;
+            }
+            hss._host_downtime_depth += started ? 1 : -1;
+            if (hss._is_host) {
+                hss._downtime_depth += started ? 1 : -1;
             }
             break;
         }
-        case LogEntryKind::downtime_alert_service: {
-            const int downtime_active =
-                entry->state_type().starts_with("STARTED") ? 1 : 0;
-            if (hss._in_downtime != downtime_active) {
+        case LogEntryKind::service_downtime_alert: {
+            const bool started = entry->state_type().starts_with("STARTED");
+            if ((hss._downtime_depth > 0) != started) {
                 if (!only_update) {
                     abort_query_ = processor.process(hss);
                 }
                 hss._debug_info = "DOWNTIME SERVICE";
-                hss._in_downtime = downtime_active;
             }
+            hss._downtime_depth += started ? 1 : -1;
             break;
         }
-        case LogEntryKind::flapping_host:
-        case LogEntryKind::flapping_service: {
-            const int flapping_active =
-                entry->state_type().starts_with("STARTED") ? 1 : 0;
+        case LogEntryKind::host_flapping_alert:
+        case LogEntryKind::service_flapping_alert: {
+            const bool flapping_active =
+                entry->state_type().starts_with("STARTED");
             if (hss._is_flapping != flapping_active) {
                 if (!only_update) {
                     abort_query_ = processor.process(hss);
@@ -781,13 +816,18 @@ TableStateHistory::ModificationStatus TableStateHistory::updateHostServiceState(
         }
     }
 
-    const bool fix_me =
-        (entry->kind() == LogEntryKind::state_host_initial ||
-         entry->kind() == LogEntryKind::state_service_initial) &&
-        entry->plugin_output() == "(null)";
-    hss._log_output = fix_me ? "" : entry->plugin_output();
-    hss._long_log_output = entry->long_plugin_output();
-
+    const auto fixed_plugin_output =
+        (entry->kind() == LogEntryKind::initial_host_state ||
+         entry->kind() == LogEntryKind::initial_service_state) &&
+                entry->plugin_output() == "(null)"
+            ? ""
+            : entry->plugin_output();
+    if (!fixed_plugin_output.empty() || hss._log_output.empty()) {
+        hss._log_output = fixed_plugin_output;
+    }
+    if (!entry->long_plugin_output().empty() || hss._long_log_output.empty()) {
+        hss._long_log_output = entry->long_plugin_output();
+    }
     return state_changed;
 }
 
@@ -814,10 +854,9 @@ LogPeriod TableStateHistory::Processor::period() const { return period_; }
 bool TableStateHistory::Processor::process(HostServiceState &hss) const {
     hss.computePerStateDurations(period_.duration());
 
-    // if (hss._duration > 0)
     auto abort_query =
         user_->is_authorized_for_object(hss._host, hss._service, false) &&
-        !query_->processDataset(Row{&hss});
+        hss._duration != 0s && !query_->processDataset(Row{&hss});
 
     hss._from = hss._until;
     return abort_query;

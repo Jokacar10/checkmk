@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -12,14 +13,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, ListOfStrings, MonitoringState
 
 
-def _parameter_valuespec_services_summary():
+def _parameter_valuespec_services_summary() -> Dictionary:
     return Dictionary(
-        title=_("Autostart Services"),
+        title=_("Auto-start services"),
         elements=[
             (
                 "ignored",
                 ListOfStrings(
-                    title=_("Ignored autostart services"),
+                    title=_("Ignored auto-start services"),
                     help=_(
                         "Regular expressions matching the beginning of the internal name "
                         "or the description of the service. "
@@ -36,7 +37,7 @@ def _parameter_valuespec_services_summary():
             (
                 "state_if_stopped",
                 MonitoringState(
-                    title=_("Default state if stopped autostart services are found"),
+                    title=_("Default state if stopped auto-start services are found"),
                     default_value=0,
                 ),
             ),

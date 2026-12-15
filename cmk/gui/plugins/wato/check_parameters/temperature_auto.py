@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import TextInput
 
 
-def _item_spec_temperature_auto():
+def _item_spec_temperature_auto() -> TextInput:
     return TextInput(
         title=_("Sensor ID"),
         help=_("The identificator of the thermal sensor."),

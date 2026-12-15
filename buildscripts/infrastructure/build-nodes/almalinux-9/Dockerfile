@@ -4,11 +4,27 @@ ARG DISTRO_IMAGE_BASE
 # Create base image
 FROM ${DISTRO_IMAGE_BASE} AS base
 
-SHELL ["/bin/bash", "-c"]
+# kaniko is based on alpine, only shipping /bin/sh instead of /bin/bash
+SHELL ["/bin/sh", "-c"]
 ENV \
     LC_ALL=C.UTF-8 \
     LANG=C.UTF-8 \
+    DISTRO_MAJOR_VERSION=9 \
+    DISTRO_MINOR_VERSION=2 \
     PATH="/opt/bin:${PATH}"
+
+# Pin all AlmaLinux base repos to vault.almalinux.org/9.2 so that
+# yum install always pulls from the frozen 9.2 snapshot regardless
+# of what the default mirrorlist resolves to.
+# IMPORTANT: When updating the base image (IMAGE_ALMALINUX_9), update
+# the vault version below to match. Current base: almalinux:9.2
+RUN sed -i \
+        -e 's|^mirrorlist=|#mirrorlist=|g' \
+        -e 's|^# baseurl=|baseurl=|g' \
+        -e 's|https://repo\.almalinux\.org/[^/]*/\$releasever/|https://vault.almalinux.org/'"${DISTRO_MAJOR_VERSION}.${DISTRO_MINOR_VERSION}"'/|g' \
+        /etc/yum.repos.d/almalinux*.repo \
+    && yum clean all \
+    && yum makecache
 
 RUN yum -y --enablerepo=crb  makecache && yum repolist --enablerepo=crb \
     && yum -y --allowerasing --enablerepo=crb install \
@@ -39,8 +55,10 @@ RUN yum -y makecache \
     freeradius-devel \
     gd-devel \
     gettext \
+    gmp-devel \
     gtk-doc \
     httpd-devel \
+    iproute \
     kernel-headers \
     libXpm-devel \
     libevent-devel \
@@ -49,7 +67,6 @@ RUN yum -y makecache \
     libiscsi-devel \
     libjpeg-devel \
     libmpc-devel \
-    libnsl \
     libpcap-devel \
     libstdc++-devel \
     libstdc++-static \
@@ -59,6 +76,7 @@ RUN yum -y makecache \
     libuuid-devel \
     libxml2-devel \
     libxcrypt-compat \
+    libzstd-devel \
     mariadb-devel \
     mpfr-devel \
     nc \
@@ -73,6 +91,7 @@ RUN yum -y makecache \
     perl-IO-Zlib \
     perl-Locale-Maketext-Simple \
     perl-Time-HiRes \
+    perl-Time-Piece \
     perl-devel \
     php \
     postgresql-devel \
@@ -80,6 +99,7 @@ RUN yum -y makecache \
     readline-devel \
     rpcbind \
     rpm-build \
+    rpm-sign \
     rsync \
     samba-client \
     sqlite-devel \
@@ -106,6 +126,17 @@ RUN yum -y makecache \
     --nogpgcheck \
     && yum clean all
 
+# Pin EPEL to the Fedora archive snapshot aligned with AlmaLinux 9.2.
+# Archive index: https://dl.fedoraproject.org/pub/archive/epel/
+# IMPORTANT: When updating the AlmaLinux vault pin, update this version too.
+RUN sed -i \
+        -e 's|^metalink=|#metalink=|g' \
+        -e 's|^#baseurl=|baseurl=|g' \
+        -e 's|https://download\.example/pub/epel/[^/]*/|https://dl.fedoraproject.org/pub/archive/epel/'"${DISTRO_MAJOR_VERSION}.${DISTRO_MINOR_VERSION}"'/|g' \
+        /etc/yum.repos.d/epel*.repo \
+    && yum clean all \
+    && yum makecache
+
 # New packages that are not needed for the build toolchain above should be added here.
 # We avoid rebuild of the whole previous steps this way
 # --nogpgcheck: Workaround for failing installation, not locally reproducable
@@ -127,7 +158,7 @@ RUN if test -f /usr/lib/rpm/redhat/redhat-annobin-cc1; then \
 
 # Install our standard tool chain for building in seperate container
 # - gnu-toolchain is needed for compiling all the C++ stuff
-# - cmake is needed for e.g. building re2
+# - cmake is needed for pip's source builds of e.g. ninja and pybind11
 # - openssl is needed by Python 3.7+
 # - python is needed by our build / test chain
 FROM base AS builder
@@ -170,8 +201,6 @@ RUN /opt/install-protobuf-cpp.sh
 COPY install-openssl.sh /opt/
 RUN /opt/install-openssl.sh
 
-COPY install-python.sh /opt/
-RUN /opt/install-python.sh
 
 # install GDB after Python as it requires shared object files, see CMK-15854
 COPY install-gdb.sh /opt/
@@ -179,8 +208,8 @@ RUN /opt/install-gdb.sh
 
 # Now shrink all the binaries and libraries we produced to build a small image
 # in the next step
-COPY strip_binaries /opt/
-RUN /opt/strip_binaries /opt
+COPY strip_binaries.sh /opt/
+RUN /opt/strip_binaries.sh /opt
 
 # Run this AFTER strip_binaries!!
 COPY install-bazel.sh /opt/
@@ -204,7 +233,6 @@ RUN /opt/install-gnu-toolchain.sh link-only
 RUN /opt/install-valgrind.sh link-only
 RUN /opt/install-cmake.sh link-only
 RUN /opt/install-protobuf-cpp.sh --link-only
-RUN /opt/install-python.sh link-only
 RUN /opt/install-bazel.sh link-only
 
 # Install non cached dependencies
@@ -224,13 +252,13 @@ COPY ci.bazelrc /etc/
 RUN <<EOF cat >> /etc/ci.bazelrc
 common:ci --@cmk//distro="almalinux-9"
 common:ci --action_env=DISTRO=${DISTRO}
-common:ci --action_env=BRANCH_VERSION=${BRANCH_VERSION}
+common:ci --action_env=DISTRO_MAJOR_VERSION=${DISTRO_MAJOR_VERSION}
+common:ci --action_env=DISTRO_MINOR_VERSION=${DISTRO_MINOR_VERSION}
 # We encountered false cache hits with remote caching due to environment variables
 # not being propagated to external dependeny builds
 # In that case "--host_action_env=..." (in addition to "--action_env") might help
 # Currently we don't use any external dependencies though.
 common:ci --host_action_env=DISTRO=${DISTRO}
-common:ci --host_action_env=BRANCH_VERSION=${BRANCH_VERSION}
 EOF
 
 ARG VERS_TAG

@@ -2,22 +2,24 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+"""agent_allnet_ip_sensoric
 
-# This agent uses UPNP API calls to the Fritz!Box to gather information
-# about connection configuration and status.
-"""
-Special Agent for Allnet IP-Sensoric monitoring
+Checkmk special agent for monitoring Allnet IP-Sensoric devices.
 """
 
 import argparse
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from http import HTTPStatus
 
 import requests
 
-from cmk.special_agents.v0_unstable.agent_common import special_agent_main
-from cmk.special_agents.v0_unstable.argument_parsing import Args, create_default_argument_parser
+from cmk.server_side_programs.v1 import report_agent_crashes, vcrtrace
+
+__version__ = "3.0.0-beta.1"
+
+AGENT = "allnet_ip_sensoric"
 
 _DEFAULT_TIMEOUT = 10
 
@@ -43,8 +45,28 @@ def parse_response_data(contents: str) -> Mapping[str, Mapping[str, str]]:
     return parsed
 
 
-def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = create_default_argument_parser(__doc__)
+def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = argparse.ArgumentParser(
+        prog=prog, description=description, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug mode (keep some exceptions unhandled)",
+    )
+    parser.add_argument("--verbose", "-v", action="count", default=0)
+    parser.add_argument(
+        "--vcrtrace",
+        "--tracefile",
+        default=False,
+        action=vcrtrace(
+            # This is the result of a refactoring.
+            # I did not check if it makes sense for this special agent.
+            filter_headers=[("authorization", "****")],
+        ),
+    )
     parser.add_argument(
         "--timeout",
         "-t",
@@ -58,10 +80,10 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("host", help="Host name or IP address of your ALLNET IP-Sensoric")
-    return parser.parse_args(argv if argv is not None else sys.argv[1:])
+    return parser.parse_args(argv)
 
 
-def _fetch_and_output_data(args: Args) -> int:
+def _fetch_and_output_data(args: argparse.Namespace) -> int:
     url = f"http://{args.host}/xml/sensordata.xml"
     try:
         response = requests.get(
@@ -76,7 +98,7 @@ def _fetch_and_output_data(args: Args) -> int:
         sys.stderr.write("Connection timed out")
         return 1
 
-    if response.status_code != 200:
+    if response.status_code != HTTPStatus.OK:
         sys.stderr.write(f"{url}: {response.reason}")
         return 1
 
@@ -88,5 +110,10 @@ def _fetch_and_output_data(args: Args) -> int:
     return 0
 
 
+@report_agent_crashes(AGENT, __version__)
 def main() -> int:
-    return special_agent_main(parse_arguments, _fetch_and_output_data)
+    return _fetch_and_output_data(parse_arguments(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

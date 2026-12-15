@@ -2,7 +2,7 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-
+"""check_mailboxes"""
 
 import argparse
 import logging
@@ -14,9 +14,11 @@ from cmk.plugins.emailchecks.lib.connections import make_fetch_connection, POP3
 from cmk.plugins.emailchecks.lib.utils import active_check_main, Args, CheckResult
 from cmk.utils.render import approx_age
 
+LOGGER = logging.getLogger(__name__)
+
 
 def create_argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog=__doc__)
     parser.add_argument(
         "--warn-age-oldest",
         type=int,
@@ -50,7 +52,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help="number of mails above which the check will become critical",
     )
 
-    parser.add_argument(
+    parser.add_argument(  # astrein: disable=argparse-nargs
         "--mailbox",
         type=str,
         nargs="+",
@@ -84,14 +86,17 @@ def check_mailboxes(args: Args) -> CheckResult:
     now = time.time()
 
     with make_fetch_connection(fetch, timeout) as mailbox:
-        logging.info("connected..")
+        LOGGER.info("connected..")
         assert not isinstance(mailbox, POP3)
 
-        logging.info("connected, fetch mailbox folders..")
-        available_mailboxes = list(mailbox.folders())
+        LOGGER.info("connected, fetch mailbox folders..")
+        available_mailboxes = mailbox.folders()
 
-        logging.debug("Found %d mailbox folders", len(available_mailboxes))
-        logging.debug("Mailboxes to check: %r", args.mailbox)
+        LOGGER.debug(
+            "Found %(folder_count)d mailbox folders",
+            {"folder_count": len(available_mailboxes)},
+        )
+        LOGGER.debug("Mailboxes to check: %(mailboxes)r", {"mailboxes": args.mailbox})
         if args.mailbox and any(folder not in available_mailboxes for folder in args.mailbox):
             return (
                 3,
@@ -101,9 +106,12 @@ def check_mailboxes(args: Args) -> CheckResult:
             )
 
         for i, folder in enumerate(args.mailbox or available_mailboxes):
-            logging.debug("Check folder %r (%d/%d)", folder, i, len(available_mailboxes))
-            mail_count = mailbox.select_folder(folder)
-            logging.debug("%d mails", mail_count)
+            LOGGER.debug(
+                "Check folder %(folder)r (%(index)d/%(total)d)",
+                {"folder": folder, "index": i, "total": len(available_mailboxes)},
+            )
+            mail_count = mailbox.select_folder(available_mailboxes[folder])
+            LOGGER.debug("%(mail_count)d mails", {"mail_count": mail_count})
 
             if args.crit_count and args.warn_count and mail_count >= args.warn_count:
                 messages.append(
@@ -116,34 +124,44 @@ def check_mailboxes(args: Args) -> CheckResult:
 
             if args.crit_age_oldest is not None and args.warn_age_oldest is not None:
                 old_mails = sorted(mailbox.mails_by_date(before=now - args.warn_age_oldest))
-                logging.debug("timestamps fetched from folder %r: %s", folder, old_mails)
+                LOGGER.debug(
+                    "timestamps fetched from folder %(folder)r: %(timestamps)s",
+                    {"folder": folder, "timestamps": old_mails},
+                )
                 if old_mails and (oldest := now - old_mails[0]) >= args.warn_age_oldest:
                     status = 2 if oldest >= args.crit_age_oldest else 1
                     messages.append(
                         (
                             status,
-                            f"Oldest mail in {folder!r} is at least "
-                            f"{approx_age(oldest)} old "
-                            f"{status_icon[status]}"
-                            f"(warn/crit at {approx_age(args.warn_age_oldest)}"
-                            f"/{approx_age(args.crit_age_oldest)})",
+                            (
+                                f"Oldest mail in {folder!r} is at least "
+                                f"{approx_age(oldest)} old "
+                                f"{status_icon[status]}"
+                                f"(warn/crit at {approx_age(args.warn_age_oldest)}"
+                                f"/{approx_age(args.crit_age_oldest)})"
+                            ),
                         )
                     )
 
             if args.crit_age_newest is not None and args.warn_age_newest is not None:
                 new_mails = sorted(mailbox.mails_by_date(after=now - args.crit_age_newest))
-                logging.debug("timestamps fetched from folder %r: %s", folder, new_mails)
+                LOGGER.debug(
+                    "timestamps fetched from folder %(folder)r: %(timestamps)s",
+                    {"folder": folder, "timestamps": new_mails},
+                )
 
                 if new_mails and (newest := now - new_mails[-1]) >= args.warn_age_newest:
                     status = 2 if newest >= args.crit_age_newest else 1
                     messages.append(
                         (
                             status,
-                            f"Newest mail in {folder!r} is at least "
-                            f"{approx_age(newest)} old "
-                            f"{status_icon[status]}"
-                            f"(warn/crit at {approx_age(args.warn_age_newest)}"
-                            f"/{approx_age(args.crit_age_newest)})",
+                            (
+                                f"Newest mail in {folder!r} is at least "
+                                f"{approx_age(newest)} old "
+                                f"{status_icon[status]}"
+                                f"(warn/crit at {approx_age(args.warn_age_newest)}"
+                                f"/{approx_age(args.crit_age_newest)})"
+                            ),
                         )
                     )
                 elif not new_mails:
@@ -152,9 +170,11 @@ def check_mailboxes(args: Args) -> CheckResult:
                     messages.append(
                         (
                             status,
-                            f"No new mails found in {folder!r} {status_icon[status]}"
-                            f"(warn/crit at {approx_age(args.warn_age_newest)}"
-                            f"/{approx_age(args.crit_age_newest)})",
+                            (
+                                f"No new mails found in {folder!r} {status_icon[status]}"
+                                f"(warn/crit at {approx_age(args.warn_age_newest)}"
+                                f"/{approx_age(args.crit_age_newest)})"
+                            ),
                         )
                     )
 
@@ -167,3 +187,7 @@ def check_mailboxes(args: Args) -> CheckResult:
 def main() -> None:
     logging.getLogger().name = "check_mailboxes"
     active_check_main(create_argument_parser(), check_mailboxes)
+
+
+if __name__ == "__main__":
+    main()

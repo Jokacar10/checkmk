@@ -2,7 +2,8 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from typing import Any
+
+# mypy: disable-error-code="type-arg"
 
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import HostRulespec, rulespec_registry
@@ -17,11 +18,13 @@ from cmk.gui.valuespec import (
     Transform,
     Tuple,
 )
-from cmk.gui.wato import RulespecGroupActiveChecks
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.rulespec_groups import RulespecGroupActiveChecks
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _transform_tuple_format(params: tuple[str, Any]) -> dict:
+def _transform_tuple_format(
+    params: tuple[str, object] | dict[str, object],
+) -> dict[str, object]:
     if isinstance(params, tuple):
         return {
             "name": params[0],

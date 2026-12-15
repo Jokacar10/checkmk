@@ -23,18 +23,18 @@ bluecat_ha_operstates = [
 ]
 
 
-def _parameter_valuespec_bluecat_ha():
+def _parameter_valuespec_bluecat_ha() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "oper_states",
                 Dictionary(
-                    title=_("Operations States"),
+                    title=_("Operations states"),
                     elements=[
                         (
                             "warning",
                             ListChoice(
-                                title=_("States treated as warning"),
+                                title=_("States treated as WARNING"),
                                 choices=bluecat_ha_operstates,
                                 default_value=[5, 6, 7],
                             ),
@@ -62,6 +62,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_bluecat_ha,
-        title=lambda: _("Bluecat HA Settings"),
+        title=lambda: _("BlueCat HA settings"),
     )
 )

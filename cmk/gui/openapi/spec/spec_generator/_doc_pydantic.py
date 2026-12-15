@@ -2,15 +2,24 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 import dataclasses
+import hashlib
 import http.client
 from collections.abc import Mapping, Sequence
-from typing import cast, Literal
+from http import HTTPStatus
+from typing import cast, Literal, TypeForm
 
 from apispec import APISpec
 from pydantic import PydanticInvalidForJsonSchema, TypeAdapter
 
+from cmk.ccc.version import Edition
+from cmk.gui.http import Response
 from cmk.gui.openapi._type_adapter import get_cached_type_adapter
+from cmk.gui.openapi.framework import APIVersion
+from cmk.gui.openapi.framework._utils import get_dataclass_origin, iter_model_fields
 from cmk.gui.openapi.framework.endpoint_model import EndpointModel
 from cmk.gui.openapi.framework.model import api_field
 from cmk.gui.openapi.framework.model.headers import (
@@ -30,8 +39,10 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     OperationObject,
     OperationSpecType,
     PathItem,
+    RedirectStatusCodeInt,
     ResponseType,
     StatusCodeInt,
+    SuccessStatusCodeInt,
 )
 from cmk.gui.openapi.restful_objects.utils import (
     identify_expected_status_codes,
@@ -42,11 +53,16 @@ from cmk.gui.openapi.spec.spec_generator._doc_utils import (
     add_tag,
     build_spec_description,
     build_tag_obj_from_family,
-    DefaultStatusCodeDescription,
     endpoint_title_and_description_from_docstring,
-    format_endpoint_supported_editions,
+    ERROR_DESCRIPTIONS,
+    SUCCESS_DESCRIPTIONS,
 )
 from cmk.gui.openapi.spec.spec_generator._type_defs import DocEndpoint, SpecEndpoint
+from cmk.gui.openapi.versioned_endpoint_map import EndpointVersionChange
+
+
+def _is_response_subclass(value: object) -> bool:
+    return isinstance(value, type) and issubclass(value, Response)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -56,7 +72,7 @@ class PydanticSchemaDefinitions:
 
     def get_type(
         self, schema_type: Literal["body", "path", "query", "headers", "response"]
-    ) -> type | None:
+    ) -> TypeForm[object] | None:
         if schema_type == "response":
             return self.model.response_body_type
 
@@ -65,15 +81,40 @@ class PydanticSchemaDefinitions:
     def get_type_adapter(
         self, schema_type: Literal["body", "path", "query", "headers", "response"]
     ) -> TypeAdapter | None:
-        if (type_ := self.get_type(schema_type)) is not None:
-            # TypeAdapter performance: this is only used during spec generation
-            return get_cached_type_adapter(type_)
+        if (type_ := self.get_type(schema_type)) is None:
+            return None
+        if _is_response_subclass(type_):
+            return None
+        # TypeAdapter performance: this is only used during spec generation
+        return get_cached_type_adapter(type_)
 
+
+def _extract_body_example(body_type: object) -> dict[str, object] | None:
+    """Extract example values from a dataclass body type's field metadata.
+
+    Returns a dict mapping each field's serialization alias (or name) to its
+    example value, or None if body_type is None or no fields have examples.
+    A parameterized generic model is walked with its type arguments substituted.
+    """
+    if body_type is None or get_dataclass_origin(body_type) is None:
         return None
+
+    result: dict[str, object] = {}
+    for field, field_type in iter_model_fields(body_type, path="body"):
+        key = str(field.metadata.get("alias", field.name))
+        if "examples" in field.metadata:
+            result[key] = field.metadata["examples"][0]
+        elif (nested := _extract_body_example(field_type)) is not None:
+            result[key] = nested
+    return result or None
 
 
 def pydantic_endpoint_to_doc_endpoint(
-    spec: APISpec, endpoint: VersionedSpecEndpoint, site_name: str
+    spec: APISpec,
+    endpoint: VersionedSpecEndpoint,
+    site_name: str,
+    api_version: APIVersion,
+    version_change: EndpointVersionChange | None = None,
 ) -> DocEndpoint:
     family_tag_obj = build_tag_obj_from_family(endpoint.family)
     add_tag(spec, family_tag_obj, tag_group=endpoint.doc_group)
@@ -116,8 +157,17 @@ def pydantic_endpoint_to_doc_endpoint(
         permissions_required=endpoint.permissions_required,
         permissions_description=endpoint.permissions_description,
         status_descriptions=endpoint.status_descriptions or {},
-        does_redirects=bool(expected_status_codes & {201, 301, 302, 303}),
-        supported_editions=endpoint.doc_supported_editions,
+        does_redirects=bool(
+            expected_status_codes
+            & {
+                HTTPStatus.CREATED,
+                HTTPStatus.MOVED_PERMANENTLY,
+                HTTPStatus.FOUND,
+                HTTPStatus.SEE_OTHER,
+            }
+        ),
+        supported_editions=endpoint.doc_supported_editions or set(Edition.__members__.values()),
+        features_required=endpoint.doc_features_required,
     )
     try:
         return DocEndpoint(
@@ -128,7 +178,13 @@ def pydantic_endpoint_to_doc_endpoint(
             doc_group=endpoint.doc_group,
             doc_sort_index=endpoint.doc_sort_index,
             operation_object=_to_operation_dict(
-                spec, spec_endpoint, schema_definitions, site_name, endpoint.deprecated_werk_id
+                spec,
+                spec_endpoint,
+                schema_definitions,
+                site_name,
+                api_version,
+                endpoint.deprecated_werk_id,
+                version_change,
             ),
         )
     except ValueError as e:
@@ -142,7 +198,9 @@ def _to_operation_dict(
     spec_endpoint: SpecEndpoint,
     schema_definitions: PydanticSchemaDefinitions,
     site_name: str,
+    api_version: APIVersion,
     werk_id: int | None = None,
+    version_change: EndpointVersionChange | None = None,
 ) -> OperationObject:
     response_headers: dict[str, OpenAPIParameter] = {}
     for header_to_add in [CONTENT_TYPE, HEADER_CHECKMK_EDITION, HEADER_CHECKMK_VERSION]:
@@ -178,16 +236,14 @@ def _to_operation_dict(
         "description": build_spec_description(
             endpoint_description=spec_endpoint.description,
             werk_id=werk_id,
+            editions=spec_endpoint.supported_editions,
             permissions_required=spec_endpoint.permissions_required,
             permissions_description=spec_endpoint.permissions_description,
+            version_change=version_change,
+            features_required=spec_endpoint.features_required,
         ),
         "summary": spec_endpoint.title,
     }
-
-    if spec_endpoint.supported_editions:
-        operation_spec["x-badges"] = format_endpoint_supported_editions(
-            spec_endpoint.supported_editions
-        )
 
     if werk_id:
         operation_spec["deprecated"] = True
@@ -201,7 +257,7 @@ def _to_operation_dict(
     if spec_endpoint.etag in ("input", "both"):
         header_parameters.append(ETAG_IF_MATCH_HEADER)
 
-    if schema_definitions.model.has_response_schema:
+    if schema_definitions.model.has_request_schema:
         header_parameters.append(CONTENT_TYPE)
 
     try:
@@ -228,13 +284,14 @@ def _to_operation_dict(
     operation_spec["x-codeSamples"] = code_samples(
         spec,
         spec_endpoint,
-        request_schema_example=None,
+        request_schema_example=_extract_body_example(schema_definitions.get_type("body")),
         multiple_request_schemas=False,
         includes_redirect=False,
         header_params=header_parameters,
         path_params=path_parameters,
         query_params=query_parameters,
         site_name=site_name,
+        api_version=api_version,
     )
 
     # If we don't have any parameters we remove the empty list, so the spec will not have it.
@@ -259,29 +316,33 @@ def _inline_refs(value: object, defs: dict[str, dict[str, object]]) -> None:
             _inline_refs(item, defs)
 
 
-def _get_parameters(location: LocationType, schema: type | None) -> Sequence[OpenAPIParameter]:
+def _get_parameters(
+    location: LocationType, schema: TypeForm[object] | None
+) -> Sequence[OpenAPIParameter]:
     out: list[OpenAPIParameter] = []
     if schema is not None:
         # TypeAdapter: this is only used during spec generation
-        json_schema = get_cached_type_adapter(
-            schema
-        ).json_schema(  # nosemgrep: type-adapter-detected
+        json_schema = get_cached_type_adapter(schema).json_schema(
             by_alias=True,
             mode="validation",
             schema_generator=CheckmkGenerateJsonSchema,
+            union_format="primitive_type_array",
         )
 
         if defs := json_schema.pop("$defs", None):
             # TODO: this is a workaround and should be cleaned up when we generate the spec manually
             _inline_refs(json_schema, defs)
 
-        assert json_schema["type"] == "object", f"expected dataclass, got: {schema.__name__}"
+        assert json_schema["type"] == "object", f"expected dataclass, got: {schema}"
+        required_fields = set(json_schema.get("required", []))
         for name, field in json_schema["properties"].items():
             param: OpenAPIParameter = {
                 "in": location,
                 "name": name,
                 "content": {"application/json": {"schema": field}},
             }
+            if location == "path" or name in required_fields:
+                param["required"] = True
             out.append(param)
 
     return out
@@ -295,79 +356,29 @@ class PydanticResponses:
         error_schemas: Mapping[ErrorStatusCodeInt, type[ApiErrorDataclass]],
     ) -> ResponseType:
         """Generate the error responses dictionary for an operation"""
-        responses: ResponseType = dict()
+        responses: ResponseType = {}
 
         # Always include 406
-        responses["406"] = PydanticResponses._error_response_path_item(
-            status_descriptions, error_schemas, 406, DefaultStatusCodeDescription.Code406
+        responses[HTTPStatus.NOT_ACCEPTABLE] = PydanticResponses._error_response_path_item(
+            status_descriptions, error_schemas, HTTPStatus.NOT_ACCEPTABLE
         )
 
         # 3xx responses
-        if 302 in expected_status_codes:
-            responses["302"] = PydanticResponses._path_item(
-                status_descriptions, 302, DefaultStatusCodeDescription.Code302.value
+        if HTTPStatus.FOUND in expected_status_codes:
+            responses[HTTPStatus.FOUND] = PydanticResponses._path_item(
+                status_descriptions, HTTPStatus.FOUND
             )
 
-        if 303 in expected_status_codes:
-            responses["303"] = PydanticResponses._path_item(
-                status_descriptions, 303, DefaultStatusCodeDescription.Code302.value
+        if HTTPStatus.SEE_OTHER in expected_status_codes:
+            responses[HTTPStatus.SEE_OTHER] = PydanticResponses._path_item(
+                status_descriptions, HTTPStatus.SEE_OTHER
             )
 
-        # 4xx responses
-        if 401 in expected_status_codes:
-            responses["401"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 401, DefaultStatusCodeDescription.Code401
-            )
-
-        if 403 in expected_status_codes:
-            responses["403"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 403, DefaultStatusCodeDescription.Code403
-            )
-
-        if 404 in expected_status_codes:
-            responses["404"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 404, DefaultStatusCodeDescription.Code404
-            )
-
-        if 405 in expected_status_codes:
-            responses["405"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 405, DefaultStatusCodeDescription.Code405
-            )
-
-        if 409 in expected_status_codes:
-            responses["409"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 409, DefaultStatusCodeDescription.Code409
-            )
-
-        if 400 in expected_status_codes:
-            responses["400"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 400, DefaultStatusCodeDescription.Code400
-            )
-
-        if 412 in expected_status_codes:
-            responses["412"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 412, DefaultStatusCodeDescription.Code412
-            )
-
-        if 415 in expected_status_codes:
-            responses["415"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 415, DefaultStatusCodeDescription.Code415
-            )
-
-        if 422 in expected_status_codes:
-            responses["422"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 422, DefaultStatusCodeDescription.Code422
-            )
-
-        if 423 in expected_status_codes:
-            responses["423"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 423, DefaultStatusCodeDescription.Code423
-            )
-
-        if 428 in expected_status_codes:
-            responses["428"] = PydanticResponses._error_response_path_item(
-                status_descriptions, error_schemas, 428, DefaultStatusCodeDescription.Code428
-            )
+        for status_code in ERROR_DESCRIPTIONS:
+            if status_code in expected_status_codes:
+                responses[status_code] = PydanticResponses._error_response_path_item(
+                    status_descriptions, error_schemas, status_code
+                )
 
         return responses
 
@@ -383,12 +394,12 @@ class PydanticResponses:
         responses: ResponseType = {}
 
         # 2xx responses
-        if 200 in expected_status_codes:
+        if HTTPStatus.OK in expected_status_codes:
             if content_type is None:
                 raise ValueError("Content-Type must be set for 200 responses.")
             if response_type_adapter:
                 content: ContentObject = {content_type: {"schema": response_type_adapter}}
-            elif content_type.startswith("application/") or content_type.startswith("image/"):
+            elif content_type.startswith(("application/", "image/")):
                 content = {
                     content_type: {
                         "schema": {
@@ -400,17 +411,16 @@ class PydanticResponses:
             else:
                 raise ValueError(f"Unknown content-type: {content_type} Please add condition.")
 
-            responses["200"] = PydanticResponses._path_item(
+            responses[HTTPStatus.OK] = PydanticResponses._path_item(
                 status_descriptions,
-                200,
-                DefaultStatusCodeDescription.Code200.value,
+                HTTPStatus.OK,
                 content=content,
                 headers=response_headers,
             )
 
-        if 204 in expected_status_codes:
-            responses["204"] = PydanticResponses._path_item(
-                status_descriptions, 204, DefaultStatusCodeDescription.Code204.value
+        if HTTPStatus.NO_CONTENT in expected_status_codes:
+            responses[HTTPStatus.NO_CONTENT] = PydanticResponses._path_item(
+                status_descriptions, HTTPStatus.NO_CONTENT
             )
 
         return responses
@@ -418,11 +428,11 @@ class PydanticResponses:
     @staticmethod
     def _path_item(
         status_descriptions: Mapping[StatusCodeInt, str] | None,
-        status_code: StatusCodeInt,
-        description: str,
+        status_code: SuccessStatusCodeInt | RedirectStatusCodeInt,
         content: dict[str, dict[str, object]] | None = None,
         headers: dict[str, OpenAPIParameter] | None = None,
     ) -> PathItem:
+        description = SUCCESS_DESCRIPTIONS[status_code]
         if status_descriptions and status_code in status_descriptions:
             description = status_descriptions[status_code]
 
@@ -439,19 +449,17 @@ class PydanticResponses:
         status_descriptions: Mapping[StatusCodeInt, str],
         error_schemas: Mapping[ErrorStatusCodeInt, type[ApiErrorDataclass]],
         status_code: ErrorStatusCodeInt,
-        default_description: DefaultStatusCodeDescription,
     ) -> PathItem:
-        description = default_description.value
-        if status_code not in status_descriptions:
-            schema = DEFAULT_STATUS_CODE_SCHEMAS.get((status_code, default_description))
-        else:
+        if status_code in status_descriptions:
             description = status_descriptions[status_code]
             schema = _api_error_schema("custom", status_code, description)
+        else:
+            description = ERROR_DESCRIPTIONS[status_code]
+            schema = DEFAULT_STATUS_CODE_SCHEMAS[status_code]
 
         error_schema = error_schemas.get(status_code, schema)
-        assert error_schema is not None, f"Expected error description for {status_code}"
         # TypeAdapter performance: this is only used during spec generation
-        type_adapter = get_cached_type_adapter(error_schema)  # nosemgrep: type-adapter-detected
+        type_adapter = get_cached_type_adapter(error_schema)
         response: PathItem = {
             "description": f"{http.client.responses[status_code]}: {description}",
             "content": {"application/problem+json": {"schema": type_adapter}},
@@ -465,7 +473,7 @@ def _api_error_schema(
     description: str,
 ) -> type[ApiErrorDataclass]:
     # the type must have a unique name, so we need to include the description somehow
-    desc_hash = hash(description).to_bytes(length=8, signed=True).hex().upper()
+    desc_hash = hashlib.blake2b(description.encode(), digest_size=8).hexdigest().upper()
     return cast(
         type[ApiErrorDataclass],
         dataclasses.make_dataclass(
@@ -482,7 +490,7 @@ def _api_error_schema(
                 (
                     "status",
                     int,
-                    api_field(description="The HTTP status code.", example=status_code),
+                    api_field(description="The HTTP status code.", example=int(status_code)),
                 ),
                 (
                     "detail",
@@ -494,69 +502,13 @@ def _api_error_schema(
                 ),
             ],
             bases=(ApiErrorDataclass,),
+            kw_only=True,
+            frozen=True,
         ),
     )
 
 
 DEFAULT_STATUS_CODE_SCHEMAS = {
-    (406, DefaultStatusCodeDescription.Code406): _api_error_schema(
-        "default",
-        406,
-        DefaultStatusCodeDescription.Code406.value,
-    ),
-    (401, DefaultStatusCodeDescription.Code401): _api_error_schema(
-        "default",
-        401,
-        DefaultStatusCodeDescription.Code401.value,
-    ),
-    (403, DefaultStatusCodeDescription.Code403): _api_error_schema(
-        "default",
-        403,
-        DefaultStatusCodeDescription.Code403.value,
-    ),
-    (404, DefaultStatusCodeDescription.Code404): _api_error_schema(
-        "default",
-        404,
-        DefaultStatusCodeDescription.Code404.value,
-    ),
-    (422, DefaultStatusCodeDescription.Code422): _api_error_schema(
-        "default",
-        422,
-        DefaultStatusCodeDescription.Code422.value,
-    ),
-    (423, DefaultStatusCodeDescription.Code423): _api_error_schema(
-        "default",
-        423,
-        DefaultStatusCodeDescription.Code423.value,
-    ),
-    (405, DefaultStatusCodeDescription.Code405): _api_error_schema(
-        "default",
-        405,
-        DefaultStatusCodeDescription.Code405.value,
-    ),
-    (409, DefaultStatusCodeDescription.Code409): _api_error_schema(
-        "default",
-        409,
-        DefaultStatusCodeDescription.Code409.value,
-    ),
-    (415, DefaultStatusCodeDescription.Code415): _api_error_schema(
-        "default",
-        415,
-        DefaultStatusCodeDescription.Code415.value,
-    ),
-    (400, DefaultStatusCodeDescription.Code400): _api_error_schema(
-        "default",
-        400,
-        DefaultStatusCodeDescription.Code400.value,
-    ),
-    (412, DefaultStatusCodeDescription.Code412): _api_error_schema(
-        "default",
-        412,
-        DefaultStatusCodeDescription.Code412.value,
-    ),
-    (428, DefaultStatusCodeDescription.Code428): _api_error_schema(
-        "default",
-        428,
-        DefaultStatusCodeDescription.Code428.value,
-    ),
+    status_code: _api_error_schema("default", status_code, description)
+    for status_code, description in ERROR_DESCRIPTIONS.items()
 }

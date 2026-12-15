@@ -4,6 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
+import os
 from argparse import Namespace as Args
 from collections.abc import Sequence
 from email import message_from_string
@@ -13,7 +14,7 @@ from typing import NamedTuple
 from unittest import mock
 
 import pytest
-from exchangelib import Message as EWSMessage  # type: ignore[import-untyped]
+from exchangelib import Message as EWSMessage  # type: ignore[import-untyped,unused-ignore]
 
 from cmk.plugins.emailchecks.lib import check_mail
 from cmk.plugins.emailchecks.lib.connections import MailMessages
@@ -29,7 +30,10 @@ def create_test_email(subject: str) -> POPIMAPMessage:
 
 
 def create_test_email_ews(subject: str) -> EWSMessage:
-    return EWSMessage(subject=subject, text_body="The email content\r\nis very important!\r\n")
+    return EWSMessage(  # type: ignore[no-untyped-call,unused-ignore]
+        subject=subject,
+        text_body="The email content\r\nis very important!\r\n",
+    )
 
 
 class FakeArgs(NamedTuple):
@@ -49,7 +53,6 @@ def test_forward_to_ec_creates_spool_file_in_correct_folder(tmp_path: Path) -> N
             ["some_ut_message"],
         )
         assert result == (0, "Forwarded 1 messages to event console", [("messages", 1)])
-        import os
 
         found_files = []
         for root, _folders, files in os.walk(tmp_path):
@@ -141,6 +144,67 @@ def test_ac_check_mail_prepare_messages_for_ec(
     for message, (expected_priority, expected_message) in zip(messages, expected_messages):
         assert message.startswith(expected_priority)
         assert message.endswith(expected_message)
+
+
+def test_cleanup_not_called_on_empty_mailbox() -> None:
+    """Regression: copy/delete must not be called when mailbox is empty (werk 16630).
+
+    Calling IMAP COPY with an empty message set causes servers to return
+    'BAD Command Argument Error', crashing the check.
+    """
+
+    class StubConnection:
+        def __enter__(self) -> StubConnection:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def copy(self, *args: object, **kwargs: object) -> None:  # noqa: ARG002
+            raise AssertionError("copy must not be called on an empty mailbox")
+
+        def delete(self, *args: object, **kwargs: object) -> None:  # noqa: ARG002
+            raise AssertionError("delete must not be called on an empty mailbox")
+
+    args = Args(
+        fetch_server="host",
+        fetch_protocol="IMAP",
+        fetch_username="user",
+        fetch_password="pass",
+        fetch_password_reference=None,
+        fetch_port=None,
+        fetch_tls=False,
+        fetch_disable_cert_validation=False,
+        fetch_authority="global",
+        fetch_email_address=None,
+        fetch_client_id=None,
+        fetch_client_secret=None,
+        fetch_client_secret_reference=None,
+        fetch_tenant_id=None,
+        fetch_initial_access_token=None,
+        fetch_initial_access_token_reference=None,
+        fetch_initial_refresh_token=None,
+        fetch_initial_refresh_token_reference=None,
+        fetch_storage_id=None,
+        forward_ec=True,
+        match_subject=None,
+        cleanup="archive",
+        connect_timeout=10,
+        forward_method="spool:",
+        forward_host="localhost",
+        forward_facility=2,
+        forward_app=None,
+        body_limit=1000,
+    )
+
+    with (
+        mock.patch(
+            "cmk.plugins.emailchecks.lib.check_mail.make_fetch_connection",
+            return_value=StubConnection(),
+        ),
+        mock.patch("cmk.plugins.emailchecks.lib.check_mail.fetch_mails", return_value={}),
+    ):
+        check_mail.check_mail(args)
 
 
 if __name__ == "__main__":

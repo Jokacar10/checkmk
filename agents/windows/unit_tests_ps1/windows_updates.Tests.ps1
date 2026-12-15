@@ -3,14 +3,18 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 BeforeAll {
-    $scriptPath = Join-Path $PSScriptRoot "..\plugins\windows_updates.ps1"
+    # The plugin switches the console to UTF-16 at load time; restore it
+    # so the rest of the run's output stays readable.
+    $consoleEncoding = [Console]::OutputEncoding
+    $scriptPath = Join-Path $PSScriptRoot "..\..\..\cmk\plugins\windows\agents\windows_updates.ps1"
     . $scriptPath
+    [Console]::OutputEncoding = $consoleEncoding
 }
 
 Describe "ReadFromRegistry" {
     Context "When registry key exists" {
         It "returns the registry value" {
-            Mock Get-ItemProperty { @{ '(default)' = 'test_value' } }
+            Mock Get-ItemProperty { [PSCustomObject]@{ '(default)' = 'test_value' } }
             ReadFromRegistry -RegistryKey "HKLM:\Test" -Default "default_val" | Should -Be "test_value"
         }
     }
@@ -40,7 +44,7 @@ Describe "ProcessSearchResult" {
         $sr = [PSCustomObject]@{ ResultCode = 2; Updates = $updates }
         $output = ProcessSearchResult -SearchResult $sr -RebootRequired $true -RebootTime "2024-01-01T00:00:00"
         $output | Should -Contain "<<<windows_updates>>>"
-        $output | Should -Contain "True 2 1"
+        $output | Should -Contain "1 2 1"
         $output | Should -Contain "Important1; Important2"
         $output | Should -Contain "Optional1"
         $output | Should -Contain "2024-01-01T00:00:00"
@@ -50,7 +54,7 @@ Describe "ProcessSearchResult" {
         $sr = [PSCustomObject]@{ ResultCode = 2; Updates = @() }
         $output = ProcessSearchResult -SearchResult $sr -RebootRequired $false -RebootTime "no_key"
         $output | Should -Contain "<<<windows_updates>>>"
-        $output | Should -Contain "False 0 0"
+        $output | Should -Contain "0 0 0"
         $output | Should -Contain ""
         $output | Should -Contain "no_key"
     }

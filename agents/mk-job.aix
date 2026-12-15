@@ -3,7 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-MK_VARDIR=/var/lib/check_mk_agent
+MK_VARDIR="${MK_VARDIR:-/var/lib/check_mk_agent}"
 export MK_VARDIR
 TMPDIR=${TMPDIR:-/tmp}
 
@@ -53,10 +53,8 @@ main() {
     cleanup_running_files "$JOB_DIR" "$JOB_NAME"
 
     if [ ! -d "${JOB_DIR}" ]; then
-        if [ "${CURRENT_USER}" = root ]; then
-            mkdir -p "${JOB_DIR}"
-        else
-            echo "ERROR: Missing output directory ${JOB_DIR} for non-root user '${CURRENT_USER}'." >&2
+        if ! mkdir -p "${JOB_DIR}" 2>/dev/null; then
+            echo "ERROR: Unable to create output directory ${JOB_DIR} for user '${CURRENT_USER}'." >&2
             exit 1
         fi
     fi

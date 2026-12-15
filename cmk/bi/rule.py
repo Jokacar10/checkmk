@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+
 #   .--Rule----------------------------------------------------------------.
 #   |                         ____        _                                |
 #   |                        |  _ \ _   _| | ___                           |
@@ -13,24 +16,22 @@
 #   +----------------------------------------------------------------------+
 
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, override
 
 from cmk import fields
 from cmk.bi.aggregation_functions import BIAggregationFunctionBest, BIAggregationFunctionSchema
+from cmk.bi.fields import ReqList, ReqString
 from cmk.bi.lib import (
     ABCBICompiledNode,
     ABCBISearcher,
     ABCWithSchema,
-    ActionArgument,
     bi_aggregation_function_registry,
     BIParams,
     create_nested_schema,
     create_nested_schema_for_class,
     get_schema_default_config,
     replace_macros,
-    ReqList,
-    ReqString,
 )
 from cmk.bi.node_generator import BINodeGenerator, BINodeGeneratorSchema
 from cmk.bi.node_vis import BINodeVisBlockStyleSchema, BINodeVisLayoutStyleSchema
@@ -42,7 +43,7 @@ from cmk.bi.rule_interface import (
 )
 from cmk.bi.schema import Schema
 from cmk.bi.trees import BICompiledLeaf, BICompiledRule
-from cmk.utils.macros import MacroMapping
+from cmk.bi.type_defs import ActionArgument
 
 
 class BIRule(ABCBIRule, ABCWithSchema):
@@ -65,7 +66,7 @@ class BIRule(ABCBIRule, ABCWithSchema):
         self.node_visualization = rule_config["node_visualization"]
         self._properties = BIRuleProperties(rule_config["properties"])
 
-        self.nodes = [BINodeGenerator(x) for x in rule_config["nodes"]]
+        self.nodes = [BINodeGenerator(node) for node in rule_config["nodes"]]
         bi_rule_id_registry.register(self)
 
     @property
@@ -85,10 +86,10 @@ class BIRule(ABCBIRule, ABCWithSchema):
 
     @classmethod
     @override
-    def schema(cls) -> type["BIRuleSchema"]:
+    def schema(cls) -> type[BIRuleSchema]:
         return BIRuleSchema
 
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "nodes": [node.serialize() for node in self.nodes],
@@ -100,7 +101,7 @@ class BIRule(ABCBIRule, ABCWithSchema):
         }
 
     @override
-    def clone(self, existing_rule_ids: Sequence[str]) -> "BIRule":
+    def clone(self, existing_rule_ids: Sequence[str]) -> BIRule:
         def get_clone_id(cloned_rule_id: str, existing_rule_ids: Sequence[str]) -> str:
             for index in range(1, len(existing_rule_ids) + 2):
                 new_id = f"{cloned_rule_id}_clone{index}"
@@ -127,8 +128,8 @@ class BIRule(ABCBIRule, ABCWithSchema):
         if self.computation_options.disabled:
             return []
 
-        mapped_rule_arguments: MacroMapping = dict(
-            zip([f"${x}$" for x in self._params.arguments], extern_arguments)
+        mapped_rule_arguments: Mapping[str, str] = dict(
+            zip([f"${arg}$" for arg in self._params.arguments], extern_arguments)
         )
 
         action_results = []
@@ -141,7 +142,7 @@ class BIRule(ABCBIRule, ABCWithSchema):
         return [self._generate_rule_branch(action_results, mapped_rule_arguments)]
 
     def _generate_rule_branch(
-        self, nodes: list[ABCBICompiledNode], macros: MacroMapping
+        self, nodes: list[ABCBICompiledNode], macros: Mapping[str, str]
     ) -> ABCBICompiledNode:
         required_hosts = set()
         for node in nodes:
@@ -162,11 +163,15 @@ class BIRule(ABCBIRule, ABCWithSchema):
 
     @override
     @classmethod
+    @override
     def create_tree_from_schema(cls, schema_config: dict[str, Any]) -> BICompiledRule:
         rule_id = schema_config["id"]
         pack_id = schema_config["pack_id"]
-        nodes = [cls._create_node(x) for x in schema_config["nodes"]]
-        required_hosts = [(x["site_id"], x["host_name"]) for x in schema_config["required_hosts"]]
+        nodes = [cls._create_node(node) for node in schema_config["nodes"]]
+        required_hosts = [
+            (required_host["site_id"], required_host["host_name"])
+            for required_host in schema_config["required_hosts"]
+        ]
         properties = BIRuleProperties(schema_config["properties"])
         aggregation_function = bi_aggregation_function_registry.instantiate(
             schema_config["aggregation_function"]

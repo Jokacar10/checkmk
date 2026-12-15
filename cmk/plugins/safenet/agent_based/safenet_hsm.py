@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import time
 from typing import TypedDict
 
@@ -98,7 +100,7 @@ def parse_safenet_hsm(string_table: StringTable) -> Section | None:
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_hsm_events(section: Section) -> DiscoveryResult:
+def discover_safenet_hsm_events(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -130,7 +132,7 @@ check_plugin_safenet_hsm_events = CheckPlugin(
     name="safenet_hsm_events",
     service_name="HSM Safenet Event Stats",
     sections=["safenet_hsm"],
-    discovery_function=inventory_safenet_hsm_events,
+    discovery_function=discover_safenet_hsm_events,
     check_function=check_safenet_hsm_events,
     check_ruleset_name="safenet_hsm_eventstats",
     check_default_parameters=EventStatCheckParamT(
@@ -159,7 +161,7 @@ check_plugin_safenet_hsm_events = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_hsm(section: Section) -> DiscoveryResult:
+def discover_safenet_hsm(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -192,7 +194,7 @@ check_plugin_safenet_hsm = CheckPlugin(
     name="safenet_hsm",
     service_name="HSM Operation Stats",
     sections=["safenet_hsm"],
-    discovery_function=inventory_safenet_hsm,
+    discovery_function=discover_safenet_hsm,
     check_function=check_safenet_hsm,
     check_ruleset_name="safenet_hsm_operstats",
     check_default_parameters=OperationStatCheckParamT(

@@ -5,42 +5,45 @@
 """This module provides commonly used functions for the handling of encrypted
 data within the Checkmk ecosystem."""
 
-from __future__ import annotations
-
-import binascii
 import contextlib
 import re
 import socket
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-from cryptography import x509
-from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import hashes
-from cryptography.x509.oid import NameOID
 from OpenSSL import crypto, SSL
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.crypto.certificate import Certificate
+from cmk.crypto import MKCryptoException
+from cmk.crypto.certificate import Certificate, CertificatePEM
 
 _PEM_RE = re.compile(
     "-----BEGIN CERTIFICATE-----\r?.+?\r?-----END CERTIFICATE-----\r?\n?", re.DOTALL
 )
 
 
-def raw_certificates_from_file(path: Path) -> list[str]:
+def raw_certificates(content: str) -> Sequence[str]:
+    return [
+        certificate
+        for match in _PEM_RE.finditer(content)
+        if (certificate := match.group(0)).isascii()
+    ]
+
+
+@lru_cache(maxsize=256)
+def load_certificate(pem: str) -> Certificate | None:
     try:
-        # Some users use comments in certificate files e.g. to write the content of the
-        # certificate outside of encapsulation boundaries. We only want to extract the
-        # certificates between the encapsulation boundaries which have to be 7-bit ASCII
-        # characters.
+        return Certificate.load_pem(CertificatePEM(pem))
+    except MKCryptoException:
+        return None
+
+
+def raw_certificates_from_file(path: Path) -> Sequence[str]:
+    try:
         with path.open("r", encoding="ascii", errors="surrogateescape") as f:
-            return [
-                content
-                for match in _PEM_RE.finditer(f.read())
-                if (content := match.group(0)).isascii()
-            ]
+            return raw_certificates(f.read())
     except FileNotFoundError:
         # Silently ignore e.g. dangling symlinks
         return []
@@ -77,24 +80,20 @@ def fetch_certificate_details(
     if not verify_chain_results:
         raise MKGeneralException("Failed to fetch the certificate chain")
 
-    def get_name(name_obj):
-        return name_obj.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-
     for result in verify_chain_results:
-        crypto_cert = x509.load_pem_x509_certificate(result.cert_pem, default_backend())
-        if crypto_cert.signature_hash_algorithm is None:
-            # TODO: This could actually happen and should be allowed, e.g. for ed25519 certs
-            raise ValueError("Signature algorithm missing in certificate")
+        cmk_cert = Certificate.load_pem(CertificatePEM(result.cert_pem))
 
         yield CertificateDetails(
-            issued_to=get_name(crypto_cert.subject),
-            issued_by=get_name(crypto_cert.issuer),
-            valid_from=str(crypto_cert.not_valid_before),
-            valid_till=str(crypto_cert.not_valid_after),
-            signature_algorithm=crypto_cert.signature_hash_algorithm.name,
-            digest_sha256=binascii.hexlify(crypto_cert.fingerprint(hashes.SHA256())).decode(),
-            serial_number=crypto_cert.serial_number,
-            is_ca=Certificate(crypto_cert).may_sign_certificates(),
+            issued_to=cmk_cert.common_name or "Unknown subject name",
+            issued_by=cmk_cert.issuer.common_name or "Unknown issuer name",
+            valid_from=str(cmk_cert.not_valid_before),
+            valid_till=str(cmk_cert.not_valid_after),
+            signature_algorithm=algo.name
+            if (algo := cmk_cert._cert.signature_hash_algorithm)  # noqa: SLF001
+            else "Unknown signature algorithm",
+            digest_sha256=cmk_cert.show_fingerprint(),
+            serial_number=cmk_cert.serial_number,
+            is_ca=cmk_cert.may_sign_certificates(),
             verify_result=result,
         )
 
@@ -112,23 +111,15 @@ def _fetch_certificate_chain_verify_results(
     with contextlib.closing(
         SSL.Connection(ctx, socket.socket(address_family, socket.SOCK_STREAM))
     ) as sock:
-        # pylint does not get the object type of sock right
         sock.connect(address)
         sock.do_handshake()
         certificate_store = sock.get_context().get_cert_store()
         certificate_chain = sock.get_peer_cert_chain()
 
-    assert certificate_store is not None  # or return??
-    # No chain, no need to verify
-    if not certificate_chain:
+    # Can't verify anything without store and chain
+    if certificate_store is None or not certificate_chain:
         return []
 
-    return _verify_certificate_chain(certificate_store, certificate_chain)
-
-
-def _verify_certificate_chain(
-    x509_store: crypto.X509Store, certificate_chain: list[crypto.X509]
-) -> list[ChainVerifyResult]:
     verify_chain_results = []
 
     # Used to record all certificates and verification results for later displaying
@@ -136,7 +127,7 @@ def _verify_certificate_chain(
         # This is mainly done to get the textual error message without accessing internals of the SSL modules
         error_number, error_depth, error_message = 0, 0, ""
         try:
-            crypto.X509StoreContext(x509_store, cert).verify_certificate()
+            crypto.X509StoreContext(certificate_store, cert).verify_certificate()
         except crypto.X509StoreContextError as e:
             error_number, error_depth, error_message = e.errors
 

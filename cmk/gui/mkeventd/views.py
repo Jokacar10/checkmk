@@ -3,18 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
 
-import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal, TypeGuard, TypeVar
-
-from livestatus import OnlySites
+from collections.abc import Mapping, Sequence
+from typing import Literal, override
 
 from cmk.ccc.hostaddress import HostAddress, HostName
-from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.gui.config import Config, default_authorized_builtin_role_ids
-from cmk.gui.dashboard import DashletConfig, LinkedViewDashletConfig, ViewDashletConfig
+from cmk.gui.config import Config, default_authorized_builtin_role_ids, RequestCacheConfig
 from cmk.gui.data_source import ABCDataSource, DataSourceRegistry, row_id, RowTableLivestatus
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
@@ -22,29 +18,25 @@ from cmk.gui.http import Request
 from cmk.gui.http import request as active_request
 from cmk.gui.i18n import _, _l, ungettext
 from cmk.gui.logged_in import LoggedInUser, user
-from cmk.gui.painter.v0 import Cell, Painter, PainterRegistry
-from cmk.gui.painter.v0.helpers import paint_nagiosflag
-from cmk.gui.painter.v0.painters import paint_custom_var
+from cmk.gui.pagetypes import BuiltinPagetypeTopic, BuiltinPagetypeTopicRegistry
+from cmk.gui.painter import Cell, InternalPainter, PainterContext, PainterRegistry
+from cmk.gui.painter.helpers import paint_nagiosflag
+from cmk.gui.painter.painters import paint_custom_var
 from cmk.gui.painter_options import paint_age
 from cmk.gui.permissions import Permission, PermissionRegistry
 from cmk.gui.theme import Theme
 from cmk.gui.type_defs import (
     ColumnName,
     ColumnSpec,
-    HTTPVariables,
     Row,
     Rows,
     SingleInfos,
-    SorterName,
     SorterSpec,
     ViewSpec,
     VisualContext,
     VisualLinkSpec,
 )
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import makeactionuri, makeuri_contextless, urlencode_vars
+from cmk.gui.utils.transaction_manager import TransactionManager
 from cmk.gui.valuespec import MonitoringState
 from cmk.gui.view_utils import CellSpec
 from cmk.gui.views.command import (
@@ -52,10 +44,10 @@ from cmk.gui.views.command import (
     CommandActionResult,
     CommandGroupVarious,
     CommandRegistry,
-    CommandSpec,
 )
 from cmk.gui.views.sorter import (
-    cmp_custom_variable,
+    cmp_ec_service_levels,
+    cmp_ec_sl_simple_number,
     cmp_num_split,
     cmp_simple_number,
     cmp_simple_string,
@@ -65,11 +57,23 @@ from cmk.gui.views.sorter import (
 )
 from cmk.gui.views.store import get_permitted_views, multisite_builtin_views
 from cmk.gui.visuals.filter import Filter
+from cmk.livestatus_client import (
+    ECAction,
+    ECChangeState,
+    ECDelete,
+    ECDeleteEventsOfHost,
+    ECUpdate,
+    OnlySites,
+)
 from cmk.utils.statename import short_service_state_name
+from cmk.web.utils import escaping
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.urls import HTTPVariable, makeactionuri, makeuri_contextless, urlencode_vars
 
 from .defines import action_whats, phase_names, syslog_facilities, syslog_priorities
 from .helpers import action_choices
-from .livestatus import execute_command
 from .permission_section import PERMISSION_SECTION_EVENT_CONSOLE
 
 
@@ -79,6 +83,7 @@ def register(
     command_registry: CommandRegistry,
     sorter_registry: SorterRegistry,
     permission_registry: PermissionRegistry,
+    builtin_pagetype_topic_registry: BuiltinPagetypeTopicRegistry,
 ) -> None:
     data_source_registry.register(DataSourceECEvents)
     data_source_registry.register(DataSourceECEventHistory)
@@ -94,38 +99,38 @@ def register(
     multisite_builtin_views["ec_event_mobile"] = EC_EVENT_MOBILE
     multisite_builtin_views["ec_events_mobile"] = EC_EVENTS_MOBILE
 
-    painter_registry.register(PainterSvcServicelevel)
-    painter_registry.register(PainterHostServicelevel)
-    painter_registry.register(PainterEventId)
-    painter_registry.register(PainterEventCount)
-    painter_registry.register(PainterEventText)
-    painter_registry.register(PainterEventMatchGroups)
-    painter_registry.register(PainterEventFirst)
-    painter_registry.register(PainterEventLast)
-    painter_registry.register(PainterEventComment)
-    painter_registry.register(PainterEventSl)
-    painter_registry.register(PainterEventHost)
-    painter_registry.register(PainterEventIpaddress)
-    painter_registry.register(PainterEventHostInDowntime)
-    painter_registry.register(PainterEventOwner)
-    painter_registry.register(PainterEventContact)
-    painter_registry.register(PainterEventApplication)
-    painter_registry.register(PainterEventPid)
-    painter_registry.register(PainterEventPriority)
-    painter_registry.register(PainterEventFacility)
-    painter_registry.register(PainterEventRuleId)
-    painter_registry.register(PainterEventState)
-    painter_registry.register(PainterEventPhase)
-    painter_registry.register(PainterEventIcons)
-    painter_registry.register(PainterEventHistoryIcons)
-    painter_registry.register(PainterEventContactGroups)
-    painter_registry.register(PainterEventEffectiveContactGroups)
-    painter_registry.register(PainterHistoryLine)
-    painter_registry.register(PainterHistoryTime)
-    painter_registry.register(PainterHistoryWhat)
-    painter_registry.register(PainterHistoryWhatExplained)
-    painter_registry.register(PainterHistoryWho)
-    painter_registry.register(PainterHistoryAddinfo)
+    painter_registry.register(make_svc_servicelevel_painter())
+    painter_registry.register(make_host_servicelevel_painter())
+    painter_registry.register(make_event_id_painter())
+    painter_registry.register(make_event_count_painter())
+    painter_registry.register(make_event_text_painter())
+    painter_registry.register(make_event_match_groups_painter())
+    painter_registry.register(make_event_first_painter())
+    painter_registry.register(make_event_last_painter())
+    painter_registry.register(make_event_comment_painter())
+    painter_registry.register(make_event_sl_painter())
+    painter_registry.register(make_event_host_painter())
+    painter_registry.register(make_event_ipaddress_painter())
+    painter_registry.register(make_event_host_in_downtime_painter())
+    painter_registry.register(make_event_owner_painter())
+    painter_registry.register(make_event_contact_painter())
+    painter_registry.register(make_event_application_painter())
+    painter_registry.register(make_event_pid_painter())
+    painter_registry.register(make_event_priority_painter())
+    painter_registry.register(make_event_facility_painter())
+    painter_registry.register(make_event_rule_id_painter())
+    painter_registry.register(make_event_state_painter())
+    painter_registry.register(make_event_phase_painter())
+    painter_registry.register(make_event_icons_painter())
+    painter_registry.register(make_event_history_icons_painter())
+    painter_registry.register(make_event_contact_groups_painter())
+    painter_registry.register(make_event_effective_contact_groups_painter())
+    painter_registry.register(make_history_line_painter())
+    painter_registry.register(make_history_time_painter())
+    painter_registry.register(make_history_what_painter())
+    painter_registry.register(make_history_what_explained_painter())
+    painter_registry.register(make_history_who_painter())
+    painter_registry.register(make_history_addinfo_painter())
 
     command_registry.register(CommandECUpdateEvent)
     command_registry.register(CommandECChangeState)
@@ -135,8 +140,8 @@ def register(
 
     sorter_registry.register(SorterServicelevel)
 
-    declare_1to1_sorter("svc_servicelevel", cmp_simple_number)
-    declare_1to1_sorter("host_servicelevel", cmp_simple_number)
+    declare_1to1_sorter("svc_servicelevel", cmp_ec_sl_simple_number)
+    declare_1to1_sorter("host_servicelevel", cmp_ec_sl_simple_number)
     declare_1to1_sorter("event_id", cmp_simple_number)
     declare_1to1_sorter("event_count", cmp_simple_number)
     declare_1to1_sorter("event_text", cmp_simple_string)
@@ -162,6 +167,12 @@ def register(
     declare_1to1_sorter("history_who", cmp_simple_string)
     declare_1to1_sorter("history_addinfo", cmp_simple_string)
 
+    register_permissions(permission_registry)
+
+    builtin_pagetype_topic_registry.register(_ec_pagetype_topic())
+
+
+def register_permissions(permission_registry: PermissionRegistry) -> None:
     permission_registry.register(PermissionECSeeAll)
     permission_registry.register(PermissionECSeeUnrelated)
     permission_registry.register(PermissionECSeeInTacticalOverview)
@@ -172,6 +183,17 @@ def register(
     permission_registry.register(PermissionECCustomActions)
     permission_registry.register(PermissionECArchiveEvent)
     permission_registry.register(PermissionECArchiveEventsOfHost)
+
+
+def _ec_pagetype_topic() -> BuiltinPagetypeTopic:
+    return BuiltinPagetypeTopic(
+        name="events",
+        title=_l("Event Console"),
+        icon_name=DynamicIconName("topic_events"),
+        public=True,
+        sort_index=70,
+        owner=UserId.builtin(),
+    )
 
 
 #   .--Datasources---------------------------------------------------------.
@@ -185,6 +207,7 @@ def register(
 
 
 class RowTableEC(RowTableLivestatus):
+    @override
     def query(
         self,
         datasource: ABCDataSource,
@@ -195,7 +218,7 @@ class RowTableEC(RowTableLivestatus):
         only_sites: OnlySites,
         limit: int | None,
         all_active_filters: list[Filter],
-    ) -> Rows | tuple[Rows, int]:
+    ) -> tuple[Rows, int]:
         for c in ["event_contact_groups", "host_contact_groups", "event_host"]:
             if c not in columns:
                 columns.append(c)
@@ -203,14 +226,12 @@ class RowTableEC(RowTableLivestatus):
         row_data = super().query(
             datasource, cells, columns, context, headers, only_sites, limit, all_active_filters
         )
-
-        if isinstance(row_data, tuple):
-            rows, _unfiltered_amount_of_rows = row_data
-        else:
-            rows = row_data
+        assert isinstance(row_data, tuple)  # RowTableLivestatus always counts the unfiltered rows
+        # The row limit applies to all events of the core, including those hidden below.
+        rows, unfiltered_amount_of_rows = row_data
 
         if not rows:
-            return rows
+            return rows, unfiltered_amount_of_rows
 
         _ec_filter_host_information_of_not_permitted_hosts(rows)
 
@@ -226,7 +247,7 @@ class RowTableEC(RowTableLivestatus):
                 row["host_name"] = row["event_host"]
                 row["event_is_unrelated"] = True
 
-        return rows
+        return rows, unfiltered_amount_of_rows
 
 
 # Handle the case where a user is allowed to see all events (-> events for hosts he
@@ -248,10 +269,7 @@ def _ec_filter_host_information_of_not_permitted_hosts(rows: Rows) -> None:
     def is_contact(row: Row) -> bool:
         return bool(user_groups.intersection(row["host_contact_groups"]))
 
-    if rows:
-        remove_keys = [c for c in rows[0].keys() if c.startswith("host_")]
-    else:
-        remove_keys = []
+    remove_keys = [c for c in rows[0] if c.startswith("host_")] if rows else []
 
     for row in rows:
         if row["host_name"] == "":
@@ -269,8 +287,6 @@ def _ec_filter_host_information_of_not_permitted_hosts(rows: Rows) -> None:
                 row[key] = 0
             elif isinstance(row[key], float):
                 row[key] = 0.0
-            elif isinstance(row[key], str):
-                row[key] = ""
             elif isinstance(row[key], str):
                 row[key] = ""
 
@@ -312,69 +328,85 @@ PermissionECSeeInTacticalOverview = Permission(
 
 class DataSourceECEvents(ABCDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "mkeventd_events"
 
     @property
+    @override
     def title(self) -> str:
-        return _("Event Console: Current events")
+        return _("Event Console: current events")
 
     @property
-    def table(self):
+    @override
+    def table(self) -> RowTableEC:
         return RowTableEC("eventconsoleevents")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["event", "host"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return []
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "host_name", "event_id"]
 
     @property
-    def auth_domain(self):
+    @override
+    def auth_domain(self) -> str:
         return "ec"
 
     @property
-    def time_filters(self):
+    @override
+    def time_filters(self) -> list[ColumnName]:
         return ["event_first"]
 
 
 class DataSourceECEventHistory(ABCDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "mkeventd_history"
 
     @property
+    @override
     def title(self) -> str:
-        return _("Event Console: Event history")
+        return _("Event Console: event history")
 
     @property
-    def table(self):
+    @override
+    def table(self) -> RowTableEC:
         return RowTableEC("eventconsolehistory")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["history", "event", "host"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return []
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "host_name", "event_id", "history_line"]
 
     @property
-    def auth_domain(self):
+    @override
+    def auth_domain(self) -> str:
         return "ec"
 
     @property
-    def time_filters(self):
+    @override
+    def time_filters(self) -> list[ColumnName]:
         return ["history_time"]
 
 
@@ -389,274 +421,222 @@ class DataSourceECEventHistory(ABCDataSource):
 #   '----------------------------------------------------------------------'
 
 
-class PainterSvcServicelevel(Painter):
-    @property
-    def ident(self) -> str:
-        return "svc_servicelevel"
-
-    def title(self, cell: Cell) -> str:
-        return _("Service service level")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Service level")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["service_custom_variable_names", "service_custom_variable_values"]
-
-    @property
-    def sorter(self) -> SorterName:
-        return "servicelevel"
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_custom_var(
-            "service",
-            "EC_SL",
-            row,
-            self.config.mkeventd_service_levels,
-        )
-
-
-class PainterHostServicelevel(Painter):
-    @property
-    def ident(self) -> str:
-        return "host_servicelevel"
-
-    def title(self, cell: Cell) -> str:
-        return _("Host service level")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Service level")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["host_custom_variable_names", "host_custom_variable_values"]
-
-    @property
-    def sorter(self) -> SorterName:
-        return "servicelevel"
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_custom_var(
-            "host",
-            "EC_SL",
-            row,
-            self.config.mkeventd_service_levels,
-        )
-
-
-class PainterEventId(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_id"
-
-    def title(self, cell):
-        return _("ID of the event")
-
-    def short_title(self, cell):
-        return _("ID")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_id"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("number", str(row["event_id"]))
-
-
-class PainterEventCount(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_count"
-
-    def title(self, cell):
-        return _("Count (number of recent occurrences)")
-
-    def short_title(self, cell):
-        return _("Cnt.")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_count"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("number", str(row["event_count"]))
-
-
-class PainterEventText(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_text"
-
-    def title(self, cell):
-        return _("Text/Message of the event")
-
-    def short_title(self, cell):
-        return _("Message")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_text"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return "", HTML.without_escaping(
-            escaping.escape_attribute(row["event_text"]).replace("\x01", "<br>")
-        )
-
-
-class PainterEventMatchGroups(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_match_groups"
-
-    def title(self, cell):
-        return _("Match groups")
-
-    def short_title(self, cell):
-        return _("Match")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_match_groups"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        groups = row["event_match_groups"]
-        if groups:
-            code = HTML.empty()
-            for text in groups:
-                code += HTMLWriter.render_span(text)
-            return "matchgroups", code
-        return "", HTML.empty()
-
-
-class PainterEventFirst(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_first"
-
-    def title(self, cell):
-        return _("Time of first occurrence of this serial")
-
-    def short_title(self, cell):
-        return _("First")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_first"]
-
-    @property
-    def painter_options(self):
-        return ["ts_format", "ts_date"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_age(
-            row["event_first"],
-            True,
-            True,
-            request=self.request,
-            painter_options=self._painter_options,
-        )
-
-
-class PainterEventLast(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_last"
-
-    def title(self, cell):
-        return _("Time of last occurrence")
-
-    def short_title(self, cell):
-        return _("Last")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_last"]
-
-    @property
-    def painter_options(self):
-        return ["ts_format", "ts_date"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_age(
-            row["event_last"],
-            True,
-            True,
-            request=self.request,
-            painter_options=self._painter_options,
-        )
-
-
-class PainterEventComment(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_comment"
-
-    def title(self, cell):
-        return _("Comment to the event")
-
-    def short_title(self, cell):
-        return _("Comment")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_comment"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["event_comment"])
-
-
-class PainterEventSl(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_sl"
-
-    def title(self, cell):
-        return _("Service-level")
-
-    def short_title(self, cell):
-        return _("Level")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_sl"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        sl_txt = dict(self.config.mkeventd_service_levels).get(
-            row["event_sl"], str(row["event_sl"])
-        )
-        return "", sl_txt
-
-
-class PainterEventHost(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_host"
-
-    def title(self, cell: "Cell") -> str:
-        return _("Host name")
-
-    def short_title(self, cell: "Cell") -> str:
-        return _("Host")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_host", "host_name"]
-
-    @property
-    def use_painter_link(self) -> bool:
-        return False
-
-    def render(self, row: Row, cell: "Cell", user: LoggedInUser) -> CellSpec:
-        event_host: HostAddress = row["event_host"]
-        host_name = row.get("host_name", event_host)
-
-        return "", html.render_a(
-            host_name, _get_event_host_link(host_name, row, cell, request=self.request)
-        )
-
-
-def _get_event_host_link(host_name: HostName, row: Row, cell: "Cell", *, request: Request) -> str:
+def _render_svc_servicelevel(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_custom_var(
+        "service",
+        "EC_SL",
+        row,
+        context.config.mkeventd_service_levels,
+    )
+
+
+def make_svc_servicelevel_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="svc_servicelevel",
+        title=_l("Service service level"),
+        short_title=_l("Service level"),
+        columns=["service_custom_variable_names", "service_custom_variable_values"],
+        render=_render_svc_servicelevel,
+    )
+
+
+def _render_host_servicelevel(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_custom_var(
+        "host",
+        "EC_SL",
+        row,
+        context.config.mkeventd_service_levels,
+    )
+
+
+def make_host_servicelevel_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="host_servicelevel",
+        title=_l("Host service level"),
+        short_title=_l("Service level"),
+        columns=["host_custom_variable_names", "host_custom_variable_values"],
+        render=_render_host_servicelevel,
+    )
+
+
+def _render_event_id(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("number", str(row["event_id"]))
+
+
+def make_event_id_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_id",
+        title=_l("ID of the event"),
+        short_title=_l("ID"),
+        columns=["event_id"],
+        render=_render_event_id,
+    )
+
+
+def _render_event_count(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("number", str(row["event_count"]))
+
+
+def make_event_count_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_count",
+        title=_l("Count (number of recent occurrences)"),
+        short_title=_l("Cnt."),
+        columns=["event_count"],
+        render=_render_event_count,
+    )
+
+
+def _render_event_text(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return "", HTML.without_escaping(
+        escaping.escape_attribute(row["event_text"]).replace("\x01", "<br>")
+    )
+
+
+def make_event_text_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_text",
+        title=_l("Text/Message of the event"),
+        short_title=_l("Message"),
+        columns=["event_text"],
+        render=_render_event_text,
+    )
+
+
+def _render_event_match_groups(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    groups = row["event_match_groups"]
+    if groups:
+        code = HTML.empty()
+        for text in groups:
+            code += HTMLWriter.render_span(text)
+        return "matchgroups", code
+    return "", HTML.empty()
+
+
+def make_event_match_groups_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_match_groups",
+        title=_l("Match groups"),
+        short_title=_l("Match"),
+        columns=["event_match_groups"],
+        render=_render_event_match_groups,
+    )
+
+
+def _render_event_first(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_age(
+        row["event_first"],
+        True,
+        True,
+        request=context.request,
+        painter_options=context.painter_options,
+    )
+
+
+def make_event_first_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_first",
+        title=_l("Time of first occurrence of this serial"),
+        short_title=_l("First"),
+        columns=["event_first"],
+        painter_options=["ts_format", "ts_date"],
+        render=_render_event_first,
+    )
+
+
+def _render_event_last(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_age(
+        row["event_last"],
+        True,
+        True,
+        request=context.request,
+        painter_options=context.painter_options,
+    )
+
+
+def make_event_last_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_last",
+        title=_l("Time of last occurrence"),
+        short_title=_l("Last"),
+        columns=["event_last"],
+        painter_options=["ts_format", "ts_date"],
+        render=_render_event_last,
+    )
+
+
+def _render_event_comment(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["event_comment"])
+
+
+def make_event_comment_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_comment",
+        title=_l("Comment to the event"),
+        short_title=_l("Comment"),
+        columns=["event_comment"],
+        render=_render_event_comment,
+    )
+
+
+def _render_event_sl(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    sl_txt = dict(context.config.mkeventd_service_levels).get(row["event_sl"], str(row["event_sl"]))
+    return "", sl_txt
+
+
+def make_event_sl_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_sl",
+        title=_l("Service-level"),
+        short_title=_l("Level"),
+        columns=["event_sl"],
+        render=_render_event_sl,
+    )
+
+
+def _render_event_host(
+    row: Row, cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    event_host: HostAddress = row["event_host"]
+    host_name = row.get("host_name", event_host)
+
+    return "", html.render_a(
+        host_name, _get_event_host_link(host_name, row, cell, request=context.request)
+    )
+
+
+def make_event_host_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_host",
+        title=_l("Host name"),
+        short_title=_l("Host"),
+        columns=["event_host", "host_name"],
+        use_painter_link=False,
+        render=_render_event_host,
+    )
+
+
+def _get_event_host_link(host_name: HostName, row: Row, cell: Cell, *, request: Request) -> str:
     """
     Needed to support links to views and dashboards. If no link is configured,
     always use ec_events_of_host as target view.
@@ -664,7 +644,7 @@ def _get_event_host_link(host_name: HostName, row: Row, cell: "Cell", *, request
     link_type: str = "view_name"
     filename: str = "view.py"
     link_target: str = "ec_events_of_host"
-    if link_spec := cell._link_spec:
+    if link_spec := cell._link_spec:  # noqa: SLF001
         if link_spec.type_name == "dashboards":
             link_type = "name"
             filename = "dashboard.py"
@@ -683,235 +663,195 @@ def _get_event_host_link(host_name: HostName, row: Row, cell: "Cell", *, request
     )
 
 
-class PainterEventIpaddress(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_ipaddress"
+def _render_event_ipaddress(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["event_ipaddress"])
 
-    def title(self, cell):
-        return _("Original IP address")
+
+def make_event_ipaddress_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_ipaddress",
+        title=_l("Original IP address"),
+        short_title=_l("Orig. IP"),
+        columns=["event_ipaddress"],
+        render=_render_event_ipaddress,
+    )
+
+
+def _render_event_host_in_downtime(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return paint_nagiosflag(row, "event_host_in_downtime", True)
 
-    def short_title(self, cell):
-        return _("Orig. IP")
+
+def make_event_host_in_downtime_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_host_in_downtime",
+        title=_l("Host in downtime during event creation"),
+        short_title=_l("Dt."),
+        columns=["event_host_in_downtime"],
+        render=_render_event_host_in_downtime,
+    )
+
+
+def _render_event_owner(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["event_owner"])
+
+
+def make_event_owner_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_owner",
+        title=_l("Owner of event"),
+        short_title=_l("Owner"),
+        columns=["event_owner"],
+        render=_render_event_owner,
+    )
+
+
+def _render_event_contact(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["event_contact"])
+
+
+def make_event_contact_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_contact",
+        title=_l("Contact person"),
+        short_title=_l("Contact"),
+        columns=["event_contact"],
+        render=_render_event_contact,
+    )
+
+
+def _render_event_application(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["event_application"])
+
+
+def make_event_application_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_application",
+        title=_l("Application / Syslog-Tag"),
+        short_title=_l("Application"),
+        columns=["event_application"],
+        render=_render_event_application,
+    )
+
+
+def _render_event_pid(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", "%s" % row["event_pid"])
+
+
+def make_event_pid_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_pid",
+        title=_l("Process ID"),
+        short_title=_l("PID"),
+        columns=["event_pid"],
+        render=_render_event_pid,
+    )
+
+
+def _render_event_priority(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", dict(syslog_priorities)[row["event_priority"]])
+
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_ipaddress"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["event_ipaddress"])
-
-
-class PainterEventHostInDowntime(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_host_in_downtime"
-
-    def title(self, cell):
-        return _("Host in downtime during event creation")
-
-    def short_title(self, cell):
-        return _("Dt.")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_host_in_downtime"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_nagiosflag(row, "event_host_in_downtime", True)
-
-
-class PainterEventOwner(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_owner"
-
-    def title(self, cell):
-        return _("Owner of event")
-
-    def short_title(self, cell):
-        return _("Owner")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_owner"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["event_owner"])
-
-
-class PainterEventContact(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_contact"
-
-    def title(self, cell):
-        return _("Contact person")
-
-    def short_title(self, cell):
-        return _("Contact")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_contact"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["event_contact"])
-
-
-class PainterEventApplication(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_application"
-
-    def title(self, cell):
-        return _("Application / Syslog-Tag")
-
-    def short_title(self, cell):
-        return _("Application")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_application"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["event_application"])
-
-
-class PainterEventPid(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_pid"
-
-    def title(self, cell):
-        return _("Process ID")
-
-    def short_title(self, cell):
-        return _("PID")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_pid"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", "%s" % row["event_pid"])
-
-
-# TODO: Rethink the typing of syslog_facilites/syslog_priorities.
-T = TypeVar("T")
-
-
-def _deref(x: T | Callable[[], T]) -> T:
-    return x() if callable(x) else x
-
-
-class PainterEventPriority(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_priority"
-
-    def title(self, cell):
-        return _("Syslog-Priority")
-
-    def short_title(self, cell):
-        return _("Prio")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_priority"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", dict(_deref(syslog_priorities))[row["event_priority"]])
-
-
-class PainterEventFacility(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_facility"
-
-    def title(self, cell):
-        return _("Syslog-Facility")
-
-    def short_title(self, cell):
-        return _("Facility")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_facility"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", dict(_deref(syslog_facilities))[row["event_facility"]])
-
-
-class PainterEventRuleId(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_rule_id"
-
-    def title(self, cell):
-        return _("Rule-ID")
-
-    def short_title(self, cell):
-        return _("Rule")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_rule_id"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        rule_id = row["event_rule_id"]
-        if user.may("mkeventd.edit"):
-            urlvars = urlencode_vars([("mode", "mkeventd_edit_rule"), ("rule_id", rule_id)])
-            return "", HTMLWriter.render_a(rule_id, "wato.py?%s" % urlvars)
-        return "", rule_id
-
-
-class PainterEventState(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_state"
-
-    def title(self, cell):
-        return _("State (severity) of event")
-
-    def short_title(self, cell):
-        return _("State")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        state = row["event_state"]
-        name = short_service_state_name(state, "")
-        return "state svcstate state%s" % state, HTMLWriter.render_span(
-            name, class_=["state_rounded_fill"]
-        )
-
-
-class PainterEventPhase(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_phase"
-
-    def title(self, cell):
-        return _("Phase of event (open, counting, etc.)")
-
-    def short_title(self, cell):
-        return _("Phase")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_phase"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", phase_names.get(row["event_phase"], ""))
+def make_event_priority_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_priority",
+        title=_l("Syslog-Priority"),
+        short_title=_l("Prio"),
+        columns=["event_priority"],
+        render=_render_event_priority,
+    )
+
+
+def _render_event_facility(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", dict(syslog_facilities)[row["event_facility"]])
+
+
+def make_event_facility_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_facility",
+        title=_l("Syslog-Facility"),
+        short_title=_l("Facility"),
+        columns=["event_facility"],
+        render=_render_event_facility,
+    )
+
+
+def _render_event_rule_id(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    rule_id = row["event_rule_id"]
+    if acting_user.may("mkeventd.edit"):
+        urlvars = urlencode_vars([("mode", "mkeventd_edit_rule"), ("rule_id", rule_id)])
+        return "", HTMLWriter.render_a(rule_id, "wato.py?%s" % urlvars)
+    return "", rule_id
+
+
+def make_event_rule_id_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_rule_id",
+        title=_l("Rule-ID"),
+        short_title=_l("Rule"),
+        columns=["event_rule_id"],
+        render=_render_event_rule_id,
+    )
+
+
+def _render_event_state(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    state = row["event_state"]
+    name = short_service_state_name(state, "")
+    return "state svcstate state%s" % state, HTMLWriter.render_span(
+        name, class_=["state_rounded_fill"]
+    )
+
+
+def make_event_state_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_state",
+        title=_l("State (severity) of event"),
+        short_title=_l("State"),
+        columns=["event_state"],
+        render=_render_event_state,
+    )
+
+
+def _render_event_phase(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", phase_names.get(row["event_phase"], ""))
+
+
+def make_event_phase_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_phase",
+        title=_l("Phase of event (open, counting, etc.)"),
+        short_title=_l("Phase"),
+        columns=["event_phase"],
+        render=_render_event_phase,
+    )
 
 
 def paint_event_icons(
     row: Row,
     history: bool = False,
     *,
+    acting_user: LoggedInUser,
     request: Request,
     theme: Theme,
 ) -> CellSpec:
@@ -939,14 +879,15 @@ def paint_event_icons(
     else:
         htmlcode = ""
 
-    if not history:
-        htmlcode += render_delete_event_icons(row, request=request)
+    if not history and acting_user.may("mkeventd.delete"):
+        htmlcode += render_delete_event_icons(
+            row, transactions=acting_user.transactions, request=request
+        )
 
     if row["event_host_in_downtime"]:
-        htmlcode += html.render_icon(
-            "downtime",
-            _("Host in downtime during event creation"),
-            theme=theme,
+        htmlcode += html.render_static_icon(
+            StaticIcon(IconNames.downtime),
+            title=_("Host in downtime during event creation"),
         )
 
     if htmlcode:
@@ -954,291 +895,240 @@ def paint_event_icons(
     return "", ""
 
 
-def render_delete_event_icons(row: Row, *, request: Request) -> str | HTML:
-    if not user.may("mkeventd.delete"):
-        return ""
-    urlvars: HTTPVariables = []
+def render_delete_event_icons(
+    row: Row, *, transactions: TransactionManager, request: Request
+) -> HTML:
+    urlvars: list[HTTPVariable] = []
 
     # Found no cleaner way to get the view. Sorry.
     # TODO: This needs to be cleaned up with the new view implementation.
     filename: str | None = None
-    if _is_rendered_from_view_dashlet(request):
-        ident = request.get_integer_input_mandatory("id")
+    _view_datasource = request.get_str_input("__view_datasource", None)
+    if _view_datasource:
+        datasource = _view_datasource
 
-        from cmk.gui import dashboard
-
-        # With the typed dicts we currently don't have an easy way of determining the type
-        dashlet_config = dashboard.get_dashlet(request.get_str_input_mandatory("name"), ident)
-        view: ViewDashletConfig | ViewSpec
-        if _is_view_dashlet(dashlet_config):
-            view = dashlet_config
-        elif _is_linked_view_dashlet(dashlet_config):
-            view = get_permitted_views()[dashlet_config["name"]]
-        else:
-            return ""
-
-        # These actions are not performed within the dashlet. Assume the title url still
-        # links to the source view where the action can be performed.
-        title_url = dashlet_config.get("title_url")
-        if title_url:
-            parsed_url = urllib.parse.urlparse(title_url)
-            filename = parsed_url.path
-            urlvars += urllib.parse.parse_qsl(parsed_url.query)
+        # Redirect to the dedicated widget view page
+        # _do_actions should be handled in the page to ensure that the correct DisplayOption is set
+        # This is needed to ensure that the user gets the correct feedback after deleting an event and that the view is correctly updated after the deletion.
+        # Yes this is terrible and should get tackled with the new views.
+        filename = "widget_iframe_view.py"
     else:
         # Regular view
         view = get_permitted_views()[request.get_str_input_mandatory("view_name")]
+        datasource = view["datasource"]
 
     urlvars += [
         ("filled_in", "actions"),
         ("actions", "yes"),
         ("_do_actions", "yes"),
-        ("_row_id", row_id(view["datasource"], row)),
-        ("_delete_event", _("Archive Event")),
+        ("_row_id", row_id(datasource, row)),
+        ("_delete_event", _("Archive event")),
         ("_show_result", "0"),
     ]
     url = makeactionuri(
-        request, transactions, urlvars, filename=filename, delvars=["selection", "show_checkboxes"]
+        request,
+        transactions.get(),
+        urlvars,
+        filename=filename,
+        delvars=["selection", "show_checkboxes"],
     )
-    return html.render_icon_button(url, _("Archive this event"), "archive_event")
+    return html.render_icon_button(
+        url, _("Archive this event"), StaticIcon(IconNames.archive_event)
+    )
 
 
-def _is_rendered_from_view_dashlet(request: Request) -> bool:
-    return request.has_var("name") and request.has_var("id")
+def _render_event_icons(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_event_icons(
+        row, acting_user=acting_user, request=context.request, theme=context.theme
+    )
 
 
-def _is_view_dashlet(dashlet_config: DashletConfig) -> TypeGuard[ViewDashletConfig]:
-    return dashlet_config["type"] == "view"
+def make_event_icons_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_icons",
+        title=_l("Event icons"),
+        short_title=_l("Icons"),
+        columns=["event_phase", "event_host_in_downtime"],
+        printable=False,
+        render=_render_event_icons,
+    )
 
 
-def _is_linked_view_dashlet(dashlet_config: DashletConfig) -> TypeGuard[LinkedViewDashletConfig]:
-    return dashlet_config["type"] == "linked_view"
+def _render_event_history_icons(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_event_icons(
+        row, history=True, acting_user=acting_user, request=context.request, theme=context.theme
+    )
 
 
-class PainterEventIcons(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_icons"
-
-    def title(self, cell):
-        return _("Event icons")
-
-    def short_title(self, cell):
-        return _("Icons")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_phase", "event_host_in_downtime"]
-
-    @property
-    def printable(self):
-        return False
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_event_icons(row, request=self.request, theme=self.theme)
+def make_event_history_icons_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_history_icons",
+        title=_l("Event history icons"),
+        short_title=_l("Icons"),
+        columns=["event_phase", "event_host_in_downtime"],
+        printable=False,
+        render=_render_event_history_icons,
+    )
 
 
-class PainterEventHistoryIcons(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_history_icons"
-
-    def title(self, cell):
-        return _("Event history icons")
-
-    def short_title(self, cell):
-        return _("Icons")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_phase", "event_host_in_downtime"]
-
-    @property
-    def printable(self):
-        return False
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_event_icons(row, history=True, request=self.request, theme=self.theme)
+def _render_event_contact_groups(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    cgs = row.get("event_contact_groups")
+    if cgs is None:
+        return "", ""
+    if cgs:
+        return "", ", ".join(cgs)
+    return "", "<i>" + _("none") + "</i>"
 
 
-class PainterEventContactGroups(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_contact_groups"
-
-    def title(self, cell):
-        return _("Contact groups defined in rule")
-
-    def short_title(self, cell):
-        return _("Rule contact groups")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["event_contact_groups"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        cgs = row.get("event_contact_groups")
-        if cgs is None:
-            return "", ""
-        if cgs:
-            return "", ", ".join(cgs)
-        return "", "<i>" + _("none") + "</i>"
+def make_event_contact_groups_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_contact_groups",
+        title=_l("Contact groups defined in rule"),
+        short_title=_l("Rule contact groups"),
+        columns=["event_contact_groups"],
+        render=_render_event_contact_groups,
+    )
 
 
-class PainterEventEffectiveContactGroups(Painter):
-    @property
-    def ident(self) -> str:
-        return "event_effective_contact_groups"
+def _render_event_effective_contact_groups(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    if row["event_contact_groups_precedence"] == "host":
+        cgs = row["host_contact_groups"]
+    else:
+        cgs = row["event_contact_groups"]
 
-    def title(self, cell):
-        return _("Contact groups effective (host or rule contact groups)")
+    if cgs is None:
+        return "", ""
+    if cgs:
+        return "", ", ".join(sorted(cgs))
+    return "", HTMLWriter.render_i(_("none"))
 
-    def short_title(self, cell):
-        return _("Contact groups")
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return [
+def make_event_effective_contact_groups_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="event_effective_contact_groups",
+        title=_l("Contact groups effective (host or rule contact groups)"),
+        short_title=_l("Contact groups"),
+        columns=[
             "event_contact_groups",
             "event_contact_groups_precedence",
             "host_contact_groups",
-        ]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        if row["event_contact_groups_precedence"] == "host":
-            cgs = row["host_contact_groups"]
-        else:
-            cgs = row["event_contact_groups"]
-
-        if cgs is None:
-            return "", ""
-        if cgs:
-            return "", ", ".join(sorted(cgs))
-        return "", HTMLWriter.render_i(_("none"))
+        ],
+        render=_render_event_effective_contact_groups,
+    )
 
 
 # Event History
 
 
-class PainterHistoryLine(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_line"
-
-    def title(self, cell):
-        return _("Line number in log file")
-
-    def short_title(self, cell):
-        return _("Line")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_line"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("number", "%s" % row["history_line"])
+def _render_history_line(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("number", "%s" % row["history_line"])
 
 
-class PainterHistoryTime(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_time"
-
-    def title(self, cell):
-        return _("Time of entry in logfile")
-
-    def short_title(self, cell):
-        return _("Time")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_time"]
-
-    @property
-    def painter_options(self):
-        return ["ts_format", "ts_date"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_age(
-            row["history_time"],
-            True,
-            True,
-            request=self.request,
-            painter_options=self._painter_options,
-        )
+def make_history_line_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_line",
+        title=_l("Line number in log file"),
+        short_title=_l("Line"),
+        columns=["history_line"],
+        render=_render_history_line,
+    )
 
 
-class PainterHistoryWhat(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_what"
-
-    def title(self, cell):
-        return _("Type of event action")
-
-    def short_title(self, cell):
-        return _("Action")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_what"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        what = row["history_what"]
-        return "", HTMLWriter.render_span(what, title=str(action_whats[what]))
+def _render_history_time(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_age(
+        row["history_time"],
+        True,
+        True,
+        request=context.request,
+        painter_options=context.painter_options,
+    )
 
 
-class PainterHistoryWhatExplained(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_what_explained"
-
-    def title(self, cell: Cell) -> str:
-        return _("Explanation for event action")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_what"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", str(action_whats[row["history_what"]]))
+def make_history_time_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_time",
+        title=_l("Time of entry in log file"),
+        short_title=_l("Time"),
+        columns=["history_time"],
+        painter_options=["ts_format", "ts_date"],
+        render=_render_history_time,
+    )
 
 
-class PainterHistoryWho(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_who"
-
-    def title(self, cell):
-        return _("User who performed action")
-
-    def short_title(self, cell):
-        return _("Who")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_who"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["history_who"])
+def _render_history_what(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    what = row["history_what"]
+    return "", HTMLWriter.render_span(what, title=str(action_whats[what]))
 
 
-class PainterHistoryAddinfo(Painter):
-    @property
-    def ident(self) -> str:
-        return "history_addinfo"
+def make_history_what_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_what",
+        title=_l("Type of event action"),
+        short_title=_l("Action"),
+        columns=["history_what"],
+        render=_render_history_what,
+    )
 
-    def title(self, cell):
-        return _("Additional information")
 
-    def short_title(self, cell):
-        return _("Info")
+def _render_history_what_explained(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", str(action_whats[row["history_what"]]))
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["history_addinfo"]
 
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["history_addinfo"])
+def make_history_what_explained_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_what_explained",
+        title=_l("Explanation for event action"),
+        columns=["history_what"],
+        render=_render_history_what_explained,
+    )
+
+
+def _render_history_who(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["history_who"])
+
+
+def make_history_who_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_who",
+        title=_l("User who performed action"),
+        short_title=_l("Who"),
+        columns=["history_who"],
+        render=_render_history_who,
+    )
+
+
+def _render_history_addinfo(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["history_addinfo"])
+
+
+def make_history_addinfo_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="history_addinfo",
+        title=_l("Additional information"),
+        short_title=_l("Info"),
+        columns=["history_addinfo"],
+        render=_render_history_addinfo,
+    )
 
 
 # .
@@ -1278,41 +1168,34 @@ PermissionECUpdateContact = Permission(
 )
 
 
-class ECCommand(Command):
-    def affected(self, len_action_rows: int, cmdtag: Literal["HOST", "SVC"]) -> HTML:
-        return HTML.with_escaping(
-            _("Affected %s: %s")
-            % (
-                ungettext(
-                    "event",
-                    "events",
-                    len_action_rows,
-                ),
+def affected_events(len_action_rows: int, cmdtag: Literal["HOST", "SVC"]) -> HTML:  # noqa: ARG001
+    return HTML.with_escaping(
+        _("Affected %(event_label)s: %(count)s")
+        % {
+            "event_label": ungettext(
+                "event",
+                "events",
                 len_action_rows,
-            )
-        )
-
-    def executor(self, command: CommandSpec, site: SiteId | None) -> None:
-        # We only get CommandSpecWithoutSite here. Can be cleaned up once we have a dedicated
-        # object type for the command
-        assert isinstance(command, str)
-        execute_command(command, site=site)
+            ),
+            "count": len_action_rows,
+        }
+    )
 
 
-def command_update_event_render(what: str) -> None:
+def command_update_event_render(what: str) -> None:  # noqa: ARG001
     html.open_table(border="0", cellpadding="0", cellspacing="3")
     if user.may("mkeventd.update_comment"):
         html.open_tr()
         html.td(_("Change comment:"))
         html.open_td()
-        html.text_input("_mkeventd_comment", size=50)
+        html.text_input(varname="_mkeventd_comment", size=50)
         html.close_td()
         html.close_tr()
     if user.may("mkeventd.update_contact"):
         html.open_tr()
         html.td(_("Change contact:"))
         html.open_td()
-        html.text_input("_mkeventd_contact", size=50)
+        html.text_input(varname="_mkeventd_contact", size=50)
         html.close_td()
         html.close_tr()
     html.open_tr()
@@ -1331,9 +1214,9 @@ def command_update_event_render(what: str) -> None:
 def command_update_event_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if active_request.var("_mkeventd_update"):
@@ -1354,15 +1237,15 @@ def command_update_event_action(
         else:
             contact = ""
         ack = html.get_checkbox("_mkeventd_acknowledge")
-        events = ",".join(str(entry["event_id"]) for entry in action_rows)
-        return (
-            f"UPDATE;{events};{user.id};{ack and 1 or 0};{comment};{contact}",
-            command.confirm_dialog_options(cmdtag, row, action_rows),
+        events = tuple(int(entry["event_id"]) for entry in action_rows)
+        return ECUpdate(events, ack, user.ident, comment, contact), command.confirm_dialog_options(
+            cmdtag, row, action_rows
         )
+
     return None
 
 
-CommandECUpdateEvent = ECCommand(
+CommandECUpdateEvent = Command(
     ident="ec_update_event",
     title=_l("Update & acknowledge"),
     confirm_title=lambda: (
@@ -1378,6 +1261,7 @@ CommandECUpdateEvent = ECCommand(
     tables=["event"],
     render=command_update_event_render,
     action=command_update_event_action,
+    affected_output_cb=affected_events,
 )
 
 PermissionECChangeEventState = Permission(
@@ -1393,26 +1277,28 @@ PermissionECChangeEventState = Permission(
 
 
 def command_change_state_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
-    action_rows: Rows,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
+    action_rows: Rows,  # noqa: ARG001
 ) -> HTML:
     value = MonitoringState().from_html_vars("_mkeventd_state")
     assert value is not None
     return (
         HTMLWriter.render_br()
         + HTMLWriter.render_br()
-        + _("New state: %s")
+        + _("New state: %(state)s")
         % {
-            0: _("OK"),
-            1: _("WARN"),
-            2: _("CRIT"),
-            3: _("UNKNOWN"),
-        }[value]
+            "state": {
+                0: _("OK"),
+                1: _("WARN"),
+                2: _("CRIT"),
+                3: _("UNKNOWN"),
+            }[value]
+        }
     )
 
 
-def command_change_state_render(what: str) -> None:
+def command_change_state_render(what: str) -> None:  # noqa: ARG001
     MonitoringState(label="Select new event state").render_input("_mkeventd_state", 2)
     html.br()
     html.br()
@@ -1425,22 +1311,22 @@ def command_change_state_render(what: str) -> None:
 def command_change_state_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if active_request.var("_mkeventd_changestate"):
-        events = ",".join(str(entry["event_id"]) for entry in action_rows)
+        events = tuple(int(entry["event_id"]) for entry in action_rows)
         state = MonitoringState().from_html_vars("_mkeventd_state")
         return (
-            f"CHANGESTATE;{events};{user.id};{state}",
+            ECChangeState(events, user.ident, state),
             command.confirm_dialog_options(cmdtag, row, action_rows),
         )
     return None
 
 
-CommandECChangeState = ECCommand(
+CommandECChangeState = Command(
     ident="ec_change_state",
     title=_l("Change state"),
     confirm_title=_l("Change event state?"),
@@ -1451,6 +1337,7 @@ CommandECChangeState = ECCommand(
     render=command_change_state_render,
     action=command_change_state_action,
     confirm_dialog_additions=command_change_state_confirm_dialog_additions,
+    affected_output_cb=affected_events,
 )
 
 PermissionECCustomActions = Permission(
@@ -1465,7 +1352,7 @@ PermissionECCustomActions = Permission(
 )
 
 
-def command_custom_actions_render(what: str) -> None:
+def command_custom_actions_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
     for action_id, title in action_choices(omit_hidden=True):
         html.button("_action_" + action_id, title, cssclass="border_hot")
@@ -1478,26 +1365,27 @@ def command_custom_actions_render(what: str) -> None:
 def command_custom_actions_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     for action_id, _title in action_choices(omit_hidden=True):
         if active_request.var("_action_" + action_id):
-            events = ",".join(str(entry["event_id"]) for entry in action_rows)
+            events = tuple(int(entry["event_id"]) for entry in action_rows)
             return (
-                f"ACTION;{events};{user.id};{action_id}",
+                ECAction(events, action_id, user.ident),
                 command.confirm_dialog_options(cmdtag, row, action_rows),
             )
     return None
 
 
-CommandECCustomAction = ECCommand(
+CommandECCustomAction = Command(
     ident="ec_custom_actions",
     title=_l("Custom action"),
     confirm_title=lambda: (
-        _l("Execute custom action '%s'?") % list(active_request.itervars(prefix="_action_"))[0][1]
+        _l("Execute custom action '%(action)s'?")
+        % {"action": list(active_request.itervars(prefix="_action_"))[0][1]}
     ),
     confirm_button=_l("Execute"),
     permission=PermissionECCustomActions,
@@ -1505,6 +1393,7 @@ CommandECCustomAction = ECCommand(
     tables=["event"],
     render=command_custom_actions_render,
     action=command_custom_actions_action,
+    affected_output_cb=affected_events,
 )
 
 PermissionECArchiveEvent = Permission(
@@ -1516,9 +1405,9 @@ PermissionECArchiveEvent = Permission(
 )
 
 
-def command_archive_event_render(what: str) -> None:
+def command_archive_event_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
-    html.button("_delete_event", _("Archive Event"), cssclass="hot")
+    html.button("_delete_event", _("Archive event"), cssclass="hot")
     html.button("_cancel", _("Cancel"))
     html.close_div()
 
@@ -1526,19 +1415,19 @@ def command_archive_event_render(what: str) -> None:
 def command_archive_event_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if active_request.var("_delete_event"):
-        events = ",".join(str(entry["event_id"]) for entry in action_rows)
-        cmd = f"DELETE;{events};{user.id}"
+        events = tuple(int(entry["event_id"]) for entry in action_rows)
+        cmd = ECDelete(events, user.ident)
         return cmd, command.confirm_dialog_options(cmdtag, row, action_rows)
     return None
 
 
-CommandECArchiveEvent = ECCommand(
+CommandECArchiveEvent = Command(
     ident="ec_archive_event",
     title=_l("Archive event"),
     confirm_title=_l("Archive event?"),
@@ -1548,33 +1437,46 @@ CommandECArchiveEvent = ECCommand(
     tables=["event"],
     render=command_archive_event_render,
     action=command_archive_event_action,
+    affected_output_cb=affected_events,
 )
 
 PermissionECArchiveEventsOfHost = Permission(
     section=PERMISSION_SECTION_EVENT_CONSOLE,
     name="archive_events_of_hosts",
     title=_l("Archive events of hosts"),
-    description=_l("Archive all open events of all hosts shown in host views"),
+    description=_l("Archive all open events of the hosts of the selected services"),
     defaults=["user", "admin"],
 )
 
 
 def command_archive_events_of_host_confirm_dialog_additions(
-    cmdtag: Literal["HOST", "SVC"],
-    row: Row,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
+    row: Row,  # noqa: ARG001
     action_rows: Rows,
 ) -> HTML:
-    return HTML.empty() + _(
-        "All events of the host '%s' will be removed from the open events list. You can still access them in the archive."
-    ) % active_request.var("host")
+    host_names = {action_row["host_name"] for action_row in action_rows}
+    if len(host_names) == 1:
+        return HTML.with_escaping(
+            _(
+                "All events of the host '%(host)s' will be removed from the open events list. You can still access them in the archive."
+            )
+            % {"host": next(iter(host_names))}
+        )
+    return HTML.with_escaping(
+        ungettext(
+            "All events of the %(count)d host of the selected services will be removed from the open events list. You can still access them in the archive.",
+            "All events of the %(count)d hosts of the selected services will be removed from the open events list. You can still access them in the archive.",
+            len(host_names),
+        )
+        % {"count": len(host_names)}
+    )
 
 
-def command_archive_events_of_host_render(what: str) -> None:
+def command_archive_events_of_host_render(what: str) -> None:  # noqa: ARG001
     html.help(
         _(
-            "Note: With this command you can archive all events of one host. "
-            'Needs a rule "Check event state in Event Console" to be '
-            "configured."
+            "Archives all open events of the hosts of the selected services. "
+            "You can still access them in the archive."
         )
     )
     html.open_div(class_="group")
@@ -1586,13 +1488,13 @@ def command_archive_events_of_host_render(what: str) -> None:
 def command_archive_events_of_host_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
     if active_request.var("_archive_events_of_hosts"):
-        commands = [f"DELETE_EVENTS_OF_HOST;{row['host_name']};{user.id}"]
+        commands = [ECDeleteEventsOfHost(HostName(row["host_name"]), user.ident)]
         return (
             commands,
             command.confirm_dialog_options(cmdtag, row, action_rows),
@@ -1600,10 +1502,10 @@ def command_archive_events_of_host_action(
     return None
 
 
-CommandECArchiveEventsOfHost = ECCommand(
+CommandECArchiveEventsOfHost = Command(
     ident="ec_archive_events_of_host",
     title=_l("Archive events of hosts"),
-    confirm_title=_l("Archive all events of this host?"),
+    confirm_title=_l("Archive events of hosts?"),
     confirm_button=_l("Archive"),
     permission=PermissionECArchiveEventsOfHost,
     group=CommandGroupVarious,
@@ -1629,11 +1531,14 @@ def _sort_service_level(
     r1: Row,
     r2: Row,
     *,
-    parameters: Mapping[str, Any] | None,
-    config: Config,
-    request: Request,
+    parameters: Mapping[str, object] | None,  # noqa: ARG001
+    config: Config,  # noqa: ARG001
+    request: Request,  # noqa: ARG001
+    request_cache: RequestCache[RequestCacheConfig],  # noqa: ARG001
 ) -> int:
-    return cmp_custom_variable(r1, r2, "EC_SL", cmp_simple_number)
+    return cmp_ec_service_levels(
+        r1["custom_variables"].get("EC_SL", ""), r2["custom_variables"].get("EC_SL", "")
+    )
 
 
 SorterServicelevel = Sorter(
@@ -1664,13 +1569,12 @@ def cmp_simple_state(column: ColumnName, ra: Row, rb: Row) -> int:
 #   |                                                                      |
 #   '----------------------------------------------------------------------'
 
-
-def mkeventd_view(d):
-    x = {
+_EC_VIEW_DEFAULTS = ViewSpec(
+    {
         "topic": "events",
         "browser_reload": 60,
         "column_headers": "pergroup",
-        "icon": "event_console",
+        "icon": DynamicIconName("event_console"),
         "mobile": False,
         "hidden": False,
         "mustsearch": False,
@@ -1680,80 +1584,91 @@ def mkeventd_view(d):
         "play_sounds": False,
         "public": True,
         "sorters": [],
-        "user_sortable": "on",
+        "user_sortable": True,
         "link_from": {},
         "add_context_to_title": True,
         "main_menu_search_terms": [],
-    }
-    x.update(d)
-    return x
-
-
-# Table of all open events
-EC_EVENTS = mkeventd_view(
-    {
-        "group_painters": [],
-        "sorters": [SorterSpec(sorter="event_last", negate=False)],
-        "sort_index": 10,
-        "title": _l("Events"),
-        "description": _l("Table of all currently open events (handled and unhandled)"),
-        "datasource": "mkeventd_events",
-        "layout": "table",
-        "painters": [
-            ColumnSpec(
-                name="event_id",
-                link_spec=VisualLinkSpec(type_name="views", name="ec_event"),
-            ),
-            ColumnSpec(name="event_icons"),
-            ColumnSpec(name="event_state"),
-            ColumnSpec(name="event_sl"),
-            ColumnSpec(
-                name="event_host",
-                link_spec=VisualLinkSpec(type_name="views", name="ec_events_of_host"),
-            ),
-            ColumnSpec(name="event_rule_id"),
-            ColumnSpec(name="event_application"),
-            ColumnSpec(name="event_text"),
-            ColumnSpec(name="event_last"),
-            ColumnSpec(name="event_count"),
-        ],
-        "is_show_more": True,
-        "packaged": False,
         "owner": UserId.builtin(),
-        "name": "ec_events",
+        "name": "",
         "single_infos": [],
-        "context": {
-            "event_id": {},
-            "event_rule_id": {},
-            "event_text": {},
-            "event_application": {},
-            "event_contact": {},
-            "event_comment": {},
-            "event_host_regex": {},
-            "event_ipaddress": {},
-            "event_count": {},
-            "event_phase": {
-                "event_phase_counting": "",
-                "event_phase_delayed": "",
-                "event_phase_open": "on",
-                "event_phase_ack": "on",
-            },
-            "event_state": {},
-            "event_first": {},
-            "event_last": {},
-            "event_priority": {},
-            "event_facility": {},
-            "event_sl": {},
-            "event_sl_max": {},
-            "event_host_in_downtime": {},
-            "hostregex": {},
-            "siteopt": {},
-        },
+        "context": {},
+        "sort_index": 99,
+        "is_show_more": False,
+        "packaged": False,
+        "title": "",
+        "description": "",
+        "datasource": "",
+        "layout": "table",
+        "painters": [],
     }
 )
 
-EC_EVENTS_OF_MONHOST = mkeventd_view(
+
+# Table of all open events
+EC_EVENTS: ViewSpec = {
+    **_EC_VIEW_DEFAULTS,
+    "group_painters": [],
+    "sorters": [SorterSpec(sorter="event_last", negate=False)],
+    "sort_index": 10,
+    "title": _l("Events"),
+    "description": _l("Table of all currently open events (handled and unhandled)"),
+    "datasource": "mkeventd_events",
+    "layout": "table",
+    "painters": [
+        ColumnSpec(
+            name="event_id",
+            link_spec=VisualLinkSpec(type_name="views", name="ec_event"),
+        ),
+        ColumnSpec(name="event_icons"),
+        ColumnSpec(name="event_state"),
+        ColumnSpec(name="event_sl"),
+        ColumnSpec(
+            name="event_host",
+            link_spec=VisualLinkSpec(type_name="views", name="ec_events_of_host"),
+        ),
+        ColumnSpec(name="event_rule_id"),
+        ColumnSpec(name="event_application"),
+        ColumnSpec(name="event_text"),
+        ColumnSpec(name="event_last"),
+        ColumnSpec(name="event_count"),
+    ],
+    "is_show_more": True,
+    "packaged": False,
+    "owner": UserId.builtin(),
+    "name": "ec_events",
+    "single_infos": [],
+    "context": {
+        "event_id": {},
+        "event_rule_id": {},
+        "event_text": {},
+        "event_application": {},
+        "event_contact": {},
+        "event_comment": {},
+        "event_host_regex": {},
+        "event_ipaddress": {},
+        "event_count": {},
+        "event_phase": {
+            "event_phase_counting": "",
+            "event_phase_delayed": "",
+            "event_phase_open": "on",
+            "event_phase_ack": "on",
+        },
+        "event_state": {},
+        "event_first": {},
+        "event_last": {},
+        "event_priority": {},
+        "event_facility": {},
+        "event_sl": {},
+        "event_sl_max": {},
+        "event_host_in_downtime": {},
+        "hostregex": {},
+        "siteopt": {},
+    },
+}
+
+EC_EVENTS_OF_MONHOST = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "hidden": True,
         "group_painters": [],
         "sorters": [SorterSpec(sorter="event_last", negate=False)],
@@ -1803,8 +1718,9 @@ EC_EVENTS_OF_MONHOST = mkeventd_view(
     }
 )
 
-EC_EVENTS_OF_HOST = mkeventd_view(
+EC_EVENTS_OF_HOST = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "hidden": True,
         "group_painters": [],
         "sorters": [SorterSpec(sorter="event_last", negate=False)],
@@ -1855,8 +1771,9 @@ EC_EVENTS_OF_HOST = mkeventd_view(
     }
 )
 
-EC_EVENT = mkeventd_view(
+EC_EVENT = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "browser_reload": 0,
         "hidden": True,
         "group_painters": [],
@@ -1906,9 +1823,13 @@ EC_EVENT = mkeventd_view(
     }
 )
 
-EC_HISTORY_RECENT = mkeventd_view(
+EC_HISTORY_RECENT = ViewSpec(
     {
-        "icon": {"icon": "event_console", "emblem": "time"},
+        **_EC_VIEW_DEFAULTS,
+        "icon": {
+            "icon": DynamicIconName("event_console"),
+            "emblem": "time",
+        },
         "group_painters": [],
         "sorters": [
             SorterSpec(sorter="history_time", negate=True),
@@ -1917,7 +1838,7 @@ EC_HISTORY_RECENT = mkeventd_view(
         "sort_index": 20,
         "title": _l("Recent event history"),
         "description": _l(
-            "Information about events and actions on events during the recent 24 hours."
+            "Information about events and actions on events during the past 24 hours."
         ),
         "datasource": "mkeventd_history",
         "layout": "table",
@@ -1977,8 +1898,9 @@ EC_HISTORY_RECENT = mkeventd_view(
     }
 )
 
-EC_HISTORYENTRY = mkeventd_view(
+EC_HISTORYENTRY = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "browser_reload": 0,
         "hidden": True,
         "group_painters": [],
@@ -2032,8 +1954,9 @@ EC_HISTORYENTRY = mkeventd_view(
     }
 )
 
-EC_HISTORY_OF_EVENT = mkeventd_view(
+EC_HISTORY_OF_EVENT = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "browser_reload": 0,
         "hidden": True,
         "group_painters": [],
@@ -2045,7 +1968,7 @@ EC_HISTORY_OF_EVENT = mkeventd_view(
         "description": _l("History entries of one specific event"),
         "datasource": "mkeventd_history",
         "layout": "table",
-        "columns": 1,
+        "num_columns": 1,
         "painters": [
             ColumnSpec(name="history_time"),
             ColumnSpec(
@@ -2075,8 +1998,9 @@ EC_HISTORY_OF_EVENT = mkeventd_view(
     }
 )
 
-EC_HISTORY_OF_HOST = mkeventd_view(
+EC_HISTORY_OF_HOST = ViewSpec(
     {
+        **_EC_VIEW_DEFAULTS,
         "browser_reload": 0,
         "hidden": True,
         "group_painters": [],
@@ -2088,7 +2012,6 @@ EC_HISTORY_OF_HOST = mkeventd_view(
         "description": _l("History entries of one specific host"),
         "datasource": "mkeventd_history",
         "layout": "table",
-        "columns": 1,
         "painters": [
             ColumnSpec(name="history_time"),
             ColumnSpec(
@@ -2147,6 +2070,7 @@ EC_HISTORY_OF_HOST = mkeventd_view(
 )
 
 EC_EVENT_MOBILE: ViewSpec = {
+    **_EC_VIEW_DEFAULTS,
     "browser_reload": 0,
     "column_headers": "pergroup",
     "context": {},
@@ -2155,7 +2079,7 @@ EC_EVENT_MOBILE: ViewSpec = {
     "group_painters": [],
     "hidden": True,
     "hidebutton": False,
-    "icon": "event",
+    "icon": DynamicIconName("event"),
     "layout": "mobiledataset",
     "mobile": True,
     "name": "ec_event_mobile",
@@ -2205,6 +2129,7 @@ EC_EVENT_MOBILE: ViewSpec = {
 }
 
 EC_EVENTS_MOBILE: ViewSpec = {
+    **_EC_VIEW_DEFAULTS,
     "browser_reload": 60,
     "column_headers": "pergroup",
     "context": {
@@ -2261,7 +2186,7 @@ EC_EVENTS_MOBILE: ViewSpec = {
     "group_painters": [],
     "hidden": False,
     "hidebutton": False,
-    "icon": "event",
+    "icon": DynamicIconName("event"),
     "layout": "mobilelist",
     "mobile": True,
     "name": "ec_events_mobile",

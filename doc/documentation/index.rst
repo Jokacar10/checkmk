@@ -1,22 +1,33 @@
 Checkmk - Developer documentation
 =================================
 
-Architecture
-------------
-
 .. toctree::
    :maxdepth: 1
+   :caption: Architecture
 
    arch-index.rst
    sec-certificates.rst
    sec-auth.rst
+   sec-boundaries.rst
    arch-werk.rst
 
-APIs
-----
+.. include:: package-pages.inc
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Developer tools
+
+   dev-ui.rst
+   dev-testing.rst
+   dev-testing-classification.rst
+   dev-testing-flaky.rst
+   dev-testing-python.rst
+   dev-testing-vue.rst
+   dev-cmk-schema-manager.rst
 
 .. toctree::
    :maxdepth: 2
+   :caption: APIs
 
    api-index.rst
 

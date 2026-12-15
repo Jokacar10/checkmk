@@ -3,40 +3,35 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import json
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from typing import cast, Literal
 
-import cmk.ccc.version as cmk_version
 from cmk.ccc.hostaddress import HostName
 from cmk.gui import forms
 from cmk.gui.config import Config
-from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _, _u
 from cmk.gui.logged_in import user
 from cmk.gui.quick_setup.html import quick_setup_render_link
-from cmk.gui.utils.html import HTML as HTML
-from cmk.gui.utils.urls import makeuri_contextless
 from cmk.gui.valuespec import FixedValue, ValueSpec
-from cmk.gui.watolib.configuration_bundle_store import is_locked_by_quick_setup
+from cmk.gui.watolib.configuration_bundle_store import is_locked_by_config_bundle
 from cmk.gui.watolib.host_attributes import (
     ABCHostAttribute,
+    ABCHostAttributeFormSpec,
     ABCHostAttributeValueSpec,
+    may_set_deprecated_attribute,
     sorted_host_attribute_topics,
     sorted_host_attributes_by_topic,
 )
-from cmk.gui.watolib.hosts_and_folders import (
-    Folder,
-    folder_from_request,
-    Host,
-    SearchFolder,
-)
-from cmk.utils import paths
-from cmk.utils.rulesets.definition import RuleGroup
-from cmk.utils.tags import TagID
+from cmk.gui.watolib.hosts_and_folders import Folder, Host, SearchFolder
+from cmk.ruleset_matcher.definition import RuleGroup
+from cmk.ruleset_matcher.tags import TagID
+from cmk.web.utils.html import HTML as HTML
+from cmk.web.utils.urls import makeuri_contextless
 
 #   "host"        -> normal host edit dialog
 #   "cluster"     -> normal host edit dialog
@@ -92,7 +87,6 @@ def configure_attributes(
     show_more_mode: bool = False
 
     show_more_mode = user.show_mode != "default_show_less"
-    is_cse = cmk_version.edition(paths.omd_root) == cmk_version.Edition.CSE
 
     for topic_id, topic_title in sorted_host_attribute_topics(host_attributes, for_what, new):
         topic_is_volatile = True  # assume topic is sometimes hidden due to dependencies
@@ -102,20 +96,29 @@ def configure_attributes(
 
         forms.header(
             topic_title,
-            isopen=topic_id in ["basic", "address", "monitoring_agents"],
+            isopen=topic_id in ["basic", "address", "monitoring_agents", "relations"],
             table_id=topic_id,
             show_more_toggle=any(attribute.is_show_more(config) for attribute in topic_attributes),
             show_more_mode=show_more_mode,
         )
 
         if topic_id == "management_board":
+            relations_werk_id = 20059
             message = _(
-                "<b>This feature will be deprecated in a future version of Checkmk.</b>"
-                "<br>Please do not configure management boards in here anymore. "
-                "Monitor the management boards via a dedicated host using <a href='%s'>IPMI</a>"
-                " or SNMP.<br><a href='%s' target='_blank'>Read more about management boards.</a>"
-            ) % (
-                makeuri_contextless(
+                "<b>This feature is deprecated and will be removed in version 3.1 of Checkmk.</b>"
+                "<br>You can no longer add management boards here. Existing settings can still "
+                "be changed or removed."
+                "<br><br><b>How to monitor management boards going forward:</b>"
+                "<br>Create a dedicated host for the management board (e.g. myhost-mgmt) and "
+                "configure it with the board's IP address using <a href='%(ipmi_url)s'>IPMI</a> "
+                "or SNMP. Use the host relations in the host properties to link it to the "
+                "original host, or use the "
+                "<a href='%(relation_detection_url)s'>relation detection</a> functionality."
+                "<br><br><a href='%(werk_url)s' target='_blank'>Werk #%(werk_id)d</a> · "
+                "<a href='%(read_more_url)s' target='_blank'>"
+                "Read more about management boards & relations.</a>"
+            ) % {
+                "ipmi_url": makeuri_contextless(
                     request,
                     [
                         ("mode", "edit_ruleset"),
@@ -123,8 +126,15 @@ def configure_attributes(
                     ],
                     filename="wato.py",
                 ),
-                "https://checkmk.com/blog/monitoring-management-boards",
-            )
+                "relation_detection_url": makeuri_contextless(
+                    request, [("mode", "host_relation_detection")], filename="wato.py"
+                ),
+                "werk_id": relations_werk_id,
+                "werk_url": makeuri_contextless(
+                    request, [("werk", relations_werk_id)], filename="werk.py"
+                ),
+                "read_more_url": "https://checkmk.com/blog/monitoring-management-boards",
+            }
             forms.warning_message(message)
 
         if topic_id == "basic":
@@ -139,11 +149,6 @@ def configure_attributes(
             attrname = attr.name()
             if attrname in without_attributes:
                 continue  # e.g. needed to skip ipaddress in CSV-Import
-
-            # Hide snmp tag option in CSE. Registration is still needed because
-            # connection test page should still be functional
-            if is_cse and attrname == "tag_snmp_ds":
-                hide_attributes.append(attr.name())
 
             # Determine visibility information if this attribute is not always hidden
             if attr.is_visible(for_what, new):
@@ -183,13 +188,6 @@ def configure_attributes(
             container = None
 
             if attr.show_inherited_value():
-                if for_what in ["host", "cluster"]:
-                    try:
-                        host_name = request.get_ascii_input("host")
-                    except MKUserError:
-                        host_name = None
-                    url = folder_from_request(request.var("folder"), host_name).edit_url()
-
                 container = parent  # container is of type Folder
                 while container:
                     if attrname in container.attributes:
@@ -235,18 +233,25 @@ def configure_attributes(
             cb = html.get_checkbox(checkbox_name)
             force_entry = False
             disabled = False
+            # The checkbox means "set explicitly" only where a single object is edited; in a bulk
+            # edit it means "change this on all of them", which every attribute needs.
+            always_active = attr.is_always_active() and for_what in ["host", "cluster"]
 
             # first handle mandatory cases
-            if (
-                for_what == "folder"
+            if always_active:
+                active = True
+            elif (
+                (
+                    for_what == "folder"
+                    and attr.is_mandatory()
+                    and myself
+                    and _some_host_hasnt_set(myself, attrname)
+                    and not has_inherited
+                )
+                or for_what in ["host", "cluster"]
                 and attr.is_mandatory()
-                and myself
-                and _some_host_hasnt_set(myself, attrname)
                 and not has_inherited
             ):
-                force_entry = True
-                active = True
-            elif for_what in ["host", "cluster"] and attr.is_mandatory() and not has_inherited:
                 force_entry = True
                 active = True
             elif cb is not None:
@@ -263,6 +268,10 @@ def configure_attributes(
             is_editable = attr.editable() and attr.may_edit() and num_have_locked_it == 0
             if for_what == "host_search":
                 is_editable = True
+            elif attr.is_deprecated() and not _may_set_deprecated(attrname, new, hosts):
+                # Shown read-only where stored, e.g. an explicit "No management board"
+                active = active and not new
+                is_editable = False
 
             if not is_editable:
                 if active:
@@ -274,18 +283,25 @@ def configure_attributes(
                 for_what == "folder" and myself and myself.locked()
             ):
                 checkbox_code = None
+            elif always_active:
+                # Nothing to switch off, so no box at all - but collect_attributes() only reads
+                # attributes whose checkbox was submitted.
+                checkbox_code = html.render_hidden_field(checkbox_name, "on", add_var=True)
             elif force_entry:
                 checkbox_code = html.render_checkbox(
                     "ignored_" + checkbox_name, disabled="disabled"
                 )
                 checkbox_code += html.render_hidden_field(checkbox_name, "on")
             else:
-                onclick = (
-                    "cmk.wato.fix_visibility(); cmk.wato.toggle_attribute(this, '%s');" % attrname
-                )
                 checkbox_kwargs = {"disabled": "disabled"} if disabled else {}
                 checkbox_code = html.render_checkbox(
-                    checkbox_name, active, onclick=onclick, **checkbox_kwargs
+                    checkbox_name,
+                    active,
+                    **ClickAction(
+                        action="wato_toggle_attribute",
+                        arguments={"attrname": attrname, "fix_visibility": "true"},
+                    ).data_attributes(),
+                    **checkbox_kwargs,
                 )
 
             forms.section(
@@ -324,6 +340,9 @@ def configure_attributes(
                 attr.render_input(varprefix, defvalue)
                 html.close_div()
 
+                if always_active:
+                    continue
+
                 html.open_div(
                     class_="inherited",
                     id_="attr_default_%s" % attrname,
@@ -358,18 +377,24 @@ def configure_attributes(
                     value = inherited_value
 
             if for_what != "host_search" and not (for_what == "bulk" and not unique):
-                _tdclass, content = attr.paint(value, HostName(""))
-                if not content:
-                    content = _("empty")
-
-                if isinstance(attr, ABCHostAttributeValueSpec):
-                    html.open_b()
-                    html.write_text_permissive(content)
-                    html.close_b()
-                elif isinstance(attr, str):
-                    html.b(_u(cast(str, content)))
+                if isinstance(attr, ABCHostAttributeFormSpec):
+                    if value is None:
+                        html.b(_("empty"))
+                    else:
+                        attr.render_input_readonly(varprefix, value)
                 else:
-                    html.b(content)
+                    _tdclass, content = attr.paint(value, HostName(""))
+                    if not content:
+                        content = _("empty")
+
+                    if isinstance(attr, ABCHostAttributeValueSpec):
+                        html.open_b()
+                        html.write_text_permissive(content)
+                        html.close_b()
+                    elif isinstance(attr, str):
+                        html.b(_u(cast(str, content)))
+                    else:
+                        html.b(content)
 
             html.write_text_permissive(explanation)
             html.close_div()
@@ -379,7 +404,7 @@ def configure_attributes(
             topic_id == "basic"
             and single_edit_host
             and (locked_by := single_edit_host.locked_by())
-            and is_locked_by_quick_setup(locked_by, check_reference_exists=False)
+            and is_locked_by_config_bundle(locked_by, check_reference_exists=False)
         ):
             vs = FixedValue(
                 value=locked_by["instance_id"],
@@ -408,9 +433,8 @@ def configure_attributes(
         "user_roles": user.role_ids,
         "hide_attributes": hide_attributes,
     }
-    html.javascript(
-        "cmk.wato.prepare_edit_dialog(%s);"
-        "cmk.wato.fix_visibility();" % json.dumps(dialog_properties)
+    html.call_ts_function(
+        function_name="prepare_edit_dialog", arguments={"dialog_properties": dialog_properties}
     )
 
 
@@ -436,6 +460,14 @@ def _determine_attribute_settings(
     return values, num_have_locked_it, num_haveit
 
 
+def _may_set_deprecated(
+    attrname: str, new: bool, hosts: Mapping[str, Host | Folder | None]
+) -> bool:
+    """Whether every edited object already has this deprecated attribute's feature configured."""
+    edited = [{}] if new else [obj.attributes if obj else {} for obj in hosts.values()]
+    return bool(edited) and all(may_set_deprecated_attribute(stored, attrname) for stored in edited)
+
+
 def _some_host_hasnt_set(folder: Folder, attrname: str) -> bool:
     """Check if at least one host in a folder (or its subfolders)
     has not set a certain attribute. This is needed for the validation
@@ -448,8 +480,4 @@ def _some_host_hasnt_set(folder: Folder, attrname: str) -> bool:
             return True
 
     # Check hosts in this folder
-    for host in folder.hosts().values():
-        if attrname not in host.attributes:
-            return True
-
-    return False
+    return any(attrname not in host.attributes for host in folder.hosts().values())

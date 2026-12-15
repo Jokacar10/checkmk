@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import json
+from collections.abc import Iterable
+from pathlib import PurePosixPath
+
+from cmk.ccc.hostaddress import HostName
+from cmk.diagnostics.internal import (
+    CollectContext,
+    CollectWarning,
+    DiagnosticsPlugin,
+    DumpItem,
+    GeneratedContent,
+    Help,
+    Sensitivity,
+    Topic,
+)
+from cmk.inventory.serialization import serialize_tree
+from cmk.inventory.tree_store import TreeStore
+from cmk.inventory.trees import SDNodeName
+
+_TOPIC_GENERAL = Topic("General site information")
+
+
+def _collect_checkmk_overview(context: CollectContext) -> Iterable[DumpItem]:
+    checkmk_server_host = HostName(context.resolve_checkmk_server_host())
+    tree = TreeStore(context.omd_root).load_inventory_tree(host_name=checkmk_server_host)
+
+    if not (
+        node := tree.get_tree(
+            (
+                SDNodeName("software"),
+                SDNodeName("applications"),
+                SDNodeName("check_mk"),
+            )
+        )
+    ):
+        raise CollectWarning("No HW/SW Inventory node 'Software > Applications > Checkmk'")
+
+    yield DumpItem(
+        PurePosixPath("checkmk_overview"),
+        GeneratedContent(json.dumps(serialize_tree(node), sort_keys=True, indent=4).encode()),
+    )
+
+
+diagnostics_plugin_checkmk_overview = DiagnosticsPlugin(
+    name="checkmk_overview",
+    description=Help(
+        "HW/SW Inventory node 'Software > Applications > Checkmk' of the Checkmk server"
+    ),
+    sensitivity=Sensitivity.LOW,
+    topic=_TOPIC_GENERAL,
+    handler=_collect_checkmk_overview,
+)

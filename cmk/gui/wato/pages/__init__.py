@@ -5,14 +5,17 @@
 
 from collections.abc import Callable
 
-from cmk.gui.background_job import BackgroundJobRegistry
+import cmk.profiling.gui
+from cmk.ccc.version import Edition
+from cmk.gui.background_job.job import BackgroundJobRegistry
 from cmk.gui.main_menu import MainMenuRegistry
 from cmk.gui.pages import PageRegistry
 from cmk.gui.quick_setup.v0_unstable._registry import QuickSetupRegistry
-from cmk.gui.search import MatchItemGeneratorRegistry
-from cmk.gui.type_defs import MainMenuTopic
+from cmk.gui.search.matchers import MatchItemGeneratorRegistry
+from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.watolib.automation_commands import AutomationCommandRegistry
 from cmk.gui.watolib.mode import ModeRegistry
+from cmk.shared_typing.main_menu import NavItemTopic
 
 from . import (
     activate_changes,
@@ -23,24 +26,23 @@ from . import (
     bulk_edit,
     bulk_import,
     certificate_overview,
+    certificate_rotation,
     check_catalog,
     custom_attributes,
     diagnostics,
-    download_agents,
     fetch_agent_output,
     folders,
     global_settings,
     groups,
     gui_timings,
     host_diagnose,
+    host_relation_detection,
     host_rename,
     hosts,
     not_implemented,
     notifications,
     object_parameters,
-    parentscan,
     password_store,
-    pattern_editor,
     predefined_conditions,
     random_hosts,
     read_only,
@@ -64,6 +66,7 @@ from ._password_store_valuespecs import (
 
 
 def register(
+    edition: Edition,
     page_registry: PageRegistry,
     mode_registry: ModeRegistry,
     quick_setup_registry: QuickSetupRegistry,
@@ -71,48 +74,55 @@ def register(
     job_registry: BackgroundJobRegistry,
     match_item_generator_registry: MatchItemGeneratorRegistry,
     main_menu_registry: MainMenuRegistry,
-    user_menu_topics: Callable[[], list[MainMenuTopic]],
+    user_menu_topics: Callable[[UserPermissions], list[NavItemTopic]],
 ) -> None:
     activate_changes.register(page_registry, mode_registry, automation_command_registry)
     analyze_configuration.register(mode_registry)
     audit_log.register(mode_registry)
-    automation.register(page_registry)
+    automation.register(edition, page_registry)
     bulk_discovery.register(mode_registry)
     bulk_edit.register(mode_registry)
     bulk_import.register(mode_registry)
     check_catalog.register(mode_registry)
     custom_attributes.register(mode_registry)
     diagnostics.register(page_registry, mode_registry, automation_command_registry, job_registry)
-    download_agents.register(mode_registry)
     fetch_agent_output.register(page_registry, automation_command_registry, job_registry)
     folders.register(page_registry, mode_registry)
-    global_settings.register(mode_registry, match_item_generator_registry)
+    global_settings.register(mode_registry)
     groups.register(mode_registry)
     gui_timings.register(page_registry)
     host_diagnose.register(page_registry, mode_registry)
+    host_relation_detection.register(mode_registry, folders.folder_menu_entry_registry)
     host_rename.register(mode_registry)
-    hosts.register(mode_registry, page_registry)
+    hosts.register(mode_registry, page_registry, match_item_generator_registry)
     not_implemented.register(mode_registry)
     notifications.register(
+        edition,
         mode_registry,
         quick_setup_registry,
         match_item_generator_registry,
         automation_command_registry,
     )
     object_parameters.register(mode_registry)
-    parentscan.register(mode_registry)
     password_store.register(mode_registry)
-    pattern_editor.register(mode_registry, match_item_generator_registry)
     predefined_conditions.register(mode_registry)
+    cmk.profiling.gui.register(page_registry, mode_registry)
     random_hosts.register(mode_registry)
     read_only.register(mode_registry)
     rulesets.register(mode_registry, match_item_generator_registry)
     search.register(mode_registry)
-    services.register(page_registry, mode_registry, automation_command_registry)
+    services.register(edition, page_registry, mode_registry, automation_command_registry)
     sites.register(page_registry, mode_registry)
     tags.register(mode_registry)
     timeperiods.register(mode_registry)
     user_migrate.register(mode_registry)
-    user_profile.register(page_registry, main_menu_registry, user_menu_topics)
+    user_profile.register(
+        edition,
+        page_registry,
+        main_menu_registry,
+        user_menu_topics,
+        job_registry,
+    )
     users.register(mode_registry)
-    certificate_overview.register(mode_registry)
+    certificate_overview.register(mode_registry, page_registry)
+    certificate_rotation.register(automation_command_registry)

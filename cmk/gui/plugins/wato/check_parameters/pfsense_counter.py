@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Integer, Tuple
 
 
-def _parameter_valuespec_pfsense_counter():
+def _parameter_valuespec_pfsense_counter() -> Dictionary:
     return Dictionary(
         help=_("This rule set is for configuring levels for global packet counters."),
         elements=[

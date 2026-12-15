@@ -3,11 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import datetime as dt
-import logging
+from typing import override
 
 from marshmallow import Schema
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
 from cmk.gui import fields as gui_fields
@@ -15,19 +14,6 @@ from cmk.gui.fields.utils import BaseSchema
 
 # TODO: Add Enum Field for http methods, action result types and similar fields which can only hold
 #       distinct values
-
-_logger = logging.getLogger(__name__)
-
-
-class UserSchema(BaseSchema):
-    id = fields.Integer(dump_only=True)
-    name = fields.String(description="The user's name")
-    created = fields.DateTime(
-        dump_only=True,
-        format="iso8601",
-        dump_default=dt.datetime.utcnow,
-        doc_default="The current datetime",
-    )
 
 
 class LinkSchema(BaseSchema):
@@ -51,9 +37,9 @@ class LinkSchema(BaseSchema):
         example="https://.../api_resource",
     )
     method = fields.String(
-        description="The HTTP method to use to traverse the link (get, post, put or delete)",
+        description="The HTTP method to use to traverse the link (get, post, put, delete or patch)",
         required=True,
-        enum=["GET", "PUT", "POST", "DELETE"],
+        enum=["GET", "PUT", "POST", "DELETE", "PATCH"],
         example="GET",
     )
     type = fields.String(
@@ -173,7 +159,7 @@ class ObjectMemberBase(Linkable):
 
 
 class ObjectCollectionMember(ObjectMemberBase):
-    memberType = fields.Constant("collection")
+    memberType = fields.Constant("collection", required=True)
     value = fields.List(fields.Nested(LinkSchema()))
     name = fields.String(example="important_values")
     title = fields.String(
@@ -181,28 +167,8 @@ class ObjectCollectionMember(ObjectMemberBase):
     )
 
 
-class ObjectProperty(Linkable):
-    id = fields.String(description="The unique name of this property, local to this domain type.")
-    value = fields.List(
-        fields.String(),
-        description="The value of the property. In this case a list.",
-    )
-    extensions = fields.Dict(
-        description="Additional attributes alongside the property.",
-    )
-
-
-class ObjectPropertyMember(ObjectMemberBase):
-    memberType = fields.Constant("property")
-    name = fields.String(example="important")
-    value = fields.String(example="the value")
-    title = fields.String(
-        description="A human readable title of this object. Can be used for user interfaces.",
-    )
-
-
 class ObjectActionMember(ObjectMemberBase):
-    memberType = fields.Constant("action")
+    memberType = fields.Constant("action", required=True)
     parameters = fields.Dict()
     name = fields.String(example="frobnicate_foo")
     title = fields.String(
@@ -210,18 +176,10 @@ class ObjectActionMember(ObjectMemberBase):
     )
 
 
-class ObjectMember(OneOfSchema):
-    type_field = "memberType"
-    type_schemas = {
-        "action": ObjectActionMember,
-        "property": ObjectPropertyMember,
-        "collection": ObjectCollectionMember,
-    }
-
-
 class ActionResultBase(Linkable):
     resultType: gui_fields.Field = fields.String(
         enum=["object", "scalar"],
+        required=True,
         description="The type of the result.",
     )
     extensions = fields.Dict(
@@ -270,7 +228,7 @@ class ActionResultScalar(ActionResultBase):
 
 class ActionResult(OneOfSchema):
     type_field = "resultType"
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "object": ActionResultObject,
         "scalar": ActionResultScalar,
     }
@@ -312,7 +270,7 @@ class MoveFolder(BaseSchema):
 
 
 class Configuration(DomainObject):
-    domainType = fields.Constant("config", required=True)
+    domainType = fields.Constant("config", required=True)  # type: ignore[mutable-override]
 
 
 class SiteStateMembers(BaseSchema):
@@ -328,18 +286,20 @@ class ObjectAction(Linkable):
     parameters = fields.Nested(Parameter)
 
 
-class TypeSchemas(dict):
+class TypeSchemas(dict[str, type[Schema]]):
     """This automatically creates entries with the default value."""
 
-    def get(self, key, default=None):
+    # not cleanly overriding. Accept it for the legacy framework
+    @override
+    def get(self, key: str, default: type[Schema] | None = None) -> type[Schema]:  # type: ignore[override]
         return self[key]
 
-    def __missing__(self, key):
+    def __missing__(self, key: object) -> type[DomainObject]:
         return DomainObject
 
 
 class CollectionItem(OneOfSchema):
-    type_schemas = TypeSchemas({"link": LinkSchema})
+    type_schemas = TypeSchemas({"link": LinkSchema})  # type: ignore[mutable-override]
     type_field = "domainType"
     type_field_remove = False
 
@@ -410,18 +370,18 @@ class Version(LinkSchema):
 
 
 class AgentObject(DomainObject):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "agent",
         description="The domain type of the object.",
     )
 
 
 class AgentCollection(DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "agent",
         description="The domain type of the objects in the collection.",
     )
-    value = fields.List(
+    value = fields.List(  # type: ignore[mutable-override]
         fields.Nested(AgentObject),
         description="A list of agent objects.",
     )

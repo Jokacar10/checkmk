@@ -4,15 +4,16 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Never
 
 import pytest
 
 from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.checkengine.fetcher_utils.secrets import StoredSecrets
 from cmk.discover_plugins import PluginLocation
+from cmk.password_store.v1 import Secret
 from cmk.server_side_calls.v1 import (
     HostConfig,
     IPAddressFamily,
@@ -21,8 +22,7 @@ from cmk.server_side_calls.v1 import (
     SpecialAgentCommand,
     SpecialAgentConfig,
 )
-from cmk.server_side_calls_backend import SpecialAgent
-from cmk.server_side_calls_backend._special_agents import SpecialAgentCommandLine
+from cmk.server_side_calls_backend import config_processing, SpecialAgent, SpecialAgentCommandLine
 from cmk.utils import password_store
 
 HOST_ATTRS = {
@@ -76,18 +76,7 @@ class SpecialAgentLegacyConfiguration(NamedTuple):
     stdin: str | None
 
 
-@contextmanager
-def _with_file(path: Path) -> Iterator[None]:
-    present = path.exists()
-    path.touch()
-    try:
-        yield
-    finally:
-        if not present:
-            path.unlink(missing_ok=True)
-
-
-def argument_function_with_exception(*args, **kwargs):
+def argument_function_with_exception(*args: object, **kwargs: object) -> Never:  # noqa: ARG001
     raise RuntimeError("Can't create argument list")
 
 
@@ -168,18 +157,18 @@ def argument_function_with_exception(*args, **kwargs):
             {},
             HOST_ATTRS,
             HOST_CONFIG,
-            {"mypassword": "123456"},
+            {"mypassword": Secret("123456")},
             [SpecialAgentCommandLine("agent_path -h '<HOST>' -a '$HOSTADDRESS$'", None)],
             id="command with macros",
         ),
     ],
 )
 def test_iter_special_agent_commands(
-    plugins: Mapping[PluginLocation, SpecialAgentConfig],
+    plugins: Mapping[PluginLocation, SpecialAgentConfig[Mapping[str, object]]],
     parameters: Mapping[str, object],
     host_attrs: Mapping[str, str],
     host_config: HostConfig,
-    stored_passwords: Mapping[str, str],
+    stored_passwords: Mapping[str, Secret[str]],
     expected_result: Sequence[SpecialAgentCommandLine],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,10 +180,17 @@ def test_iter_special_agent_commands(
         HostAddress("127.0.0.1"),
         host_config,
         host_attrs,
-        http_proxies={},
-        stored_passwords=stored_passwords,
-        password_store_file=Path("/pw/store"),
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets=stored_passwords,
+        ),
         finder=lambda *_: "agent_path",
+        for_relay=False,
+        relay_compatible_families=(),
     )
     commands = list(special_agent.iter_special_agent_commands("test_agent", parameters))
     assert commands == expected_result
@@ -233,10 +229,17 @@ def test_iter_special_agent_commands_stored_password_with_hack(
         host_address=HostAddress("127.0.0.1"),
         host_config=HOST_CONFIG,
         host_attrs=HOST_ATTRS,
-        http_proxies={},
-        stored_passwords={"1234": "p4ssw0rd!"},
-        password_store_file=Path("/pw/store"),
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={"1234": Secret("p4ssw0rd!")},
+        ),
         finder=lambda *_: "agent_path",
+        for_relay=False,
+        relay_compatible_families=(),
     )
     assert list(
         special_agent.iter_special_agent_commands(
@@ -258,10 +261,17 @@ def test_iter_special_agent_commands_stored_password_without_hack() -> None:
         host_address=HostAddress("127.0.0.1"),
         host_config=HOST_CONFIG,
         host_attrs=HOST_ATTRS,
-        http_proxies={},
-        stored_passwords={"uuid1234": "p4ssw0rd!"},
-        password_store_file=Path("/pw/store"),
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={"uuid1234": Secret("p4ssw0rd!")},
+        ),
         finder=lambda *_: "agent_path",
+        for_relay=False,
+        relay_compatible_families=(),
     )
     assert list(
         special_agent.iter_special_agent_commands(
@@ -291,10 +301,17 @@ def test_iter_special_agent_commands_crash() -> None:
         HostAddress("127.0.0.1"),
         HOST_CONFIG,
         HOST_ATTRS,
-        http_proxies={},
-        stored_passwords={},
-        password_store_file=Path("/pw/store"),
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
         finder=lambda *_: "/path/to/agent",
+        for_relay=False,
+        relay_compatible_families=(),
     )
 
     with pytest.raises(

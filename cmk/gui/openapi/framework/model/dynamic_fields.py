@@ -49,7 +49,7 @@ class WithDynamicFields:
             extra_fields = values.keys() - known_fields
             values["dynamic_fields"] = {f: values.pop(f) for f in extra_fields}
         else:
-            raise TypeError(f"Unsupported type {type(values)}")
+            raise ValueError(f"Unsupported type {type(values)}")
         return values
 
     @classmethod
@@ -62,9 +62,20 @@ class WithDynamicFields:
     def __get_pydantic_core_schema__(
         cls, source_type: CoreSchema, handler: GetCoreSchemaHandler
     ) -> CoreSchema:
+        inner_schema = handler(source_type)
+
+        # Workaround for https://github.com/pydantic/pydantic/issues/12531
+        # When a stdlib dataclass with __get_pydantic_core_schema__ is used multiple times,
+        # pydantic caches the inner schema by ref, not our wrapper. By moving the ref to
+        # the wrapper, pydantic caches the wrapped version instead.
+        ref = inner_schema.get("ref")
+        if ref:
+            inner_schema = {k: v for k, v in inner_schema.items() if k != "ref"}
+
         return core_schema.no_info_before_validator_function(
             cls._populate_dynamic_fields,
-            schema=handler(source_type),
+            schema=inner_schema,
+            ref=ref,
             serialization=core_schema.wrap_serializer_function_ser_schema(
                 cls._serialize_dynamic_fields,
                 info_arg=False,
@@ -85,7 +96,10 @@ class WithDynamicFields:
         ):
             # the schema for `dynamic_fields` is a dict. `additionalProperties` in the json schema
             # should only be the value schema, as the keys are implicitly strings.
-            dynamic_field_schema.update(dynamic_field_schema.pop("additionalProperties", {}))
+            if isinstance((additional := dynamic_field_schema.get("additionalProperties")), dict):
+                del dynamic_field_schema["additionalProperties"]
+                dynamic_field_schema.update(additional)
+
             json_schema["additionalProperties"] = dynamic_field_schema
         else:
             # this is supported by OpenAPI

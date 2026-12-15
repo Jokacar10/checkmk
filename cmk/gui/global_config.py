@@ -6,10 +6,11 @@
 from pydantic import BaseModel
 
 from cmk.ccc.version import Edition, edition
+from cmk.flags.config import flag_names
 from cmk.gui.log import logger
+from cmk.ruleset_matcher.definition import RuleGroupType
 from cmk.utils import paths
-from cmk.utils.paths import cse_config_dir
-from cmk.utils.rulesets.definition import RuleGroupType
+from cmk.utils.paths import cloud_config_dir
 
 LOGGER = logger.getChild("global-config")
 
@@ -18,7 +19,13 @@ class GlobalSettings(BaseModel):
     is_activate: set[str]
 
     def is_activated(self, varname: str) -> bool:
-        return edition(paths.omd_root) is not Edition.CSE or varname in self.is_activate
+        # Feature flags are not on the allow list: their lifecycle stage decides whether
+        # they show (see cmk.flags.descriptions).
+        return (
+            edition(paths.omd_root) is not Edition.CLOUD
+            or varname in self.is_activate
+            or varname in flag_names()
+        )
 
 
 class RuleSetGroup(BaseModel):
@@ -36,13 +43,17 @@ class GlobalConfig(BaseModel):
 
 
 def load_global_config() -> GlobalConfig:
-    path = cse_config_dir / "global-config.json"
+    path = cloud_config_dir / "global-allow-config.json"
+    if not path.exists():
+        path = cloud_config_dir / "global-config.json"
     try:
-        with open(path, encoding="utf-8") as file:
+        with open(path) as file:
             return GlobalConfig.model_validate_json(file.read())
     except Exception as e:
-        if edition(paths.omd_root) is not Edition.CSE:
-            LOGGER.debug("Failed to load config from %s: %s", path, e)
+        if edition(paths.omd_root) is not Edition.CLOUD:
+            LOGGER.debug(
+                "Failed to load config from %(path)s: %(error)s", {"path": path, "error": e}
+            )
         return GlobalConfig(
             global_settings=GlobalSettings(is_activate=set[str]()),
             rulespec_allow_list=RulespecAllowList(),

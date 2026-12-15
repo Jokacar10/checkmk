@@ -22,18 +22,19 @@ from datetime import datetime
 
 from cmk.ccc.site import omd_site
 from cmk.ccc.user import UserId
-from cmk.gui import utils
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
 from cmk.gui.log import logger as gui_logger
 from cmk.gui.type_defs import SessionInfo
 from cmk.gui.userdb.store import convert_session_info, load_custom_attr, save_custom_attr
+from cmk.gui.utils.misc import gen_id
 from cmk.utils.local_secrets import AuthenticationSecret
 
 from ._two_factor import is_two_factor_login_enabled
 
 auth_logger = gui_logger.getChild("auth")
+_DELIMITER = ":"
 
 
 def auth_cookie_name() -> str:
@@ -41,14 +42,14 @@ def auth_cookie_name() -> str:
 
 
 def auth_cookie_value(username: UserId, session_id: str) -> str:
-    return ":".join([username, session_id, generate_auth_hash(username, session_id)])
+    return _DELIMITER.join([username, session_id, generate_auth_hash(username, session_id)])
 
 
 def generate_auth_hash(username: UserId, session_id: str) -> str:
     """Generates a hash to be added into the cookie value"""
     return (
         AuthenticationSecret()
-        .secret.hmac(f"{username}{session_id}{_load_serial(username)}".encode())
+        .secret.hmac(_DELIMITER.join([username, session_id, str(_load_serial(username))]).encode())
         .hex()
     )
 
@@ -83,12 +84,13 @@ def ensure_user_can_init_session(username: UserId, now: datetime) -> None:
     if (session_timeout := active_config.single_user_session) is None:
         return  # No login session limitation enabled, no validation
     for session_info in load_session_infos(username).values():
-        if session_info.logged_out:
+        if session_info.is_logged_out:
             continue
         idle_time = now.timestamp() - session_info.last_activity
         if idle_time <= session_timeout:
             auth_logger.debug(
-                f"{username} another session is active (inactive for: {idle_time} seconds)"
+                "%(username)s another session is active (inactive for: %(idle_time)s seconds)",
+                {"username": username, "idle_time": idle_time},
             )
             raise MKUserError(None, _("Another session is active"))
 
@@ -127,7 +129,7 @@ def active_sessions(
 
 def create_session_id() -> str:
     """Creates a random session id for the user and returns it."""
-    return utils.gen_id()
+    return gen_id()
 
 
 def save_session_infos(username: UserId, session_infos: dict[str, SessionInfo]) -> None:
@@ -146,9 +148,10 @@ def is_valid_user_session(
     if not session_infos:
         return False  # no session active
 
-    if session_id not in session_infos or session_infos[session_id].logged_out:
+    if session_id not in session_infos or session_infos[session_id].is_logged_out:
         auth_logger.debug(
-            "%s session_id %s not valid (logged out or timed out?)", username, session_id
+            "%(username)s session_id %(session_id)s not valid (logged out or timed out?)",
+            {"username": username, "session_id": session_id},
         )
         return False
 

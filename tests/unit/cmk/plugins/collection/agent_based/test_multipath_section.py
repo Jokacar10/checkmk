@@ -8,8 +8,8 @@ import typing as t
 
 import pytest
 
-from cmk.plugins.collection.agent_based import multipath
 from cmk.plugins.lib import multipath as multipath_utils
+from cmk.plugins.mounts.agent_based import multipath
 
 
 class TupleTestData(t.NamedTuple):
@@ -385,7 +385,7 @@ TEST_DATA = [
 
 
 @pytest.mark.parametrize("test_data", TEST_DATA, ids=[tt.input[0] for tt in TEST_DATA])
-def test_parse_multipath(test_data: TupleTestData) -> None:
+def test_parse_multipath(test_data: TupleTestData) -> None:  # type: ignore[misc]
     assert (
         multipath.parse_multipath([re.split(" +", line.strip()) for line in test_data.input])
         == test_data.output

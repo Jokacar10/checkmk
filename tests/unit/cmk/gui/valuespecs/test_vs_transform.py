@@ -97,9 +97,8 @@ class TestTransform:
     def test_value_to_html(self, transformed_age: vs.Transform[Seconds]) -> None:
         assert transformed_age.value_to_html(60) == "1 hours"
 
-    def test_from_html_vars(
-        self, transformed_age: vs.Transform[Seconds], request_context: None
-    ) -> None:
+    @pytest.mark.usefixtures("request_context")
+    def test_from_html_vars(self, transformed_age: vs.Transform[Seconds]) -> None:
         with request_var(age_minutes="1"):
             # normal age field (without transfrom) would return 60 as it saves
             # the age in seconds.
@@ -194,3 +193,15 @@ def test_transform_value_and_json() -> None:
 
     assert valuespec.value_to_json({"KEY1": "value1"}) == {"key1": "value1"}
     assert valuespec.value_from_json({"key1": "value1"}) == {"key1": "value1"}
+
+
+def test_validate_datatype_rejects_a_value_the_transform_cannot_read() -> None:
+    # The REST API passes a rule value of any type here, e.g. a list for the
+    # host notification options, whose transform expects a string like "d,r".
+    transform = vs.Transform(
+        vs.ListChoice(choices=[("d", "Down"), ("r", "Recovery")]),
+        to_valuespec=lambda x: x != "n" and x.split(",") or [],
+        from_valuespec=lambda x: ",".join(str(e) for e in x) or "n",
+    )
+
+    expect_validate_failure_migrate_or_transform(transform, [])

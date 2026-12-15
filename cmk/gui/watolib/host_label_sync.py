@@ -2,9 +2,11 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Synchronize discovered host labels from remote site to central site"""
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+
+"""Synchronize discovered host labels from remote site to central site"""
 
 import ast
 import os
@@ -14,9 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
-from typing import Any
-
-from livestatus import SiteConfiguration
+from typing import Any, override
 
 import cmk.utils.paths
 from cmk.ccc import store
@@ -29,17 +29,20 @@ from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import Request
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
-from cmk.gui.site_config import distributed_setup_remote_sites
+from cmk.gui.logged_in import user
+from cmk.gui.site_config import sites_ready_for_remote_automation
 from cmk.gui.utils.request_context import copy_request_context
 from cmk.gui.watolib.automation_commands import AutomationCommand
 from cmk.gui.watolib.automations import (
     do_remote_automation,
     MKAutomationException,
-    RemoteAutomationConfig,
+    remote_automation_config_from_site_config,
 )
-from cmk.gui.watolib.hosts_and_folders import folder_tree, Host
+from cmk.gui.watolib.hosts_and_folders import FolderTree, make_folder_tree
 from cmk.gui.watolib.paths import wato_var_dir
-from cmk.utils.labels import DiscoveredHostLabelsStore
+from cmk.livestatus_client import SiteConfiguration
+from cmk.ruleset_matcher.labels import DiscoveredHostLabelsStore
+from cmk.utils.automation_config import RemoteAutomationConfig
 
 UpdatedHostLabelsEntry = tuple[str, float, str]
 
@@ -68,7 +71,7 @@ class SiteRequest:
     debug: bool
 
     @classmethod
-    def deserialize(cls, serialized: dict[str, Any]) -> SiteRequest:
+    def deserialize(cls, tree: FolderTree, serialized: dict[str, Any]) -> SiteRequest:
         enforce_host = (
             EnforcedHostRequest(**serialized["enforce_host"])
             if serialized["enforce_host"]
@@ -76,18 +79,18 @@ class SiteRequest:
         )
 
         if enforce_host:
-            host = Host.host(enforce_host.host_name)
+            host = tree.host(enforce_host.host_name)
             if host is None:
                 raise MKGeneralException(
                     _(
-                        "Host %s does not exist on remote site %s. This "
+                        "Host %(host_name)s does not exist on remote site %(site_id)s. This "
                         "may be caused by a failed configuration synchronization. Have a look at "
                         'the <a href="wato.py?folder=&mode=changelog">activate changes page</a> '
                         "for further information."
                     )
-                    % (enforce_host.host_name, enforce_host.site_id)
+                    % {"host_name": enforce_host.host_name, "site_id": enforce_host.site_id}
                 )
-            host.permissions.need_permission("read")
+            host.permissions.need_permission("read", user)
 
         newest_host_labels = serialized["newest_host_labels"]
         assert isinstance(newest_host_labels, float)
@@ -113,7 +116,7 @@ class DiscoveredHostLabelSyncResponse:
 
 def register(cron_job_registry: CronJobRegistry) -> None:
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_host_label_sync_job",
             callable=execute_host_label_sync_job,
             interval=timedelta(minutes=1),
@@ -140,10 +143,8 @@ def execute_host_label_sync(
 def execute_host_label_sync_job(config: Config) -> None:
     """This function is called by the GUI cron job once a minute.
     Errors are logged to var/log/web.log."""
-    if not (remote_sites := distributed_setup_remote_sites(config.sites)):
-        return
-
-    DiscoveredHostLabelSyncJob().do_sync(remote_sites=remote_sites, debug=config.debug)
+    if remote_sites := sites_ready_for_remote_automation(config.sites):
+        DiscoveredHostLabelSyncJob().do_sync(remote_sites=remote_sites, debug=config.debug)
 
     now = time.time()
     if (
@@ -154,7 +155,7 @@ def execute_host_label_sync_job(config: Config) -> None:
 
     _cleanup_discovered_host_labels(
         cmk.utils.paths.discovered_host_labels_dir,
-        folder_tree().root_folder().all_hosts_recursively(),
+        make_folder_tree(config).root_folder().all_hosts_recursively(),
     )
     store.save_text_to_file(_PATH_LAST_CLEANUP_TIMESTAMP, str(now))
 
@@ -181,7 +182,7 @@ class DiscoveredHostLabelSyncJob:
                 copy_request_context(self._execute_site_sync_bg),
                 [
                     (
-                        RemoteAutomationConfig.from_site_config(site_spec),
+                        remote_automation_config_from_site_config(site_spec),
                         SiteRequest(newest_host_labels.get(site_id, 0.0), None, debug=debug),
                     )
                     for site_id, site_spec in remote_sites.items()
@@ -221,7 +222,7 @@ class DiscoveredHostLabelSyncJob:
 
     def _load_newest_host_labels_per_site(self) -> dict[SiteId, float]:
         return store.load_object_from_file(
-            DiscoveredHostLabelSyncJob.newest_host_labels_per_site_path(), default={}
+            DiscoveredHostLabelSyncJob.newest_host_labels_per_site_path(), default={}, debug=False
         )
 
     def _save_newest_host_labels_per_site(self, newest_host_labels: dict[SiteId, float]) -> None:
@@ -235,7 +236,9 @@ def _execute_site_sync(
 ) -> SiteResult:
     """Executes the sync with a site. Is executed in a dedicated subprocess (One per site)"""
     try:
-        logger.debug(_("[%s] Starting sync for site"), automation_config.site_id)
+        logger.debug(
+            _("[%(site_id)s] Starting sync for site"), {"site_id": automation_config.site_id}
+        )
 
         # timeout=100: Use a value smaller than the default apache request timeout
         raw_result = do_remote_automation(
@@ -250,7 +253,9 @@ def _execute_site_sync(
         assert isinstance(raw_result, dict)
         result = DiscoveredHostLabelSyncResponse(**raw_result)
 
-        logger.debug(_("[%s] Finished sync for site"), automation_config.site_id)
+        logger.debug(
+            _("[%(site_id)s] Finished sync for site"), {"site_id": automation_config.site_id}
+        )
         return SiteResult(
             site_id=automation_config.site_id,
             success=True,
@@ -268,7 +273,8 @@ def _execute_site_sync(
 
     except Exception as e:
         logger.error(
-            "Failed to get discovered host labels from site %s: %s", automation_config.site_id, e
+            "Failed to get discovered host labels from site %(site_id)s: %(error)s",
+            {"site_id": automation_config.site_id, "error": e},
         )
         return SiteResult(
             site_id=automation_config.site_id,
@@ -280,15 +286,28 @@ def _execute_site_sync(
 
 def get_host_labels_entry_of_host(host_name: HostName) -> UpdatedHostLabelsEntry:
     """Returns the host labels entry of the given host"""
-    path = DiscoveredHostLabelsStore(host_name).file_path
+    path = DiscoveredHostLabelsStore(
+        host_name, cmk.utils.paths.discovered_host_labels_dir
+    ).file_path
     with path.open() as f:
         return (path.name, path.stat().st_mtime, f.read())
+
+
+def _make_secure_path(base: Path, leaf: str) -> Path:
+    path = Path(base).resolve()
+    resolved = (path / leaf).resolve()
+    if not resolved.is_relative_to(path):
+        raise ValueError(f"Path {resolved} is not relative to {path}")
+    if resolved.suffix != ".mk":
+        raise ValueError(f"Path {resolved} does not have .mk suffix")
+    HostName(resolved.stem)  # would raise if validation fails
+    return resolved
 
 
 def save_updated_host_label_files(updated_host_labels: list[UpdatedHostLabelsEntry]) -> None:
     """Persists the data previously read by get_updated_host_label_files()"""
     for file_name, mtime, content in updated_host_labels:
-        file_path = cmk.utils.paths.discovered_host_labels_dir / file_name
+        file_path = _make_secure_path(cmk.utils.paths.discovered_host_labels_dir, file_name)
         store.save_text_to_file(file_path, content)
         os.utime(file_path, (mtime, mtime))
 
@@ -309,15 +328,20 @@ def get_updated_host_label_files(newer_than: float) -> list[UpdatedHostLabelsEnt
 class AutomationDiscoveredHostLabelSync(AutomationCommand[SiteRequest]):
     """Called by execute_site_sync to perform the sync with a remote site"""
 
+    @override
     def command_name(self) -> str:
         return "discovered-host-label-sync"
 
+    @override
     def get_request(self, config: Config, request: Request) -> SiteRequest:
         ascii_input = request.get_ascii_input("request")
         if ascii_input is None:
-            raise MKUserError("request", _('The parameter "%s" is missing.') % "request")
-        return SiteRequest.deserialize(ast.literal_eval(ascii_input))
+            raise MKUserError(
+                "request", _('The parameter "%(parameter)s" is missing.') % {"parameter": "request"}
+            )
+        return SiteRequest.deserialize(make_folder_tree(config), ast.literal_eval(ascii_input))
 
+    @override
     def execute(self, api_request: SiteRequest) -> dict[str, Any]:
         if api_request.enforce_host:
             try:

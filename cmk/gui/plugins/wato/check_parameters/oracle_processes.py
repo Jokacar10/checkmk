@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,10 +13,10 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_oracle_processes():
+def _parameter_valuespec_oracle_processes() -> Dictionary:
     return Dictionary(
         help=_(
-            "Here you can override the default levels for the Oracle processes check. The levels "
+            "Here, you can override the default levels for the Oracle processes check. The levels "
             "are applied on the number of used processes in percentage of the configured limit."
         ),
         elements=[

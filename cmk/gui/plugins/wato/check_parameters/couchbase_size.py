@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Callable
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +16,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Filesize, TextInput, Tuple
 
 
-def _tuple(title):
+def _tuple(title: str) -> Tuple:
     return Tuple(
         title=title,
         elements=[
@@ -26,8 +30,8 @@ def _tuple(title):
     )
 
 
-def _valuespec_couchbase_size(title):
-    def _get_spec():
+def _valuespec_couchbase_size(title: str) -> Callable[[], Dictionary]:
+    def _get_spec() -> Dictionary:
         return Dictionary(
             title=title,
             elements=[
@@ -45,8 +49,8 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         item_spec=lambda: TextInput(title=_("Node name")),
-        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase Node: Size of documents")),
-        title=lambda: _("Couchbase Node: Size of documents"),
+        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase node: size of documents")),
+        title=lambda: _("Couchbase node: size of documents"),
     )
 )
 
@@ -56,8 +60,8 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         item_spec=lambda: TextInput(title=_("Node name")),
-        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase Node: Size of spacial views")),
-        title=lambda: _("Couchbase Node: Size of spacial views"),
+        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase node: size of spatial views")),
+        title=lambda: _("Couchbase node: size of spatial views"),
     )
 )
 
@@ -67,7 +71,7 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         item_spec=lambda: TextInput(title=_("Node name")),
-        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase Node: Size of couch views")),
-        title=lambda: _("Couchbase Node: Size of couch views"),
+        parameter_valuespec=_valuespec_couchbase_size(_("Couchbase node: size of couch views")),
+        title=lambda: _("Couchbase node: size of couch views"),
     )
 )

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 # Example output:
 # <<<win_video:sep(58)>>>
 # Name                 : VirtualBox Graphics Adapter
@@ -17,7 +19,14 @@
 import time
 from collections.abc import Mapping, Sequence
 
-from cmk.agent_based.v2 import AgentSection, InventoryPlugin, InventoryResult, StringTable, TableRow
+from cmk.agent_based.v2 import (
+    AgentSection,
+    InventoryPlugin,
+    InventoryResult,
+    render,
+    StringTable,
+    TableRow,
+)
 
 Section = Sequence[Mapping]
 
@@ -47,8 +56,8 @@ def parse_win_video(string_table: StringTable) -> Section:
             array["name"] = value
         elif varname == "DriverVersion":
             array["driver_version"] = value
-        elif varname == "DriverDate" and (driver_date := _get_drive_date(value)) is not None:
-            array["driver_date"] = driver_date
+        elif varname == "DriverDate":
+            array["driver_date"] = _parse_drive_date(value)
         elif varname == "AdapterRAM":
             array["graphic_memory"] = _parse_graphic_memory(value)
 
@@ -58,18 +67,21 @@ def parse_win_video(string_table: StringTable) -> Section:
     return videos
 
 
-def _parse_graphic_memory(graphic_memory: str) -> int:
+def _parse_graphic_memory(graphic_memory: str) -> int | None:
     try:
         return int(graphic_memory)
     except ValueError:
-        return 0
+        return None
 
 
-def _get_drive_date(raw_driver_date: str) -> int | None:
+def _parse_drive_date(raw_driver_date: str) -> str | None:
     try:
-        return int(time.mktime(time.strptime(raw_driver_date.split(".", 1)[0], "%Y%m%d%H%M%S")))
+        timestamp = int(
+            time.mktime(time.strptime(raw_driver_date.split(".", 1)[0], "%Y%m%d%H%M%S"))
+        )
     except ValueError:
         return None
+    return render.date(timestamp)
 
 
 agent_section_win_video = AgentSection(
@@ -78,7 +90,7 @@ agent_section_win_video = AgentSection(
 )
 
 
-def inventory_win_video(section: Section) -> InventoryResult:
+def inventorize_win_video(section: Section) -> InventoryResult:
     for video in section:
         if "name" in video:
             yield TableRow(
@@ -97,5 +109,5 @@ def inventory_win_video(section: Section) -> InventoryResult:
 
 inventory_plugin_win_video = InventoryPlugin(
     name="win_video",
-    inventory_function=inventory_win_video,
+    inventory_function=inventorize_win_video,
 )

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState, TextInput
 
 
-def _parameter_valuespec_sap_hana_replication_status():
+def _parameter_valuespec_sap_hana_replication_status() -> Dictionary:
     return Dictionary(
         elements=[
             (

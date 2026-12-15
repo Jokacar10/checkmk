@@ -3,7 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 
 import ast
 import copy
@@ -13,22 +17,21 @@ import traceback
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast, Literal, TypeVar
+from typing import Any, cast, Literal
 
-import cmk.gui.pages
 import cmk.utils.paths
+from cmk.ccc.fileio import acquire_lock, release_lock
 from cmk.ccc.store import (
-    acquire_lock,
     load_from_mk_file,
     load_text_from_file,
-    release_lock,
     save_text_to_file,
     save_to_mk_file,
 )
 from cmk.ccc.user import UserId
+from cmk.config.paths import BaseConfigurationMKFiles
 from cmk.crypto import password_hashing
 from cmk.crypto.password import Password
-from cmk.gui import hooks, utils
+from cmk.gui import hooks
 from cmk.gui.config import active_config
 from cmk.gui.hooks import request_memoize
 from cmk.gui.htmllib.html import html
@@ -45,6 +48,7 @@ from cmk.gui.type_defs import (
 )
 from cmk.gui.user_connection_config_types import UserConnectionConfig
 from cmk.gui.utils.htpasswd import Htpasswd
+from cmk.gui.utils.misc import saveint
 from cmk.gui.utils.roles import AutomationUserFile
 from cmk.utils.local_secrets import AutomationUserSecret
 from cmk.utils.paths import htpasswd_file, var_dir
@@ -54,12 +58,10 @@ from ._connector import UserConnector
 from ._user_attribute import UserAttribute
 from ._user_spec import add_internal_attributes, new_user_template
 
-T = TypeVar("T")
-
 _ContactgroupName = str
 
 
-def load_custom_attr(
+def load_custom_attr[T](
     *,
     user_id: UserId,
     key: str,
@@ -85,7 +87,7 @@ def load_custom_attr(
         try:
             with open(attr_path) as file_object:
                 result = file_object.read()
-        except (FileNotFoundError, OSError):
+        except FileNotFoundError, OSError:
             return None
     return None if result == "" else parser(result.strip())
 
@@ -116,7 +118,7 @@ def rewrite_users(user_attributes: Sequence[tuple[str, UserAttribute]], now: dat
 
 
 def _root_dir() -> Path:
-    return cmk.utils.paths.check_mk_config_dir / "wato"
+    return BaseConfigurationMKFiles.from_omd_root(cmk.utils.paths.omd_root).conf_d / "wato"
 
 
 def _multisite_dir() -> Path:
@@ -136,7 +138,7 @@ def load_users_uncached(lock: bool = False) -> Users:
 
 
 @request_memoize()
-def load_users(lock: bool = False) -> Users:
+def load_users(lock: bool = False) -> Users:  # type: ignore[misc]
     return _load_users(lock)
 
 
@@ -189,6 +191,7 @@ def _load_users(lock: bool = False) -> Users:
         tuple[
             # This verbose type is required for accessing `result[uid][attr]` below
             Literal[
+                "navbar_changes_action",
                 "num_failed_logins",
                 "last_pw_change",
                 "enforce_pw_change",
@@ -198,23 +201,24 @@ def _load_users(lock: bool = False) -> Users:
                 "ui_theme",
                 "two_factor_credentials",
                 "ui_sidebar_position",
-                "ui_saas_onboarding_button_toggle",
                 "last_login",
+                "ldap_quarantine",
             ],
             Callable,
         ]
     ] = [
-        ("num_failed_logins", utils.saveint),
-        ("last_pw_change", utils.saveint),
-        ("enforce_pw_change", lambda x: bool(utils.saveint(x))),
+        ("num_failed_logins", saveint),
+        ("last_pw_change", saveint),
+        ("enforce_pw_change", lambda x: bool(saveint(x))),
         ("idle_timeout", convert_idle_timeout),
         ("session_info", convert_session_info),
         ("start_url", _convert_start_url),
         ("ui_theme", lambda x: x),
         ("two_factor_credentials", ast.literal_eval),
         ("ui_sidebar_position", lambda x: None if x == "None" else x),
-        ("ui_saas_onboarding_button_toggle", lambda x: None if x == "None" else x),
+        ("navbar_changes_action", lambda x: None if x == "None" else x),
         ("last_login", ast.literal_eval),
+        ("ldap_quarantine", ast.literal_eval),
     ]
 
     # Now read the user specific files
@@ -301,7 +305,7 @@ def _add_serials(users: Users) -> Users:
             if ":" in line:
                 user_id, serial = line.split(":")[:2]
                 if (user_id := UserId(user_id)) in users:
-                    users[user_id]["serial"] = utils.saveint(serial)
+                    users[user_id]["serial"] = saveint(serial)
     except OSError:  # file not found
         pass
 
@@ -383,8 +387,12 @@ def _update_users(
     all_users_with_custom_macros = _add_custom_macro_attributes(user_attributes, all_users)
 
     _save_auth_serials(all_users_with_custom_macros)
+    # Deleted users may be passed as changed; their profile directories are
+    # removed by _cleanup_old_user_profiles below.
     changed_users_with_custom_macros = {
-        changed_user: all_users_with_custom_macros[changed_user] for changed_user in changed_users
+        changed_user: all_users_with_custom_macros[changed_user]
+        for changed_user in changed_users
+        if changed_user in all_users_with_custom_macros
     }
     # profiles are saved per user, so we need to save the changed users only
     _save_user_profiles(changed_users_with_custom_macros, user_attributes, now)
@@ -410,32 +418,16 @@ def save_users(
     now: datetime,
     pprint_value: bool,
     call_users_saved_hook: bool,
+    changed_users: list[UserId] | Literal["all"] = "all",
 ) -> None:
     _update_users(
-        list(profiles.keys()),
+        changed_users if changed_users != "all" else list(profiles.keys()),
         profiles,
         user_attributes,
         user_connections,
         now=now,
         pprint_value=pprint_value,
         call_users_saved_hook=call_users_saved_hook,
-    )
-
-
-def update_user(
-    changed_user: UserId,
-    all_users: Users,
-    user_attributes: Sequence[tuple[str, UserAttribute]],
-    now: datetime,
-) -> None:
-    _update_users(
-        [changed_user],
-        all_users,
-        user_attributes,
-        active_config.user_connections,
-        now=now,
-        pprint_value=active_config.wato_pprint_config,
-        call_users_saved_hook=True,
     )
 
 
@@ -448,7 +440,7 @@ def _add_custom_macro_attributes(
 
     # Add custom macros
     core_custom_macros = {name for name, attr in user_attributes if attr.add_custom_macro()}
-    for user in updated_profiles.keys():
+    for user in updated_profiles:
         for macro in core_custom_macros:
             if macro in updated_profiles[user]:
                 # UserSpec is now a TypedDict, unfortunately not complete yet,
@@ -517,14 +509,15 @@ def _save_user_profiles(
         else:
             remove_custom_attr(user_id, "ui_sidebar_position")
 
-        if "ui_saas_onboarding_button_toggle" in user:
-            save_custom_attr(
-                user_id,
-                "ui_saas_onboarding_button_toggle",
-                user["ui_saas_onboarding_button_toggle"],
-            )
+        if "navbar_changes_action" in user:
+            save_custom_attr(user_id, "navbar_changes_action", user["navbar_changes_action"])
         else:
-            remove_custom_attr(user_id, "ui_saas_onboarding_button_toggle")
+            remove_custom_attr(user_id, "navbar_changes_action")
+
+        if user.get("ldap_quarantine") is not None:
+            save_custom_attr(user_id, "ldap_quarantine", repr(user["ldap_quarantine"]))
+        else:
+            remove_custom_attr(user_id, "ldap_quarantine")
 
         _save_cached_profile(user_id, user, multisite_keys, non_contact_keys)
 
@@ -612,7 +605,7 @@ def write_contacts_and_users_file(
                     False,
                 ),
             )
-            for (id, user) in updated_profiles.items()
+            for (id, user) in updated_profiles.items()  # noqa: A001
         ]
     )
 
@@ -640,20 +633,6 @@ def write_contacts_and_users_file(
         value=users,
         pprint_value=pprint_value,
     )
-
-
-def _non_contact_attributes(
-    connection_id: str | None, user_attributes: Sequence[tuple[str, UserAttribute]]
-) -> Sequence[str]:
-    """Returns a list of connection specific non contact attributes"""
-    return _get_attributes(connection_id, lambda c: c.non_contact_attributes(user_attributes))
-
-
-def _multisite_attributes(
-    connection_id: str | None, user_attributes: Sequence[tuple[str, UserAttribute]]
-) -> Sequence[str]:
-    """Returns a list of connection specific multisite attributes"""
-    return _get_attributes(connection_id, lambda c: c.multisite_attributes(user_attributes))
 
 
 def locked_attributes(
@@ -686,6 +665,7 @@ def _non_contact_keys(user_attributes: Sequence[tuple[str, UserAttribute]]) -> l
         "serial",
         "session_info",
         "two_factor_credentials",
+        "ldap_quarantine",
     ] + _get_multisite_custom_variable_names(user_attributes)
 
 
@@ -695,7 +675,12 @@ def _multisite_keys(user_attributes: Sequence[tuple[str, UserAttribute]]) -> lis
         var
         for var in _get_multisite_custom_variable_names(user_attributes)
         if var
-        not in ("start_url", "ui_theme", "ui_sidebar_position", "ui_saas_onboarding_button_toggle")
+        not in (
+            "start_url",
+            "ui_theme",
+            "ui_sidebar_position",
+            "navbar_changes_action",
+        )
     ]
     return [
         "roles",
@@ -734,7 +719,8 @@ def create_cmk_automation_user(
 ) -> None:
     secret = Password.random(24)
     users = load_users(lock=True)
-    users[UserId(name)] = {
+    user_id = UserId(name)
+    users[user_id] = {
         "alias": alias,
         "contactgroups": [],
         "automation_secret": secret.raw,
@@ -757,6 +743,7 @@ def create_cmk_automation_user(
         now=now,
         pprint_value=pprint_value,
         call_users_saved_hook=True,
+        changed_users=[user_id],
     )
 
 
@@ -766,7 +753,7 @@ def _save_cached_profile(
     # Only save contact AND multisite attributes to the profile. Not the
     # infos that are stored in the custom attribute files.
     cache = UserSpec()
-    for key in user.keys():
+    for key in user:
         if key in ("automation_secret",):
             # Stripping away sensitive information
             continue
@@ -864,21 +851,10 @@ def convert_session_info(value: str) -> dict[str, SessionInfo]:
     if value == "":
         return {}
 
-    if value.startswith("{"):
-        return {k: SessionInfo(**v) for k, v in ast.literal_eval(value).items()}
-
-    # Transform pre 2.0 values
-    session_id, last_activity = value.split("|", 1)
-    return {
-        session_id: SessionInfo(
-            session_id=session_id,
-            # We don't have that information. The best guess is to use the last activitiy
-            started_at=int(last_activity),
-            last_activity=int(last_activity),
-            flashes=[],
-        ),
-    }
+    return {k: SessionInfo(**v) for k, v in ast.literal_eval(value).items()}
 
 
 def release_users_lock() -> None:
-    release_lock(cmk.utils.paths.check_mk_config_dir / "wato/contacts.mk")
+    release_lock(
+        BaseConfigurationMKFiles.from_omd_root(cmk.utils.paths.omd_root).conf_d / "wato/contacts.mk"
+    )

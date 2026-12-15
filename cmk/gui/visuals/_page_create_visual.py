@@ -3,16 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 """Realizes the steps before getting to the editor: Select the context type"""
 
 from collections.abc import Sequence
 
 from cmk.gui import forms
+from cmk.gui.config import Config
 from cmk.gui.exceptions import HTTPRedirect, MKUserError
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
+from cmk.gui.http import Request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
 from cmk.gui.page_menu import make_simple_form_page_menu
 from cmk.gui.type_defs import SingleInfos, VisualTypeName
 from cmk.gui.utils.transaction_manager import transactions
@@ -24,10 +28,14 @@ from ._breadcrumb import visual_page_breadcrumb
 
 
 def page_create_visual(
-    what: VisualTypeName, info_keys: SingleInfos, next_url: str | None = None
+    request: Request,
+    config: Config,
+    what: VisualTypeName,
+    info_keys: SingleInfos,
+    next_url: str | None = None,
 ) -> None:
     visual_name = visual_type_registry[what]().title
-    title = _("Create %s") % visual_name
+    title = _("Create %(visual_name)s") % {"visual_name": visual_name}
     what_s = what[:-1]
 
     vs_infos = SingleInfoSelection(info_keys)
@@ -35,33 +43,42 @@ def page_create_visual(
     breadcrumb = visual_page_breadcrumb(what, title, "create")
     make_header(
         html,
-        title,
-        breadcrumb,
-        make_simple_form_page_menu(
+        title=title,
+        breadcrumb=breadcrumb,
+        page_menu=make_simple_form_page_menu(
             visual_name.capitalize(),
             breadcrumb,
             form_name="create_visual",
             button_name="_save",
             save_title=_("Continue"),
         ),
+        debug=config.debug,
+        lang=user.language,
+        inject_js_profiling_code=config.inject_js_profiling_code,
+        load_frontend_vue=config.load_frontend_vue,
+        custom_style_sheet=config.custom_style_sheet,
+        screenshotmode=config.screenshotmode,
+        inline_help_as_text=user.inline_help_as_text,
+        hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+        user_role_ids=user.role_ids,
     )
 
     html.open_p()
     html.write_text_permissive(
         _(
-            "Depending on the chosen datasource, a %s can list <i>multiple</i> or <i>single</i> objects. "
-            "For example, the <i>services</i> datasource can be used to simply create a list "
+            "Depending on the chosen data source, a %(what_s)s can list <i>multiple</i> or <i>single</i> objects. "
+            "For example, the <i>services</i> data source can be used to simply create a list "
             "of <i>multiple</i> services, a list of <i>multiple</i> services of a <i>single</i> host or even "
             "a list of services with the same name on <i>multiple</i> hosts. When you just want to "
             "create a list of objects, simply continue with the default choice (no restrictions). "
             "Alternatively, you have the option to restrict to a single host or to choose the type "
             "of objects you want to restrict to manually."
         )
-        % what_s
+        % {"what_s": what_s}
     )
     html.close_p()
 
-    if request.var("_save") and transactions.check_transaction():
+    if request.var("_save") and transactions.check_transaction(request):
         try:
             single_infos = vs_infos.from_html_vars("single_infos")
             vs_infos.validate_value(single_infos, "single_infos")
@@ -88,7 +105,7 @@ def page_create_visual(
 def SingleInfoSelection(info_keys: SingleInfos) -> Transform:
     infos = [visual_info_registry[key]() for key in info_keys]
     manual_choices = [
-        (i.ident, _("Show information of a single %s") % i.title)
+        (i.ident, _("Show information of a single %(title)s") % {"title": i.title})
         for i in sorted(infos, key=lambda inf: (inf.sort_index, inf.title))
     ]
 

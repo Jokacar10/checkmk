@@ -21,7 +21,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_memory():
+def _parameter_valuespec_memory() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -29,9 +29,9 @@ def _parameter_valuespec_memory():
                 Alternative(
                     title=_("Levels for Cisco CPU memory"),
                     help=_(
-                        "The performance graph will always display the occupied memory. "
+                        "The time series graph will always display the occupied memory. "
                         "This is independent of the actual check levels which can be set "
-                        "for both free and occupied memory levels."
+                        "for both, free and occupied memory levels."
                     ),
                     default_value=(150.0, 200.0),
                     match=match_dual_level_type,
@@ -106,7 +106,7 @@ rulespec_registry.register(
         check_group_name="cisco_cpu_memory",
         group=RulespecGroupCheckParametersOperatingSystem,
         parameter_valuespec=_parameter_valuespec_memory,
-        title=lambda: _("Cisco CPU Memory"),
+        title=lambda: _("Cisco CPU memory"),
         item_spec=lambda: TextInput(title=_("CPUs physical name")),
     )
 )

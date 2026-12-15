@@ -31,6 +31,7 @@ def _parameter_valuespec_credentials_expiration() -> Dictionary:
     )
 
 
+# Only used in azure_deprecated, remove when azure_deprecated is removed
 rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="credentials_expiration",
@@ -40,6 +41,7 @@ rulespec_registry.register(
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_credentials_expiration,
-        title=lambda: _("Credentials Expiration"),
+        title=lambda: _("Credentials expiration"),
+        is_deprecated=True,
     )
 )

@@ -3,15 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-#
-#    This file must not contain any code.
-#
-#    It is only here to make our linters happy.
-#    It will not be deployed.
-#
-#    This folder is part of a namespace package, that can be shadowed/extended
-#    using the local/ hierarchy.
-#
-#    Do not change the following line, it is picked up by the build process:
-#    check_mk.make: do-not-deploy
-#
+from .base import Cell as Cell
+from .base import CellDrilldown as CellDrilldown
+from .base import CellTitle as CellTitle
+from .base import columns_of_cells as columns_of_cells
+from .base import EmptyCell as EmptyCell
+from .base import InternalPainter as InternalPainter
+from .base import join_row as join_row
+from .base import JoinCell as JoinCell
+from .base import PainterConfig as PainterConfig
+from .base import PainterContext as PainterContext
+from .base import RowExtender as RowExtender
+from .base import RowFunction as RowFunction
+from .legacy import Painter as Painter
+from .registry import all_painters as all_painters
+from .registry import painter_registry as painter_registry
+from .registry import PainterRegistry as PainterRegistry
+from .registry import register_painter as register_painter

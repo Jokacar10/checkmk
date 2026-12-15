@@ -3,60 +3,81 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
+from typing import override
 
 import pytest
 from pytest import MonkeyPatch
 
-import cmk.ccc.version as cmk_version
 import cmk.gui.watolib.rulespecs
+from cmk.checkengine.plugins import CheckPluginName
+from cmk.gui import hooks
+from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
+from cmk.gui.form_specs import get_visitor, RawDiskData, VisitorOptions
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
+)
+from cmk.gui.form_specs.unstable.time_specific import TimeSpecific
 from cmk.gui.plugins.wato.utils import TimeperiodValuespec
-from cmk.gui.search import MatchItem
-from cmk.gui.utils.rule_specs.legacy_converter import GENERATED_GROUP_PREFIX
-from cmk.gui.valuespec import Dictionary, FixedValue, TextInput
+from cmk.gui.rule_specs.legacy_converter import convert_to_legacy_valuespec
+from cmk.gui.search.matchers import MatchItem, MatchItemConfig
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.valuespec import Dictionary, FixedValue, TextInput, ValueSpec
 from cmk.gui.watolib.main_menu import main_module_registry
 from cmk.gui.watolib.rule_match_item_generator import MatchItemGeneratorRules
 from cmk.gui.watolib.rulespecs import (
+    CheckParameterRulespecWithoutItem,
+    FormSpecDefinition,
     get_rulegroup,
     HostRulespec,
     main_module_from_rulespec_group_name,
+    ManualCheckParameterRulespec,
+    Rulespec,
     rulespec_group_registry,
-    rulespec_registry,
     RulespecGroup,
-    RulespecGroupEnforcedServices,
     RulespecGroupRegistry,
     RulespecRegistry,
     RulespecSubGroup,
 )
-from cmk.utils import paths
+from cmk.rulesets.v1 import Help, Title
+from cmk.rulesets.v1.form_specs import FormSpec, Integer, String
+from cmk.shared_typing import vue_formspec_components as shared_type_defs
 
 
 def test_rulespec_sub_group() -> None:
     class TestGroup(RulespecGroup):
         @property
+        @override
         def name(self) -> str:
             return "main_group"
 
         @property
+        @override
         def title(self) -> str:
             return "Title"
 
         @property
-        def help(self):
+        @override
+        def help(self) -> str:
             return "help text"
 
     class TestSubGroup(RulespecSubGroup):
         @property
+        @override
         def main_group(self) -> type[RulespecGroup]:
             return TestGroup
 
         @property
+        @override
         def sub_group_name(self) -> str:
             return "sub_group"
 
         @property
+        @override
         def title(self) -> str:
             return "Sub"
 
@@ -89,281 +110,154 @@ def test_legacy_get_not_existing_rule_sub_group(monkeypatch: MonkeyPatch) -> Non
     assert group.help is None
 
 
-def _expected_rulespec_group_choices():
-    expected = [
-        ("activechecks", "HTTP, TCP, email, ..."),
-        ("agent", "Access to agents"),
-        ("agent/check_mk_agent", "&nbsp;&nbsp;\u2319 Checkmk agent"),
-        ("agent/general_settings", "&nbsp;&nbsp;\u2319 General Settings"),
-        ("agents", "Agent rules"),
-        ("agents/generic_options", "&nbsp;&nbsp;\u2319 Generic agent options"),
-        ("checkparams", "Service discovery rules"),
-        ("checkparams/discovery", "&nbsp;&nbsp;\u2319 Discovery of individual services"),
-        (
-            "checkparams/inventory_and_check_mk_settings",
-            "&nbsp;&nbsp;\u2319 Discovery and Checkmk settings",
-        ),
-        ("datasource_programs", "Other integrations"),
-        ("eventconsole", "Event Console rules"),
-        ("inventory", "HW/SW Inventory"),
-        ("host_monconf", "Host monitoring rules"),
-        ("host_monconf/host_checks", "&nbsp;&nbsp;\u2319 Host checks"),
-        ("host_monconf/host_notifications", "&nbsp;&nbsp;\u2319 Notifications"),
-        ("host_monconf/host_various", "&nbsp;&nbsp;\u2319 Various"),
-        ("monconf", "Service monitoring rules"),
-        ("monconf/applications", "&nbsp;&nbsp;\u2319 Applications, Processes & Services"),
-        ("monconf/networking", "&nbsp;&nbsp;\u2319 Networking"),
-        ("monconf/os", "&nbsp;&nbsp;\u2319 Operating System Resources"),
-        ("monconf/printers", "&nbsp;&nbsp;\u2319 Printers"),
-        ("monconf/storage", "&nbsp;&nbsp;\u2319 Storage, file systems and files"),
-        (
-            "monconf/environment",
-            "&nbsp;&nbsp;\u2319 Temperature, Humidity, Electrical Parameters, etc.",
-        ),
-        ("monconf/hardware", "&nbsp;&nbsp;\u2319 Hardware, BIOS"),
-        ("monconf/virtualization", "&nbsp;&nbsp;\u2319 Virtualization"),
-        ("monconf/notifications", "&nbsp;&nbsp;\u2319 Notifications"),
-        ("monconf/service_checks", "&nbsp;&nbsp;\u2319 Service Checks"),
-        ("monconf/various", "&nbsp;&nbsp;\u2319 Various"),
-        ("custom_checks", "Other services"),
-        ("datasource_programs/apps", "&nbsp;&nbsp;⌙ Applications"),
-        ("datasource_programs/cloud", "&nbsp;&nbsp;⌙ Cloud based environments"),
-        ("datasource_programs/container", "&nbsp;&nbsp;⌙ Containerization"),
-        ("datasource_programs/custom", "&nbsp;&nbsp;⌙ Custom integrations"),
-        ("datasource_programs/hw", "&nbsp;&nbsp;⌙ Hardware"),
-        ("datasource_programs/os", "&nbsp;&nbsp;⌙ Operating systems"),
-        ("datasource_programs/testing", "&nbsp;&nbsp;⌙ Testing"),
-        ("snmp", "SNMP rules"),
-        ("static", "Enforced services"),
-        ("static/applications", "&nbsp;&nbsp;⌙ Applications, Processes & Services"),
-        ("static/environment", "&nbsp;&nbsp;⌙ Temperature, Humidity, Electrical Parameters, etc."),
-        ("static/hardware", "&nbsp;&nbsp;⌙ Hardware, BIOS"),
-        ("static/networking", "&nbsp;&nbsp;⌙ Networking"),
-        ("static/os", "&nbsp;&nbsp;⌙ Operating System Resources"),
-        ("static/printers", "&nbsp;&nbsp;⌙ Printers"),
-        ("static/storage", "&nbsp;&nbsp;⌙ Storage, file systems and files"),
-        ("static/virtualization", "&nbsp;&nbsp;⌙ Virtualization"),
-        ("vm_cloud_container", "VM, cloud, container"),
-    ]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected += [
-            ("agents/agent_plugins", "&nbsp;&nbsp;\u2319 Agent plug-ins"),
-            ("agents/automatic_updates", "&nbsp;&nbsp;\u2319 Automatic Updates"),
-            ("agents/linux_agent", "&nbsp;&nbsp;\u2319 Linux/UNIX agent options"),
-            ("agents/windows_agent", "&nbsp;&nbsp;\u2319 Windows agent options"),
-            ("agents/windows_modules", "&nbsp;&nbsp;\u2319 Windows Modules"),
-        ]
-
-    return expected
-
-
-def test_rulespec_group_choices() -> None:
-    actual_choices = [
-        g
-        for g in rulespec_group_registry.get_group_choices()
-        if not _is_dynamically_generated_group(g[0])
-    ]
-    assert sorted(actual_choices) == sorted(_expected_rulespec_group_choices())
-
-
-@pytest.mark.parametrize(
-    "term,result",
-    [
-        (
-            "host_monconf",
-            [
-                "host_monconf",
-                "host_monconf/host_checks",
-                "host_monconf/host_notifications",
-                "host_monconf/host_various",
-            ],
-        ),
-        (
-            "monconf",
-            [
-                "monconf",
-                "monconf/applications",
-                "monconf/environment",
-                "monconf/hardware",
-                "monconf/networking",
-                "monconf/notifications",
-                "monconf/os",
-                "monconf/printers",
-                "monconf/service_checks",
-                "monconf/storage",
-                "monconf/various",
-                "monconf/virtualization",
-            ],
-        ),
-        ("monconf/various", ["monconf/various"]),
-        (
-            "agent",
-            [
-                "agent",
-                "agent/check_mk_agent",
-                "agent/general_settings",
-            ],
-        ),
-    ],
-)
-def test_rulespec_get_matching_group_names(term: str, result: Sequence[str]) -> None:
-    actual_names = [
-        g
-        for g in rulespec_group_registry.get_matching_group_names(term)
-        if not _is_dynamically_generated_group(g)
-    ]
-    assert sorted(actual_names) == sorted(result)
-
-
-def test_rulespec_get_main_groups() -> None:
-    main_group_names = [g_class().name for g_class in rulespec_group_registry.get_main_groups()]
-    assert sorted(main_group_names) == sorted(
-        [
-            "activechecks",
-            "monconf",
-            "host_monconf",
-            "agent",
-            "agents",
-            "checkparams",
-            "static",
-            "datasource_programs",
-            "inventory",
-            "eventconsole",
-            "custom_checks",
-            "snmp",
-            "vm_cloud_container",
-        ]
-    )
-
-
-def test_rulespec_get_all_groups() -> None:
-    expected_rulespec_groups = [
-        "activechecks",
-        "host_monconf/host_checks",
-        "host_monconf/host_notifications",
-        "host_monconf/host_various",
-        "monconf/applications",
-        "monconf/environment",
-        "monconf/hardware",
-        "monconf/service_checks",
-        "monconf/networking",
-        "monconf/notifications",
-        "monconf/os",
-        "monconf/printers",
-        "monconf/storage",
-        "monconf/various",
-        "monconf/virtualization",
-        "agent/general_settings",
-        "agent/check_mk_agent",
-        "agents/generic_options",
-        "custom_checks",
-        "snmp",
-        "vm_cloud_container",
-        "checkparams/inventory_and_check_mk_settings",
-        "static/networking",
-        "static/applications",
-        "checkparams/discovery",
-        "static/environment",
-        "static/storage",
-        "static/printers",
-        "static/os",
-        "static/virtualization",
-        "static/hardware",
-        "datasource_programs/apps",
-        "datasource_programs/custom",
-        "datasource_programs/hw",
-        "datasource_programs/os",
-        "datasource_programs/container",
-        "inventory",
-        "eventconsole",
-    ]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected_rulespec_groups += [
-            "agents/automatic_updates",
-            "agents/linux_agent",
-            "agents/windows_agent",
-            "agents/windows_modules",
-            "agents/agent_plugins",
-        ]
-
-    actual_rulespec_groups = [
-        g for g in rulespec_registry.get_all_groups() if not _is_dynamically_generated_group(g)
-    ]
-    assert sorted(actual_rulespec_groups) == sorted(expected_rulespec_groups)
-
-
-def _is_dynamically_generated_group(group_name: str) -> bool:
-    # generated for the RulesetAPI v1
-    return group_name.split("/")[-1].startswith(GENERATED_GROUP_PREFIX)
-
-
-def test_rulespec_get_host_groups() -> None:
-    expected_rulespec_host_groups = [
-        "checkparams",
-        "checkparams/discovery",
-        "checkparams/inventory_and_check_mk_settings",
-        "host_monconf/host_checks",
-        "host_monconf/host_notifications",
-        "host_monconf/host_various",
-        "agent/general_settings",
-        "agent/check_mk_agent",
-        "agents/generic_options",
-        "datasource_programs",
-        "datasource_programs/apps",
-        "datasource_programs/cloud",
-        "datasource_programs/container",
-        "datasource_programs/custom",
-        "datasource_programs/hw",
-        "datasource_programs/os",
-        "datasource_programs/testing",
-        "inventory",
-        "eventconsole",
-        "custom_checks",
-        "snmp",
-        "vm_cloud_container",
-    ]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected_rulespec_host_groups += [
-            "agents/agent_plugins",
-            "agents/automatic_updates",
-            "agents/linux_agent",
-            "agents/windows_agent",
-            "agents/windows_modules",
-        ]
-
-    group_names = [
-        g
-        for g in rulespec_group_registry.get_host_rulespec_group_names(True)
-        if not _is_dynamically_generated_group(g)
-    ]
-    assert sorted(group_names) == sorted(expected_rulespec_host_groups)
-
-
-@pytest.fixture(name="patch_rulespec_registries")
-def fixture_patch_rulespec_registries(monkeypatch: MonkeyPatch) -> None:
-    group_registry = RulespecGroupRegistry()
-    group_registry.register(RulespecGroupEnforcedServices)
-    test_rulespec_registry = RulespecRegistry(group_registry)
-    monkeypatch.setattr(cmk.gui.watolib.rulespecs, "rulespec_group_registry", group_registry)
-    monkeypatch.setattr(cmk.gui.watolib.rulespecs, "rulespec_registry", test_rulespec_registry)
-    monkeypatch.setattr(cmk.gui.plugins.wato.utils, "rulespec_registry", test_rulespec_registry)
-
-
 class DummyGroup(RulespecGroup):
     @property
+    @override
     def name(self) -> str:
         return "group"
 
     @property
+    @override
     def title(self) -> str:
         return "Group title"
 
     @property
-    def help(self):
+    @override
+    def help(self) -> str:
         return "help text"
+
+
+class DummySubGroup(RulespecSubGroup):
+    @property
+    @override
+    def main_group(self) -> type[RulespecGroup]:
+        return DummyGroup
+
+    @property
+    @override
+    def sub_group_name(self) -> str:
+        return "sub"
+
+    @property
+    @override
+    def title(self) -> str:
+        return "Sub title"
+
+
+def test_main_group_registered_twice_appears_once_in_get_main_groups() -> None:
+    registry = RulespecGroupRegistry()
+    registry.register(DummyGroup)
+    registry.register(DummyGroup)
+
+    assert [g().name for g in registry.get_main_groups()] == ["group"]
+
+
+def test_sub_group_registered_twice_appears_once_in_get_group_choices() -> None:
+    registry = RulespecGroupRegistry()
+    registry.register(DummyGroup)
+    registry.register(DummySubGroup)
+    registry.register(DummySubGroup)
+
+    assert [name for name, _ in registry.get_group_choices() if "/" in name] == ["group/sub"]
+
+
+def test_get_group_choices_no_duplicates_after_double_registration() -> None:
+    registry = RulespecGroupRegistry()
+    registry.register(DummyGroup)
+    registry.register(DummySubGroup)
+    registry.register(DummyGroup)
+    registry.register(DummySubGroup)
+
+    choice_names = [name for name, _ in registry.get_group_choices()]
+    assert choice_names == ["group", "group/sub"]
+
+
+@pytest.mark.parametrize(
+    "group_name, expected",
+    [
+        ("group", ["group", "group/sub"]),
+        ("group/sub", ["group/sub"]),
+        ("unknown", []),
+    ],
+)
+def test_matching_group_names_include_sub_groups_of_a_main_group(
+    group_name: str, expected: list[str]
+) -> None:
+    registry = RulespecGroupRegistry()
+    registry.register(DummyGroup)
+    registry.register(DummySubGroup)
+
+    assert registry.get_matching_group_names(group_name) == expected
+
+
+def _make_main_group(group_name: str) -> type[RulespecGroup]:
+    class _MainGroup(RulespecGroup):
+        @property
+        @override
+        def name(self) -> str:
+            return group_name
+
+        @property
+        @override
+        def title(self) -> str:
+            return group_name
+
+        @property
+        @override
+        def help(self) -> str:
+            return ""
+
+    return _MainGroup
+
+
+def _make_sub_group(main: type[RulespecGroup]) -> type[RulespecSubGroup]:
+    class _SubGroup(RulespecSubGroup):
+        @property
+        @override
+        def main_group(self) -> type[RulespecGroup]:
+            return main
+
+        @property
+        @override
+        def sub_group_name(self) -> str:
+            return "sub"
+
+        @property
+        @override
+        def title(self) -> str:
+            return "sub"
+
+    return _SubGroup
+
+
+def _host_rulespec_group_registry() -> RulespecGroupRegistry:
+    registry = RulespecGroupRegistry()
+    for group_name in ("mygroup", "monconf", "static", "agents"):
+        main = _make_main_group(group_name)
+        registry.register(main)
+        registry.register(_make_sub_group(main))
+    return registry
+
+
+def test_host_rulespec_groups_for_hosts_hide_service_monitoring_groups() -> None:
+    registry = _host_rulespec_group_registry()
+
+    assert registry.get_host_rulespec_group_names(for_host=True) == [
+        "mygroup",
+        "mygroup/sub",
+        "agents/sub",
+    ]
+
+
+def test_host_rulespec_groups_not_for_hosts_show_service_monitoring_sub_groups() -> None:
+    registry = _host_rulespec_group_registry()
+
+    assert registry.get_host_rulespec_group_names(for_host=False) == [
+        "mygroup",
+        "mygroup/sub",
+        "monconf/sub",
+        "agents/sub",
+    ]
 
 
 def test_rulespecs_get_by_group() -> None:
@@ -385,18 +279,34 @@ def test_rulespecs_get_by_group() -> None:
     assert isinstance(result[0], HostRulespec)
 
 
+def test_all_groups_are_the_groups_having_rulespecs() -> None:
+    used_group = _make_main_group("used")
+    group_registry = RulespecGroupRegistry()
+    group_registry.register(used_group)
+    group_registry.register(_make_main_group("unused"))
+    registry = RulespecRegistry(group_registry)
+    registry.register(
+        HostRulespec(name="dummy_name", group=used_group, valuespec=lambda: FixedValue(value=None))
+    )
+
+    assert registry.get_all_groups() == ["used"]
+
+
 def test_match_item_generator_rules() -> None:
     class SomeRulespecGroup(RulespecGroup):
         @property
+        @override
         def name(self) -> str:
             return "rulespec_group"
 
         @property
+        @override
         def title(self) -> str:
             return "Rulespec Group"
 
         @property
-        def help(self):
+        @override
+        def help(self) -> str:
             return ""
 
     rulespec_group_reg = RulespecGroupRegistry()
@@ -407,7 +317,7 @@ def test_match_item_generator_rules() -> None:
         HostRulespec(
             name="some_host_rulespec",
             group=SomeRulespecGroup,
-            valuespec=lambda: TextInput(),
+            valuespec=TextInput,
             title=lambda: "Title",
         )
     )
@@ -415,7 +325,7 @@ def test_match_item_generator_rules() -> None:
         HostRulespec(
             name="some_deprecated_host_rulespec",
             group=SomeRulespecGroup,
-            valuespec=lambda: TextInput(),
+            valuespec=TextInput,
             title=lambda: "Title",
             is_deprecated=True,
         )
@@ -426,7 +336,11 @@ def test_match_item_generator_rules() -> None:
         rulespec_group_reg,
         rulespec_reg,
     )
-    assert list(match_item_generator.generate_match_items()) == [
+    assert list(
+        match_item_generator.generate_match_items(
+            UserPermissions({}, {}, {}, []), MatchItemConfig.from_config(Config())
+        )
+    ) == [
         MatchItem(
             title="Title",
             topic="Rulespec Group",
@@ -435,7 +349,7 @@ def test_match_item_generator_rules() -> None:
         ),
         MatchItem(
             title="Deprecated: Title",
-            topic="Deprecated rulesets",
+            topic="Deprecated rule sets",
             url="wato.py?mode=edit_ruleset&varname=some_deprecated_host_rulespec",
             match_texts=["deprecated: title", "some_deprecated_host_rulespec"],
         ),
@@ -458,8 +372,375 @@ def test_rulespec_groups_have_unique_names() -> None:
     assert len(main_group_titles) == len(set(main_group_titles)), "Main group titles are not unique"
 
 
+def test_rulespec_title_and_help_look_through_transform() -> None:
+    # TransformDataForLegacyFormatOrRecomposeFunction is a transparent wrapper without a
+    # title of its own, so title and help have to be taken from the wrapped form spec.
+    class SomeRulespecGroup(RulespecGroup):
+        @property
+        @override
+        def name(self) -> str:
+            return "rulespec_group"
+
+        @property
+        @override
+        def title(self) -> str:
+            return "Rulespec Group"
+
+        @property
+        @override
+        def help(self) -> str:
+            return ""
+
+    rulespec = HostRulespec(
+        name="some_host_rulespec",
+        group=SomeRulespecGroup,
+        valuespec=TextInput,
+        form_spec_definition=FormSpecDefinition(
+            value=lambda: TransformDataForLegacyFormatOrRecomposeFunction(
+                wrapped_form_spec=Integer(title=Title("Wrapped"), help_text=Help("Wrapped help")),
+                from_disk=lambda value: value,
+                to_disk=lambda value: value,
+            ),
+            item=None,
+        ),
+    )
+
+    assert rulespec.title == "Wrapped"
+    assert rulespec.help == "Wrapped help"
+
+
 def test_validate_datatype_timeperiod_valuespec_inner() -> None:
     # make sure TimeperiodValuespec does propagate validate_datatype to its child
     value_spec = TimeperiodValuespec(Dictionary(elements=[]))
     with pytest.raises(MKUserError):
         value_spec.validate_datatype(["not", "a", "string"], "")  # type: ignore[arg-type]
+
+
+def test_match_item_generator_rules_follows_a_language_switch(monkeypatch: MonkeyPatch) -> None:
+    language = "en"
+    monkeypatch.setattr(cmk.gui.watolib.rulespecs, "get_current_language", lambda: language)
+
+    class SomeRulespecGroup(RulespecGroup):
+        @property
+        @override
+        def name(self) -> str:
+            return "rulespec_group"
+
+        @property
+        @override
+        def title(self) -> str:
+            return "Rulespec Group"
+
+        @property
+        @override
+        def help(self) -> str:
+            return ""
+
+    class SomeRulespecSubGroup(RulespecSubGroup):
+        @property
+        @override
+        def main_group(self) -> type[RulespecGroup]:
+            return SomeRulespecGroup
+
+        @property
+        @override
+        def sub_group_name(self) -> str:
+            return "sub_group"
+
+        @property
+        @override
+        def title(self) -> str:
+            return "Rulespec Sub Group"
+
+    rulespec_group_reg = RulespecGroupRegistry()
+    rulespec_group_reg.register(SomeRulespecGroup)
+    rulespec_group_reg.register(SomeRulespecSubGroup)
+
+    rulespec_reg = RulespecRegistry(rulespec_group_reg)
+    rulespec_reg.register(
+        HostRulespec(
+            name="some_nested_host_rulespec",
+            group=SomeRulespecSubGroup,
+            valuespec=TextInput,
+            title=lambda: f"Title {language}",
+        )
+    )
+
+    match_item_generator = MatchItemGeneratorRules(
+        "rules",
+        rulespec_group_reg,
+        rulespec_reg,
+    )
+
+    def titles() -> list[str]:
+        return [
+            item.title
+            for item in match_item_generator.generate_match_items(
+                UserPermissions({}, {}, {}, []), MatchItemConfig.from_config(Config())
+            )
+        ]
+
+    assert titles() == ["Title en"]
+    language = "de"
+    assert titles() == ["Title de"]
+
+
+class _CheckParametersGroup(RulespecGroup):
+    @property
+    @override
+    def name(self) -> str:
+        return "check_parameters_group"
+
+    @property
+    @override
+    def title(self) -> str:
+        return "Check parameters group"
+
+    @property
+    @override
+    def help(self) -> str:
+        return ""
+
+
+class _RecordingFormSpecFactory:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> FormSpec[int]:
+        self.calls += 1
+        return Integer(title=Title("Parameters"))
+
+
+def test_check_parameter_rulespec_does_not_build_form_spec_on_creation() -> None:
+    factory = _RecordingFormSpecFactory()
+
+    CheckParameterRulespecWithoutItem(
+        check_group_name="some_check_group",
+        group=_CheckParametersGroup,
+        parameter_valuespec=TextInput,
+        create_manual_check=False,
+        form_spec_definition=FormSpecDefinition(factory, None),
+    )
+
+    assert factory.calls == 0
+
+
+def test_check_parameter_rulespec_form_spec_is_time_specific() -> None:
+    rulespec = CheckParameterRulespecWithoutItem(
+        check_group_name="some_check_group",
+        group=_CheckParametersGroup,
+        parameter_valuespec=TextInput,
+        create_manual_check=False,
+        form_spec_definition=FormSpecDefinition(_RecordingFormSpecFactory(), None),
+    )
+
+    form_spec = rulespec.form_spec
+
+    assert isinstance(form_spec, TimeSpecific)
+    assert form_spec.parameter_form == Integer(title=Title("Parameters"))
+
+
+def test_check_parameter_rulespec_does_not_wrap_time_specific_form_spec_again() -> None:
+    time_specific = TimeSpecific(parameter_form=Integer(title=Title("Parameters")))
+    rulespec = CheckParameterRulespecWithoutItem(
+        check_group_name="some_check_group",
+        group=_CheckParametersGroup,
+        parameter_valuespec=TextInput,
+        create_manual_check=False,
+        form_spec_definition=FormSpecDefinition(lambda: time_specific, None),
+    )
+
+    assert rulespec.form_spec is time_specific
+
+
+def test_manual_check_parameter_rulespec_does_not_build_form_spec_on_creation() -> None:
+    factory = _RecordingFormSpecFactory()
+
+    ManualCheckParameterRulespec(
+        group=_CheckParametersGroup,
+        check_group_name="some_check_group",
+        form_spec_definition=FormSpecDefinition(factory, None),
+    )
+
+    assert factory.calls == 0
+
+
+def _recorded_check_parameter_rulespec(
+    factory: _RecordingFormSpecFactory,
+) -> CheckParameterRulespecWithoutItem:
+    return CheckParameterRulespecWithoutItem(
+        check_group_name="some_check_group",
+        group=_CheckParametersGroup,
+        parameter_valuespec=TextInput,
+        create_manual_check=False,
+        form_spec_definition=FormSpecDefinition(factory, None),
+    )
+
+
+def test_rulespec_builds_form_spec_once_per_request() -> None:
+    factory = _RecordingFormSpecFactory()
+    rulespec = _recorded_check_parameter_rulespec(factory)
+
+    _ = rulespec.form_spec
+    _ = rulespec.form_spec
+
+    assert factory.calls == 1
+
+
+def test_rulespec_help_does_not_rebuild_form_spec_in_the_next_request() -> None:
+    factory = _RecordingFormSpecFactory()
+    rulespec = _recorded_check_parameter_rulespec(factory)
+
+    _ = rulespec.help
+    hooks.call("request-end")
+    _ = rulespec.help
+    _ = rulespec.form_spec
+
+    assert factory.calls == 2
+
+
+def test_rulespec_help_follows_a_language_switch(monkeypatch: MonkeyPatch) -> None:
+    language = "en"
+    monkeypatch.setattr(cmk.gui.watolib.rulespecs, "get_current_language", lambda: language)
+    rulespec = HostRulespec(
+        name="some_host_rulespec",
+        group=_CheckParametersGroup,
+        valuespec=TextInput,
+        help_func=lambda: f"Help {language}",
+    )
+
+    assert rulespec.help == "Help en"
+    language = "de"
+    assert rulespec.help == "Help de"
+
+
+def _unconvertible_form_spec() -> FormSpec[object]:
+    return TransformDataForLegacyFormatOrRecomposeFunction(
+        wrapped_form_spec=Integer(title=Title("Parameters")),
+        from_disk=lambda value: value,
+        to_disk=lambda value: value,
+    )
+
+
+def _check_parameter_rulespec[T](form_spec: FormSpec[T]) -> CheckParameterRulespecWithoutItem:
+    return CheckParameterRulespecWithoutItem(
+        check_group_name="some_check_group",
+        group=_CheckParametersGroup,
+        parameter_valuespec=partial(convert_to_legacy_valuespec, form_spec, lambda s: s),
+        create_manual_check=False,
+        form_spec_definition=FormSpecDefinition(lambda: form_spec, None),
+    )
+
+
+def test_rulespec_has_valuespec_if_its_form_spec_converts() -> None:
+    assert _check_parameter_rulespec(Integer(title=Title("Parameters"))).has_valuespec
+
+
+def test_rulespec_has_no_valuespec_if_its_form_spec_does_not_convert() -> None:
+    assert not _check_parameter_rulespec(_unconvertible_form_spec()).has_valuespec
+
+
+def test_manual_check_parameter_value_model_does_not_need_a_valuespec() -> None:
+    form_spec = _unconvertible_form_spec()
+    rulespec = ManualCheckParameterRulespec(
+        group=_CheckParametersGroup,
+        check_group_name="some_check_group",
+        parameter_valuespec=partial(convert_to_legacy_valuespec, form_spec, lambda s: s),
+        form_spec_definition=FormSpecDefinition(lambda: form_spec, None),
+    )
+
+    parameter_value_model = rulespec.parameter_value_model
+
+    assert isinstance(parameter_value_model, TimeSpecific)
+    assert parameter_value_model.parameter_form is form_spec
+
+
+@pytest.fixture(name="known_check_plugin")
+def fixture_known_check_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the "Check type" element know one plug-in of "some_check_group" """
+    monkeypatch.setattr(
+        cmk.gui.watolib.rulespecs,
+        "get_check_information_cached",
+        lambda **_kwargs: {
+            CheckPluginName("some_check"): {"title": "Some check", "group": "some_check_group"}
+        },
+    )
+
+
+def _enforced_service_rulespec(item_spec: Callable[[], ValueSpec[str]] | None) -> Rulespec:
+    return ManualCheckParameterRulespec(
+        group=_CheckParametersGroup,
+        check_group_name="some_check_group",
+        parameter_valuespec=lambda: FixedValue(value=None, totext=""),
+        item_spec=item_spec,
+    )
+
+
+# as permissive as the item valuespec of a check plug-in may be
+def _permissive_item_spec() -> ValueSpec[str]:
+    return TextInput(title="Item", allow_empty=True)
+
+
+@pytest.mark.parametrize(
+    ["value"],
+    [
+        pytest.param(("some_check", "an item", None), id="item is accepted"),
+        pytest.param(("some_check", None, None), id="no item is accepted"),
+    ],
+)
+@pytest.mark.usefixtures("known_check_plugin", "request_context")
+def test_enforced_service_item(
+    value: tuple[str, str | None, str | None],
+) -> None:
+    valuespec = _enforced_service_rulespec(_permissive_item_spec).valuespec
+    valuespec.validate_value(value, "rule")
+
+
+@pytest.mark.usefixtures("known_check_plugin", "request_context")
+def test_enforded_service_item_validation() -> None:
+    valuespec = _enforced_service_rulespec(_permissive_item_spec).valuespec
+
+    with pytest.raises(MKUserError, match="must not be empty") as excinfo:
+        valuespec.validate_value(("some_check", "", None), "rule")
+        assert excinfo.value.varname == "rule_1"
+
+
+def _enforced_service_form_spec_rulespec() -> Rulespec:
+    return ManualCheckParameterRulespec(
+        group=_CheckParametersGroup,
+        check_group_name="some_check_group",
+        form_spec_definition=FormSpecDefinition(
+            lambda: Integer(title=Title("Parameters")),
+            lambda: String(title=Title("Item")),
+        ),
+    )
+
+
+def _validate_as_form_spec(
+    rulespec: Rulespec, value: object
+) -> Sequence[shared_type_defs.ValidationMessage]:
+    visitor = get_visitor(
+        rulespec.form_spec, VisitorOptions(migrate_values=False, mask_values=False)
+    )
+    return visitor.validate(RawDiskData(value))
+
+
+@pytest.mark.usefixtures("known_check_plugin", "request_context")
+def test_enforced_service_with_an_empty_item_is_rejected_by_the_form_spec() -> None:
+    rulespec = _enforced_service_form_spec_rulespec()
+
+    errors = _validate_as_form_spec(rulespec, ("some_check", "", 1))
+
+    assert [(error.location, str(error.message)) for error in errors] == [
+        (
+            ["1"],
+            "The item must not be empty. Only check plug-ins that have no item at all can be enforced without one.",
+        )
+    ]
+
+
+@pytest.mark.usefixtures("known_check_plugin", "request_context")
+def test_enforced_service_with_an_item_is_accepted_by_the_form_spec() -> None:
+    rulespec = _enforced_service_form_spec_rulespec()
+
+    assert not _validate_as_form_spec(rulespec, ("some_check", "an item", 1))

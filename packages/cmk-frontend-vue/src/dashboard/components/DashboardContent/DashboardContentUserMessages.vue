@@ -1,0 +1,202 @@
+<!--
+Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
+This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+conditions defined in the file COPYING, which is part of this source code package.
+-->
+<script setup lang="ts">
+import CmkHtml from 'cmk-ui-library/components/CmkHtml.vue'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import CmkIconButton from 'cmk-ui-library/components/CmkIconButton.vue'
+import { cmkAjax } from 'cmk-ui-library/lib/ajax'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import { renderDateAndTime } from 'cmk-ui-library/lib/renderTime'
+import { type Ref, onMounted, ref } from 'vue'
+
+import { getCsrfToken } from '@/lib/csrf'
+
+import { useInjectIsPublicDashboard } from '@/dashboard/composables/useIsPublicDashboard'
+
+import DashboardContentContainer from './DashboardContentContainer.vue'
+import type { ContentProps } from './types.ts'
+
+const { _t } = usei18n()
+
+const headers: string[] = [_t('Actions'), _t('Message'), _t('Sent on'), _t('Expires on')]
+
+defineProps<ContentProps>()
+const isPublicDashboard = useInjectIsPublicDashboard()
+
+type UserMessage = {
+  id: string
+  text: {
+    content_type: string
+    content: string
+  }
+  time: number
+  valid_till: number
+  acknowledged: boolean
+  security: boolean
+}
+
+const messages: Ref<UserMessage[]> = ref([])
+const fetchData = async (): Promise<void> => {
+  messages.value = await cmkAjax(`ajax_get_user_messages.py`, {})
+}
+
+onMounted(async () => {
+  if (isPublicDashboard) {
+    return
+  }
+  await fetchData()
+})
+
+const acknowledgedMsgIds: Ref<string[]> = ref([])
+const deletedMsgIds: Ref<string[]> = ref([])
+
+async function postUserMessageAction(actionType: string, msg: UserMessage): Promise<void> {
+  const csrfToken = getCsrfToken()
+  await cmkAjax(`ajax_user_message_action.py`, {
+    action_type: actionType,
+    msg_id: msg.id,
+    _csrf_token: csrfToken
+  })
+
+  switch (actionType) {
+    case 'acknowledge':
+      acknowledgedMsgIds.value.push(msg.id)
+      break
+    case 'delete':
+      deletedMsgIds.value.push(msg.id)
+  }
+}
+</script>
+
+<template>
+  <DashboardContentContainer
+    v-if="isPublicDashboard"
+    :effective-title="effectiveTitle"
+    :general_settings="general_settings"
+  >
+    <div class="db-content-user-messages__not-available">
+      {{ _t('Not available on shared dashboards') }}
+    </div>
+  </DashboardContentContainer>
+  <DashboardContentContainer
+    v-else
+    :effective-title="effectiveTitle"
+    :general_settings="general_settings"
+  >
+    <table v-if="messages!.length" class="db-content-user-messages__table">
+      <tbody>
+        <tr>
+          <th v-for="(header, index) in headers" :key="index">{{ header }}</th>
+        </tr>
+        <tr
+          v-for="msg in messages!.filter((msg_) => !deletedMsgIds.includes(msg_.id))"
+          :key="msg.id"
+        >
+          <td class="db-content-user-messages__buttons">
+            <CmkIcon
+              v-if="msg.acknowledged || acknowledgedMsgIds.includes(msg.id)"
+              name="checkmark"
+              :title="_t('Acknowledged')"
+              variant="inline"
+              class="db-content-user-messages__icon-acknowledged"
+            />
+            <CmkIconButton
+              v-else
+              name="werk-ack"
+              :title="_t('Acknowledge message')"
+              variant="inline"
+              size="xlarge"
+              @click="postUserMessageAction('acknowledge', msg)"
+            />
+            <CmkIcon
+              v-if="msg.security === true"
+              name="delete"
+              :title="_t('Cannot be deleted manually, must expire')"
+              variant="inline"
+              :colored="false"
+            />
+            <CmkIconButton
+              v-else
+              name="delete"
+              :title="_t('Delete')"
+              variant="inline"
+              @click="postUserMessageAction('delete', msg)"
+            />
+          </td>
+          <td>
+            <span v-if="msg.text.content_type === 'text'">{{ msg.text.content }}</span>
+            <!-- Due to its sanitization CmkHtml may render the given content differently than it
+                 was rendered before by the backend code -->
+            <CmkHtml v-else :html="msg.text.content" />
+          </td>
+          <td>{{ renderDateAndTime(msg.time) }}</td>
+          <td>{{ msg.valid_till ? renderDateAndTime(msg.valid_till) : '-' }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <div v-else class="db-content-user-messages__no-messages">
+      {{ _t('Currently you have no received messages') }}
+    </div>
+  </DashboardContentContainer>
+</template>
+
+<style scoped>
+.db-content-user-messages__table {
+  width: 100%;
+  border-collapse: collapse;
+  border-spacing: 0;
+  empty-cells: show;
+
+  tr {
+    overflow: hidden;
+    box-sizing: border-box;
+    transition: all 0.15s ease-in;
+
+    &:nth-child(even) {
+      background-color: var(--even-tr-bg-color);
+    }
+
+    &:nth-child(odd) {
+      background-color: var(--odd-tr-bg-color);
+    }
+
+    th {
+      height: 26px;
+      padding: 2px 8px;
+      letter-spacing: 1px;
+      text-align: left;
+      vertical-align: middle;
+      color: var(--font-color-dimmed);
+      background-color: var(--odd-tr-bg-color);
+    }
+
+    td {
+      height: 26px;
+      padding: 2px 8px;
+      text-overflow: ellipsis;
+      vertical-align: middle;
+
+      &.db-content-user-messages__buttons {
+        width: 1%;
+        white-space: nowrap;
+      }
+    }
+  }
+}
+
+.db-content-user-messages__no-messages {
+  padding: var(--spacing);
+}
+
+.db-content-user-messages__not-available {
+  padding: var(--spacing);
+  color: var(--font-color);
+}
+
+.db-content-user-messages__icon-acknowledged {
+  margin-right: var(--spacing);
+}
+</style>

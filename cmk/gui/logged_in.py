@@ -2,40 +2,41 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-# mypy: disable-error-code="explicit-override, no-any-return, no-untyped-call, no-untyped-def"
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
 
 """Manage the currently logged in user"""
 
-from __future__ import annotations
-
-import logging
+import contextlib
 import os
 import time
 from collections.abc import Container, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, NewType, override, TypedDict
-
-from livestatus import SiteConfigurations
 
 import cmk.utils.paths
 from cmk.ccc import store
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.ccc.version import __version__, Edition, edition, Version
-from cmk.gui import hooks, permissions
-from cmk.gui.config import active_config
+from cmk.gui import hooks
+from cmk.gui.authorization import request_authorization
 from cmk.gui.ctx_stack import session_attr
-from cmk.gui.exceptions import MKAuthException
+from cmk.gui.exceptions import MKAuthException, MKInsufficientScope
 from cmk.gui.i18n import _
 from cmk.gui.permissions import permission_registry
 from cmk.gui.type_defs import DismissableWarning, UserSpec
-from cmk.gui.utils.permission_verification import BasePerm
-from cmk.gui.utils.roles import roles_of_user, UserPermissions
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.utils.security_log_events import PermissionCheckFailureEvent
 from cmk.gui.utils.selection_id import SelectionId
 from cmk.gui.utils.transaction_manager import TransactionManager
-from cmk.shared_typing.user_frontend_config import UserFrontendConfig
+from cmk.livestatus_client import SiteConfigurations
+from cmk.utils.security_event import log_security_event
+from cmk.web.utils.permission_verification import BasePerm
+from cmk.web.utils.user_frontend_settings_cookie import UserFrontendConfig
 
-_logger = logging.getLogger(__name__)
 _ContactgroupName = str
 UserFileName = Literal[
     "acknowledged_notifications",
@@ -52,7 +53,6 @@ UserFileName = Literal[
     "favorites",
     "foldertree",
     "graph_pin",
-    "graph_size",
     "help",
     "notification_display_options",
     "parameter_column",
@@ -63,6 +63,7 @@ UserFileName = Literal[
     "simulated_event",
     "siteconfig",
     "start_url",
+    "synthetic_monitoring_explorer_presets",
     "tableoptions",
     "test_notification_display_options",
     "transids",
@@ -79,12 +80,21 @@ UserFileName = Literal[
 # a str consisting of `rowselection/` and a SelectionId (uuid)
 _RowSelection = NewType("_RowSelection", str)
 
-# a str that is supposed to be "path safe"
-UserGraphDataRangeFileName = NewType("UserGraphDataRangeFileName", str)
-
 
 class UserUIConfig(TypedDict, total=False):
     dismissed_warnings: set[DismissableWarning]
+
+
+@dataclass(frozen=True)
+class UserDefaultConfig:
+    users: dict[str, UserSpec]
+    default_language: str
+    default_show_mode: str
+
+
+_NO_USERS = UserDefaultConfig(
+    users={}, default_language="en", default_show_mode="default_show_less"
+)
 
 
 class LoggedInUser:
@@ -97,11 +107,15 @@ class LoggedInUser:
     def __init__(
         self,
         user_id: UserId | None,
+        user_permissions: UserPermissions,
         *,
+        defaults: UserDefaultConfig,
         explicitly_given_permissions: Container[str] = frozenset(),
     ) -> None:
         self.id = user_id
+        self._defaults = defaults
         self.transactions = TransactionManager(user_id, self.transids, self.save_transids)
+        self._user_permissions = user_permissions
 
         self.confdir = _confdir_for_user_id(self.id)
         self.role_ids = self._gather_roles(self.id)
@@ -118,6 +132,7 @@ class LoggedInUser:
         self._bi_assumptions: dict[tuple[str, str] | tuple[str, str, str], int] = {}
         self._tableoptions: dict[str, dict[str, Any]] = {}
 
+    @override
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__} {self.id!r}>"
 
@@ -132,15 +147,25 @@ class LoggedInUser:
             raise AttributeError("No user_id on this instance.")
         return self.id
 
+    @property
+    def is_anonymous(self) -> bool:
+        """Whether the request was not authenticated at all.
+
+        Not the same as having no user id: the superuser and a remote site are
+        pseudo users for requests authenticated by the site-internal or the
+        remote-site secret, and have no user id either.
+        """
+        return False
+
     def _gather_roles(self, user_id: UserId | None) -> list[str]:
-        return roles_of_user(user_id)
+        return self._user_permissions.roles_of_user(user_id)
 
     def _load_attributes(self, user_id: UserId | None, role_ids: list[str]) -> UserSpec:
         if user_id is None:
             return {"roles": role_ids}
         attributes: UserSpec | None = self.load_file("cached_profile", None)
         if attributes is None:
-            attributes = active_config.multisite_users.get(
+            attributes = self._defaults.users.get(
                 user_id,
                 {
                     "roles": role_ids,
@@ -152,18 +177,16 @@ class LoggedInUser:
     def get_attribute(self, key: str, deflt: Any = None) -> Any:
         return self.attributes.get(key, deflt)
 
-    def _set_attribute(self, key: str, value: Any) -> None:
-        self.attributes[key] = value  # type: ignore[literal-required]
+    def _set_attribute(self, key: Literal["language", "ntop_alias"], value: Any) -> None:
+        self.attributes[key] = value
 
-    def _unset_attribute(self, key: str) -> None:
-        try:
-            del self.attributes[key]  # type: ignore[misc]
-        except KeyError:
-            pass
+    def _unset_attribute(self, key: Literal["language"]) -> None:
+        with contextlib.suppress(KeyError):
+            del self.attributes[key]
 
     @property
     def language(self) -> str:
-        return self.get_attribute("language", active_config.default_language)
+        return self.get_attribute("language", self._defaults.default_language)
 
     @language.setter
     def language(self, value: str) -> None:
@@ -182,7 +205,7 @@ class LoggedInUser:
 
     @property
     def show_mode(self) -> str:
-        return self.get_attribute("show_mode") or active_config.show_mode
+        return self.get_attribute("show_mode") or self._defaults.default_show_mode
 
     @property
     def show_more_mode(self) -> bool:
@@ -320,7 +343,7 @@ class LoggedInUser:
             self._tree_states = self.load_file("treestates", {})
         return self._tree_states
 
-    def get_tree_states(self, tree):
+    def get_tree_states(self, tree: str) -> dict:
         return self.tree_states.get(tree, {})
 
     def get_tree_state(self, treename: str, id_: str, isopen: bool) -> bool:
@@ -331,13 +354,13 @@ class LoggedInUser:
             isopen = tree_state[id_] == "on"
         return isopen
 
-    def set_tree_state(self, tree, key, val):
+    def set_tree_state(self, tree: str, key: str, val: Any) -> None:
         if tree not in self.tree_states:
             self.tree_states[tree] = {}
 
         self.tree_states[tree][key] = val
 
-    def set_tree_states(self, tree, val):
+    def set_tree_states(self, tree: str, val: dict) -> None:
         self.tree_states[tree] = val
 
     def save_tree_states(self) -> None:
@@ -354,12 +377,12 @@ class LoggedInUser:
         )
 
     @property
-    def bi_assumptions(self):
+    def bi_assumptions(self) -> dict[tuple[str, str] | tuple[str, str, str], int]:
         if not self._bi_assumptions:
             self._bi_assumptions = self.load_file("bi_assumptions", {})
         return self._bi_assumptions
 
-    def save_bi_assumptions(self):
+    def save_bi_assumptions(self) -> None:
         self.save_file("bi_assumptions", self._bi_assumptions)
 
     @property
@@ -395,7 +418,7 @@ class LoggedInUser:
 
         self.save_file(row_selection, vo)
 
-    def cleanup_old_selections(self) -> None:
+    def cleanup_old_selections(self, selection_livetime: int) -> None:
         # Delete all selection files older than the defined livetime.
         if self.confdir is None:
             return
@@ -405,7 +428,7 @@ class LoggedInUser:
             for f in os.listdir(path):
                 if f[1] != "." and f.endswith(".mk"):
                     p = path / f
-                    if time.time() - p.stat().st_mtime > active_config.selection_livetime:
+                    if time.time() - p.stat().st_mtime > selection_livetime:
                         p.unlink()
         except OSError:
             pass  # no directory -> no cleanup
@@ -448,13 +471,24 @@ class LoggedInUser:
             }
         )
 
-    def may(self, pname: str) -> bool:
-        # TODO: Needs to be pulled up!
-        user_permissions = UserPermissions.from_config(active_config, permission_registry)
-        they_may = (pname in self.explicitly_given_permissions) or user_permissions.may_with_roles(
-            self.role_ids, pname
+    def permission_exists(self, permission_name: str) -> bool:
+        return self._user_permissions.permission_exists(permission_name)
+
+    def may(self, permission_name: str) -> bool:
+        """Whether this user may do this, in this request.
+
+        Two independent conditions, and both must hold:
+          - the user's roles grant the permission (_may_by_roles), and
+          - the credential the request authenticated with permits it.
+
+        Subclasses override _may_by_roles, never this method: the second
+        conjunct must not be bypassable by subclassing, and it must survive
+        SuperUserContext swapping the user object out mid-request.
+        """
+        they_may = self._may_by_roles(permission_name) and request_authorization().permits(
+            permission_name
         )
-        hooks.call("permission-checked", pname)
+        hooks.call("permission-checked", permission_name)
         return they_may
 
     def need_permission(self, permission: str | BasePerm) -> None:
@@ -463,22 +497,43 @@ class LoggedInUser:
                 self.need_permission(p.name)
             return
 
-        if not self.may(permission):
-            perm = permissions.permission_registry.get(permission)
-            title = permission if perm is None else perm.title
-            raise MKAuthException(
+        permitted_by_roles = self._may_by_roles(permission)
+        permitted_by_request = request_authorization().permits(permission)
+        hooks.call("permission-checked", permission)
+
+        if permitted_by_roles and permitted_by_request:
+            return
+
+        perm = self._user_permissions._permissions.get(permission)  # noqa: SLF001
+        title = permission if perm is None else perm.title
+        log_security_event(PermissionCheckFailureEvent(permission=title, username=self.id))
+
+        if permitted_by_roles:
+            raise MKInsufficientScope(
                 _(
-                    "We are sorry, but you lack the permission "
-                    "for this operation. If you do not like this "
-                    "then please ask your administrator to provide you with "
-                    "the following permission: '<b>%s</b>'."
+                    "The presented token scope was not granted the "
+                    "permission for this operation: '<b>%(title)s</b>'."
                 )
-                % title
+                % {"title": title}
             )
+        raise MKAuthException(
+            _(
+                "We are sorry, but you lack the permission "
+                "for this operation. If you do not like this "
+                "then please ask your administrator to provide you with "
+                "the following permission: '<b>%(title)s</b>'."
+            )
+            % {"title": title}
+        )
+
+    def _may_by_roles(self, permission_name: str) -> bool:
+        return (
+            permission_name in self.explicitly_given_permissions
+        ) or self._user_permissions.may_with_roles(self.role_ids, permission_name)
 
     def load_file(
         self,
-        name: UserFileName | _RowSelection | UserGraphDataRangeFileName,
+        name: UserFileName | _RowSelection,
         deflt: Any,
         lock: bool = False,
     ) -> Any:
@@ -488,9 +543,7 @@ class LoggedInUser:
             return deflt
         return load_user_file(name, self.id, deflt, lock=lock)
 
-    def save_file(
-        self, name: UserFileName | _RowSelection | UserGraphDataRangeFileName, content: object
-    ) -> None:
+    def save_file(self, name: UserFileName | _RowSelection, content: object) -> None:
         assert self.id is not None
         save_user_file(name, content, self.id)
 
@@ -508,22 +561,13 @@ class LoggedInUser:
         except FileNotFoundError:
             return 0
 
-    def get_docs_base_url(self) -> str:
-        version = (
-            "saas"
-            if edition(cmk.utils.paths.omd_root) == Edition.CSE
-            else Version.from_str(__version__).version_base or "master"
-        )
-        language = "de" if self.language == "de" else "en"
-        return f"https://docs.checkmk.com/{version}/{language}"
-
 
 # Login a user that has all permissions. This is needed for making
 # Livestatus queries from unauthentiated page handlers
 # TODO: Can we somehow get rid of this?
 class LoggedInSuperUser(LoggedInUser):
     def __init__(self) -> None:
-        super().__init__(None)
+        super().__init__(None, UserPermissions({}, {}, {}, []), defaults=_NO_USERS)
         self.alias = "Superuser for internal use"
         self.email = "admin"
 
@@ -536,14 +580,13 @@ class LoggedInSuperUser(LoggedInUser):
         raise TypeError("The profiles of LoggedInSuperUser cannot be saved")
 
     @override
-    def may(self, permission_name: str) -> bool:
-        hooks.call("permission-checked", permission_name)
+    def _may_by_roles(self, permission_name: str) -> bool:
         return True
 
 
 class LoggedInRemoteSite(LoggedInUser):
     def __init__(self, *, site_name: str) -> None:
-        super().__init__(None)
+        super().__init__(None, UserPermissions({}, {}, {}, []), defaults=_NO_USERS)
         self.alias = f"Remote site {site_name}"
         self.email = "?"
         self.site_name = site_name
@@ -556,12 +599,21 @@ class LoggedInRemoteSite(LoggedInUser):
     def save_file(self, name: str, content: Any) -> None:
         raise TypeError("The profiles of LoggedInRemoteSite cannot be saved")
 
+    @override
+    def _may_by_roles(self, permission_name: str) -> bool:
+        return False
+
 
 class LoggedInNobody(LoggedInUser):
     def __init__(self) -> None:
-        super().__init__(None)
+        super().__init__(None, UserPermissions({}, {}, {}, []), defaults=_NO_USERS)
         self.alias = "Unauthenticated user"
         self.email = "nobody"
+
+    @property
+    @override
+    def is_anonymous(self) -> bool:
+        return True
 
     @override
     def _gather_roles(self, _user_id: UserId | None) -> list[str]:
@@ -572,8 +624,7 @@ class LoggedInNobody(LoggedInUser):
         raise TypeError("The profiles of LoggedInNobody cannot be saved")
 
     @override
-    def may(self, permission_name: str) -> bool:
-        hooks.call("permission-checked", permission_name)
+    def _may_by_roles(self, permission_name: str) -> bool:
         return False
 
 
@@ -587,7 +638,7 @@ def _confdir_for_user_id(user_id: UserId | None) -> Path | None:
 
 
 def load_user_file(
-    name: UserFileName | _RowSelection | UserGraphDataRangeFileName,
+    name: UserFileName | _RowSelection,
     user_id: UserId,
     deflt: object,
     *,
@@ -600,8 +651,8 @@ def load_user_file(
     # case a file is corrupted for some reason we rather start over with the default instead of
     # failing at some random places.
     try:
-        return store.load_object_from_file(path, default=deflt, lock=lock)
-    except (ValueError, SyntaxError):
+        return store.load_object_from_file(path, default=deflt, lock=lock, debug=False)
+    except ValueError, SyntaxError:
         return deflt
 
 

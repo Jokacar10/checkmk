@@ -2,6 +2,10 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from enum import Enum
@@ -23,7 +27,7 @@ class FieldsFilter(ABC):
     def is_included(self, field_path: str | None = None) -> bool: ...
 
     @abstractmethod
-    def get_nested_fields(self, field_path: str) -> "FieldsFilter": ...
+    def get_nested_fields(self, field_path: str) -> FieldsFilter: ...
 
     @abstractmethod
     def apply(self, data: _T) -> _T: ...
@@ -35,7 +39,7 @@ class _Included(FieldsFilter):
         return True
 
     @override
-    def get_nested_fields(self, field_path: str) -> "FieldsFilter":
+    def get_nested_fields(self, field_path: str) -> FieldsFilter:
         return self
 
     @override
@@ -57,7 +61,7 @@ class _Excluded(FieldsFilter):
         return False
 
     @override
-    def get_nested_fields(self, field_path: str) -> "FieldsFilter":
+    def get_nested_fields(self, field_path: str) -> FieldsFilter:
         return self
 
     @override
@@ -125,7 +129,7 @@ class _IncludeFields(_SpecificFieldsFilter):
         super().__init__(fields)
 
     @override
-    def get_nested_fields(self, field_path: str) -> "FieldsFilter":
+    def get_nested_fields(self, field_path: str) -> FieldsFilter:
         key, _, remainder = field_path.partition(".")
         if key not in self.fields:
             return _Excluded()
@@ -149,7 +153,7 @@ class _ExcludeFields(_SpecificFieldsFilter):
         super().__init__(fields)
 
     @override
-    def get_nested_fields(self, field_path: str) -> "FieldsFilter":
+    def get_nested_fields(self, field_path: str) -> FieldsFilter:
         key, _, remainder = field_path.partition(".")
         if key not in self.fields:
             return _Included()
@@ -170,7 +174,7 @@ class _Mode(Enum):
 
 class _Field(TypedDict):
     path: list[str]
-    fields: NotRequired["_Fields"]
+    fields: NotRequired[_Fields]
 
 
 type _Fields = list[_Field]
@@ -207,8 +211,7 @@ def _grammar() -> pp.ParserElement:
         .setParseAction(lambda tokens: _Mode.EXCLUDE if tokens else _Mode.INCLUDE)
         .set_results_name("mode")
     )
-    fields = mode + field_struct
-    return fields
+    return mode + field_struct
 
 
 def _merge_fields(a: FieldsFilter, b: FieldsFilter) -> FieldsFilter:

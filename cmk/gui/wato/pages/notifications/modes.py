@@ -2,50 +2,68 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """Modes for managing notification configuration"""
 
 import abc
 import enum
 import json
-import re
 import time
 from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from typing import Any, cast, Literal, NamedTuple, NotRequired, overload, TypedDict
-
-from livestatus import LivestatusResponse, SiteConfiguration, SiteConfigurations
+from typing import Any, cast, Literal, NamedTuple, NotRequired, overload, override, TypedDict
 
 import cmk.gui.view_utils
 import cmk.gui.watolib.audit_log as _audit_log
-import cmk.gui.watolib.changes as _changes
 from cmk.ccc import store
-from cmk.ccc.exceptions import MKGeneralException
-from cmk.ccc.site import SiteId
+from cmk.ccc.exceptions import MKGeneralException, MKTimeout
+from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
-from cmk.ccc.version import Edition, edition
-from cmk.gui import forms, permissions, sites, userdb
+from cmk.ccc.version import Edition
+from cmk.events.notification_result import NotificationContext
+from cmk.events.notify_types import (
+    EventRule,
+    get_rules_related_to_parameter,
+    is_always_bulk,
+    NotificationParameterGeneralInfos,
+    NotificationParameterID,
+    NotificationParameterItem,
+    NotificationParameterSpec,
+    NotificationParameterSpecs,
+    NotificationPluginNameStr,
+    NotifyAnalysisInfo,
+    NotifyPluginInfo,
+)
+from cmk.gui import forms, sites, userdb
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import active_config, Config
 from cmk.gui.default_name import unique_clone_increment_suggestion
 from cmk.gui.exceptions import MKUserError
-from cmk.gui.form_specs.converter import TransformDataForLegacyFormatOrRecomposeFunction
-from cmk.gui.form_specs.vue import (
+from cmk.gui.form_specs import (
     DEFAULT_VALUE,
     parse_data_from_field_id,
     RawDiskData,
     RawFrontendData,
     render_form_spec,
 )
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
+)
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import Request, request
 from cmk.gui.i18n import _, ungettext
 from cmk.gui.logged_in import user
 from cmk.gui.main_menu import main_menu_registry
 from cmk.gui.mkeventd import syslog_facilities, syslog_priorities
+from cmk.gui.notifications import acknowledged_time, number_of_failed_notifications
 from cmk.gui.page_menu import (
     make_display_options_dropdown,
     make_simple_form_page_menu,
@@ -57,44 +75,28 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.quick_setup.v0_unstable._registry import quick_setup_registry
-from cmk.gui.search import (
+from cmk.gui.rule_specs.legacy_converter import convert_to_legacy_valuespec
+from cmk.gui.search.matchers import (
     ABCMatchItemGenerator,
     MatchItem,
+    MatchItemConfig,
     MatchItemGeneratorRegistry,
     MatchItems,
 )
 from cmk.gui.site_config import (
-    distributed_setup_remote_sites,
     has_distributed_setup_remote_sites,
-    site_is_local,
 )
 from cmk.gui.table import Table, table_element
-from cmk.gui.type_defs import ActionResult, HTTPVariables, MainMenu, PermissionName, Users
-from cmk.gui.user_async_replication import user_profile_async_replication_dialog
+from cmk.gui.type_defs import ActionResult, Users
+from cmk.gui.user_sites import activation_sites
 from cmk.gui.userdb import get_user_attributes, UserAttribute
-from cmk.gui.utils.autocompleter_config import ContextAutocompleterConfig
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.notifications import (
-    get_disabled_notifications_infos,
-    get_failed_notification_count,
-    get_total_sent_notifications,
-    OPTIMIZE_NOTIFICATIONS_ENTRIES,
-    SUPPORT_NOTIFICATIONS_ENTRIES,
-)
-from cmk.gui.utils.rule_specs.legacy_converter import convert_to_legacy_valuespec
+from cmk.gui.utils.regex import compile_search_pattern
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.utils.session import session
 from cmk.gui.utils.time import timezone_utc_offset_str
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeactionuri,
-    makeuri,
-    makeuri_contextless,
-)
-from cmk.gui.utils.user_errors import user_errors
 from cmk.gui.valuespec import (
     Age,
     Alternative,
@@ -130,10 +132,10 @@ from cmk.gui.wato._group_selection import ContactGroupSelection
 from cmk.gui.wato.pages.events import ABCEventsMode
 from cmk.gui.wato.pages.user_profile.page_menu import page_menu_dropdown_user_related
 from cmk.gui.wato.pages.users import ModeEditUser
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.automation_commands import AutomationCommand, AutomationCommandRegistry
 from cmk.gui.watolib.automations import (
     do_remote_automation,
-    LocalAutomationConfig,
     make_automation_config,
 )
 from cmk.gui.watolib.check_mk_automations import (
@@ -142,25 +144,48 @@ from cmk.gui.watolib.check_mk_automations import (
     notification_replay,
     notification_test,
 )
+from cmk.gui.watolib.config_domain_name import CORE
 from cmk.gui.watolib.global_settings import load_configuration_settings
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link, make_action_link
-from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
+from cmk.gui.watolib.hosts_and_folders import (
+    FolderTree,
+    make_folder_tree,
+)
+from cmk.gui.watolib.mode import mode_registry, mode_url, ModeRegistry, redirect, WatoMode
 from cmk.gui.watolib.notification_parameter import notification_parameter_registry
 from cmk.gui.watolib.notifications import (
     load_user_notification_rules,
     NotificationParameterConfigFile,
     NotificationRuleConfigFile,
 )
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.profile_replication import start_profile_replication_job
 from cmk.gui.watolib.rulesets import AllRulesets
 from cmk.gui.watolib.sample_config import (
     get_default_notification_rule,
     new_notification_parameter_id,
     new_notification_rule_id,
 )
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
 from cmk.gui.watolib.timeperiods import TimeperiodSelection
-from cmk.gui.watolib.user_scripts import load_notification_scripts
+from cmk.gui.watolib.user_scripts import (
+    load_notification_scripts,
+)
 from cmk.gui.watolib.users import notification_script_choices
+from cmk.livestatus_client import LivestatusResponse, SiteConfiguration, SiteConfigurations
+from cmk.livestatus_client import Query as OldQuery
+from cmk.livestatus_client.expressions import And, LqSafe
+from cmk.livestatus_client.queries import Query
+from cmk.livestatus_client.tables.hosts import Hosts
+from cmk.livestatus_client.tables.services import Services
+from cmk.ruleset_matcher.labels import Labels
 from cmk.rulesets.v1.rule_specs import NotificationParameters
+from cmk.shared_typing.main_menu import NavItem
 from cmk.shared_typing.notifications import (
     NotificationCoreStats,
     NotificationCoreStatsI18n,
@@ -174,23 +199,99 @@ from cmk.shared_typing.notifications import (
     RuleSection,
     RuleTopic,
 )
-from cmk.utils import paths
-from cmk.utils.labels import Labels
-from cmk.utils.notify import NotificationContext
-from cmk.utils.notify_types import (
-    EventRule,
-    get_rules_related_to_parameter,
-    is_always_bulk,
-    NotificationParameterGeneralInfos,
-    NotificationParameterID,
-    NotificationParameterItem,
-    NotificationParameterSpec,
-    NotificationParameterSpecs,
-    NotificationPluginNameStr,
-    NotifyAnalysisInfo,
-    NotifyPluginInfo,
-)
+from cmk.utils.automation_config import LocalAutomationConfig
 from cmk.utils.statename import host_state_name, service_state_name
+from cmk.web.utils.autocompleter_config import ContextAutocompleterConfig
+from cmk.web.utils.confirm_links import ConfirmLink, make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import (
+    HTTPVariable,
+    makeactionuri,
+    makeactionuri_contextless,
+    makeuri,
+    makeuri_contextless,
+)
+
+OPTIMIZE_NOTIFICATIONS_ENTRIES: dict[str, list[str]] = {
+    _("Balance short-term spikes"): [
+        "extra_host_conf:first_notification_delay",
+        "extra_service_conf:first_notification_delay",
+        "cmc_host_flap_settings",
+        "cmc_service_flap_settings",
+        "extra_host_conf:max_check_attempts",
+        "extra_service_conf:max_check_attempts",
+    ],
+    _("Restrict generation of notifications"): [
+        "extra_host_conf:notifications_enabled",
+        "extra_service_conf:notifications_enabled",
+        "extra_host_conf:notification_options",
+        "extra_service_conf:notification_options",
+    ],
+    _("Monitor"): [
+        "active_checks:notify_count",
+    ],
+}
+
+SUPPORT_NOTIFICATIONS_ENTRIES: dict[str, list[str]] = {
+    _("Escalations"): [
+        "extra_host_conf:notification_interval",
+        "extra_service_conf:notification_interval",
+    ],
+    _("Time dependencies"): [
+        "extra_host_conf:notification_period",
+        "extra_service_conf:notification_period",
+    ],
+    _("Contact groups"): [
+        "host_contactgroups",
+        "service_contactgroups",
+    ],
+}
+
+
+def get_disabled_notifications_infos() -> tuple[int, list[str]]:
+    query_str = "GET status\nColumns: enable_notifications\n"
+    with sites.prepend_site():
+        notification_status = sites.live().query(query_str)
+    sites_with_disabled_notifications = []
+    for status in notification_status:
+        if status[1] == 0:
+            sites_with_disabled_notifications.append(status[0])
+
+    return len(notification_status), sites_with_disabled_notifications
+
+
+def get_failed_notification_count() -> int:
+    return number_of_failed_notifications(after=acknowledged_time())
+
+
+def get_total_sent_notifications(from_timestamp: int) -> int:
+    query = (
+        "GET log\n"
+        "Filter: class = 3\n"
+        f"Filter: log_time >= {from_timestamp}\n"
+        "Filter: log_type = HOST NOTIFICATION RESULT\n"
+        "Filter: log_type = SERVICE NOTIFICATION RESULT\n"
+        "Or: 2\n"
+        # do not show internal notification events (just end user notifications)
+        "Filter: log_command_name != check-mk-notify\n"
+        "Stats: class = 3\n"
+    )
+    try:
+        send_per_site_list = sites.live().query(query)
+    except MKTimeout:
+        raise
+    except Exception as exc:
+        raise MKGeneralException(_("The query returned no data.")) from exc
+
+    if not send_per_site_list:
+        return 0
+
+    return sum(sum(site) for site in send_per_site_list)
 
 
 def register(
@@ -213,37 +314,41 @@ def register(
     mode_registry.register(ModeEditNotificationParameter)
 
     match_item_generator_registry.register(
-        MatchItemGeneratorNotificationParameter("notification_parameter")
+        MatchItemGeneratorNotificationParameter("notification_parameter", provider="setup")
     )
     automation_command_registry.register(AutomationNotificationTest)
 
 
 class NotificationRuleLinks(NamedTuple):
-    delete: str
+    delete: ConfirmLink
     edit: str
     drag: str
-    clone: str
+    clone: str | ConfirmLink
 
 
 class ABCNotificationsMode(ABCEventsMode[EventRule]):
-    def __init__(self) -> None:
-        super().__init__()
-
-        # Make sure that all dynamic permissions are available
-        permissions.load_dynamic_permissions()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        # Set before the base class reads the request vars, so _from_vars can use it.
+        self._tree = make_folder_tree(ctx.config)
+        super().__init__(edition, ctx)
 
     @classmethod
+    @override
     def _rule_match_conditions(
-        cls, service_levels: Sequence[tuple[int, str]]
+        cls,
+        edition: Edition,
+        sites: SiteConfigurations,
+        tree: FolderTree,
+        service_levels: Sequence[tuple[int, str]],
     ) -> list[DictionaryEntry | tuple[str, ListChoice]]:
         return (
-            cls._generic_rule_match_conditions(service_levels)
+            cls._generic_rule_match_conditions(edition, sites, tree, service_levels)
             + cls._event_rule_match_conditions(flavour="notify")
-            + cls._notification_rule_match_conditions()
+            + cls._notification_rule_match_conditions(edition)
         )
 
     @classmethod
-    def _notification_rule_match_conditions(cls) -> list[DictionaryEntry]:
+    def _notification_rule_match_conditions(cls, edition: Edition) -> list[DictionaryEntry]:
         return [
             (
                 "match_escalation",
@@ -312,11 +417,11 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
                     mode=RegExp.prefix,
                 ),
             ),
-        ] + cls._match_event_console_elements()
+        ] + cls._match_event_console_elements(edition)
 
     @classmethod
-    def _match_event_console_elements(cls) -> list[DictionaryEntry]:
-        if edition(paths.omd_root) is Edition.CSE:  # disabled in CSE
+    def _match_event_console_elements(cls, edition: Edition) -> list[DictionaryEntry]:
+        if edition is Edition.CLOUD:  # disabled in Cloud
             return []
 
         def migrate_ec_rule_id_match(val: list[TextInput] | TextInput) -> list[TextInput]:
@@ -414,7 +519,7 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
     def _render_notification_rules(
         self,
         rules: list[EventRule],
-        service_levels: Sequence[tuple[int, str]],
+        config: Config,
         userid: str = "",
         show_title: bool = False,
         show_buttons: bool = True,
@@ -426,10 +531,18 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
             html.show_message(_("You have not created any rules yet."))
             return
 
-        vs_match_conditions = Dictionary(elements=self._rule_match_conditions(service_levels))
+        vs_match_conditions = Dictionary(
+            elements=self._rule_match_conditions(
+                self._edition,
+                config.sites,
+                self._tree,
+                config.mkeventd_service_levels,
+            )
+        )
 
+        all_users = userdb.load_users()
         title = self._table_title(show_title, profilemode, userid)
-        with table_element(title=title, limit=None, sortable=False) as table:
+        with table_element(title=title, limit=0) as table:
             if analyse:
                 analyse_rules, _analyse_plugins = analyse
 
@@ -440,11 +553,28 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
                 # Analyse
                 if analyse:
                     table.cell(css=["buttons"])
-                    what, _anarule, reason = analyse_rules[nr + start_nr]
-                    if what == "match":
-                        html.icon("checkmark", _("This rule matches"))
-                    elif what == "miss":
-                        html.icon("hyphen", _("This rule does not match: %s") % reason)
+                    idx = nr + start_nr
+                    if idx < len(analyse_rules):  # type: ignore[possibly-undefined]
+                        what, _anarule, reason = analyse_rules[idx]
+                        if what == "match":
+                            html.static_icon(
+                                StaticIcon(IconNames.checkmark), title=_("This rule matches")
+                            )
+                        elif what == "miss":
+                            html.static_icon(
+                                StaticIcon(IconNames.hyphen),
+                                title=_("This rule does not match: %(reason)s")
+                                % {"reason": reason},
+                            )
+                    else:
+                        html.static_icon(
+                            StaticIcon(IconNames.warning),
+                            title=_(
+                                "This rule is not yet known on the target site. "
+                                "Activate pending changes or complete the user "
+                                "profile replication to synchronize it."
+                            ),
+                        )
 
                 table.cell("#", css=["narrow nowrap"])
 
@@ -452,14 +582,20 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
                     html.write_text_permissive(nr)
                     table.cell(_("Actions"), css=["buttons"])
                     links = self._rule_links(rule, nr, profilemode, userid)
-                    html.icon_button(links.edit, _("Edit this notification rule"), "edit")
+                    html.icon_button(
+                        links.edit, _("Edit this notification rule"), StaticIcon(IconNames.edit)
+                    )
                     html.icon_button(
                         links.clone,
                         _("Create a copy of this notification rule"),
-                        "clone",
+                        StaticIcon(IconNames.clone),
                     )
-                    html.icon_button(links.delete, _("Delete this notification rule"), "delete")
-                    html.element_dragger_url("tr", base_url=links.drag)
+                    html.icon_button(
+                        links.delete,
+                        _("Delete this notification rule"),
+                        StaticIcon(IconNames.delete),
+                    )
+                    table.element_dragger_url("tr", base_url=links.drag)
                 else:
                     table.cell("", css=["buttons"])
                     for _x in range(4):
@@ -467,16 +603,16 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
 
                 table.cell("", css=["narrow"])
                 if rule.get("disabled"):
-                    html.icon(
-                        "cross",
-                        _("This rule is currently disabled and will not be applied"),
+                    html.static_icon(
+                        StaticIcon(IconNames.cross),
+                        title=_("This rule is currently disabled and will not be applied"),
                     )
                 else:
                     html.empty_icon_button()
 
                 notify_plugin_name, notify_method = rule["notify_plugin"]
 
-                parameter_url = makeuri(
+                parameter_url = makeuri_contextless(
                     request,
                     [
                         ("mode", "notification_parameters"),
@@ -497,22 +633,22 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
 
                 table.cell(_("Effect"), css=["narrow"])
                 if notify_method is None:
-                    html.icon(
-                        "cancel_notifications",
-                        _("Cancel notifications for this plug-in type"),
+                    html.static_icon(
+                        StaticIcon(IconNames.cancel_notifications),
+                        title=_("Cancel notifications for this plug-in type"),
                     )
                 else:
-                    html.icon(
-                        {
-                            "icon": "notifications",
-                            "emblem": "enable",
-                        },
-                        _("Create a notification"),
+                    html.static_icon(
+                        StaticIcon(IconNames.notifications, emblem="enable"),
+                        title=_("Create a notification"),
                     )
 
                 table.cell(_("Bulk"), css=["narrow"])
                 if "bulk" in rule or "bulk_period" in rule:
-                    html.icon("bulk", _("This rule configures bulk notifications."))
+                    html.static_icon(
+                        StaticIcon(IconNames.bulk),
+                        title=_("This rule configures bulk notifications."),
+                    )
 
                 table.cell(_("Description"))
                 url = rule.get("docu_url")
@@ -520,14 +656,14 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
                     html.icon_button(
                         url,
                         _("Context information about this rule"),
-                        "url",
+                        StaticIcon(IconNames.url),
                         target="_blank",
                     )
                     html.write_text_permissive("&nbsp;")
                 html.write_text_permissive(rule["description"])
                 table.cell(_("Contacts"))
 
-                infos = self._rule_infos(rule)
+                infos = self._rule_infos(rule, all_users)
                 if not infos:
                     html.i(_("(no one)"))
                 else:
@@ -539,11 +675,11 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
                 table.cell(_("Conditions"), css=["rule_conditions"])
                 num_conditions = len([key for key in rule if key.startswith("match_")])
                 if num_conditions:
-                    title = _("%d conditions") % num_conditions
+                    title = _("%(num_conditions)d conditions") % {"num_conditions": num_conditions}
                     with foldable_container(
                         treename="rule_%s_%d" % (userid, nr),
                         id_=str(nr),
-                        isopen=False,
+                        isopen=user.get_tree_state("rule_%s_%d" % (userid, nr), str(nr), False),
                         title=title,
                         indent=False,
                     ):
@@ -563,34 +699,42 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
         except IndexError:
             return _("Plain email")
 
+    @override
     def _add_change(
-        self, *, action_name: str, text: str, use_git: bool, site_configs: SiteConfigurations
+        self,
+        *,
+        action_name: str,
+        text: str,
+        pending_changes: PendingChanges,
+        site_configs: SiteConfigurations,
     ) -> None:
-        _changes.add_change(
-            action_name=action_name,
-            text=text,
-            user_id=user.id,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name=action_name,
+                text=text,
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
 
     def _vs_notification_bulkby(self) -> ListChoice:
         return ListChoice(
-            title=_("Create separate notification bulks based on"),
+            title=_("Create separate bulk notifications based on"),
             choices=[
                 ("folder", _("Folder")),
                 ("host", _("Host")),
                 ("service", _("Service name")),
                 ("sl", _("Service level")),
                 ("check_type", _("Check type")),
-                ("state", _("Host/Service state")),
+                ("state", _("Host/service state")),
             ]
             + (
                 [
                     ("ec_contact", _("Event Console contact")),
                     ("ec_comment", _("Event Console comment")),
                 ]
-                if edition(paths.omd_root) is not Edition.CSE  # disabled in CSE
+                if self._edition is not Edition.CLOUD  # disabled in Cloud
                 else []
             ),
             default_value=["host"],
@@ -603,20 +747,34 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
             return _("Notification rules")
         if userid:
             url = makeuri(request, [("mode", "user_notifications"), ("user", userid)])
-            code = html.render_icon_button(url, _("Edit this user's notifications"), "edit")
-            return code + _("Notification rules of user %s") % userid
+            code = html.render_icon_button(
+                url, _("Edit this user's notifications"), StaticIcon(IconNames.edit)
+            )
+            return code + _("Notification rules of user %(userid)s") % {"userid": userid}
         return _("Global notification rules")
 
-    def _rule_infos(self, rule: EventRule) -> list[str]:
-        infos = []
+    def _rule_infos(self, rule: EventRule, all_users: Users) -> list[str | HTML]:
+        infos: list[str | HTML] = []
         if rule.get("contact_object"):
             infos.append(_("all contacts of the notified object"))
         if rule.get("contact_all"):
             infos.append(_("all users"))
         if rule.get("contact_all_with_email"):
-            infos.append(_("all users with and email address"))
+            infos.append(_("all users with an email address"))
         if rule.get("contact_users"):
-            infos.append(_("users: ") + (", ".join(rule["contact_users"])))
+            contact_users_list = rule["contact_users"]
+            info = HTML.with_escaping(_("users: "))
+            if (
+                len(contact_users_list) == 1
+                and (explicit_user := contact_users_list[0]) not in all_users
+            ):
+                info += html.render_static_icon(
+                    StaticIcon(IconNames.warning),
+                    title=_("User %(explicit_user)s does not exist.")
+                    % {"explicit_user": explicit_user},
+                )
+            info += HTML.with_escaping(", ".join(rule["contact_users"]))
+            infos.append(info)
         if rule.get("contact_groups"):
             infos.append(_("contact groups: ") + (", ".join(rule["contact_groups"])))
         if rule.get("contact_emails"):
@@ -626,7 +784,7 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
     def _actions_allowed(self, rule: EventRule) -> bool:
         # In case a notification plug-in does not exist anymore the permission is completely missing.
         permission_name = "notification_plugin.%s" % rule["notify_plugin"][0]
-        return permission_name not in permissions.permission_registry or user.may(permission_name)
+        return not user.permission_exists(permission_name) or user.may(permission_name)
 
     def _rule_links(
         self,
@@ -651,49 +809,63 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
         else:
             mode = "notification_rule_quick_setup"
 
-        back_mode: HTTPVariables = []
+        back_mode: list[HTTPVariable] = []
         mode_from_vars = request.var("mode")
-        if mode_from_vars in ["analyze_notifications", "test_notifications"]:
+        if mode_from_vars:
             back_mode.append(("back_mode", mode_from_vars))
 
-        def _delete_url() -> str:
-            httpvars: HTTPVariables = [
+        def _delete_url() -> ConfirmLink:
+            httpvars: list[HTTPVariable] = [
                 ("mode", listmode),
                 ("user", userid),
                 ("_delete", nr),
             ]
+            if search := request.get_str_input("search", ""):
+                httpvars.append(("search", search))
             return make_confirm_delete_link(
-                url=make_action_link(httpvars + back_mode),
-                title=_("Delete notification rule #%d") % nr,
+                i18n=_,
+                url=makeactionuri_contextless(
+                    request, transactions.get(), httpvars + back_mode, filename="wato.py"
+                ),
+                title=_("Delete notification rule #%(nr)d") % {"nr": nr},
                 suffix=rule.get("description", ""),
             )
 
         def _drag_url() -> str:
-            httpvars: HTTPVariables = [
+            httpvars: list[HTTPVariable] = [
                 ("mode", listmode),
                 ("analyse", anavar),
                 ("user", userid),
                 ("_move", nr),
             ]
-            return make_action_link(httpvars + back_mode)
+            if search := request.get_str_input("search", ""):
+                httpvars.append(("search", search))
+            return makeactionuri_contextless(
+                request, transactions.get(), httpvars + back_mode, filename="wato.py"
+            )
 
         def _edit_url() -> str:
-            httpvars: HTTPVariables = [
+            httpvars: list[HTTPVariable] = [
                 ("mode", mode),
                 ("edit", nr),
                 ("user", userid),
             ]
-            return folder_preserving_link(httpvars + back_mode)
+            if search := request.get_str_input("search", ""):
+                httpvars.append(("search", search))
+            return makeuri_contextless(request, httpvars + back_mode, filename="wato.py")
 
-        def _clone_url() -> str:
-            httpvars: HTTPVariables = [
+        def _clone_url() -> ConfirmLink:
+            httpvars: list[HTTPVariable] = [
                 ("mode", mode),
                 ("clone", nr),
                 ("user", userid),
             ]
+            if search := request.get_str_input("search", ""):
+                httpvars.append(("search", search))
             return make_confirm_delete_link(
-                url=folder_preserving_link(httpvars + back_mode),
-                title=_("Clone & edit notification rule #%d") % nr,
+                i18n=_,
+                url=makeuri_contextless(request, httpvars + back_mode, filename="wato.py"),
+                title=_("Clone & edit notification rule #%(nr)d") % {"nr": nr},
                 suffix=rule.get("description", ""),
                 confirm_button=_("Yes, clone & edit"),
                 cancel_button=_("No, don't clone"),
@@ -709,22 +881,36 @@ class ABCNotificationsMode(ABCEventsMode[EventRule]):
 
 class ModeNotifications(ABCNotificationsMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "notifications"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         options = user.load_file("notification_display_options", {})
         self._show_user_rules = options.get("show_user_rules", False)
 
+    @override
     def title(self) -> str:
         return _("Notifications")
 
+    @override
+    def _breadcrumb_url(self) -> str:
+        search = request.get_str_input("search", "")
+        if search:
+            return self.mode_url(search=search)
+        return self.mode_url()
+
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
+        search_vars: list[HTTPVariable] = (
+            [("search", search)] if (search := request.get_str_input("search", "")) else []
+        )
         menu = PageMenu(
             dropdowns=[
                 PageMenuDropdown(
@@ -736,10 +922,16 @@ class ModeNotifications(ABCNotificationsMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add notification rule"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [("mode", "notification_rule_quick_setup")]
+                                        makeuri_contextless(
+                                            request,
+                                            [
+                                                ("mode", "notification_rule_quick_setup"),
+                                                ("back_mode", self.name()),
+                                            ]
+                                            + search_vars,
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -747,15 +939,17 @@ class ModeNotifications(ABCNotificationsMode):
                                 ),
                                 PageMenuEntry(
                                     title=_("Parameters for notification methods"),
-                                    icon_name="clipboard",
+                                    icon_name=StaticIcon(IconNames.clipboard),
                                     item=make_simple_link(
-                                        folder_preserving_link(
+                                        makeuri_contextless(
+                                            request,
                                             [
                                                 (
                                                     "mode",
                                                     ModeNotificationParametersOverview.name(),
                                                 )
-                                            ]
+                                            ],
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -769,18 +963,26 @@ class ModeNotifications(ABCNotificationsMode):
                                 PageMenuEntry(
                                     title=_("Test notifications"),
                                     name="test_notifications",
-                                    icon_name="analysis",
+                                    icon_name=StaticIcon(IconNames.analysis),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "test_notifications")])
+                                        makeuri_contextless(
+                                            request,
+                                            [("mode", "test_notifications")],
+                                            filename="wato.py",
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
                                 ),
                                 PageMenuEntry(
                                     title=_("Analyze recent notifications"),
-                                    icon_name="analyze",
+                                    icon_name=StaticIcon(IconNames.analyze),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "analyze_notifications")])
+                                        makeuri_contextless(
+                                            request,
+                                            [("mode", "analyze_notifications")],
+                                            filename="wato.py",
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -810,52 +1012,48 @@ class ModeNotifications(ABCNotificationsMode):
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
         yield PageMenuEntry(
             title=_("Fallback email address for notifications"),
-            icon_name="configuration",
+            icon_name=StaticIcon(IconNames.configuration),
             item=make_simple_link(
-                folder_preserving_link(
-                    [
-                        ("mode", "edit_configvar"),
-                        ("varname", "notification_fallback_email"),
-                    ]
+                makeuri_contextless(
+                    request,
+                    [("varname", "notification_fallback_email")],
+                    filename="global_settings.py",
                 )
             ),
         )
 
         yield PageMenuEntry(
             title=_("Failed notification horizon"),
-            icon_name="configuration",
+            icon_name=StaticIcon(IconNames.configuration),
             item=make_simple_link(
-                folder_preserving_link(
-                    [
-                        ("mode", "edit_configvar"),
-                        ("varname", "failed_notification_horizon"),
-                    ]
+                makeuri_contextless(
+                    request,
+                    [("varname", "failed_notification_horizon")],
+                    filename="global_settings.py",
                 )
             ),
         )
 
         yield PageMenuEntry(
             title=_("Notification log level"),
-            icon_name="configuration",
+            icon_name=StaticIcon(IconNames.configuration),
             item=make_simple_link(
-                folder_preserving_link(
-                    [
-                        ("mode", "edit_configvar"),
-                        ("varname", "notification_logging"),
-                    ]
+                makeuri_contextless(
+                    request,
+                    [("varname", "notification_logging")],
+                    filename="global_settings.py",
                 )
             ),
         )
 
         yield PageMenuEntryCEEOnly(
             title=_("Logging of the notification mechanics"),
-            icon_name="configuration",
+            icon_name=StaticIcon(IconNames.configuration),
             item=make_simple_link(
-                folder_preserving_link(
-                    [
-                        ("mode", "edit_configvar"),
-                        ("varname", "cmc_debug_notifications"),
-                    ]
+                makeuri_contextless(
+                    request,
+                    [("varname", "cmc_debug_notifications")],
+                    filename="global_settings.py",
                 )
             ),
         )
@@ -869,11 +1067,13 @@ class ModeNotifications(ABCNotificationsMode):
                 entries=[
                     PageMenuEntry(
                         title=_("Show user rules"),
-                        icon_name=("toggle_on" if self._show_user_rules else "toggle_off"),
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_user_rules else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     (
                                         "_show_user",
@@ -887,11 +1087,12 @@ class ModeNotifications(ABCNotificationsMode):
             ),
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         if request.has_var("_show_user"):
-            if transactions.check_transaction():
+            if transactions.check_transaction(request):
                 self._show_user_rules = bool(request.var("_show_user"))
                 self._save_notification_display_options()
 
@@ -903,13 +1104,22 @@ class ModeNotifications(ABCNotificationsMode):
                 lambda c: NotificationRuleConfigFile().save(
                     c, pprint_value=config.wato_pprint_config
                 ),
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(config, omd_site(), user.id),
                 site_configs=config.sites,
             )
 
+        search = request.get_str_input("search", "")
         if back_mode := request.var("back_mode"):
-            return redirect(mode_url(back_mode, user=request.get_str_input_mandatory("user")))
+            return redirect(
+                mode_url(
+                    back_mode,
+                    user=request.get_str_input_mandatory("user"),
+                    **({"search": search} if search else {}),
+                )
+            )
 
+        if search:
+            return redirect(self.mode_url(search=search))
         return redirect(self.mode_url())
 
     def _get_notification_rules(self) -> list[EventRule]:
@@ -923,14 +1133,15 @@ class ModeNotifications(ABCNotificationsMode):
             },
         )
 
+    @override
     def page(self, config: Config) -> None:
-        self._show_overview()
-        self._show_rules(analyse=None, service_levels=config.mkeventd_service_levels)
+        self._show_overview(self._tree)
+        self._show_rules(analyse=None, config=config)
 
-    def _show_overview(self) -> None:
+    def _show_overview(self, tree: FolderTree) -> None:
         html.vue_component(
             component_name="cmk-notification-overview",
-            data=asdict(_get_vue_data()),
+            data=asdict(_get_vue_data(tree)),
         )
 
     def _get_date(self, context: NotificationContext) -> str:
@@ -949,13 +1160,13 @@ class ModeNotifications(ABCNotificationsMode):
     def _add_state_cells(self, table: Table, nottype: str) -> None:
         if nottype.startswith("DOWNTIME"):
             table.cell(_("State"))
-            html.icon("downtime", _("Downtime"))
+            html.static_icon(StaticIcon(IconNames.downtime), title=_("Downtime"))
         elif nottype.startswith("ACK"):
             table.cell(_("State"))
-            html.icon("ack", _("Acknowledgment"))
+            html.static_icon(StaticIcon(IconNames.ack), title=_("Acknowledgment"))
         elif nottype.startswith("FLAP"):
             table.cell(_("State"))
-            html.icon("flapping", _("Flapping"))
+            html.static_icon(StaticIcon(IconNames.flapping), title=_("Flapping"))
         else:
             table.cell(_("State"), "")
 
@@ -972,6 +1183,7 @@ class ModeNotifications(ABCNotificationsMode):
             cmk.gui.view_utils.format_plugin_output(
                 output,
                 request=request,
+                must_escape=True,  # Not sure how to determine this here, so let's go with the safe option
                 shall_escape=escape_plugin_output,
             ),
         )
@@ -993,31 +1205,53 @@ class ModeNotifications(ABCNotificationsMode):
                 html.open_tr()
             html.th(key)
             html.td(val)
+        if context:
+            html.close_tr()
         html.close_table()
 
     def _show_rules(
-        self, analyse: NotifyAnalysisInfo | None, service_levels: Sequence[tuple[int, str]]
+        self,
+        analyse: NotifyAnalysisInfo | None,
+        config: Config,
     ) -> None:
-        start_nr = 0
         rules = self._get_notification_rules()
+        user_rules_by_user = (
+            sorted(load_user_notification_rules().items(), key=lambda u: u[0])
+            if self._show_user_rules
+            else []
+        )
+        if analyse is not None:
+            expected = len(rules) + sum(len(ur) for _, ur in user_rules_by_user)
+            if len(analyse[0]) < expected:
+                html.show_warning(
+                    _(
+                        "The target site does not know about all notification "
+                        "rules shown below. These rules were created locally "
+                        "but not yet synchronized to the target site. Activate "
+                        "pending changes (or complete the user profile "
+                        "replication for personal rules) to synchronize them."
+                    )
+                )
+        start_nr = 0
         self._render_notification_rules(
-            rules, service_levels, show_title=True, analyse=analyse, start_nr=start_nr
+            rules,
+            config,
+            show_title=True,
+            analyse=analyse,
+            start_nr=start_nr,
         )
         start_nr += len(rules)
-        if self._show_user_rules:
-            for user_id, user_rules in sorted(
-                load_user_notification_rules().items(), key=lambda u: u[0]
-            ):
-                self._render_notification_rules(
-                    user_rules,
-                    service_levels,
-                    user_id,
-                    show_title=True,
-                    show_buttons=False,
-                    analyse=analyse,
-                    start_nr=start_nr,
-                )
-                start_nr += len(user_rules)
+        for user_id, user_rules in user_rules_by_user:
+            self._render_notification_rules(
+                user_rules,
+                config,
+                userid=user_id,
+                show_title=True,
+                show_buttons=False,
+                analyse=analyse,
+                start_nr=start_nr,
+            )
+            start_nr += len(user_rules)
 
     def _vs_notification_scripts(self) -> DropdownChoice[str]:
         return DropdownChoice(
@@ -1026,8 +1260,14 @@ class ModeNotifications(ABCNotificationsMode):
             default_value="mail",
         )
 
-    def _show_resulting_notifications(self, result: NotifyAnalysisInfo) -> None:
-        with table_element(table_id="plugins", title=_("Predicted notifications")) as table:
+    def _show_resulting_notifications(
+        self, result: NotifyAnalysisInfo, *, table_row_limit: int
+    ) -> None:
+        with table_element(
+            table_id="plugins",
+            title=_("Predicted notifications"),
+            limit=table_row_limit,
+        ) as table:
             for contact, plugin, parameters, bulk in result[1]:
                 table.row()
                 if contact.startswith("mailto:"):
@@ -1035,7 +1275,7 @@ class ModeNotifications(ABCNotificationsMode):
                 table.cell(_("Recipient"), contact.replace(",", ", "))
                 table.cell(_("Method"), self._vs_notification_scripts().value_to_html(plugin))
                 table.cell(_("Parameters"), ", ".join(list(parameters)))
-                table.cell(_("Bulking"))
+                table.cell(_("Building bulks"))
                 if bulk:
                     html.write_text_permissive(_("Time horizon") + ": ")
                     if is_always_bulk(bulk):
@@ -1061,7 +1301,7 @@ def _fallback_mail_contacts_configured() -> bool:
     return False
 
 
-def _get_vue_data() -> Notifications:
+def _get_vue_data(tree: FolderTree) -> Notifications:
     all_sites_count, sites_with_disabled_notifications = get_disabled_notifications_infos()
     total_send_notifications = _get_total_sent_notifications_last_seven_days()
     return Notifications(
@@ -1082,19 +1322,13 @@ def _get_vue_data() -> Notifications:
                 ),
                 setup_link=makeuri_contextless(
                     request,
-                    [
-                        ("varname", "notification_fallback_email"),
-                        ("mode", "edit_configvar"),
-                    ],
-                    filename="wato.py",
+                    [("varname", "notification_fallback_email")],
+                    filename="global_settings.py",
                 ),
                 do_not_show_again_link=makeuri_contextless(
                     request,
-                    [
-                        ("varname", "notification_fallback_email"),
-                        ("mode", "edit_configvar"),
-                    ],
-                    filename="wato.py",
+                    [("varname", "notification_fallback_email")],
+                    filename="global_settings.py",
                 ),
             )
             if not _fallback_mail_contacts_configured()
@@ -1111,6 +1345,7 @@ def _get_vue_data() -> Notifications:
                     ("filled_in", "filter"),
                     ("_active", "logtime;log_notification_phase;log_class;log_type"),
                     ("logtime_from", "7"),
+                    ("logtime_from_range", "86400"),
                     ("is_log_notification_phase", "0"),
                     ("logclass3", "on"),
                     ("log_type", ".*NOTIFICATION RESULT$"),
@@ -1135,29 +1370,33 @@ def _get_vue_data() -> Notifications:
                 title=_("Core status of notifications"),
                 sites_column_title=_("Sites"),
                 status_column_title=_("Notification core status"),
-                ok_msg=_("Notifications enabled on %d of %d %s")
-                % (
-                    all_sites_count,
-                    all_sites_count,
-                    site_prefix := ungettext("site", "sites", all_sites_count),
-                ),
-                warning_msg=_("Notifications disabled on %d of %d %s")
-                % (
-                    len(sites_with_disabled_notifications),
-                    all_sites_count,
-                    site_prefix,
-                ),
+                ok_msg=_(
+                    "Notifications enabled on %(enabled_count)d of %(total_count)d %(site_prefix)s"
+                )
+                % {
+                    "enabled_count": all_sites_count,
+                    "total_count": all_sites_count,
+                    "site_prefix": (site_prefix := ungettext("site", "sites", all_sites_count)),
+                },
+                warning_msg=_(
+                    "Notifications disabled on %(disabled_count)d of %(total_count)d %(site_prefix)s"
+                )
+                % {
+                    "disabled_count": len(sites_with_disabled_notifications),
+                    "total_count": all_sites_count,
+                    "site_prefix": site_prefix,
+                },
                 disabled_msg=_("Disabled via master control"),
             ),
         ),
         rule_sections=[
             RuleSection(
                 i18n=_("Optimize notifications"),
-                topics=_get_ruleset_infos(OPTIMIZE_NOTIFICATIONS_ENTRIES),
+                topics=_get_ruleset_infos(tree, OPTIMIZE_NOTIFICATIONS_ENTRIES),
             ),
             RuleSection(
                 i18n=_("Supporting rules"),
-                topics=_get_ruleset_infos(SUPPORT_NOTIFICATIONS_ENTRIES),
+                topics=_get_ruleset_infos(tree, SUPPORT_NOTIFICATIONS_ENTRIES),
             ),
         ],
         user_id=str(user.id),
@@ -1171,8 +1410,8 @@ def _get_total_sent_notifications_last_seven_days() -> int:
     return get_total_sent_notifications(from_timestamp=from_timestamp)
 
 
-def _get_ruleset_infos(entries: dict[str, list[str]]) -> list[RuleTopic]:
-    all_rulesets = AllRulesets.load_all_rulesets()
+def _get_ruleset_infos(tree: FolderTree, entries: dict[str, list[str]]) -> list[RuleTopic]:
+    all_rulesets = AllRulesets.load_all_rulesets(tree)
     rule_topic_list: list[RuleTopic] = []
     for section, ruleset in entries.items():
         rule_list: list[Rule] = []
@@ -1184,11 +1423,12 @@ def _get_ruleset_infos(entries: dict[str, list[str]]) -> list[RuleTopic]:
                 continue
             # Should not happen
             if rule is None:
-                continue
+                continue  # type: ignore[unreachable]
 
             rule_list.append(
                 Rule(
-                    i18n=rule.title() or _("Unknown rule with ID %s") % rule_id,
+                    i18n=rule.title()
+                    or _("Unknown rule with ID %(rule_id)s") % {"rule_id": rule_id},
                     count=str(rule.num_rules()),
                     link=makeuri_contextless(
                         request,
@@ -1207,23 +1447,27 @@ def _get_ruleset_infos(entries: dict[str, list[str]]) -> list[RuleTopic]:
 
 
 class ModeAnalyzeNotifications(ModeNotifications):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         options = user.load_file("analyze_notification_display_options", {})
         self._show_bulks = options.get("show_bulks", False)
         self._show_user_rules = options.get("show_user_rules", False)
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "analyze_notifications"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotifications
 
+    @override
     def title(self) -> str:
         return _("Analyze recent notifications")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
@@ -1236,10 +1480,15 @@ class ModeAnalyzeNotifications(ModeNotifications):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add notification rule"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [("mode", "notification_rule_quick_setup")]
+                                        makeuri_contextless(
+                                            request,
+                                            [
+                                                ("mode", "notification_rule_quick_setup"),
+                                                ("back_mode", self.name()),
+                                            ],
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=False,
@@ -1253,9 +1502,13 @@ class ModeAnalyzeNotifications(ModeNotifications):
                                 PageMenuEntry(
                                     title=_("Test notifications"),
                                     name="test_notifications",
-                                    icon_name="analysis",
+                                    icon_name=StaticIcon(IconNames.analysis),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "test_notifications")])
+                                        makeuri_contextless(
+                                            request,
+                                            [("mode", "test_notifications")],
+                                            filename="wato.py",
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -1273,37 +1526,34 @@ class ModeAnalyzeNotifications(ModeNotifications):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Store notifications for rule analysis"),
-                                    icon_name="configuration",
+                                    icon_name=StaticIcon(IconNames.configuration),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [
-                                                ("mode", "edit_configvar"),
-                                                ("varname", "notification_backlog"),
-                                            ]
+                                        makeuri_contextless(
+                                            request,
+                                            [("varname", "notification_backlog")],
+                                            filename="global_settings.py",
                                         )
                                     ),
                                 ),
                                 PageMenuEntry(
                                     title=_("Notification log level"),
-                                    icon_name="configuration",
+                                    icon_name=StaticIcon(IconNames.configuration),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [
-                                                ("mode", "edit_configvar"),
-                                                ("varname", "notification_logging"),
-                                            ]
+                                        makeuri_contextless(
+                                            request,
+                                            [("varname", "notification_logging")],
+                                            filename="global_settings.py",
                                         )
                                     ),
                                 ),
                                 PageMenuEntryCEEOnly(
                                     title=_("Logging of the notification mechanics"),
-                                    icon_name="configuration",
+                                    icon_name=StaticIcon(IconNames.configuration),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [
-                                                ("mode", "edit_configvar"),
-                                                ("varname", "cmc_debug_notifications"),
-                                            ]
+                                        makeuri_contextless(
+                                            request,
+                                            [("varname", "cmc_debug_notifications")],
+                                            filename="global_settings.py",
                                         )
                                     ),
                                 ),
@@ -1322,6 +1572,7 @@ class ModeAnalyzeNotifications(ModeNotifications):
         )
         return menu
 
+    @override
     def _extend_display_dropdown(self, menu: PageMenu) -> None:
         display_dropdown = menu.get_dropdown_by_name("display", make_display_options_dropdown())
         display_dropdown.topics.insert(
@@ -1331,15 +1582,17 @@ class ModeAnalyzeNotifications(ModeNotifications):
                 entries=[
                     PageMenuEntry(
                         title=(
-                            _("Hide notification bulks")
+                            _("Hide bulk notifications")
                             if self._show_bulks
-                            else _("Show notification bulks")
+                            else _("Show bulk notifications")
                         ),
-                        icon_name="toggle_" + ("on" if self._show_bulks else "off"),
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_bulks else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     ("_show_bulks", "" if self._show_bulks else "1"),
                                 ],
@@ -1350,11 +1603,13 @@ class ModeAnalyzeNotifications(ModeNotifications):
                     ),
                     PageMenuEntry(
                         title=_("Show user rules"),
-                        icon_name=("toggle_on" if self._show_user_rules else "toggle_off"),
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_user_rules else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     (
                                         "_show_user",
@@ -1368,13 +1623,19 @@ class ModeAnalyzeNotifications(ModeNotifications):
             ),
         )
 
+    @override
     def page(self, config: Config) -> None:
         result = self._get_result_from_request(debug=config.debug)
-        self._show_bulk_notifications(debug=config.debug)
-        self._show_notification_backlog(escape_plugin_output=config.escape_plugin_output)
+        self._show_bulk_notifications(debug=config.debug, table_row_limit=config.table_row_limit)
+        self._show_notification_backlog(
+            escape_plugin_output=config.escape_plugin_output,
+            table_row_limit=config.table_row_limit,
+        )
         if request.var("analyse") and result:
-            self._show_resulting_notifications(result=result)
-        self._show_rules(result, service_levels=config.mkeventd_service_levels)
+            self._show_resulting_notifications(
+                result=result, table_row_limit=config.table_row_limit
+            )
+        self._show_rules(result, config)
 
     def _get_result_from_request(self, *, debug: bool) -> NotifyAnalysisInfo | None:
         if request.var("analyse"):
@@ -1383,27 +1644,33 @@ class ModeAnalyzeNotifications(ModeNotifications):
 
         return None
 
-    def _show_bulk_notifications(self, *, debug: bool) -> None:
+    def _show_bulk_notifications(self, *, debug: bool, table_row_limit: int) -> None:
         if self._show_bulks:
             # Warn if there are unsent bulk notifications
-            if not self._render_bulks(only_ripe=False, debug=debug):
-                html.show_message(_("Currently there are no unsent notification bulks pending."))
+            if not self._render_bulks(
+                only_ripe=False, debug=debug, table_row_limit=table_row_limit
+            ):
+                html.show_message(_("Currently there are no unsent bulk notifications pending."))
         else:
             # Warn if there are unsent bulk notifications
-            self._render_bulks(only_ripe=True, debug=debug)
+            self._render_bulks(only_ripe=True, debug=debug, table_row_limit=table_row_limit)
 
-    def _render_bulks(self, *, only_ripe: bool, debug: bool) -> bool:
-        bulks = notification_get_bulks(only_ripe=only_ripe, debug=debug).result
+    def _render_bulks(self, *, only_ripe: bool, debug: bool, table_row_limit: int) -> bool:
+        try:
+            bulks = notification_get_bulks(only_ripe=only_ripe, debug=debug).result
+        except Exception as exc:
+            html.show_error(_("Could not retrieve bulk notifications: %(exc)s") % {"exc": exc})
+            return False
         if not bulks:
             return False
 
         title = _("Overdue bulk notifications!") if only_ripe else _("Open bulk notifications")
-        with table_element(title=title) as table:
-            for directory, age, interval, timeperiod, maxcount, uuids in bulks:
+        with table_element(title=title, limit=table_row_limit) as table:
+            for directory, age, interval, timeperiod, maxcount, uuids, readable_id in bulks:
                 dirparts = directory.split("/")
                 contact = dirparts[-3]
                 method = dirparts[-2]
-                bulk_id = dirparts[-1].split(",", 2)[-1]
+                bulk_id = readable_id.split(",", 2)[-1]
                 table.row()
                 table.cell(_("Contact"), contact)
                 table.cell(_("Method"), method)
@@ -1411,30 +1678,36 @@ class ModeAnalyzeNotifications(ModeNotifications):
                 table.cell(_("Max. Age (sec)"), str(interval), css=["number"])
                 table.cell(_("Age (sec)"), str(age), css=["number"])
                 if interval and interval != "n.a." and age >= float(interval):
-                    html.icon("warning", _("Age of oldest notification is over maximum age"))
+                    html.static_icon(
+                        StaticIcon(IconNames.warning),
+                        title=_("Age of oldest notification is over maximum age"),
+                    )
                 table.cell(_("Time Period"), str(timeperiod))
                 table.cell(_("Max. Count"), str(maxcount), css=["number"])
                 table.cell(_("Count"), str(len(uuids)), css=["number"])
                 if len(uuids) >= maxcount:
-                    html.icon(
-                        "warning",
-                        _("Number of notifications exceeds maximum allowed number"),
+                    html.static_icon(
+                        StaticIcon(IconNames.warning),
+                        title=_("Number of notifications exceeds maximum allowed number"),
                     )
         return True
 
-    def _show_notification_backlog(self, escape_plugin_output: bool) -> None:
+    def _show_notification_backlog(
+        self, escape_plugin_output: bool, *, table_row_limit: int
+    ) -> None:
         """Show recent notifications. We can use them for rule analysis"""
         backlog = store.load_object_from_file(
             cmk.utils.paths.var_dir / "notify/backlog.mk",
             default=[],
+            debug=False,
         )
         if not backlog:
             return
 
         with table_element(
             table_id="backlog",
-            title=_("Analysis: Recent notifications"),
-            sortable=False,
+            title=_("Analysis: recent notifications"),
+            limit=table_row_limit,
         ) as table:
             for nr, context in enumerate(backlog):
                 table.row()
@@ -1442,25 +1715,33 @@ class ModeAnalyzeNotifications(ModeNotifications):
 
                 analyse_url = makeuri(request, [("analyse", str(nr))])
                 html.icon_button(
-                    analyse_url, _("Analyze rule set with this notification"), "analyze"
+                    analyse_url,
+                    _("Analyze rule set with this notification"),
+                    StaticIcon(IconNames.analyze),
                 )
 
                 html.icon_button(
                     None,
                     _("Show / hide notification context"),
-                    "toggle_context",
-                    onclick="cmk.wato.toggle_container('notification_context_%d')" % nr,
+                    StaticIcon(IconNames.toggle_context),
+                    click_action=ClickAction(
+                        action="wato_toggle_container",
+                        arguments={"id": "notification_context_%d" % nr},
+                    ),
                 )
 
-                replay_url = makeactionuri(request, transactions, [("_replay", str(nr))])
+                replay_url = makeactionuri(request, transactions.get(), [("_replay", str(nr))])
                 html.icon_button(
                     replay_url,
                     _("Replay this notification, send it again!"),
-                    "reload_cmk",
+                    StaticIcon(IconNames.reload_cmk),
                 )
 
                 if request.var("analyse") and nr == request.get_integer_input_mandatory("analyse"):
-                    html.icon("checkmark", _("You are analysing this notification"))
+                    html.static_icon(
+                        StaticIcon(IconNames.checkmark),
+                        title=_("You are analysing this notification"),
+                    )
 
                 table.cell(_("Nr."), str(nr + 1), css=["number"])
 
@@ -1502,25 +1783,23 @@ class ModeAnalyzeNotifications(ModeNotifications):
                 # This dummy row is needed for not destroying the odd/even row highlighting
                 table.row(css=["notification_context hidden"])
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if request.has_var("_show_bulks"):
-            if transactions.check_transaction():
-                self._show_bulks = bool(request.var("_show_bulks"))
-                self._save_analyze_notification_display_options()
+        if request.has_var("_show_bulks") and transactions.check_transaction(request):
+            self._show_bulks = bool(request.var("_show_bulks"))
+            self._save_analyze_notification_display_options()
 
-        if request.has_var("_show_user"):
-            if transactions.check_transaction():
-                self._show_user_rules = bool(request.var("_show_user"))
-                self._save_analyze_notification_display_options()
+        if request.has_var("_show_user") and transactions.check_transaction(request):
+            self._show_user_rules = bool(request.var("_show_user"))
+            self._save_analyze_notification_display_options()
 
-        if request.has_var("_replay"):
-            if transactions.check_transaction():
-                replay_nr = request.get_integer_input_mandatory("_replay")
-                notification_replay(replay_nr, debug=config.debug)
-                flash(_("Replayed notification number %d") % (replay_nr + 1))
-                return None
+        if request.has_var("_replay") and transactions.check_transaction(request):
+            replay_nr = request.get_integer_input_mandatory("_replay")
+            notification_replay(replay_nr, debug=config.debug)
+            flash(_("Replayed notification number %(nr)d") % {"nr": replay_nr + 1})
+            return None
 
         return redirect(self.mode_url())
 
@@ -1541,9 +1820,11 @@ class NotificationTestRequest(NamedTuple):
 
 
 class AutomationNotificationTest(AutomationCommand[NotificationTestRequest]):
+    @override
     def command_name(self) -> str:
         return "notification-test"
 
+    @override
     def get_request(self, config: Config, request: Request) -> NotificationTestRequest:
         if (context := request.var("context")) is None:
             raise MKGeneralException(_("Context is missing"))
@@ -1554,6 +1835,7 @@ class AutomationNotificationTest(AutomationCommand[NotificationTestRequest]):
             debug=request.var("debug", "") == "1",
         )
 
+    @override
     def execute(self, api_request: NotificationTestRequest) -> NotifyAnalysisInfo | None:
         return notification_test(
             raw_context=json.loads(api_request.context),
@@ -1563,33 +1845,46 @@ class AutomationNotificationTest(AutomationCommand[NotificationTestRequest]):
 
 
 class NotificationTestType(enum.StrEnum):
-    host = "host_test"
     service = "svc_test"
 
 
 class AdvancedTestOptions(TypedDict):
     notification_nr: NotRequired[int]
-    date_and_time: NotRequired[tuple[str, str, str]]
+    date_and_time: NotRequired[tuple[str, str]]
+
+
+class _NotificationTestRun(NamedTuple):
+    context: NotificationContext
+    dispatch: str
+    result: NotifyAnalysisInfo | None
 
 
 class ModeTestNotifications(ModeNotifications):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         options = user.load_file("test_notification_display_options", {})
         self._show_user_rules = options.get("show_user_rules", False)
+        self._test_run: _NotificationTestRun | None = None
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "test_notifications"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotifications
 
+    @override
     def title(self) -> str:
         return _("Test notifications")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
+        search_vars: list[HTTPVariable] = (
+            [("search", search)] if (search := request.get_str_input("search", "")) else []
+        )
         menu = PageMenu(
             dropdowns=[
                 PageMenuDropdown(
@@ -1601,10 +1896,16 @@ class ModeTestNotifications(ModeNotifications):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add notification rule"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [("mode", "notification_rule_quick_setup")]
+                                        makeuri_contextless(
+                                            request,
+                                            [
+                                                ("mode", "notification_rule_quick_setup"),
+                                                ("back_mode", self.name()),
+                                            ]
+                                            + search_vars,
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=False,
@@ -1618,9 +1919,13 @@ class ModeTestNotifications(ModeNotifications):
                                 PageMenuEntry(
                                     title=_("Analyze recent notifications"),
                                     name="analyze_notifications",
-                                    icon_name="analyze",
+                                    icon_name=StaticIcon(IconNames.analyze),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "analyze_notifications")])
+                                        makeuri_contextless(
+                                            request,
+                                            [("mode", "analyze_notifications")],
+                                            filename="wato.py",
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -1638,9 +1943,11 @@ class ModeTestNotifications(ModeNotifications):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Notifications"),
-                                    icon_name="notifications",
+                                    icon_name=StaticIcon(IconNames.notifications),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "notifications")])
+                                        makeuri_contextless(
+                                            request, [("mode", "notifications")], filename="wato.py"
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -1652,25 +1959,23 @@ class ModeTestNotifications(ModeNotifications):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Notification log level"),
-                                    icon_name="configuration",
+                                    icon_name=StaticIcon(IconNames.configuration),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [
-                                                ("mode", "edit_configvar"),
-                                                ("varname", "notification_logging"),
-                                            ]
+                                        makeuri_contextless(
+                                            request,
+                                            [("varname", "notification_logging")],
+                                            filename="global_settings.py",
                                         )
                                     ),
                                 ),
                                 PageMenuEntryCEEOnly(
                                     title=_("Logging of the notification mechanics"),
-                                    icon_name="configuration",
+                                    icon_name=StaticIcon(IconNames.configuration),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [
-                                                ("mode", "edit_configvar"),
-                                                ("varname", "cmc_debug_notifications"),
-                                            ]
+                                        makeuri_contextless(
+                                            request,
+                                            [("varname", "cmc_debug_notifications")],
+                                            filename="global_settings.py",
                                         )
                                     ),
                                 ),
@@ -1689,120 +1994,106 @@ class ModeTestNotifications(ModeNotifications):
         )
         return menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if request.has_var("_show_user"):
-            if transactions.check_transaction():
-                self._show_user_rules = bool(request.var("_show_user"))
-                self._save_test_notification_display_options()
+        if request.has_var("_show_user") and transactions.check_transaction(request):
+            self._show_user_rules = bool(request.var("_show_user"))
+            self._save_test_notification_display_options()
 
-        if self._test_notification_ongoing():
-            if transactions.check_transaction():
-                context, dispatch, test_type = self._infos_from_vars()
-                return redirect(
-                    makeuri(
-                        request,
-                        [
-                            ("mode", "test_notifications"),
-                            ("test_notification", "1"),
-                            ("test_context", json.dumps(context)),
-                            ("dispatch", dispatch or ""),
-                            ("test_type", test_type),
-                        ],
-                        filename="wato.py",
-                    )
+        # Run the test here and render the result in the same response: a URL that runs it
+        # would send the notification again on every reload or history navigation.
+        if self._test_notification_ongoing() and transactions.check_transaction(request):
+            context, dispatch = self._infos_from_vars()
+            try:
+                result = self._run_test(
+                    context, dispatch, site_configs=config.sites, debug=config.debug
                 )
+            except MKGeneralException as e:
+                # Site, version and automation failures; the action handler shows only user
+                # errors above the form
+                raise MKUserError(None, str(e)) from e
+            self._test_run = _NotificationTestRun(context, dispatch, result)
+            return None
 
         return redirect(self.mode_url())
 
+    @override
     def page(self, config: Config) -> None:
         # TODO temp. solution to provide flashed message after quick setup
         if message := request.var("result"):
             # TODO Add notification rule number
-            html.javascript(
-                "cmk.wato.message(%s, %s, %s)"
-                % (
-                    json.dumps(message),
-                    json.dumps("success"),
-                    json.dumps("result"),
-                )
+            html.call_ts_function(
+                function_name="wato_message",
+                arguments={"message": message, "message_type": "success", "del_var": "result"},
             )
 
         self._render_test_notifications()
 
-        analyse = None
-        if not user_errors:
-            context, analyse = self._result_from_request(
-                site_configs=config.sites, debug=config.debug
+        if (test_run := self._test_run) is None:
+            self._show_rules(None, config)
+            return
+
+        self._show_notification_test_overview(test_run)
+        self._show_notification_test_details(
+            test_run.context,
+            test_run.result,
+            escape_plugin_output=config.escape_plugin_output,
+            table_row_limit=config.table_row_limit,
+        )
+        if test_run.result:
+            self._show_resulting_notifications(
+                result=test_run.result, table_row_limit=config.table_row_limit
             )
-            self._show_notification_test_overview(context, analyse)
-            self._show_notification_test_details(
-                context, analyse, escape_plugin_output=config.escape_plugin_output
-            )
-            if request.var("test_notification") and analyse:
-                self._show_resulting_notifications(result=analyse)
-        self._show_rules(analyse, service_levels=config.mkeventd_service_levels)
+        self._show_rules(test_run.result, config)
 
-    def _result_from_request(
-        self, *, site_configs: Mapping[SiteId, SiteConfiguration], debug: bool
-    ) -> tuple[NotificationContext | None, NotifyAnalysisInfo | None]:
-        if request.var("test_notification"):
-            try:
-                context: NotificationContext = json.loads(
-                    request.get_str_input_mandatory("test_context")
-                )
-            except Exception as e:
-                raise MKUserError(None, "Failed to parse context from request.") from e
-
-            self._add_missing_host_context(context)
-            if context["WHAT"] == "SERVICE":
-                self._add_missing_service_context(context)
-
-            site_id = SiteId(context["SITEOFHOST"])
-            site_config = site_configs[site_id]
-            remote_spooling = site_config.get("globals", {}).get("notification_spooling", False)
-            automation_config = make_automation_config(site_config)
-            if isinstance(automation_config, LocalAutomationConfig) or remote_spooling:
-                return (
-                    context,
-                    notification_test(
-                        raw_context=context,
-                        dispatch=request.var("dispatch", ""),
-                        debug=debug,
-                    ).result,
-                )
-
-            remote_result = cast(
-                NotifyAnalysisInfo,
-                do_remote_automation(
-                    automation_config,
-                    "notification-test",
-                    [
-                        ("context", json.dumps(context)),
-                        ("dispatch", request.var("dispatch", "")),
-                        ("debug", "1" if debug else ""),
-                    ],
-                    debug=debug,
-                ),
-            )
-
-            return (context, remote_result)
-
-        return None, None
-
-    def _show_notification_test_overview(
+    def _run_test(
         self,
-        context: NotificationContext | None,
-        analyse: NotifyAnalysisInfo | None,
-    ) -> None:
-        if not context or not analyse:
+        context: NotificationContext,
+        dispatch: str,
+        *,
+        site_configs: Mapping[SiteId, SiteConfiguration],
+        debug: bool,
+    ) -> NotifyAnalysisInfo | None:
+        """Runs the test on the site of the host, which sends the notification if dispatch names
+        a method. Completes the context with the monitoring data of the host and service."""
+        event_date = time.time()
+        try:
+            self._add_missing_host_context(context, event_date)
+            if context["WHAT"] == "SERVICE":
+                self._add_missing_service_context(context, event_date)
+        except ValueError as e:
+            raise MKUserError(None, str(e)) from e
+
+        site_config = site_configs[SiteId(context["SITEOFHOST"])]
+        remote_spooling = site_config.get("globals", {}).get("notification_spooling", False)
+        automation_config = make_automation_config(site_config)
+        if isinstance(automation_config, LocalAutomationConfig) or remote_spooling:
+            return notification_test(raw_context=context, dispatch=dispatch, debug=debug).result
+
+        return cast(
+            NotifyAnalysisInfo,
+            do_remote_automation(
+                automation_config,
+                "notification-test",
+                [
+                    ("context", json.dumps(context)),
+                    ("dispatch", dispatch),
+                    ("debug", "1" if debug else ""),
+                ],
+                debug=debug,
+            ),
+        )
+
+    def _show_notification_test_overview(self, test_run: _NotificationTestRun) -> None:
+        if not (analyse := test_run.result):
             return
 
         html.open_div(id_="notification_analysis_container")
         html.open_div(class_="state_bar state0")
         html.open_span()
-        html.icon("check")
+        html.static_icon(StaticIcon(IconNames.check))
         html.close_span()
         html.close_div()
 
@@ -1816,27 +2107,29 @@ class ModeTestNotifications(ModeNotifications):
         match_count_global = match_count_all - match_count_user
 
         html.write_text_permissive(
-            _("%s notification %s (%d global %s, %d user %s)")
-            % (
-                match_count_all,
-                ungettext(
+            _(
+                "%(count_all)s notification %(matches_label)s (%(global_count)d global %(global_label)s, %(user_count)d user %(user_label)s)"
+            )
+            % {
+                "count_all": match_count_all,
+                "matches_label": ungettext(
                     "rule matches",
                     "rules are matching",
                     match_count_all,
                 ),
-                match_count_global,
-                ungettext(
+                "global_count": match_count_global,
+                "global_label": ungettext(
                     "rule",
                     "rules",
                     match_count_global,
                 ),
-                match_count_user,
-                ungettext(
+                "user_count": match_count_user,
+                "user_label": ungettext(
                     "rule",
                     "rules",
                     match_count_user,
                 ),
-            )
+            }
         )
         html.br()
         resulting_notifications_count = _get_resulting_notifications_count(
@@ -1853,7 +2146,7 @@ class ModeTestNotifications(ModeNotifications):
                 ),
             )
         )
-        if dispatch_method := request.var("dispatch"):
+        if dispatch_method := test_run.dispatch:
             unique_contacts = {
                 contact
                 for raw_contact, method, *_ in analyse_resulting_notifications
@@ -1863,16 +2156,16 @@ class ModeTestNotifications(ModeNotifications):
             notification_sent_count = len(unique_contacts)
             html.br()
             html.write_text_permissive(
-                _("%d %s %s.")
-                % (
-                    notification_sent_count,
-                    self._vs_notification_scripts().value_to_html(dispatch_method),
-                    ungettext(
+                _("%(count)d %(script)s %(label)s.")
+                % {
+                    "count": notification_sent_count,
+                    "script": self._vs_notification_scripts().value_to_html(dispatch_method),
+                    "label": ungettext(
                         "notification has been triggered",
                         "notifications have been triggered",
                         notification_sent_count,
                     ),
-                )
+                }
             )
         html.br()
         html.br()
@@ -1882,18 +2175,16 @@ class ModeTestNotifications(ModeNotifications):
 
     def _show_notification_test_details(
         self,
-        context: NotificationContext | None,
+        context: NotificationContext,
         analyse: NotifyAnalysisInfo | None,
         *,
         escape_plugin_output: bool,
+        table_row_limit: int,
     ) -> None:
-        if not context:
-            return
-
         with table_element(
             table_id="notification_test",
-            title=_("Analysis: Test notifications"),
-            sortable=False,
+            title=_("Analysis: test notifications"),
+            limit=table_row_limit,
         ) as table:
             table.row()
             table.cell("&nbsp;", css=["buttons"])
@@ -1901,19 +2192,23 @@ class ModeTestNotifications(ModeNotifications):
             html.icon_button(
                 None,
                 _("Show / hide notification context"),
-                "toggle_context",
-                onclick="cmk.wato.toggle_container('notification_context_test')",
+                StaticIcon(IconNames.toggle_context),
+                click_action=ClickAction(
+                    action="wato_toggle_container", arguments={"id": "notification_context_test"}
+                ),
             )
 
             if analyse:
                 table.cell(css=["buttons"])
                 analyse_rules, _analyse_plugins = analyse
                 if any("match" in entry for entry in analyse_rules):
-                    html.icon("checkmark", _("This notification matches"))
+                    html.static_icon(
+                        StaticIcon(IconNames.checkmark), title=_("This notification matches")
+                    )
                 else:
-                    html.icon(
-                        "hyphen",
-                        _(
+                    html.static_icon(
+                        StaticIcon(IconNames.hyphen),
+                        title=_(
                             "This notification does not match. See reasons in "
                             "global notification rule list."
                         ),
@@ -1978,20 +2273,15 @@ class ModeTestNotifications(ModeNotifications):
         )
         advanced_test_options: AdvancedTestOptions = {}
         notify_plugin = {}
-        if (
-            form_submitted := request.var("test_notification")
-        ) or self._test_notification_ongoing():
+        if self._test_notification_ongoing():
             general_test_options = self._vs_general_test_options().from_html_vars("general_opts")
-            if form_submitted:
-                advanced_test_options = self._vs_advanced_test_options().from_html_vars(
-                    "advanced_opts"
-                )
-                notify_plugin = self._vs_notify_plugin().from_html_vars("notify_plugin")
+            advanced_test_options = self._vs_advanced_test_options().from_html_vars("advanced_opts")
+            notify_plugin = self._vs_notify_plugin().from_html_vars("notify_plugin")
 
         self._ensure_correct_default_test_options()
 
         with html.form_context("test_notifications", method="POST"):
-            html.help(_("Test a self defined notification against your ruleset."))
+            html.help(_("Test a self-defined notification against your rule set."))
             self._vs_test_on_options()
             self._vs_general_test_options().render_input_as_form(
                 "general_opts",
@@ -2008,6 +2298,10 @@ class ModeTestNotifications(ModeNotifications):
             cssclass="hot",
             form="form_test_notifications",
         )
+        html.call_ts_function(
+            function_name="set_button_loading_state_on_click",
+            arguments={"button_id": "_test_host_notifications"},
+        )
         html.buttonlink(
             makeuri_contextless(request, [("mode", "test_notifications")], filename="wato.py"),
             _("Reset"),
@@ -2018,7 +2312,7 @@ class ModeTestNotifications(ModeNotifications):
             "_test_service_notifications"
         )
 
-    def _infos_from_vars(self) -> tuple[dict[str, Any], str | None, str]:
+    def _infos_from_vars(self) -> tuple[NotificationContext, str]:
         general_test_options = self._vs_general_test_options().from_html_vars("general_opts")
         self._vs_general_test_options().validate_value(general_test_options, "general_opts")
 
@@ -2026,13 +2320,11 @@ class ModeTestNotifications(ModeNotifications):
         self._vs_advanced_test_options().validate_value(advanced_test_options, "advanced_opts")
 
         hostname = general_test_options["on_hostname_hint"]
-        context: dict[str, Any] = {
-            "HOSTNAME": hostname,
-        }
+        context = NotificationContext({"HOSTNAME": hostname})
 
         notify_plugin = self._vs_notify_plugin().from_html_vars("notify_plugin")
         self._vs_notify_plugin().validate_value(notify_plugin, "notify_plugin")
-        dispatch = None
+        dispatch = ""
         if notify_plugin:
             method, parameter_id = notify_plugin["notify_plugin"]
             dispatch = method
@@ -2056,9 +2348,7 @@ class ModeTestNotifications(ModeNotifications):
             context["HOSTSTATE"] = "UP"
 
         notification_nr = str(advanced_test_options["notification_nr"])
-        test_type = NotificationTestType.host
         if service_desc := general_test_options.get("on_service_hint"):
-            test_type = NotificationTestType.service
             if not service_desc:
                 raise MKUserError(None, _("Please provide a service."))
 
@@ -2100,24 +2390,35 @@ class ModeTestNotifications(ModeNotifications):
         else:
             context["HOSTOUTPUT"] = plugin_output
 
-        return context, dispatch, test_type
+        return context, dispatch
 
-    def _add_missing_host_context(self, context: NotificationContext) -> None:
+    def _add_missing_host_context(self, context: NotificationContext, event_date: float) -> None:
         """We don't want to transport all possible informations via HTTP vars
         so we enrich the context after fetching all user defined options"""
         hostname = context["HOSTNAME"]
+        query = Query(
+            [
+                Hosts.custom_variable_names,
+                Hosts.custom_variable_values,
+                Hosts.groups,
+                Hosts.contact_groups,
+                Hosts.labels,
+                Hosts.alias,
+                Hosts.address,
+                Hosts.contacts,
+                Hosts.notes_url,
+                Hosts.tags,
+            ],
+            Hosts.name == LqSafe(hostname),
+        )
         with sites.prepend_site():
-            resp = sites.live().query(
-                "GET hosts\n"
-                "Columns: custom_variable_names custom_variable_values groups "
-                "contact_groups labels host_alias host_address contacts\n"
-                f"Filter: host_name = {hostname}\n"
-            )
+            resp = sites.live().query(OldQuery(query))
 
         if len(resp) < 1:
             raise MKUserError(
                 None,
-                _("Host '%s' is not known in the activated monitoring configuration") % hostname,
+                _("Host '%(hostname)s' is not known in the activated monitoring configuration")
+                % {"hostname": hostname},
             )
 
         self._set_custom_variables(context, resp, "HOST")
@@ -2130,6 +2431,9 @@ class ModeTestNotifications(ModeNotifications):
         context["HOSTALIAS"] = resp[0][6]
         context["HOSTADDRESS"] = resp[0][7]
         context["CONTACTS"] = ",".join(resp[0][8])
+        context["HOSTNOTESURL"] = resp[0][9]
+        context["LASTHOSTSTATECHANGE"] = str(int(event_date))
+        self._set_host_tags(context, resp[0][10])
 
     def _set_custom_variables(
         self,
@@ -2137,7 +2441,11 @@ class ModeTestNotifications(ModeNotifications):
         resp: LivestatusResponse,
         prefix: Literal["HOST", "SERVICE"],
     ) -> None:
-        custom_vars = dict(zip(resp[0][1], resp[0][2]))
+        custom_vars = (
+            dict(zip(resp[0][1], resp[0][2]))
+            if prefix == "HOST"
+            else dict(zip(resp[0][0], resp[0][1]))
+        )
         for key, value in custom_vars.items():
             # Special case for service level
             if key == "EC_SL":
@@ -2151,16 +2459,31 @@ class ModeTestNotifications(ModeNotifications):
             # For now we just set both.
             context[f"{prefix}{key}"] = value
 
-    def _add_missing_service_context(self, context: NotificationContext) -> None:
+    def _add_missing_service_context(self, context: NotificationContext, event_date: float) -> None:
         hostname = context["HOSTNAME"]
-        resp = sites.live().query(
-            "GET services\nColumns: custom_variable_names custom_variable_values groups contact_groups check_command labels contacts\nFilter: host_name = %s\nFilter: service_description = %s"
-            % (hostname, context["SERVICEDESC"])
+        query = Query(
+            [
+                Services.custom_variable_names,
+                Services.custom_variable_values,
+                Services.groups,
+                Services.contact_groups,
+                Services.check_command,
+                Services.labels,
+                Services.contacts,
+                Services.display_name,
+                Services.notes_url,
+            ],
+            And(
+                Services.host_name == LqSafe(hostname),
+                Services.description == LqSafe(context["SERVICEDESC"]),
+            ),
         )
+        resp = sites.live().query(OldQuery(query))
         if len(resp) < 1:
             raise MKUserError(
                 None,
-                _("Host '%s' is not known in the activated monitoring configuration") % hostname,
+                _("Host '%(hostname)s' is not known in the activated monitoring configuration")
+                % {"hostname": hostname},
             )
 
         self._set_custom_variables(context, resp, "SERVICE")
@@ -2169,8 +2492,11 @@ class ModeTestNotifications(ModeNotifications):
         context["SERVICECHECKCOMMAND"] = resp[0][4]
         self._set_labels(context, resp[0][5], "SERVICE")
         context["CONTACTS"] = ",".join(resp[0][6])
+        context["SERVICEDISPLAYNAME"] = resp[0][7]
+        context["SERVICENOTESURL"] = resp[0][8]
 
-        context["SERVICEPROBLEMID"] = "notify_test_" + str(int(time.time() * 1000000))
+        context["LASTSERVICESTATECHANGE"] = str(int(event_date))
+        context["SERVICEPROBLEMID"] = "notify_test_" + str(int(event_date * 1000000))
 
     def _set_labels(
         self,
@@ -2181,6 +2507,14 @@ class ModeTestNotifications(ModeNotifications):
         for k, v in labels.items():
             context[f"{prefix}LABEL_" + k] = v
 
+    def _set_host_tags(
+        self,
+        context: NotificationContext,
+        tags: Mapping[str, str],
+    ) -> None:
+        for group_id, tag_id in tags.items():
+            context[f"HOSTTAG_{group_id}"] = tag_id
+
     def _vs_test_on_options(self) -> None:
         html.open_table(class_="test_on")
         html.open_tr()
@@ -2189,14 +2523,20 @@ class ModeTestNotifications(ModeNotifications):
         html.jsbutton(
             varname=(varname := "test_on_host"),
             text="Host",
-            onclick=f'cmk.wato.toggle_test_notification_visibility("{varname}", "test_on_service", true)',
             cssclass=f"{varname} active",
+            click_action=ClickAction(
+                action="toggle_test_notification_visibility",
+                arguments={"source": varname, "target": "test_on_service", "hide_options": "true"},
+            ),
         )
         html.jsbutton(
             varname=(varname := "test_on_service"),
             text="Service",
-            onclick=f'cmk.wato.toggle_test_notification_visibility("{varname}", "test_on_host")',
             cssclass=varname,
+            click_action=ClickAction(
+                action="toggle_test_notification_visibility",
+                arguments={"source": varname, "target": "test_on_host"},
+            ),
         )
         html.close_td()
         html.close_tr()
@@ -2223,10 +2563,10 @@ class ModeTestNotifications(ModeNotifications):
                 choices=choices,
                 empty_text=_(
                     "There are no parameters defined for this method yet. Please "
-                    '<a href="wato.py?mode=notification_parameters&method=%s">create</a> '
+                    '<a href="wato.py?mode=notification_parameters&method=%(script_name)s">create</a> '
                     "at least one first."
                 )
-                % script_name,
+                % {"script_name": script_name},
             )
 
             return_choices.append((script_name, title, vs))
@@ -2356,13 +2696,16 @@ class ModeTestNotifications(ModeNotifications):
                                     label=_("Event date and time"),
                                     default_value=time.strftime("%Y-%m-%d"),
                                 ),
-                                TimePicker(default_value=time.strftime("%H:%M")),
-                                TextInput(
-                                    title=timezone_utc_offset_str()
+                                TimePicker(
+                                    default_value=time.strftime("%H:%M"),
+                                    server_time_text=timezone_utc_offset_str()
                                     + " "
-                                    + _("Server time (currently: %s)")
-                                    % time.strftime("%m/%d/%Y %H:%M", time.localtime()),
-                                    cssclass="server_time",
+                                    + _("Server time (currently: %(server_time)s)")
+                                    % {
+                                        "server_time": time.strftime(
+                                            "%Y-%m-%d %H:%M", time.localtime()
+                                        )
+                                    },
                                 ),
                             ],
                         ),
@@ -2384,21 +2727,31 @@ class ModeTestNotifications(ModeNotifications):
         return {}
 
     def _ensure_correct_default_test_options(self) -> None:
-        test_type = request.var("test_type")
         if (
             request.has_var("_test_service_notifications")
-            or test_type == NotificationTestType.service
+            or request.var("test_type") == NotificationTestType.service
         ):
-            html.final_javascript(
-                'cmk.wato.toggle_test_notification_visibility("test_on_service", "test_on_host");'
+            html.call_ts_function(
+                function_name="toggle_test_notification_visibility",
+                arguments={"source": "test_on_service", "target": "test_on_host"},
             )
-        elif request.has_var("_test_host_notifications") or test_type == NotificationTestType.host:
-            html.final_javascript(
-                'cmk.wato.toggle_test_notification_visibility("test_on_service", "test_on_host", true);'
+        elif request.has_var("_test_host_notifications"):
+            html.call_ts_function(
+                function_name="toggle_test_notification_visibility",
+                arguments={
+                    "source": "test_on_service",
+                    "target": "test_on_host",
+                    "hide_options": True,
+                },
             )
         else:
-            html.final_javascript(
-                'cmk.wato.toggle_test_notification_visibility("test_on_host", "test_on_service", true);'
+            html.call_ts_function(
+                function_name="toggle_test_notification_visibility",
+                arguments={
+                    "source": "test_on_host",
+                    "target": "test_on_service",
+                    "hide_options": True,
+                },
             )
 
     def _save_test_notification_display_options(self) -> None:
@@ -2440,7 +2793,7 @@ def _validate_general_opts(general_test_options: GeneralTestOptions, varprefix: 
     if not general_test_options["on_hostname_hint"]:
         raise MKUserError(
             f"{varprefix}_p_on_hostname_hint",
-            _("Please provide a hostname to test with."),
+            _("Please provide a host name to test with."),
         )
 
     if (
@@ -2454,13 +2807,13 @@ def _validate_general_opts(general_test_options: GeneralTestOptions, varprefix: 
 
 
 class ABCUserNotificationsMode(ABCNotificationsMode):
-    def __init__(self) -> None:
-        super().__init__()
-        self._start_async_repl = False
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
 
+    @override
     def _from_vars(self) -> None:
         self._users = userdb.load_users(
-            lock=transactions.is_transaction() or request.has_var("_move")
+            lock=request.has_var("_transid") or request.has_var("_move")
         )
 
         try:
@@ -2472,13 +2825,15 @@ class ABCUserNotificationsMode(ABCNotificationsMode):
 
     @abc.abstractmethod
     def _user_id(self) -> UserId:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @override
     def title(self) -> str:
-        return _("Custom notification table for user %s") % self._user_id()
+        return _("Custom notification table for user %(user_id)s") % {"user_id": self._user_id()}
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url(user=self._user_id()))
 
         now = datetime.now()
@@ -2492,11 +2847,13 @@ class ABCUserNotificationsMode(ABCNotificationsMode):
                 now=now,
                 pprint_value=config.wato_pprint_config,
                 call_users_saved_hook=True,
+                changed_users=[self._user_id()],
             )
             self._add_change(
                 action_name="notification-delete-user-rule",
-                text=_("Deleted notification rule %d of user %s") % (nr, self._user_id()),
-                use_git=config.wato_use_git,
+                text=_("Deleted notification rule %(nr)d of user %(user_id)s")
+                % {"nr": nr, "user_id": self._user_id()},
+                pending_changes=_pending_changes(config, omd_site(), user.id),
                 site_configs=config.sites,
             )
 
@@ -2513,56 +2870,48 @@ class ABCUserNotificationsMode(ABCNotificationsMode):
                 now=now,
                 pprint_value=config.wato_pprint_config,
                 call_users_saved_hook=True,
+                changed_users=[self._user_id()],
             )
 
             self._add_change(
                 action_name="notification-move-user-rule",
-                text=_("Changed position of notification rule %d of user %s")
-                % (from_pos, self._user_id()),
-                use_git=config.wato_use_git,
+                text=_("Changed position of notification rule %(from_pos)d of user %(user_id)s")
+                % {"from_pos": from_pos, "user_id": self._user_id()},
+                pending_changes=_pending_changes(config, omd_site(), user.id),
                 site_configs=config.sites,
             )
 
+        search = request.get_str_input("search", "")
+        if search:
+            return redirect(self.mode_url(user=self._user_id(), search=search))
         return redirect(self.mode_url(user=self._user_id()))
 
+    @override
     def page(self, config: Config) -> None:
-        if self._start_async_repl:
-            user_profile_async_replication_dialog(
-                sites=_get_notification_sync_sites(config.sites),
-                back_url=ModePersonalUserNotifications.mode_url(),
-            )
-            html.h3(_("Notification Rules"))
-
         self._render_notification_rules(
             rules=self._rules,
-            service_levels=config.mkeventd_service_levels,
+            config=config,
             userid=self._user_id(),
             profilemode=isinstance(self, ModePersonalUserNotifications),
         )
 
 
-def _get_notification_sync_sites(site_configs: SiteConfigurations) -> list[SiteId]:
-    return sorted(
-        site_id
-        for site_id in distributed_setup_remote_sites(site_configs)
-        if not site_is_local(site_configs[SiteId(site_id)])
-    )
-
-
 class ModeUserNotifications(ABCUserNotificationsMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "user_notifications"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["users"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEditUser
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, user: str) -> str: ...
@@ -2572,22 +2921,27 @@ class ModeUserNotifications(ABCUserNotificationsMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
+    @override
     def _breadcrumb_url(self) -> str:
+        search = request.get_str_input("search", "")
+        if search:
+            return self.mode_url(user=self._user_id(), search=search)
         return self.mode_url(user=self._user_id())
 
+    @override
     def _user_id(self) -> UserId:
-        if (user_id := request.get_str_input("user")) is None:
-            raise MKUserError("user", _("User ID must not be None"))
-        try:
-            return UserId(user_id)
-        except ValueError as e:
-            raise MKUserError("user", str(e))
+        return request.get_validated_type_input_mandatory(UserId, "user")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = PageMenu(
+        search_vars: list[HTTPVariable] = (
+            [("search", search)] if (search := request.get_str_input("search", "")) else []
+        )
+        return PageMenu(
             dropdowns=[
                 PageMenuDropdown(
                     name="notification_rules",
@@ -2598,13 +2952,17 @@ class ModeUserNotifications(ABCUserNotificationsMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add notification rule"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
+                                        makeuri_contextless(
+                                            request,
                                             [
                                                 ("mode", "user_notification_rule"),
                                                 ("user", self._user_id()),
+                                                ("back_mode", self.name()),
                                             ]
+                                            + search_vars,
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -2628,33 +2986,48 @@ class ModeUserNotifications(ABCUserNotificationsMode):
             breadcrumb=breadcrumb,
             inpage_search=PageMenuSearch(),
         )
-        return menu
 
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
         yield PageMenuEntry(
             title=_("Users"),
-            icon_name="users",
-            item=make_simple_link(folder_preserving_link([("mode", "users")])),
+            icon_name=StaticIcon(IconNames.users),
+            item=make_simple_link(
+                makeuri_contextless(request, [("mode", "users")], filename="wato.py")
+            ),
         )
 
 
 class ModePersonalUserNotifications(ABCUserNotificationsMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "user_notifications_p"
 
     @staticmethod
+    @override
     def static_permissions() -> None:
         return None
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         user.need_permission("general.edit_notifications")
 
-    def main_menu(self) -> MainMenu:
+    @override
+    def main_menu(self) -> NavItem:
         return main_menu_registry.menu_user()
 
+    @override
+    def _breadcrumb_url(self) -> str:
+        search = request.get_str_input("search", "")
+        if search:
+            return self.mode_url(search=search)
+        return self.mode_url()
+
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
+        search_vars: list[HTTPVariable] = (
+            [("search", search)] if (search := request.get_str_input("search", "")) else []
+        )
         return PageMenu(
             dropdowns=[
                 PageMenuDropdown(
@@ -2666,64 +3039,79 @@ class ModePersonalUserNotifications(ABCUserNotificationsMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add rule"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link([("mode", "notification_rule_p")])
+                                        makeuri_contextless(
+                                            request,
+                                            [
+                                                ("mode", "notification_rule_p"),
+                                                ("back_mode", self.name()),
+                                            ]
+                                            + search_vars,
+                                            filename="wato.py",
+                                        )
                                     ),
                                     is_shortcut=True,
                                     is_suggested=True,
-                                ),
+                                )
                             ],
                         )
                     ],
                 ),
-                page_menu_dropdown_user_related("user_notifications_p"),
+                page_menu_dropdown_user_related(
+                    self._edition, config.sites, "user_notifications_p"
+                ),
             ],
             breadcrumb=breadcrumb,
             inpage_search=PageMenuSearch(),
         )
 
+    @override
     def _user_id(self) -> UserId:
         if user.id is None:
             raise MKUserError("user", _("User ID must not be None"))
         return user.id
 
+    @override
     def _add_change(
         self,
         *,
         action_name: str,
         text: str,
-        use_git: bool,
+        pending_changes: PendingChanges,
         site_configs: SiteConfigurations,
     ) -> None:
         if has_distributed_setup_remote_sites(site_configs):
-            self._start_async_repl = True
             _audit_log.log_audit(
                 action=action_name,
                 message=text,
                 user_id=user.id,
-                use_git=use_git,
+                use_git=active_config.wato_use_git,
+            )
+            start_profile_replication_job(
+                back_url=ModePersonalUserNotifications.mode_url(),
+                config=active_config,
             )
         else:
             super()._add_change(
                 action_name=action_name,
                 text=text,
-                use_git=use_git,
+                pending_changes=pending_changes,
                 site_configs=site_configs,
             )
 
+    @override
     def title(self) -> str:
         return _("Your personal notification rules")
 
 
 class ABCEditNotificationRuleMode(ABCNotificationsMode):
-    def __init__(self) -> None:
-        super().__init__()
-        self._start_async_repl = False
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
 
     @abc.abstractmethod
     def _load_rules(self) -> list[EventRule]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _save_rules(
@@ -2732,28 +3120,30 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
         user_attributes: Sequence[tuple[str, UserAttribute]],
         pprint_value: bool,
     ) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _user_id(self) -> UserId | None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _back_mode(self) -> ActionResult:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
+    @override
     def title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _log_text(self, edit_nr: int) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _rule_from_valuespec(self, rule: EventRule) -> EventRule:
         """Optional method to update the rule after editing with the valuespec"""
         return rule
 
+    @override
     def _from_vars(self) -> None:
         self._edit_nr = request.get_integer_input_mandatory("edit", -1)
         self._clone_nr = request.get_integer_input_mandatory("clone", -1)
@@ -2767,7 +3157,9 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                     self._rule = deepcopy(self._rules[self._clone_nr])
                     self._rule["rule_id"] = new_notification_rule_id()
                 except IndexError:
-                    raise MKUserError(None, _("This %s does not exist.") % "notification rule")
+                    raise MKUserError(
+                        None, _("This %(entity)s does not exist.") % {"entity": "notification rule"}
+                    )
             else:
                 # For user notifications, we still need the old way to load the
                 # default rule. Parameters are stored within the rule
@@ -2777,16 +3169,27 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
             try:
                 self._rule = self._rules[self._edit_nr]
             except IndexError:
-                raise MKUserError(None, _("This %s does not exist.") % "notification rule")
+                raise MKUserError(
+                    None, _("This %(entity)s does not exist.") % {"entity": "notification rule"}
+                )
 
     def _get_default_notification_rule(self) -> EventRule | dict[str, object]:
         return get_default_notification_rule()
 
-    def _valuespec(self, service_levels: Sequence[tuple[int, str]]) -> Dictionary:
-        return self._vs_notification_rule(self._user_id(), service_levels)
+    def _valuespec(self, config: Config) -> Dictionary:
+        return self._vs_notification_rule(
+            self._user_id(),
+            config.sites,
+            self._tree,
+            config.mkeventd_service_levels,
+        )
 
     def _vs_notification_rule(
-        self, userid: UserId | None, service_levels: Sequence[tuple[int, str]]
+        self,
+        userid: UserId | None,
+        sites: SiteConfigurations,
+        tree: FolderTree,
+        service_levels: Sequence[tuple[int, str]],
     ) -> Dictionary:
         if userid:
             contact_headers: list[tuple[str, list[str]] | tuple[str, str, list[str]]] = []
@@ -2885,7 +3288,7 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                         ),
                         title=_("Restrict by custom macros"),
                         help=_(
-                            "Here you can <i>restrict</i> the list of contacts that has been "
+                            "Here, you can <i>restrict</i> the list of contacts that has been "
                             "built up by the previous options to those who have certain values "
                             "in certain custom macros. If you add more than one macro here then "
                             "<i>all</i> macros must match. The matches are regular expressions "
@@ -2900,12 +3303,12 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                         valuespec=ContactGroupSelection(),
                         title=_("Restrict by contact groups"),
                         help=_(
-                            "Here you can <i>restrict</i> the list of contacts that has been "
+                            "Here, you can <i>restrict</i> the list of contacts that has been "
                             "built up by the previous options to those that are members of "
                             "selected contact groups. If you select more than one contact group here then "
                             "the user must be member of <i>all</i> these groups."
                         ),
-                        add_label=_("Add Group"),
+                        add_label=_("Add group"),
                         movable=False,
                     ),
                 ),
@@ -2930,11 +3333,10 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                 "count",
                 Integer(
                     title=_("Maximum bulk size"),
-                    label=_("Bulk up to"),
+                    label=_("Build bulks up to"),
                     unit=_("Notifications"),
                     help=_(
-                        "At most that many notifications are kept back for bulking. A value of "
-                        "1 essentially turns off notification bulking."
+                        "At most that many notifications are kept back to build bulks. A value of 1 essentially turns off the bulk notification."
                     ),
                     default_value=1000,
                     minvalue=1,
@@ -2950,16 +3352,10 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                     valuespec=ID(),
                     orientation="horizontal",
                     title=_(
-                        "Create separate notification bulks for different values of the following custom macros"
+                        "Create separate bulk notifications for different values of the following custom macros."
                     ),
                     help=_(
-                        "If you enter the names of host/service-custom macros here "
-                        "then for each different combination of values of those "
-                        "macros a separate bulk will be created. Service macros "
-                        "match first, if no service macro is found, the host macros "
-                        "are searched. This can be used in combination with the grouping by folder, host etc. "
-                        "Omit any leading underscore. <b>Note</b>: If you are using "
-                        "Nagios as a core you need to make sure that the values of the required macros are "
+                        "If you enter the names of host/service-custom macros here then for each different combination of values of those macros a separate bulk will be created. Service macros match first, if no service macro is found, the host macros are searched. This can be used in combination with the grouping by folder, host etc. Omit any leading underscore. <b>Note</b>: If you are using Nagios as a core you need to make sure that the values of the required macros are "
                         "present in the notification context. This is done in <tt>check_mk_templates.cfg</tt>. If you "
                         "macro is <tt>_FOO</tt> then you need to add the variables <tt>NOTIFY_HOST_FOO</tt> and "
                         "<tt>NOTIFY_SERVICE_FOO</tt>."
@@ -2991,8 +3387,8 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                     "interval",
                     Age(
                         title=_("Time horizon"),
-                        label=_("Bulk up to"),
-                        help=_("Notifications are kept back for bulking at most for this time."),
+                        label=_("Build bulks up to"),
+                        help=_("Notifications are kept back to build bulks at most for this time."),
                         default_value=60,
                     ),
                 ),
@@ -3011,10 +3407,9 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
             (
                 "bulk_outside",
                 Dictionary(
-                    title=_("Also bulk outside of time period"),
+                    title=_("Build bulks also outside of time period"),
                     help=_(
-                        "By enabling this option notifications will be bulked "
-                        "outside of the defined time period as well."
+                        "By enabling this option, notifications will be bundled outside of the defined time period as well."
                     ),
                     elements=make_interval_entry() + bulk_options,
                     columns=1,
@@ -3069,7 +3464,7 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
             title=_("Rule Properties"),
             elements=rule_option_elements()
             + section_override
-            + self._rule_match_conditions(service_levels)
+            + self._rule_match_conditions(self._edition, sites, tree, service_levels)
             + section_contacts
             + [
                 (
@@ -3082,7 +3477,7 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                 (
                     "notify_plugin",
                     CascadingDropdown(
-                        title=_("Notification Method"),
+                        title=_("Notification method"),
                         choices=self._notification_script_choices_with_parameters,
                         default_value=("mail", {}),
                     ),
@@ -3096,7 +3491,7 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                             choices=[
                                 (
                                     "always",
-                                    _("Always bulk"),
+                                    _("Always build bulks"),
                                     Dictionary(
                                         help=_(
                                             "Enabling the bulk notifications will collect several subsequent notifications "
@@ -3111,15 +3506,15 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                                 ),
                                 (
                                     "timeperiod",
-                                    _("Bulk during time period"),
+                                    _("Build bulks during time period"),
                                     Dictionary(
                                         help=_(
-                                            "By enabling this option notifications will be bulked only if the "
-                                            "specified time period is active. When the time period ends a "
+                                            "By enabling this option notifications will be bundled only if the "
+                                            "specified time period is active. When the time period ends, a "
                                             "bulk containing all notifications that appeared during that time "
                                             "will be sent. "
-                                            "If bulking should be enabled outside of the time period as well, "
-                                            'the option "Also Bulk outside of time period" can be used.'
+                                            "If building bulks should be enabled outside of the time period as well, "
+                                            'the option "Also build bulks outside of time period" can be used.'
                                         ),
                                         elements=timeperiod_entry
                                         + bulk_options
@@ -3168,7 +3563,7 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                 "contact_match_macros",
                 "contact_match_groups",
             ],
-            hidden_keys=(["contact_emails"] if edition(paths.omd_root) == Edition.CSE else []),
+            hidden_keys=(["contact_emails"] if self._edition == Edition.CLOUD else []),
             headers=headers_part1 + contact_headers + headers_part2,
             render="form",
             form_narrow=True,
@@ -3221,14 +3616,14 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
                 if not info["bulk"]:
                     raise MKUserError(
                         varprefix + "_p_notify_plugin",
-                        _("The notification script %s does not allow bulking.") % info["title"],
+                        _("The notification script %(title)s does not allow building bulks.")
+                        % {"title": info["title"]},
                     )
             else:
                 raise MKUserError(
                     varprefix + "_p_notify_plugin",
                     _(
-                        "Legacy ASCII emails do not support bulking. You can either disable notification "
-                        "bulking or choose another notification plug-in which allows bulking."
+                        "Legacy ASCII emails do not support building bulks. You can either disable bulk notifications or choose another notification plug-in which allows building bulks."
                     ),
                 )
 
@@ -3238,18 +3633,20 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
     ) -> CascadingDropdownChoiceValue:
         return v if isinstance(v, tuple) else ("always", v)
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Notification rule"), breadcrumb, form_name="rule", button_name="_save"
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return self._back_mode()
 
-        vs = self._valuespec(config.mkeventd_service_levels)
+        vs = self._valuespec(config)
         raw_value = vs.from_html_vars("rule")
         vs.validate_value(raw_value, "rule")
         # There is currently no way around this as we don't have typing support from the VS
@@ -3270,32 +3667,33 @@ class ABCEditNotificationRuleMode(ABCNotificationsMode):
         self._add_change(
             action_name=log_what,
             text=self._log_text(self._edit_nr),
-            use_git=config.wato_use_git,
+            pending_changes=_pending_changes(config, omd_site(), user.id),
             site_configs=config.sites,
         )
         flash(
             (
-                _("New notification rule #%d successfully created!") % (len(self._rules) - 1)
+                _("New notification rule #%(nr)d successfully created!")
+                % {"nr": len(self._rules) - 1}
                 if self._new
-                else _("Notification rule number #%d successfully edited!") % self._edit_nr
+                else _("Notification rule number #%(nr)d successfully edited!")
+                % {"nr": self._edit_nr}
             ),
         )
 
         if back_mode := request.var("back_mode"):
-            return redirect(mode_url(back_mode))
+            preserved_vars: dict[str, str] = {}
+            if (user_id := self._user_id()) is not None:
+                preserved_vars["user"] = user_id
+            if search := request.get_str_input("search"):
+                preserved_vars["search"] = search
+            return redirect(mode_url(back_mode, **preserved_vars))
 
         return self._back_mode()
 
+    @override
     def page(self, config: Config) -> None:
-        if self._start_async_repl:
-            user_profile_async_replication_dialog(
-                sites=_get_notification_sync_sites(config.sites),
-                back_url=ModePersonalUserNotifications.mode_url(),
-            )
-            return
-
         with html.form_context("rule", method="POST"):
-            vs = self._valuespec(config.mkeventd_service_levels)
+            vs = self._valuespec(config)
             vs.render_input("rule", dict(self._rule))
             vs.set_focus("rule")
             forms.end()
@@ -3306,22 +3704,27 @@ class ModeEditNotificationRule(ABCEditNotificationRuleMode):
     """Edit a global notification rule"""
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_rule"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotifications
 
+    @override
     def _load_rules(self) -> list[EventRule]:
-        if transactions.is_transaction():
+        if request.has_var("_transid"):
             return NotificationRuleConfigFile().load_for_modification()
         return NotificationRuleConfigFile().load_for_reading()
 
+    @override
     def _save_rules(
         self,
         rules: list[EventRule],
@@ -3330,27 +3733,37 @@ class ModeEditNotificationRule(ABCEditNotificationRuleMode):
     ) -> None:
         NotificationRuleConfigFile().save(rules, pprint_value=pprint_value)
 
+    @override
     def _user_id(self) -> None:
         return None
 
+    @override
     def _back_mode(self) -> ActionResult:
+        search = request.get_str_input("search", "")
+        if search:
+            return redirect(mode_url("notifications", search=search))
         return redirect(mode_url("notifications"))
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add notification rule")
-        return _("Edit notification rule %d") % self._edit_nr
+        return _("Edit notification rule %(edit_nr)d") % {"edit_nr": self._edit_nr}
 
+    @override
     def _log_text(self, edit_nr: int) -> str:
         if self._new:
             return _("Created new notification rule")
-        return _("Changed notification rule %d") % edit_nr
+        return _("Changed notification rule %(edit_nr)d") % {"edit_nr": edit_nr}
 
 
 def _log_text(new: bool, user_id: UserId, edit_nr: int) -> str:
     if new:
-        return _("Created new notification rule for user %s") % user_id
-    return _("Changed notification rule %d of user %s") % (edit_nr, user_id)
+        return _("Created new notification rule for user %(user_id)s") % {"user_id": user_id}
+    return _("Changed notification rule %(edit_nr)d of user %(user_id)s") % {
+        "edit_nr": edit_nr,
+        "user_id": user_id,
+    }
 
 
 def _set_event_rule_attrs(event_rule: EventRule, user_id: UserId) -> EventRule:
@@ -3376,38 +3789,46 @@ class ModeEditUserNotificationRule(ABCEditNotificationRuleMode):
     """Edit notification rule of a given user"""
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "user_notification_rule"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeUserNotifications
 
+    @override
     def _user_id(self) -> UserId:
-        try:
-            return UserId(request.get_str_input_mandatory("user"))
-        except ValueError as e:
-            raise MKUserError("user", str(e))
+        return request.get_validated_type_input_mandatory(UserId, "user")
 
+    @override
     def _back_mode(self) -> ActionResult:
+        search = request.get_str_input("search", "")
+        if search:
+            return redirect(mode_url("user_notifications", user=self._user_id(), search=search))
         return redirect(mode_url("user_notifications", user=self._user_id()))
 
+    @override
     def title(self) -> str:
         if self._new:
-            return _("Add notification rule for user %s") % self._user_id()
-        return _("Edit notification rule %d of user %s") % (
-            self._edit_nr,
-            self._user_id(),
-        )
+            return _("Add notification rule for user %(user_id)s") % {"user_id": self._user_id()}
+        return _("Edit notification rule %(edit_nr)d of user %(user_id)s") % {
+            "edit_nr": self._edit_nr,
+            "user_id": self._user_id(),
+        }
 
+    @override
     def _load_rules(self) -> list[EventRule]:
-        self._users = userdb.load_users(lock=transactions.is_transaction())
+        self._users = userdb.load_users(lock=request.has_var("_transid"))
         return _load_rules_ensure_user(user_id=self._user_id(), users=self._users)
 
+    @override
     def _save_rules(
         self,
         rules: list[EventRule],
@@ -3421,80 +3842,98 @@ class ModeEditUserNotificationRule(ABCEditNotificationRuleMode):
             now=datetime.now(),
             pprint_value=active_config.wato_pprint_config,
             call_users_saved_hook=True,
+            changed_users=[self._user_id()],
         )
 
+    @override
     def _rule_from_valuespec(self, rule: EventRule) -> EventRule:
         return _set_event_rule_attrs(event_rule=rule, user_id=self._user_id())
 
+    @override
     def _log_text(self, edit_nr: int) -> str:
         return _log_text(self._new, self._user_id(), edit_nr)
 
 
 class ModeEditPersonalNotificationRule(ABCEditNotificationRuleMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_rule_p"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModePersonalUserNotifications
 
     @staticmethod
+    @override
     def static_permissions() -> None:
         return None
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         user.need_permission("general.edit_notifications")
 
+    @override
     def _user_id(self) -> UserId:
         if user.id is None:
             raise MKUserError("user", _("User ID must not be None"))
         return user.id
 
+    @override
     def _add_change(
         self,
+        *,
         action_name: str,
         text: str,
-        use_git: bool,
+        pending_changes: PendingChanges,
         site_configs: SiteConfigurations,
     ) -> None:
         if has_distributed_setup_remote_sites(site_configs):
-            self._start_async_repl = True
             _audit_log.log_audit(
                 action=action_name,
                 message=text,
                 user_id=self._user_id(),
-                use_git=use_git,
+                use_git=active_config.wato_use_git,
+            )
+            start_profile_replication_job(
+                back_url=ModePersonalUserNotifications.mode_url(),
+                config=active_config,
             )
         else:
             super()._add_change(
                 action_name=action_name,
                 text=text,
-                use_git=use_git,
+                pending_changes=pending_changes,
                 site_configs=site_configs,
             )
 
+    @override
     def _back_mode(self) -> ActionResult:
-        if has_distributed_setup_remote_sites(active_config.sites):
-            return None
+        search = request.get_str_input("search", "")
+        if search:
+            return redirect(mode_url("user_notifications_p", search=search))
         return redirect(mode_url("user_notifications_p"))
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Create new notification rule")
-        return _("Edit notification rule %d") % self._edit_nr
+        return _("Edit notification rule %(edit_nr)d") % {"edit_nr": self._edit_nr}
 
+    @override
     def _get_default_notification_rule(self) -> EventRule | dict[str, object]:
         # For user notifications, we still need the old way to load the
         # default rule. Parameters are stored within the rule
         # (contacts.mk) so no need for a parameter ID here.
         return {}
 
+    @override
     def _load_rules(self) -> list[EventRule]:
-        self._users = userdb.load_users(lock=transactions.is_transaction())
+        self._users = userdb.load_users(lock=request.has_var("_transid"))
         return _load_rules_ensure_user(user_id=self._user_id(), users=self._users)
 
+    @override
     def _save_rules(
         self,
         rules: list[EventRule],
@@ -3508,31 +3947,48 @@ class ModeEditPersonalNotificationRule(ABCEditNotificationRuleMode):
             now=datetime.now(),
             pprint_value=active_config.wato_pprint_config,
             call_users_saved_hook=True,
+            changed_users=[self._user_id()],
         )
 
+    @override
     def _rule_from_valuespec(self, rule: EventRule) -> EventRule:
         return _set_event_rule_attrs(event_rule=rule, user_id=self._user_id())
 
+    @override
     def _log_text(self, edit_nr: int) -> str:
         return _log_text(self._new, self._user_id(), edit_nr)
 
 
 class ModeNotificationParametersOverview(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_parameters_overview"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotifications
 
+    @override
     def title(self) -> str:
         return _("Parameters for notification methods")
 
+    @override
+    def breadcrumb(self) -> Breadcrumb:
+        # Override to prevent forwarding the search parameter from this page to the parent
+        # "Notifications" breadcrumb link. The search here filters notification parameter
+        # methods, not notification rules.
+        with request.stashed_vars():
+            request.del_var("search")
+            return super().breadcrumb()
+
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
@@ -3544,16 +4000,18 @@ class ModeNotificationParametersOverview(WatoMode):
                             title=_("Add"),
                             entries=[
                                 PageMenuEntry(
-                                    title=_("Define parameters for HTML mail"),
-                                    icon_name="new",
+                                    title=_("Define parameters for HTML email"),
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
+                                        makeuri_contextless(
+                                            request,
                                             [
                                                 ("mode", "notification_parameters"),
                                                 ("method", "mail"),
                                                 ("back_mode", self.name()),
                                                 ("rule_folder", ""),
-                                            ]
+                                            ],
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -3575,6 +4033,7 @@ class ModeNotificationParametersOverview(WatoMode):
         menu.add_doc_reference(_("Notifications"), DocReference.NOTIFICATIONS)
         return menu
 
+    @override
     def page(self, config: Config) -> None:
         html.vue_component(
             component_name="cmk-notification-parameters-overview",
@@ -3585,9 +4044,7 @@ class ModeNotificationParametersOverview(WatoMode):
         self,
         all_parameters: NotificationParameterSpecs,
     ) -> Generator[Rule]:
-        search_term = request.get_str_input("search", "")
-        search_term = search_term.lower() if search_term else ""
-        match_regex = re.compile(search_term, re.IGNORECASE)
+        match_regex = compile_search_pattern(request.get_str_input("search", "") or "")
         for script_name, title in notification_script_choices():
             if not match_regex.search(title):
                 continue
@@ -3632,21 +4089,35 @@ class ModeNotificationParametersOverview(WatoMode):
 
 class ABCNotificationParameterMode(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_parameter"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
+    @override
     def title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _back_mode(self) -> ActionResult:
-        raise NotImplementedError()
+        raise NotImplementedError
+
+    def _search_vars(self) -> list[HTTPVariable]:
+        if search := request.get_str_input("search"):
+            return [("search", search)]
+        return []
+
+    def _preserved_vars(self) -> dict[str, str]:
+        preserved_vars: dict[str, str] = {"method": self._method()}
+        if search := request.get_str_input("search"):
+            preserved_vars["search"] = search
+        return preserved_vars
 
     def _load_parameters(self) -> NotificationParameterSpecs:
-        if transactions.is_transaction():
+        if request.has_var("_transid"):
             return NotificationParameterConfigFile().load_for_modification()
         return NotificationParameterConfigFile().load_for_reading()
 
@@ -3658,19 +4129,27 @@ class ABCNotificationParameterMode(WatoMode):
         NotificationParameterConfigFile().save(parameters, pprint_value=pprint_value)
 
     def _add_change(
-        self, *, action_name: str, text: str, use_git: bool, site_configs: SiteConfigurations
+        self,
+        *,
+        action_name: str,
+        text: str,
+        pending_changes: PendingChanges,
+        site_configs: SiteConfigurations,  # noqa: ARG002
     ) -> None:
-        _changes.add_change(
-            action_name=action_name,
-            text=text,
-            user_id=user.id,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name=action_name,
+                text=text,
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
 
     def _log_text(self, edit_nr: int) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @override
     def _from_vars(self) -> None:
         self._edit_nr = request.get_integer_input_mandatory("edit", -1)
         self._edit_parameter = request.get_str_input_mandatory("parameter", "")
@@ -3697,7 +4176,10 @@ class ABCNotificationParameterMode(WatoMode):
                         "_clone",
                     )
                 except KeyError:
-                    raise MKUserError(None, _("This %s does not exist.") % "notification parameter")
+                    raise MKUserError(
+                        None,
+                        _("This %(entity)s does not exist.") % {"entity": "notification parameter"},
+                    )
             else:
                 self._parameter = NotificationParameterItem(
                     general=NotificationParameterGeneralInfos(
@@ -3705,13 +4187,16 @@ class ABCNotificationParameterMode(WatoMode):
                         comment="",
                         docu_url="",
                     ),
-                    parameter_properties=DEFAULT_VALUE,  # type: ignore[typeddict-item]  # can not import in cmk.utils.notify_types
+                    parameter_properties=DEFAULT_VALUE,  # type: ignore[typeddict-item]  # can not import in cmk.events.notify_types
                 )
         else:
             try:
                 self._parameter = method_parameters[NotificationParameterID(self._edit_parameter)]
             except IndexError:
-                raise MKUserError(None, _("This %s does not exist.") % "notification parameter")
+                raise MKUserError(
+                    None,
+                    _("This %(entity)s does not exist.") % {"entity": "notification parameter"},
+                )
 
     def _spec(self) -> ValueSpec[Any]:
         try:
@@ -3726,13 +4211,15 @@ class ABCNotificationParameterMode(WatoMode):
                 )
             raise MKUserError(
                 None,
-                _("No notification parameters for method '%s' found") % self._method(),
+                _("No notification parameters for method '%(method)s' found")
+                % {"method": self._method()},
             )
 
         if isinstance(plugin, NotificationParameters):
             return convert_to_legacy_valuespec(plugin.parameter_form(), _)
         return plugin.spec()
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Notification parameter"),
@@ -3741,12 +4228,13 @@ class ABCNotificationParameterMode(WatoMode):
             button_name="_save",
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         self._parameters = self._load_parameters()
         if (method_parameters := self._parameters.get(self._method())) is None:
-            return redirect(mode_url("notification_parameters", method=self._method()))
+            return redirect(mode_url("notification_parameters", **self._preserved_vars()))
 
         method_parameter_list = list(method_parameters.items())
         if request.has_var("_delete"):
@@ -3759,8 +4247,8 @@ class ABCNotificationParameterMode(WatoMode):
                 return redirect(
                     mode_url(
                         "notification_parameters",
-                        method=self._method(),
                         _parameter_id_with_related_rules=parameter_id,
+                        **self._preserved_vars(),
                     )
                 )
 
@@ -3773,8 +4261,9 @@ class ABCNotificationParameterMode(WatoMode):
             )
             self._add_change(
                 action_name="notification-delete-notification-parameter",
-                text=_("Deleted notification parameter %d") % parameter_number,
-                use_git=config.wato_use_git,
+                text=_("Deleted notification parameter %(parameter_number)d")
+                % {"parameter_number": parameter_number},
+                pending_changes=_pending_changes(config, omd_site(), user.id),
                 site_configs=config.sites,
             )
 
@@ -3791,15 +4280,16 @@ class ABCNotificationParameterMode(WatoMode):
 
             self._add_change(
                 action_name="notification-move-notification-parameter",
-                text=_("Changed position of notification parameter %d") % from_pos,
-                use_git=config.wato_use_git,
+                text=_("Changed position of notification parameter %(from_pos)d")
+                % {"from_pos": from_pos},
+                pending_changes=_pending_changes(config, omd_site(), user.id),
                 site_configs=config.sites,
             )
 
         if back_mode := request.var("back_mode"):
-            return redirect(mode_url(back_mode, method=self._method()))
+            return redirect(mode_url(back_mode, **self._preserved_vars()))
 
-        return redirect(mode_url("notification_parameters", method=self._method()))
+        return redirect(mode_url("notification_parameters", **self._preserved_vars()))
 
     def _vue_field_id(self) -> str:
         return "_vue_edit_notification_parameter"
@@ -3830,25 +4320,31 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
     """Show notification parameter for a specific method"""
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_parameters"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotificationParametersOverview
 
+    @override
     def _breadcrumb_url(self) -> str:
         """Ensure the URL is computed correctly when linking from man pages to the topic"""
         return self.mode_url(method=self._method())
 
+    @override
     def title(self) -> str:
-        return _("Parameters for %s") % self._method_name()
+        return _("Parameters for %(method_name)s") % {"method_name": self._method_name()}
 
+    @override
     def _log_text(self, edit_nr: int) -> str:
         if self._new:
             return _("Created new notification parameter")
-        return _("Changed notification parameter %d") % edit_nr
+        return _("Changed notification parameter %(edit_nr)d") % {"edit_nr": edit_nr}
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -3861,13 +4357,16 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add parameter"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
+                                        makeuri_contextless(
+                                            request,
                                             [
                                                 ("mode", "edit_notification_parameter"),
                                                 ("method", self._method()),
                                             ]
+                                            + self._search_vars(),
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -3882,9 +4381,13 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
             inpage_search=PageMenuSearch(),
         )
 
+    @override
     def page(self, config: Config) -> None:
         if self._method() not in load_notification_scripts():
-            raise MKUserError(None, _("Notification method '%s' does not exist") % self._method())
+            raise MKUserError(
+                None,
+                _("Notification method '%(method)s' does not exist") % {"method": self._method()},
+            )
 
         if parameter_id_with_related_rules := request.var("_parameter_id_with_related_rules"):
             parameter_id = NotificationParameterID(parameter_id_with_related_rules)
@@ -3923,7 +4426,8 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
             links_to_related_rules += html.render_li(
                 HTML.with_escaping("").join(
                     (
-                        _("%d notification rule(s) ") % nondescript_rule_count,
+                        _("%(nondescript_rule_count)d notification rule(s) ")
+                        % {"nondescript_rule_count": nondescript_rule_count},
                         html.render_a(
                             _("without a description were found"),
                             href=build_href(query=self._method()),
@@ -3944,7 +4448,7 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
     ) -> None:
         spec = self._spec()
         method_name = self._method_name()
-        with table_element(title=_("Parameters"), limit=None, sortable=False) as table:
+        with table_element(title=_("Parameters"), limit=0) as table:
             for nr, (parameter_id, parameter) in enumerate(parameters.items()):
                 table.row()
 
@@ -3952,14 +4456,20 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
                 html.write_text_permissive(nr)
                 table.cell(_("Actions"), css=["buttons"])
                 links = self._parameter_links(parameter, parameter_id, nr)
-                html.icon_button(links.edit, _("Edit this notification parameter"), "edit")
+                html.icon_button(
+                    links.edit, _("Edit this notification parameter"), StaticIcon(IconNames.edit)
+                )
                 html.icon_button(
                     links.clone,
                     _("Create a copy of this notification parameter"),
-                    "clone",
+                    StaticIcon(IconNames.clone),
                 )
-                html.element_dragger_url("tr", base_url=links.drag)
-                html.icon_button(links.delete, _("Delete this notification parameter"), "delete")
+                table.element_dragger_url("tr", base_url=links.drag)
+                html.icon_button(
+                    links.delete,
+                    _("Delete this notification parameter"),
+                    StaticIcon(IconNames.delete),
+                )
 
                 table.cell(_("Method"), method_name)
 
@@ -3969,7 +4479,7 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
                     html.icon_button(
                         url,
                         _("Context information about this parameter"),
-                        "url",
+                        StaticIcon(IconNames.url),
                         target="_blank",
                     )
                     html.write_text_permissive("&nbsp;")
@@ -3977,11 +4487,13 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
 
                 table.cell(_("Parameter properties"))
                 num_properties = len(parameter["parameter_properties"])
-                title = _("%d defined parameter properties") % num_properties
+                title = _("%(num_properties)d defined parameter properties") % {
+                    "num_properties": num_properties
+                }
                 with foldable_container(
                     treename="parameter_{nr}",
                     id_=str(nr),
-                    isopen=False,
+                    isopen=user.get_tree_state("parameter_{nr}", str(nr), False),
                     title=title,
                     indent=False,
                 ):
@@ -3990,15 +4502,23 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
                         spec.value_to_html(parameter["parameter_properties"])
                     )
 
+    @override
     def _add_change(
-        self, *, action_name: str, text: str, use_git: bool, site_configs: SiteConfigurations
+        self,
+        *,
+        action_name: str,
+        text: str,
+        pending_changes: PendingChanges,
+        site_configs: SiteConfigurations,
     ) -> None:
-        _changes.add_change(
-            action_name=action_name,
-            user_id=user.id,
-            text=text,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name=action_name,
+                text=text,
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
 
     def _parameter_links(
@@ -4010,43 +4530,55 @@ class ModeNotificationParameters(ABCNotificationParameterMode):
         listmode = "notification_parameters"
         mode = "edit_notification_parameter"
 
-        additional_vars: HTTPVariables = [
+        additional_vars: list[HTTPVariable] = [
             ("back_mode", "notification_parameters"),
             ("method", self._method()),
         ]
+        additional_vars += self._search_vars()
 
         delete_url = make_confirm_delete_link(
-            url=make_action_link(
+            i18n=_,
+            url=makeactionuri_contextless(
+                request,
+                transactions.get(),
                 [
                     ("mode", listmode),
                     ("_delete", parameter_id),
                 ]
-                + additional_vars
+                + additional_vars,
+                filename="wato.py",
             ),
-            title=_("Delete notification parameter #%d") % nr,
+            title=_("Delete notification parameter #%(nr)d") % {"nr": nr},
             suffix=parameter["general"].get("description", ""),
         )
-        drag_url = make_action_link(
+        drag_url = makeactionuri_contextless(
+            request,
+            transactions.get(),
             [
                 ("mode", listmode),
                 ("_move", str(nr)),
             ]
-            + additional_vars
+            + additional_vars,
+            filename="wato.py",
         )
-        edit_url = folder_preserving_link(
+        edit_url = makeuri_contextless(
+            request,
             [
                 ("mode", mode),
                 ("parameter", parameter_id),
                 ("edit", str(nr)),
             ]
-            + additional_vars
+            + additional_vars,
+            filename="wato.py",
         )
-        clone_url = folder_preserving_link(
+        clone_url = makeuri_contextless(
+            request,
             [
                 ("mode", mode),
                 ("clone", parameter_id),
             ]
-            + additional_vars
+            + additional_vars,
+            filename="wato.py",
         )
 
         return NotificationRuleLinks(
@@ -4058,47 +4590,59 @@ class ModeEditNotificationParameter(ABCNotificationParameterMode):
     """Edit a notification parameter"""
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_notification_parameter"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotificationParameters
 
+    @override
     def breadcrumb(self) -> Breadcrumb:
         with request.stashed_vars():
             request.set_var("method", self._method())
             return super().breadcrumb()
 
+    @override
     def _back_mode(self) -> ActionResult:
-        return redirect(mode_url("notification_parameters", method=self._method()))
+        return redirect(mode_url("notification_parameters", **self._preserved_vars()))
 
+    @override
     def title(self) -> str:
         if self._new:
             if self._clone_id:
-                return _("Clone %s notification parameter") % self._method_name()
-            return _("Add %s notification parameter") % self._method_name()
-        return _("Edit %s notification parameter #%s") % (
-            self._method_name(),
-            self._edit_nr,
-        )
+                return _("Clone %(method_name)s notification parameter") % {
+                    "method_name": self._method_name()
+                }
+            return _("Add %(method_name)s notification parameter") % {
+                "method_name": self._method_name()
+            }
+        return _("Edit %(method_name)s notification parameter #%(edit_nr)s") % {
+            "method_name": self._method_name(),
+            "edit_nr": self._edit_nr,
+        }
 
+    @override
     def _log_text(self, edit_nr: int) -> str:
         if self._new:
             return _("Created new notification parameter")
-        return _("Changed notification parameter #%s") % edit_nr
+        return _("Changed notification parameter #%(edit_nr)s") % {"edit_nr": edit_nr}
 
     def _form_spec(self) -> TransformDataForLegacyFormatOrRecomposeFunction:
         return notification_parameter_registry.form_spec(self._method())
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return self._back_mode()
 
         value = parse_data_from_field_id(
@@ -4124,20 +4668,19 @@ class ModeEditNotificationParameter(ABCNotificationParameterMode):
         self._add_change(
             action_name=log_what,
             text=self._log_text(self._edit_nr),
-            use_git=config.wato_use_git,
+            pending_changes=_pending_changes(config, omd_site(), user.id),
             site_configs=config.sites,
         )
 
         if back_mode := request.var("back_mode"):
-            return redirect(mode_url(back_mode, method=self._method()))
+            return redirect(mode_url(back_mode, **self._preserved_vars()))
 
         return self._back_mode()
 
     def _validate_form_spec(self, data: RawDiskData | RawFrontendData) -> bool:
-        return isinstance(data, RawFrontendData) or (
-            isinstance(data, RawDiskData) and not self._new
-        )
+        return isinstance(data, RawFrontendData) or not self._new
 
+    @override
     def page(self, config: Config) -> None:
         value = self._get_parameter_value_and_origin()
 
@@ -4155,13 +4698,16 @@ class ModeEditNotificationParameter(ABCNotificationParameterMode):
 
 class ModeEditNotificationRuleQuickSetup(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "notification_rule_quick_setup"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeNotifications
 
+    @override
     def _from_vars(self) -> None:
         self._edit_nr = request.get_integer_input_mandatory("edit", -1)
         self._clone_nr = request.get_integer_input_mandatory("clone", -1)
@@ -4190,40 +4736,62 @@ class ModeEditNotificationRuleQuickSetup(WatoMode):
         self._quick_setup_id = quick_setup.id
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["notifications"]
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add notification rule")
-        return _("Edit notification rule %d") % self._edit_nr
+        return _("Edit notification rule %(edit_nr)d") % {"edit_nr": self._edit_nr}
 
+    @override
     def breadcrumb(self) -> Breadcrumb:
         with request.stashed_vars():
+            if request.var("back_mode") != ModeNotifications.name():
+                request.del_var("search")
             return super().breadcrumb()
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
+        search = request.get_str_input("search", "")
+        back_mode = request.var("back_mode") or ModeNotifications.name()
+        if back_mode not in mode_registry:
+            back_mode = ModeNotifications.name()
+        # Don't forward the search parameter when going back to "test_notifications",
+        # so that we don't hide notifications when testing them.
+        forward_search = search and back_mode != "test_notifications"
+
         return make_simple_form_page_menu(
             title=_("Notification rule"),
             breadcrumb=breadcrumb,
             add_cancel_link=True,
-            cancel_url=mode_url(mode_name=ModeNotifications.name()),
+            cancel_url=(
+                mode_url(mode_name=back_mode, search=search or "")
+                if forward_search
+                else mode_url(mode_name=back_mode)
+            ),
         )
 
+    @override
     def page(self, config: Config) -> None:
         html.enable_help_toggle()
         # TODO temp. solution to provide flashed message after quick setup
         if message := request.var("result"):
             # TODO Add notification rule number
-            html.javascript(
-                "cmk.wato.message(%s, %s, %s)"
-                % (
-                    json.dumps(message),
-                    json.dumps("success"),
-                    json.dumps("result"),
-                )
+            html.call_ts_function(
+                function_name="wato_message",
+                arguments={"message": message, "message_type": "success", "del_var": "result"},
             )
 
+        search = request.get_str_input("search", "")
+        back_mode = request.var("back_mode") or ModeNotifications.name()
+        if back_mode not in mode_registry:
+            back_mode = ModeNotifications.name()
+        # Don't forward the search parameter when coming from "test_notifications",
+        # so that we don't hide notifications when testing them.
+        forward_search = search and back_mode != ModeTestNotifications.name()
         html.vue_component(
             component_name="cmk-quick-setup",
             data={
@@ -4231,14 +4799,18 @@ class ModeEditNotificationRuleQuickSetup(WatoMode):
                 "mode": "guided" if self._new and self._clone_nr < 0 else "overview",
                 "toggle_enabled": True,
                 "object_id": self._object_id,
+                "search": search if forward_search else "",
             },
         )
 
 
 class MatchItemGeneratorNotificationParameter(ABCMatchItemGenerator):
-    def generate_match_items(self) -> MatchItems:
+    @override
+    def generate_match_items(
+        self, user_permissions: UserPermissions, _config: MatchItemConfig
+    ) -> MatchItems:
         for script_name, script_title in notification_script_choices():
-            title = _("%s") % script_title
+            title = _("%(script_title)s") % {"script_title": script_title}
             yield MatchItem(
                 title=title,
                 topic=_("Notification parameter"),
@@ -4254,9 +4826,25 @@ class MatchItemGeneratorNotificationParameter(ABCMatchItemGenerator):
             )
 
     @staticmethod
+    @override
     def is_affected_by_change(_change_action_name: str) -> bool:
         return False
 
     @property
+    @override
     def is_localization_dependent(self) -> bool:
         return True
+
+
+def _pending_changes(config: Config, local_site: SiteId, user_id: UserId | None) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(config.sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=config.wato_use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

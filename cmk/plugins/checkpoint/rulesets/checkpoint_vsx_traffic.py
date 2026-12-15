@@ -17,7 +17,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostAndItemCondition, Topic
 
 
-def _parameter_valuespec_checkpoint_vsx_traffic():
+def _parameter_valuespec_checkpoint_vsx_traffic() -> Dictionary:
     return Dictionary(
         elements={
             "bytes_accepted": DictElement(
@@ -68,6 +68,7 @@ def _parameter_valuespec_checkpoint_vsx_traffic():
 
 rule_spec_checkpoint_vsx_traffic = CheckParameters(
     name="checkpoint_vsx_traffic",
+    # weblate-flags: read-only, vendor-name
     title=Title("Check Point VSID traffic rate"),
     topic=Topic.NETWORKING,
     parameter_form=_parameter_valuespec_checkpoint_vsx_traffic,

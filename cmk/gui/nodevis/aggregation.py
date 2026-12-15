@@ -2,9 +2,13 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import json
 import time
-from typing import Any
+from typing import Any, override
 
 from cmk.bi.aggregation_functions import BIAggregationFunctionSchema
 from cmk.bi.computer import BIAggregationFilter
@@ -15,21 +19,21 @@ from cmk.gui import bi as bi
 from cmk.gui.bi import bi_config_aggregation_function_registry
 from cmk.gui.breadcrumb import make_simple_page_breadcrumb
 from cmk.gui.config import Config
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
 from cmk.gui.i18n import _, _l
+from cmk.gui.logged_in import user
 from cmk.gui.main_menu import main_menu_registry
 from cmk.gui.nodevis.filters import FilterTopologyMaxNodes, FilterTopologyMeshDepth
 from cmk.gui.nodevis.utils import BILayoutManagement, get_toggle_layout_designer_page_menu_entry
 from cmk.gui.page_menu import make_display_options_dropdown, PageMenu, PageMenuTopic
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
 from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import ColumnSpec, PainterParameters, VisualLinkSpec
-from cmk.gui.utils.csrf_token import check_csrf_token
 from cmk.gui.views.icon import IconRegistry
 from cmk.gui.views.store import multisite_builtin_views
 from cmk.gui.visuals.filter import FilterRegistry
+from cmk.web.utils.csrf_token import check_csrf_token
 
 
 def register(
@@ -37,15 +41,15 @@ def register(
     filter_registry: FilterRegistry,
     _icon_and_action_registry: IconRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("ajax_fetch_aggregation_data", AjaxFetchAggregationData))
+    page_registry.register(PageEndpoint("ajax_fetch_aggregation_data", AjaxFetchAggregationData()))
     page_registry.register(
-        PageEndpoint("ajax_save_bi_aggregation_layout", AjaxSaveBIAggregationLayout)
+        PageEndpoint("ajax_save_bi_aggregation_layout", AjaxSaveBIAggregationLayout())
     )
     page_registry.register(
-        PageEndpoint("ajax_delete_bi_aggregation_layout", AjaxDeleteBIAggregationLayout)
+        PageEndpoint("ajax_delete_bi_aggregation_layout", AjaxDeleteBIAggregationLayout())
     )
     page_registry.register(
-        PageEndpoint("ajax_load_bi_aggregation_layout", AjaxLoadBIAggregationLayout)
+        PageEndpoint("ajax_load_bi_aggregation_layout", AjaxLoadBIAggregationLayout())
     )
     page_registry.register(PageEndpoint("bi_map", _bi_map))
     filter_registry.register(FilterTopologyMeshDepth())
@@ -54,8 +58,9 @@ def register(
 
 
 class AjaxFetchAggregationData(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        aggregations_var = request.get_str_input_mandatory("aggregations", "[]")
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        aggregations_var = ctx.request.get_str_input_mandatory("aggregations", "[]")
         filter_names = json.loads(aggregations_var)
 
         bi_aggregation_filter = BIAggregationFilter([], [], [], filter_names, [], [])
@@ -63,7 +68,9 @@ class AjaxFetchAggregationData(AjaxPage):
 
         aggregation_info: dict[str, Any] = {"aggregation": {}}
 
-        aggregation_layouts = BILayoutManagement.get_all_bi_aggregation_layouts()
+        aggregation_layouts = BILayoutManagement.get_all_bi_aggregation_layouts(
+            ctx.config.bi_layouts
+        )
 
         # Currently only one aggregation can be shown at a time
         for bi_compiled_aggregation, node_result_bundles in results:
@@ -90,13 +97,15 @@ class AjaxFetchAggregationData(AjaxPage):
                     layout["origin_info"] = _("Explicit set")
                     layout["explicit_id"] = aggr_name
                 else:
-                    layout.update(self._get_template_based_layout_settings(aggr_settings, config))
+                    layout.update(
+                        self._get_template_based_layout_settings(aggr_settings, ctx.config)
+                    )
                 layout.setdefault("force_config", {})
 
                 if "ignore_rule_styles" not in layout:
                     layout["ignore_rule_styles"] = aggr_settings.get("ignore_rule_styles", False)
                 if "line_config" not in layout:
-                    layout["line_config"] = self._get_line_style_config(aggr_settings, config)
+                    layout["line_config"] = self._get_line_style_config(aggr_settings, ctx.config)
 
                 aggregation_info["node_config"] = data
                 aggregation_info["layout"] = layout
@@ -127,9 +136,9 @@ class AjaxFetchAggregationData(AjaxPage):
                 "builtin_hierarchy": _("hierarchy"),
             }
             layout_settings["origin_type"] = "default_template"
-            layout_settings["origin_info"] = _("Default %s template") % builtin_mapping.get(
-                template_layout_id, _("Unknown")
-            )
+            layout_settings["origin_info"] = _("Default %(template)s template") % {
+                "template": builtin_mapping.get(template_layout_id, _("Unknown"))
+            }
 
             if template_layout_id == "builtin_default":
                 template_layout_id = config.default_bi_layout["node_style"]
@@ -137,17 +146,19 @@ class AjaxFetchAggregationData(AjaxPage):
         else:
             # Any Unknown/Removed layout id gets the default template
             layout_settings["origin_type"] = "default_template"
-            layout_settings["origin_info"] = _("Fallback template (%s): Unknown ID %s") % (
-                config.default_bi_layout["node_style"][8:].title(),
-                template_layout_id,
-            )
+            layout_settings["origin_info"] = _(
+                "Fallback template (%(node_style)s): Unknown ID %(layout_id)s"
+            ) % {
+                "node_style": config.default_bi_layout["node_style"][8:].title(),
+                "layout_id": template_layout_id,
+            }
             layout_settings["default_id"] = config.default_bi_layout["node_style"][8:]
 
         return layout_settings
 
 
 class NodeVisualizationBIDataMapper:
-    def __init__(self, is_single_host_aggregation=False):
+    def __init__(self, is_single_host_aggregation: bool = False) -> None:
         super().__init__()
         self._is_single_host_aggregation = is_single_host_aggregation
         self._siblings: dict[str, int] = {}
@@ -264,40 +275,45 @@ class NodeVisualizationBIDataMapper:
             if self._is_single_host_aggregation:
                 node_data["name"] = bi_compiled_leaf.service_description
             else:
-                node_data["name"] = " ".join(
-                    [bi_compiled_leaf.host_name, bi_compiled_leaf.service_description]
+                node_data["name"] = (
+                    f"{bi_compiled_leaf.host_name} {bi_compiled_leaf.service_description}"
                 )
         return node_data
 
 
 class AjaxSaveBIAggregationLayout(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
-        layout_var = request.get_str_input_mandatory("layout", "{}")
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(ctx.session, ctx.request, i18n=_)
+        layout_var = ctx.request.get_str_input_mandatory("layout", "{}")
         layout_config = json.loads(layout_var)
-        config.bi_layouts["aggregations"].update(layout_config)
-        BILayoutManagement.save_layouts()
+        ctx.config.bi_layouts["aggregations"].update(layout_config)
+        BILayoutManagement.save_layouts(ctx.config.bi_layouts)
         return {}
 
 
 class AjaxDeleteBIAggregationLayout(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        check_csrf_token()
-        for_aggregation = request.var("aggregation_name")
-        config.bi_layouts["aggregations"].pop(for_aggregation)
-        BILayoutManagement.save_layouts()
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        check_csrf_token(ctx.session, ctx.request, i18n=_)
+        for_aggregation = ctx.request.var("aggregation_name")
+        ctx.config.bi_layouts["aggregations"].pop(for_aggregation)
+        BILayoutManagement.save_layouts(ctx.config.bi_layouts)
         return {}
 
 
 class AjaxLoadBIAggregationLayout(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        aggregation_name = request.var("aggregation_name")
-        return BILayoutManagement.load_bi_aggregation_layout(aggregation_name)
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        aggregation_name = ctx.request.var("aggregation_name")
+        return BILayoutManagement.load_bi_aggregation_layout(
+            aggregation_name, ctx.config.bi_layouts
+        )
 
 
-def _bi_map(config: Config) -> None:
-    aggr_name = request.var("aggr_name")
-    layout_id = request.var("layout_id")
+def _bi_map(ctx: PageContext) -> None:
+    aggr_name = ctx.request.var("aggr_name")
+    layout_id = ctx.request.var("layout_id")
     title = _("BI visualization")
     breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_monitoring(), title)
     page_menu = PageMenu(breadcrumb=breadcrumb)
@@ -309,18 +325,31 @@ def _bi_map(config: Config) -> None:
             entries=[get_toggle_layout_designer_page_menu_entry()],
         ),
     )
-    make_header(html, title, breadcrumb, page_menu)
+    make_header(
+        html,
+        title=title,
+        breadcrumb=breadcrumb,
+        page_menu=page_menu,
+        debug=ctx.config.debug,
+        lang=user.language,
+        inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+        load_frontend_vue=ctx.config.load_frontend_vue,
+        custom_style_sheet=ctx.config.custom_style_sheet,
+        screenshotmode=ctx.config.screenshotmode,
+        inline_help_as_text=user.inline_help_as_text,
+        hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+        user_role_ids=user.role_ids,
+    )
 
     div_id = "node_visualization"
     html.div("", id=div_id)
-    html.javascript("node_instance = new cmk.nodevis.BIVisualization(%s);" % json.dumps(div_id))
-
-    html.javascript(
-        f"node_instance.show_aggregations({json.dumps([aggr_name])}, {json.dumps(layout_id)})"
+    html.call_ts_function(
+        function_name="show_bi_aggregation",
+        arguments={"div_id": div_id, "aggr_name": aggr_name, "layout_id": layout_id},
     )
 
 
-def _register_builtin_views():
+def _register_builtin_views() -> None:
     multisite_builtin_views.update(
         {
             "bi_map_hover_host": {

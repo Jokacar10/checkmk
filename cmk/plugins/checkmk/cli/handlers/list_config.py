@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import enum
+import itertools
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+import cmk.utils.paths
+from cmk.base import config
+from cmk.base.config import ConfigCache
+from cmk.ccc import tty
+from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.hostaddress import HostName, Hosts
+from cmk.checkengine.plugin_backend import (
+    filter_relevant_raw_sections,
+)
+from cmk.checkengine.plugins import (
+    AgentSectionPlugin,
+    CheckPlugin,
+    SNMPSectionPlugin,
+)
+from cmk.cli.internal import Context as CLIContext
+from cmk.cli.internal import ExitCode as CLIExitCode
+from cmk.cli.internal import Handler as CLIHandler
+from cmk.discover_plugins import discover_families, PluginGroup
+from cmk.plugins.checkmk.cli.list_config import (
+    cli_command_list_checks,
+    cli_command_list_hosts,
+    cli_command_list_tag,
+    ListHostsRequest,
+)
+from cmk.plugins.checkmk.cli.output import write_stdout
+from cmk.ruleset_matcher.tags import HostTags, hosttags_match_taglist, TagID
+from cmk.server_side_calls_backend import (
+    load_active_checks,
+)
+from cmk.utils import man_pages
+
+from .agent_based import load_checks
+
+
+def _list_all_hosts(
+    config_cache: ConfigCache,
+    hosts_config: Hosts,
+    core_objects_config: config.CoreObjectsConfig,
+    request: ListHostsRequest,
+) -> list[HostName]:
+    hostnames: Iterable[HostName]
+
+    if request.all_sites:
+        hostnames = filter(
+            lambda hn: request.include_offline or config_cache.is_online(hn),
+            itertools.chain(hosts_config.hosts, hosts_config.clusters, hosts_config.shadow_hosts),
+        )
+    else:
+        hostnames = filter(
+            lambda hn: (
+                config_cache.is_active(hn)
+                and (request.include_offline or config_cache.is_online(hn))
+            ),
+            itertools.chain(hosts_config.hosts, hosts_config.clusters),
+        )
+
+    hostnames = sorted(set(hostnames))
+    if not request.host_groups:
+        return hostnames
+
+    hostlist = []
+    for hn in hostnames:
+        for hg in core_objects_config.hostgroups(hn):
+            if hg in request.host_groups:
+                hostlist.append(hn)
+                break
+
+    return hostlist
+
+
+class _ListHosts(Protocol):
+    def __call__(self, request: ListHostsRequest, *, debug: bool) -> Sequence[HostName]: ...
+
+
+def _list_hosts(request: ListHostsRequest, *, debug: bool) -> Sequence[HostName]:
+    loading_result = config.load(
+        validate_hosts=True, omd_root=cmk.utils.paths.omd_root, debug=debug
+    )
+    config_cache = loading_result.config_cache
+    core_objects_config = config.CoreObjectsConfig(
+        loading_result.loaded_config,
+        config_cache.ruleset_matcher,
+        config_cache.label_manager,
+    )
+    return _list_all_hosts(
+        config_cache,
+        loading_result.hosts_config,
+        core_objects_config,
+        request,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ListHostsCommand:
+    list_hosts: _ListHosts
+
+    def run(self, context: CLIContext, request: ListHostsRequest) -> CLIExitCode:
+        try:
+            hosts = self.list_hosts(request, debug=context.global_options.debug)
+        except MKGeneralException as e:
+            context.logger.error("%(error)s", {"error": e})  # noqa: TRY400
+            if context.global_options.debug:
+                raise
+            return CLIExitCode.UNKNOWN
+
+        write_stdout("\n".join(hosts) + "\n")
+        return CLIExitCode.SUCCESS
+
+
+def _list_all_hosts_with_tags(
+    tags: Sequence[TagID],
+    config_cache: ConfigCache,
+    hosts_config: Hosts,
+    host_tags: HostTags,
+) -> Sequence[HostName]:
+
+    if "offline" in tags:
+        hostnames = filter(
+            lambda hn: config_cache.is_active(hn) and not config_cache.is_online(hn),
+            itertools.chain(hosts_config.hosts, hosts_config.clusters),
+        )
+    else:
+        hostnames = filter(
+            lambda hn: config_cache.is_active(hn) and config_cache.is_online(hn),
+            itertools.chain(hosts_config.hosts, hosts_config.clusters),
+        )
+
+    hosts = []
+    for h in set(hostnames):
+        if hosttags_match_taglist(host_tags.tag_list(h), tags):
+            hosts.append(h)
+    return hosts
+
+
+class _ListHostsWithTags(Protocol):
+    def __call__(self, tags: Sequence[TagID], *, debug: bool) -> Sequence[HostName]: ...
+
+
+def _list_hosts_with_tags(tags: Sequence[TagID], *, debug: bool) -> Sequence[HostName]:
+    loading_result = config.load(
+        validate_hosts=True, omd_root=cmk.utils.paths.omd_root, debug=debug
+    )
+    return _list_all_hosts_with_tags(
+        tags,
+        loading_result.config_cache,
+        loading_result.hosts_config,
+        loading_result.host_tags,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ListTagCommand:
+    list_hosts_with_tags: _ListHostsWithTags
+
+    def run(self, context: CLIContext, tags: Sequence[TagID]) -> CLIExitCode:
+        try:
+            hosts = self.list_hosts_with_tags(tags, debug=context.global_options.debug)
+        except MKGeneralException as e:
+            context.logger.error("%(error)s", {"error": e})  # noqa: TRY400
+            if context.global_options.debug:
+                raise
+            return CLIExitCode.UNKNOWN
+
+        write_stdout("\n".join(sorted(hosts)))
+        if hosts:
+            write_stdout("\n")
+        return CLIExitCode.SUCCESS
+
+
+class _DSType(enum.Enum):
+    ACTIVE = enum.auto()
+    SNMP = enum.auto()
+    AGENT = enum.auto()
+    AGENT_SNMP = enum.auto()
+
+
+@dataclass(frozen=True)
+class _TableRow:
+    name: str
+    ds_type: _DSType
+    title: str
+
+    def render_tty(self) -> str:
+        return f"{self._render_name()}{self._render_ds_type()}{self._render_title()}"
+
+    def _render_name(self) -> str:
+        return f"{tty.bold}{self.name!s:44}"
+
+    def _render_ds_type(self) -> str:
+        match self.ds_type:
+            case _DSType.ACTIVE:
+                return f"{tty.blue}{'active':10}"
+            case _DSType.SNMP:
+                return f"{tty.magenta}{'snmp':10}"
+            case _DSType.AGENT:
+                return f"{tty.yellow}{'agent':10}"
+            case _DSType.AGENT_SNMP:
+                return f"{tty.yellow}agent{tty.white}/{tty.magenta}snmp"
+
+    def _render_title(self) -> str:
+        return f"{tty.normal}{self.title}"
+
+
+def _get_ds_type(
+    check: CheckPlugin, sections: Iterable[AgentSectionPlugin | SNMPSectionPlugin]
+) -> _DSType:
+    raw_section_is_snmp = {
+        isinstance(s, SNMPSectionPlugin)
+        for s in filter_relevant_raw_sections(
+            consumers=(check,),
+            sections=sections,
+        ).values()
+    }
+    if all(raw_section_is_snmp):
+        return _DSType.SNMP
+    if not any(raw_section_is_snmp):
+        return _DSType.AGENT
+    return _DSType.AGENT_SNMP
+
+
+class _CheckTable(Protocol):
+    def __call__(self, *, debug: bool) -> Sequence[_TableRow]: ...
+
+
+def _check_table(*, debug: bool) -> Sequence[_TableRow]:
+    plugins = load_checks(debug=debug)
+    section_plugins: Iterable[AgentSectionPlugin | SNMPSectionPlugin] = [
+        *plugins.agent_sections.values(),
+        *plugins.snmp_sections.values(),
+    ]
+
+    all_check_manuals = {
+        n: man_pages.parse_man_page(n, p, debug=debug)
+        for n, p in man_pages.make_man_page_path_map(
+            discover_families(raise_errors=debug),
+            PluginGroup.CHECKMAN.value,
+        ).items()
+    }
+
+    def _get_title(plugin_name: str) -> str:
+        try:
+            return all_check_manuals[plugin_name].title
+        except KeyError:
+            return "(no man page present)"
+
+    return [
+        *(
+            _TableRow(
+                name=(name := f"check_{p.name}"),
+                ds_type=_DSType.ACTIVE,
+                title=_get_title(name),
+            )
+            for p in load_active_checks(raise_errors=debug).values()
+        ),
+        *(
+            _TableRow(
+                name=str(plugin.name),
+                ds_type=_get_ds_type(plugin, section_plugins),
+                title=_get_title(str(plugin.name)),
+            )
+            for plugin in plugins.check_plugins.values()
+        ),
+    ]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ListChecksCommand:
+    check_table: _CheckTable
+
+    def run(self, context: CLIContext, _request: None) -> CLIExitCode:
+        try:
+            table = self.check_table(debug=context.global_options.debug)
+        except MKGeneralException as e:
+            context.logger.error("%(error)s", {"error": e})  # noqa: TRY400
+            if context.global_options.debug:
+                raise
+            return CLIExitCode.UNKNOWN
+
+        for row in sorted(table, key=lambda row: row.name):
+            write_stdout(f"{row.render_tty()}\n")
+        return CLIExitCode.SUCCESS
+
+
+cli_handler_list_hosts = CLIHandler(
+    command=cli_command_list_hosts, run=_ListHostsCommand(list_hosts=_list_hosts).run
+)
+
+cli_handler_list_tag = CLIHandler(
+    command=cli_command_list_tag,
+    run=_ListTagCommand(list_hosts_with_tags=_list_hosts_with_tags).run,
+)
+
+cli_handler_list_checks = CLIHandler(
+    command=cli_command_list_checks, run=_ListChecksCommand(check_table=_check_table).run
+)

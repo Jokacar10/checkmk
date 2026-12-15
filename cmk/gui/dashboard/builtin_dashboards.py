@@ -5,6 +5,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import override
 
 from cmk.ccc.plugin_registry import Registry
 from cmk.gui.config import Config
@@ -27,12 +28,14 @@ class BuiltinDashboardExtender:
 
 
 class BuiltinDashboardExtenderRegistry(Registry[BuiltinDashboardExtender]):
+    @override
     def plugin_name(self, instance: BuiltinDashboardExtender) -> str:
         return instance.ident
 
 
 def noop_builtin_dashboard_extender(
-    dashboards: Mapping[DashboardName, DashboardConfig], config: Config
+    dashboards: Mapping[DashboardName, DashboardConfig],
+    config: Config,  # noqa: ARG001
 ) -> dict[DashboardName, DashboardConfig]:
     return {**dashboards}
 

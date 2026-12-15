@@ -3,23 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TypeVar
 
 from redis import ConnectionError as RedisConnectionError
 from redis import Redis
+from redis import TimeoutError as RedisTimeoutError
 from redis.client import Pipeline
 
 from cmk.ccc.exceptions import MKTimeout
 from cmk.utils.paths import omd_root
-
-QueryData = TypeVar("QueryData")
 
 
 def get_redis_client() -> Redis:
@@ -38,9 +35,16 @@ def get_redis_client() -> Redis:
 
 
 def redis_server_reachable(client: Redis) -> bool:
+    """Whether redis answers right now
+
+    A timeout counts as unreachable, too: redis is single threaded, so a
+    client blocking it with a long running script or scan makes it miss the
+    five second socket timeout redis-py defaults to. Callers of this fall
+    back to computing their answers without redis, which beats failing.
+    """
     try:
         client.ping()
-    except RedisConnectionError:
+    except RedisConnectionError, RedisTimeoutError:
         return False
     return True
 
@@ -56,11 +60,11 @@ class DataUnavailableException(Exception):
     pass
 
 
-def query_redis(
+def query_redis[QueryData](
     client: Redis,
     data_key: str,
     integrity_callback: Callable[[], IntegrityCheckResponse],
-    update_callback: Callable[[Pipeline], Any],
+    update_callback: Callable[[Pipeline], object],
     query_callback: Callable[[], QueryData],
     timeout: int | None = None,
     ttl_query_lock: int = 5,
@@ -75,7 +79,7 @@ def query_redis(
             return query_callback()
 
         if integrity_result == IntegrityCheckResponse.UNAVAILABLE:
-            raise DataUnavailableException()
+            raise DataUnavailableException
 
         blocking = integrity_result == IntegrityCheckResponse.UPDATE
         update_lock.acquire(blocking=blocking, blocking_timeout=timeout)

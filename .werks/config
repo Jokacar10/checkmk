@@ -1,9 +1,9 @@
 editions = [
-    ( "cre",          "Raw Edition" ),
-    ( "cee",          "Enterprise Edition" ),
-    ( "cme",          "Managed Services Edition" ),
-    ( "cce",          "Cloud Edition" ),
-    ( "cse",          "SaaS Edition" ),
+    ( "community",    "Checkmk Community (formerly Raw)" ),
+    ( "pro",          "Checkmk Pro (formerly Enterprise)" ),
+    ( "ultimate",     "Checkmk Ultimate (formerly Cloud)" ),
+    ( "ultimatemt",   "Checkmk Ultimate with multi-tenancy (formerly MSP)" ),
+    ( "cloud",        "Checkmk Cloud (formerly SaaS)" ),
 ]
 
 components = [
@@ -30,7 +30,7 @@ components = [
 ]
 
 edition_components = {
-    "cee": [
+    "pro": [
         ( "cmc",           "The Check_MK Micro Core" ),
         ( "setup",         "Setup, site management" ),
         ( "config",        "Configuration generation" ),
@@ -40,6 +40,11 @@ edition_components = {
         ( "alerts",        "Alert handlers" ),
         ( "ntopng_integration", "Ntopng integration" ),
     ],
+    "ultimate":
+    [
+        ( "relay",         "Relay"),
+        ( "telemetry",     "Telemetry"),
+    ]
 }
 
 classes = [
@@ -54,13 +59,14 @@ levels = [
   ( '3',              "Major change" ),
 ]
 
+# Note: Ordering matters here: The 'werk new' command still displays 'compat' and 'incompat'
+# as choices to the user, but acts on the real config. To be agnostic of the config and 'yes' and
+# 'no' as strings, the first element always maps to 'compat' and the second to 'incompat'.
 compatible = [
-    ("compat", "Compatible"),
-    ("incomp", "Incompatible"),
+    ("yes", "Compatible"),
+    ("no", "Incompatible"),
 ]
 
 online_url = "https://checkmk.com/werk/%d"
 
-project = "cmk"
-repo = "review.lan.tribe29.com:29418/check_mk"
-branch = "master"
+flavor = "cmk"

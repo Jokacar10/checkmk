@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+# Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import html
+from collections.abc import Mapping
+
+import lxml.html
+from pydantic import BaseModel, ValidationError
+
+from .error import WerkError
+from .markup import markdown_to_html
+from .parse import WerkV2ParseResult, WerkV3ParseResult
+
+VALID_TAGS = {
+    "code",
+    "em",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "strong",
+    "table",
+    "td",
+    "thead",
+    "tr",
+    "ul",
+    "a",
+    "b",
+    "blockquote",
+    "br",
+    "i",
+    "th",
+    "tt",
+    "hr",
+}
+
+
+def _werk_data(parsed: WerkV2ParseResult | WerkV3ParseResult) -> Mapping[str, object]:
+    description = markdown_to_html(parsed.description)
+    _check_html(description)
+    return {**parsed.metadata, "description": description}
+
+
+def load_werk_model[WerkModel: BaseModel](
+    model: type[WerkModel], parsed: WerkV2ParseResult | WerkV3ParseResult
+) -> WerkModel:
+    data = _werk_data(parsed)
+    try:
+        if isinstance(title := data.get("title"), str):
+            data = {**data, "title": _format_title(title)}
+        return model.model_validate(data)
+    except (ValidationError, WerkError) as e:
+        raise WerkError(f"Error validating werk:\n{data}\nerror:\n{e}") from e
+
+
+def _format_title(string: str) -> str:
+    # if string contains any html tags throw an error, but allow and remove markdown escaping
+
+    # this stuff seems funny, but we have to balance two things here:
+    # * on the one hand we want to be able to handle valid markdown input
+    #   formatting of werks should be without surprises. as the title is written in markdown, we
+    #   have to behave like markdown, which means we can not automatically escape html tags or
+    #   "surprise" markdown formatting
+    # * on the other hand we don't want formatting in the title
+    #   checkmk werks browser does not support html formatting in title, the search both on the
+    #   website and the built in werks browser would have to be adapted to exclude html tags, so we
+    #   want to handle it as a plain string without any special html formatting syntax.
+    markdown_converted = markdown_to_html(string)
+    markdown_converted = markdown_converted.removeprefix("<p>").removesuffix("</p>")
+    try:
+        _check_html(markdown_converted, tags_allowed=set())
+    except WerkError as e:
+        raise WerkError("Werk title contains formatting, this is not allowed") from e
+    except Exception as e:
+        raise WerkError(f"Can not parse title '{string}'") from e
+
+    return html.unescape(markdown_converted)
+
+
+def _check_html(string: str, tags_allowed: set[str] | None = None) -> None:
+    if tags_allowed is None:
+        tags_allowed = VALID_TAGS
+
+    parser = lxml.html.HTMLParser(recover=False)
+    tree = lxml.html.fromstring(f"<html><body>{string}</body></html>", parser=parser)
+    tags_found = {e.tag for e in tree.xpath("./body//*")}
+    tags_unknown = tags_found.difference(tags_allowed)
+    if tags_unknown:
+        tag_list = ", ".join(f"<{tag}>" for tag in tags_unknown)
+        raise WerkError(f"Found tag {tag_list} which is not in the list of allowed tags.")
+
+    li_parents_found = {e.getparent().tag for e in tree.xpath("./body//li")}
+    li_illegal_parents = li_parents_found.difference({"ul", "ol"})
+    if li_illegal_parents:
+        raise WerkError("Found li tags which are not inside <ul> or <ol>. This breaks the html.")

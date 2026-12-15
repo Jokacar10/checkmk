@@ -3,6 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+
+"""agent_smb_share
+
+Checkmk special agent for SMB shares
+"""
+
+import argparse
 import logging
 import socket
 import sys
@@ -11,35 +19,79 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, UTC
 from fnmatch import fnmatch
-from typing import NamedTuple
+from typing import NamedTuple, override, Protocol
 
 from smb.base import NotConnectedError, ProtocolError, SharedFile
 from smb.smb_structs import OperationFailure
 from smb.SMBConnection import SMBConnection
 
-from cmk.special_agents.v0_unstable.agent_common import SectionWriter, special_agent_main
-from cmk.special_agents.v0_unstable.argument_parsing import Args, create_default_argument_parser
+from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option, Secret
+from cmk.server_side_programs.v1 import report_agent_crashes, vcrtrace
+
+LOGGER = logging.getLogger(__name__)
+
+__version__ = "3.0.0-beta.1"
+
+AGENT = "smb_share"
+
+PASSWORD_OPTION = "password"
 
 
 class SMBShareAgentError(Exception): ...
+
+
+class _Share(Protocol):
+    """Protocol for SMB share objects."""
+
+    @property
+    def name(self) -> str: ...
+
+
+class SMBConnectionProtocol(Protocol):
+    """Protocol for SMB connection objects."""
+
+    def listPath(self, share_name: str, path: str) -> list[SharedFile]: ...
+    def listShares(self) -> Sequence[_Share]: ...
 
 
 class File(NamedTuple):
     path: str
     file: SharedFile
 
+    @override
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, File):
             return NotImplemented
 
         return self.path == other.path
 
+    @override
     def __hash__(self) -> int:
         return hash(self.path)
 
 
-def parse_arguments(argv: Sequence[str] | None) -> Args:
-    parser = create_default_argument_parser(description=__doc__)
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = argparse.ArgumentParser(
+        prog=prog, description=description, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug mode (keep some exceptions unhandled)",
+    )
+    parser.add_argument("--verbose", "-v", action="count", default=0)
+    parser.add_argument(
+        "--vcrtrace",
+        "--tracefile",
+        default=False,
+        action=vcrtrace(
+            # This is the result of a refactoring.
+            # I did not check if it makes sense for this special agent.
+            filter_headers=[("authorization", "****")],
+        ),
+    )
     parser.add_argument(
         "hostname",
         type=str,
@@ -60,16 +112,14 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
         help="User that has rights to access shares",
         default="",
     )
-
-    parser.add_argument(
-        "--password",
-        type=str,
-        metavar="PASSWORD",
+    parser_add_secret_option(
+        parser,
+        long=f"--{PASSWORD_OPTION}",
+        required=False,
         help="Password of user used to connect to the shares",
-        default="",
     )
 
-    parser.add_argument(
+    parser.add_argument(  # astrein: disable=argparse-nargs
         "--patterns",
         type=str,
         nargs="*",
@@ -89,7 +139,7 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
     return parser.parse_args(argv)
 
 
-def get_child_dirs(conn, share_name, subdir):
+def get_child_dirs(conn: SMBConnectionProtocol, share_name: str, subdir: str) -> Generator[str]:
     yield subdir
 
     for shared_file in conn.listPath(share_name, subdir):
@@ -101,7 +151,14 @@ def get_child_dirs(conn, share_name, subdir):
             yield from get_child_dirs(conn, share_name, f"{relative_path}\\")
 
 
-def iter_shared_files(conn, hostname, share_name, pattern, subdir="", recursive=False):
+def iter_shared_files(
+    conn: SMBConnectionProtocol,
+    hostname: str,
+    share_name: str,
+    pattern: list[str],
+    subdir: str = "",
+    recursive: bool = False,
+) -> Generator[File]:
     if pattern[0] == "**" and recursive:
         child_dirs = get_child_dirs(conn, share_name, subdir)
         for child_dir in child_dirs:
@@ -142,8 +199,8 @@ def iter_shared_files(conn, hostname, share_name, pattern, subdir="", recursive=
 
 
 def get_all_shared_files(
-    conn: SMBConnection, hostname: str, patterns: list[str], recursive: bool
-) -> Generator[tuple[str, set[File]], None, None]:
+    conn: SMBConnectionProtocol, hostname: str, patterns: list[str], recursive: bool
+) -> Generator[tuple[str, set[File]]]:
     share_names = [s.name.lower() for s in conn.listShares()]
     for pattern_string in patterns:
         pattern = pattern_string.strip("\\").split("\\")
@@ -165,36 +222,35 @@ def get_all_shared_files(
         )
 
 
-def write_section(all_files: Generator[tuple[str, set[File]], None, None]) -> None:
-    with SectionWriter("fileinfo", separator="|") as writer:
-        now = datetime.now(tz=UTC)
-        writer.append(int(datetime.timestamp(now)))
-        writer.append("[[[header]]]")
-        writer.append("name|status|size|time")
-        writer.append("[[[content]]]")
-        for pattern, shared_files in all_files:
-            if not shared_files:
-                writer.append(f"{pattern}|missing")
-                continue
+def write_section(all_files: Generator[tuple[str, set[File]]]) -> None:
+    now = int(datetime.timestamp(datetime.now(tz=UTC)))
+    sys.stdout.write(
+        f"<<<fileinfo:sep(124)>>>\n{now}\n[[[header]]]\nname|status|size|time\n[[[content]]]\n"
+    )
+    for pattern, shared_files in all_files:
+        if not shared_files:
+            sys.stdout.write(f"{pattern}|missing\n")
+            continue
 
-            for shared_file in sorted(shared_files):
-                file_obj = shared_file.file
-                age = int(file_obj.last_write_time)
-                file_info = f"{shared_file.path}|ok|{file_obj.file_size}|{age}"
-                writer.append(file_info)
+        for shared_file in sorted(shared_files):
+            file_obj = shared_file.file
+            age = int(file_obj.last_write_time)
+            sys.stdout.write(f"{shared_file.path}|ok|{file_obj.file_size}|{age}\n")
 
 
 @contextmanager
 def connect(
-    username: str, password: str, remote_name: str, ip_address: str
-) -> Generator[SMBConnection, None, None]:
-    logging.debug("Creating SMB connection")
-    conn = SMBConnection(username, password, socket.gethostname(), remote_name, is_direct_tcp=True)
+    username: str, password: Secret[str], remote_name: str, ip_address: str
+) -> Generator[SMBConnection]:
+    LOGGER.debug("Creating SMB connection")
+    conn = SMBConnection(
+        username, password.reveal(), socket.gethostname(), remote_name, is_direct_tcp=True
+    )
 
     try:
-        logging.debug("Connecting to %s on port 445", ip_address)
+        LOGGER.debug("Connecting to %(ip_address)s on port 445", {"ip_address": ip_address})
         success = conn.connect(ip_address, 445)
-    except (OSError, NotConnectedError):
+    except OSError, NotConnectedError:
         raise SMBShareAgentError(
             "Could not connect to the remote host. Check your ip address and remote name."
         )
@@ -209,7 +265,7 @@ def connect(
             "Connection to the remote host was declined. Check your credentials."
         )
 
-    logging.debug("Connection successfully established")
+    LOGGER.debug("Connection successfully established")
 
     try:
         yield conn
@@ -217,11 +273,16 @@ def connect(
         conn.close()
 
 
-def smb_share_agent(args: Args) -> int:
+def smb_share_agent(args: argparse.Namespace) -> int:
     try:
-        with connect(args.username, args.password, args.hostname, args.ip_address) as conn:
+        with connect(
+            args.username,
+            resolve_secret_option(args, PASSWORD_OPTION),
+            args.hostname,
+            args.ip_address,
+        ) as conn:
             all_files = get_all_shared_files(conn, args.hostname, args.patterns, args.recursive)
-            logging.debug("Querying share files and writing fileinfo section")
+            LOGGER.debug("Querying share files and writing fileinfo section")
             write_section(all_files)
     except SMBShareAgentError as err:
         sys.stderr.write(str(err))
@@ -229,10 +290,15 @@ def smb_share_agent(args: Args) -> int:
     except OperationFailure as err:
         sys.stderr.write(str(err.args[0]))
         return 1
-    logging.debug("Agent finished successfully")
+    LOGGER.debug("Agent finished successfully")
     return 0
 
 
+@report_agent_crashes(AGENT, __version__)
 def main() -> int:
     """Main entry point"""
-    return special_agent_main(parse_arguments, smb_share_agent)
+    return smb_share_agent(parse_arguments(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

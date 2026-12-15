@@ -5,7 +5,7 @@
 [package]
 name = "cmk-agent-ctl"
 version = "1.0.0"
-workspace = "../../requirements/rust/host"
+workspace = "../.."
 edition.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -15,23 +15,23 @@ unexpected_cfgs = { level = "allow", check-cfg = ['cfg(build_system_bazel)'] }
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
-async-std.workspace = true
 async-trait.workspace = true
-# binary serialisation, used by mailslot, can't be replaced with serde
-bincode.workspace = true
-clap = { workspace = true, features = ["derive"] }
+base64.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
 faccess.workspace = true
 flate2.workspace = true
 flexi_logger.workspace = true
 gethostname.workspace = true
+hmac.workspace = true
 hostname-validator.workspace = true
 http.workspace = true
 ipnet.workspace = true
 log.workspace = true
-nix = { workspace = true, features = ["user"] }
-openssl = { workspace = true, features = ["vendored"] }
+nix = { workspace = true, features = ["fs", "user"] }
 os_info.workspace = true
+pem-rfc7468.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 # ideally, we would just use "rustls-tls-native-roots" instead of "native-tls" and "rustls-tls-manual-roots
 # however, in SUP-10832, native-tls was ok with the custom CA of the customer, while rustls complained
 # unfortunately, we couldn't find out why, so for now, we have to keep native-tls
@@ -43,27 +43,38 @@ reqwest = { workspace = true, features = [
   "rustls-tls-manual-roots",
 ] }
 rpassword.workspace = true
+rsa.workspace = true
 # explicitly avoid aws_lc_rs for now since it needs eg. cmake, which we currently don't have on the Windows build nodes
 rustls = { workspace = true, features = ["ring", "logging", "std", "tls12"] }
-rustls-pemfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_with.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
 socket2.workspace = true
 tokio = { workspace = true, features = ["full"] }
 # explicitly avoid aws_lc_rs for now since it needs eg. cmake, which we currently don't have on the Windows build nodes
 tokio-rustls = { workspace = true, features = ["ring", "logging", "tls12"] }
 toml.workspace = true
+tracing = { workspace = true, features = ["log"] }
 uuid = { workspace = true, features = ["v4"] }
 x509-parser.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# On unix, reqwest's native-tls backend is OpenSSL: vendor it so plain cargo
+# builds need no system OpenSSL (the Bazel build overrides this with
+# OPENSSL_NO_VENDOR=1 and links @openssl instead). On Windows, native-tls is
+# SChannel and no OpenSSL is involved at all.
+reqwest = { workspace = true, features = ["native-tls-vendored"] }
 
 [target.'cfg(windows)'.dependencies]
 is_elevated.workspace = true
 mail_slot.workspace = true
 winapi = { workspace = true, features = ["processthreadsapi", "winsock2"] }
+winreg.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
 lazy_static.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
+time.workspace = true

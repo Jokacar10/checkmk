@@ -8,7 +8,7 @@ from typing import Literal
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
 from cmk.gui.openapi.framework.model.base_models import (
     DomainObjectCollectionModel,
-    DomainObjectModel,
+    TitledDomainObjectModel,
 )
 
 
@@ -23,13 +23,6 @@ class PasswordExtension:
         example="localhost",
         description="A URL pointing to documentation or any other page.",
         default_factory=ApiOmitted,
-    )
-    # TODO: DEPRECATED(17274) - remove in 2.5
-    owned_by: str | ApiOmitted = api_field(
-        example="admin",
-        description="Deprecated - use `editable_by` instead. The owner of the password who is able to edit, delete and use existing passwords.",
-        default_factory=ApiOmitted,
-        deprecated=True,
     )
     editable_by: str | ApiOmitted = api_field(
         example="admin",
@@ -51,7 +44,7 @@ class PasswordExtension:
 
 
 @api_model
-class PasswordObject(DomainObjectModel):
+class PasswordObject(TitledDomainObjectModel):
     domainType: Literal["password"] = api_field(
         description="The type of the domain-object.",
     )

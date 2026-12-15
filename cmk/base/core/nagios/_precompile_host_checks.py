@@ -12,39 +12,31 @@ in adhoc mode (about 75%).
 """
 
 import enum
-import itertools
 import os
 import py_compile
 import re
 import socket
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import assert_never
 
-import cmk.ccc.debug
 import cmk.checkengine.plugin_backend as agent_based_register
-import cmk.utils.password_store
-import cmk.utils.paths
-from cmk.base.config import ConfigCache, FilterMode, save_packed_config
+from cmk.base.config import ConfigCache, FilterMode
 from cmk.ccc import store, tty
 from cmk.ccc.exceptions import MKIPAddressLookupError
-from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.ccc.hostaddress import Cluster, HostAddress, HostName, Hosts, RealHost, resolve_host
 from cmk.checkengine.checkerplugin import ConfiguredService
 from cmk.checkengine.plugins import (
     AgentBasedPlugins,
     CheckPlugin,
     InventoryPlugin,
-    LegacyPluginLocation,
     SectionPlugin,
     ServiceID,
 )
 from cmk.discover_plugins import PluginLocation
-from cmk.server_side_calls_backend import load_special_agents
 from cmk.utils.ip_lookup import IPLookup, IPStackConfig
 from cmk.utils.log import console
-from cmk.utils.rulesets import RuleSetName
-from cmk.utils.rulesets.ruleset_matcher import RuleSpec
 from cmk.utils.servicename import ServiceName
 
 from ._host_check_config import HostCheckConfig
@@ -100,7 +92,7 @@ class HostCheckStore:
                     dfile=str(compiled_filename),
                     doraise=True,
                 )
-                os.chmod(compiled_filename, 0o750)  # nosec B103 # BNS:c29b0e
+                os.chmod(compiled_filename, 0o750)  # noqa: S103
             case other:
                 assert_never(other)
 
@@ -109,30 +101,26 @@ class HostCheckStore:
 
 def precompile_hostchecks(
     config_path: Path,
+    hosts_config: Hosts,
     config_cache: ConfigCache,
     passive_service_name_config: Callable[[HostName, ServiceID, str | None], ServiceName],
     enforced_services_table: Callable[
         [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
     ],
     plugins: AgentBasedPlugins,
-    discovery_rules: Mapping[RuleSetName, Sequence[RuleSpec]],
     get_ip_stack_config: Callable[[HostName], IPStackConfig],
     ip_address_of: IPLookup,
     *,
     precompile_mode: PrecompileMode,
+    debug: bool,
 ) -> None:
-    console.verbose("Creating precompiled host check config...")
-    hosts_config = config_cache.hosts_config
-
-    save_packed_config(config_path, config_cache, discovery_rules)
-
     console.verbose("Precompiling host checks...")
 
     host_check_store = HostCheckStore()
     for hostname in {
         # Inconsistent with `create_config` above.
         hn
-        for hn in itertools.chain(hosts_config.hosts, hosts_config.clusters)
+        for hn in (*it for it in (hosts_config.hosts, hosts_config.clusters))
         if config_cache.is_active(hn) and config_cache.is_online(hn)
     }:
         try:
@@ -140,6 +128,7 @@ def precompile_hostchecks(
                 f"{tty.bold}{tty.blue}{hostname:<16}{tty.normal}:", file=sys.stderr
             )
             host_check = dump_precompiled_hostcheck(
+                hosts_config,
                 config_cache,
                 passive_service_name_config,
                 enforced_services_table,
@@ -157,13 +146,14 @@ def precompile_hostchecks(
         except MKIPAddressLookupError as e:
             console.error(f"Error precompiling checks for host {hostname}: {e}", file=sys.stderr)
         except Exception as e:
-            if cmk.ccc.debug.enabled():
+            if debug:
                 raise
             console.error(f"Error precompiling checks for host {hostname}: {e}", file=sys.stderr)
             sys.exit(5)
 
 
 def dump_precompiled_hostcheck(
+    hosts_config: Hosts,
     config_cache: ConfigCache,
     passive_service_name_config: Callable[[HostName, ServiceID, str | None], ServiceName],
     enforced_services_table: Callable[
@@ -178,43 +168,52 @@ def dump_precompiled_hostcheck(
     verify_site_python: bool = True,
     precompile_mode: PrecompileMode,
 ) -> str:
-    locations, legacy_checks_to_load = _make_needed_plugins_locations(
-        config_cache, passive_service_name_config, enforced_services_table, hostname, plugins
+    locations = _make_needed_plugins_locations(
+        hosts_config,
+        config_cache,
+        passive_service_name_config,
+        enforced_services_table,
+        hostname,
+        plugins,
     )
     ip_stack_config = get_ip_stack_config(hostname)
 
     # IP addresses
     needed_ipaddresses: dict[HostName, HostAddress] = {}
     needed_ipv6addresses: dict[HostName, HostAddress] = {}
-    if hostname in config_cache.hosts_config.clusters:
-        assert config_cache.nodes(hostname)
-        for node in config_cache.nodes(hostname):
-            node_ip_stack_config = get_ip_stack_config(node)
-            if IPStackConfig.IPv4 in node_ip_stack_config:
-                needed_ipaddresses[node] = ip_address_of(node, socket.AddressFamily.AF_INET)
-
-            if IPStackConfig.IPv6 in node_ip_stack_config:
-                needed_ipv6addresses[node] = ip_address_of(node, socket.AddressFamily.AF_INET6)
-
-        try:
+    match host := resolve_host(hosts_config.clusters, hostname):
+        case RealHost():
             if IPStackConfig.IPv4 in ip_stack_config:
                 needed_ipaddresses[hostname] = ip_address_of(hostname, socket.AddressFamily.AF_INET)
-        except Exception:
-            pass
 
-        try:
             if IPStackConfig.IPv6 in ip_stack_config:
                 needed_ipv6addresses[hostname] = ip_address_of(
                     hostname, socket.AddressFamily.AF_INET6
                 )
-        except Exception:
-            pass
-    else:
-        if IPStackConfig.IPv4 in ip_stack_config:
-            needed_ipaddresses[hostname] = ip_address_of(hostname, socket.AddressFamily.AF_INET)
+        case Cluster():
+            for node in host.nodes:
+                node_ip_stack_config = get_ip_stack_config(node)
+                if IPStackConfig.IPv4 in node_ip_stack_config:
+                    needed_ipaddresses[node] = ip_address_of(node, socket.AddressFamily.AF_INET)
 
-        if IPStackConfig.IPv6 in ip_stack_config:
-            needed_ipv6addresses[hostname] = ip_address_of(hostname, socket.AddressFamily.AF_INET6)
+                if IPStackConfig.IPv6 in node_ip_stack_config:
+                    needed_ipv6addresses[node] = ip_address_of(node, socket.AddressFamily.AF_INET6)
+
+            try:
+                if IPStackConfig.IPv4 in ip_stack_config:
+                    needed_ipaddresses[hostname] = ip_address_of(
+                        hostname, socket.AddressFamily.AF_INET
+                    )
+            except Exception:
+                pass
+
+            try:
+                if IPStackConfig.IPv6 in ip_stack_config:
+                    needed_ipv6addresses[hostname] = ip_address_of(
+                        hostname, socket.AddressFamily.AF_INET6
+                    )
+            except Exception:
+                pass
 
     # assign the values here, just to let the type checker do its job
     host_check_config = HostCheckConfig(
@@ -224,7 +223,13 @@ def dump_precompiled_hostcheck(
         dst=str(HostCheckStore.host_check_file_path(config_path, hostname)),
         verify_site_python=verify_site_python,
         locations=locations,
-        checks_to_load=legacy_checks_to_load,
+        disabled_service_ids=_get_disabled_service_ids(
+            config_cache,
+            passive_service_name_config,
+            enforced_services_table,
+            hostname,
+            plugins,
+        ),
         ipaddresses=needed_ipaddresses,
         ipv6addresses=needed_ipv6addresses,
         hostname=hostname,
@@ -241,6 +246,7 @@ def dump_precompiled_hostcheck(
 
 
 def _make_needed_plugins_locations(
+    hosts_config: Hosts,
     config_cache: ConfigCache,
     passive_service_name_config: Callable[[HostName, ServiceID, str | None], ServiceName],
     enforced_services_table: Callable[
@@ -248,17 +254,13 @@ def _make_needed_plugins_locations(
     ],
     hostname: HostName,
     plugins: AgentBasedPlugins,
-) -> tuple[  # we need `list` for the weird template replacement technique
-    list[PluginLocation],
-    list[str],  # TODO: change this to `LegacyPluginLocation` once the special agents are migrated
-]:
+) -> list[PluginLocation]:  # we need `list` for the weird template replacement technique
     needed_agent_based_plugins = _get_needed_plugins(
         config_cache, passive_service_name_config, enforced_services_table, hostname, plugins
     )
 
-    if hostname in config_cache.hosts_config.clusters:
-        assert config_cache.nodes(hostname)
-        for node in config_cache.nodes(hostname):
+    if isinstance(host := resolve_host(hosts_config.clusters, hostname), Cluster):
+        for node in host.nodes:
             # we're deduplicating later.
             needed_agent_based_plugins.extend(
                 _get_needed_plugins(
@@ -270,21 +272,13 @@ def _make_needed_plugins_locations(
                 )
             )
 
-    needed_legacy_special_agents = _get_needed_legacy_special_agents(config_cache, hostname)
-
     needed_agent_based_sections = agent_based_register.filter_relevant_raw_sections(
         consumers=needed_agent_based_plugins,
-        sections=itertools.chain(plugins.agent_sections.values(), plugins.snmp_sections.values()),
+        sections=(*it for it in (plugins.agent_sections.values(), plugins.snmp_sections.values())),
     ).values()
 
-    return (
-        _get_needed_agent_based_locations(
-            itertools.chain(needed_agent_based_sections, needed_agent_based_plugins)
-        ),
-        _get_needed_legacy_check_files(
-            itertools.chain(needed_agent_based_sections, needed_agent_based_plugins),
-            needed_legacy_special_agents,
-        ),
+    return _get_needed_agent_based_locations(
+        *it for it in (needed_agent_based_sections, needed_agent_based_plugins)
     )
 
 
@@ -316,47 +310,54 @@ def _get_needed_plugins(
                 passive_service_name_config,
                 enforced_services_table,
                 filter_mode=FilterMode.INCLUDE_CLUSTERED,
-                skip_ignored=False,
             ).needed_check_names()
             if (plugin := agent_based_plugins.check_plugins.get(name))
         ),
         *(
             agent_based_plugins.inventory_plugins.values()
-            if config_cache.hwsw_inventory_parameters(host_name).status_data_inventory
+            if config_cache.inventory_config.status_data_inventory(host_name)
             else ()
         ),
     ]
 
 
-def _get_needed_legacy_special_agents(config_cache: ConfigCache, host_name: HostName) -> set[str]:
-    ssc_api_special_agents = {
-        p.name for p in load_special_agents(raise_errors=cmk.ccc.debug.enabled()).values()
-    }
-    return {
-        f"agent_{name}"
-        for name, _p in config_cache.special_agents(host_name)
-        if name not in ssc_api_special_agents
-    }
+def _get_disabled_service_ids(
+    config_cache: ConfigCache,
+    passive_service_name_config: Callable[[HostName, ServiceID, str | None], ServiceName],
+    enforced_services_table: Callable[
+        [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
+    ],
+    host_name: HostName,
+    agent_based_plugins: AgentBasedPlugins,
+) -> list[ServiceID]:
+    """Determine the services excluded by the "Disabled services" ruleset.
 
-
-def _get_needed_legacy_check_files(
-    # Note: we don't *have* any InventoryPlugins that match the condition below, but
-    # it's easier to type it like this.
-    plugins: Iterable[SectionPlugin | CheckPlugin | InventoryPlugin],
-    legacy_special_agent_names: set[str],
-) -> list[str]:
-    return sorted(
-        {p.location.file_name for p in plugins if isinstance(p.location, LegacyPluginLocation)}
-        | {
-            f"{os.path.join(base, name)}.py"
-            for base in (cmk.utils.paths.local_checks_dir, cmk.utils.paths.checks_dir)
-            for name in legacy_special_agent_names
-        }
-    )
+    The host check must not compute results for these: they have no counterpart
+    in the core configuration, so nagios would log a warning for every result it
+    cannot assign.  It cannot determine them itself, because we only ship the
+    plug-ins needed for the services it is supposed to check (see
+    `_get_needed_plugins`), and the ruleset matches on the service name, which is
+    not available without the plug-in.
+    """
+    return [
+        # Same table as in `_get_needed_plugins`, so that we report exactly
+        # those services whose plug-ins we are about to leave out.
+        service.id()
+        for service in config_cache.check_table(
+            host_name,
+            agent_based_plugins.check_plugins,
+            config_cache.make_service_configurer(
+                agent_based_plugins.check_plugins, passive_service_name_config
+            ),
+            passive_service_name_config,
+            enforced_services_table,
+            filter_mode=FilterMode.INCLUDE_CLUSTERED,
+        ).ignored_services
+    ]
 
 
 def _get_needed_agent_based_locations(
     plugins: Iterable[SectionPlugin | CheckPlugin | InventoryPlugin],
 ) -> list[PluginLocation]:
-    modules = {plugin.location for plugin in plugins if isinstance(plugin.location, PluginLocation)}
-    return sorted(modules, key=lambda l: (l.module, l.name or ""))
+    modules = {plugin.location for plugin in plugins}
+    return sorted(modules, key=str)

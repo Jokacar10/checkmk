@@ -3,8 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import re
 from collections.abc import Mapping
+from typing import Literal
 
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
@@ -31,14 +34,15 @@ from cmk.gui.valuespec import (
     Labels,
     ListChoice,
     ListOf,
-    Migrate,
     MonitoringState,
     Percentage,
     RegExp,
     TextInput,
     Transform,
     Tuple,
+    ValueSpec,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 # This object indicates that the setting 'CPU rescale maximum load' has not been set, which can only
 # be the case for legacy rules from before version 1.6.0, see werk #6646. Note that we cannot use
@@ -47,16 +51,18 @@ from cmk.gui.valuespec import (
 CPU_RESCALE_MAX_UNSPEC = "cpu_rescale_max_unspecified"
 
 
-def process_level_elements():
+def process_level_elements() -> list[tuple[str, ValueSpec]]:
     cpu_rescale_max_choices: DropdownChoices = [
         (
             True,
             # xgettext: no-python-format
+            # astrein: disable=localization-named-placeholder
             _("100% is all cores at full load"),
         ),
         (
             False,
             # xgettext: no-python-format
+            # astrein: disable=localization-named-placeholder
             _("N * 100% as each core contributes with 100% at full load"),
         ),
     ]
@@ -65,11 +71,12 @@ def process_level_elements():
             "cpu_rescale_max",
             DropdownChoice[bool](
                 title=_("CPU rescale maximum load"),
+                # astrein: disable=localization-named-placeholder
                 help=_(
                     # xgettext: no-python-format
-                    "CPU utilization is delivered by the Operating "
-                    "System as a per CPU core basis. Thus each core contributes "
-                    "with a 100% at full utilization, producing a maximum load "
+                    "CPU utilization is delivered by the operating "
+                    "system as a per CPU core basis. Thus each core contributes "
+                    "with 100% at full utilization, producing a maximum load "
                     "of N*100% (N=number of cores). For simplicity this maximum "
                     "can be rescaled down, making 100% the maximum and thinking "
                     "in terms of total CPU utilization."
@@ -82,7 +89,7 @@ def process_level_elements():
                     "Starting from version 1.6.0 this value must be configured. "
                     "Read Werk #6646 for further information."
                 ),
-                invalid_choice_error=_("CPU rescale maximum load is Unspecified.")
+                invalid_choice_error=_("CPU rescale maximum load is unspecified.")
                 + " "
                 + _(
                     "Starting from version 1.6.0 this value must be configured. "
@@ -97,8 +104,8 @@ def process_level_elements():
                 title=_("Levels for process count"),
                 help=_(
                     "Please note that if you specify and also if you modify levels "
-                    "here, the change is activated only during an inventory."
-                    "Saving this rule is not enough. This is due to the nature of"
+                    "here, the change is activated only during an inventory. "
+                    "Saving this rule is not enough. This is due to the nature of "
                     "inventory rules."
                 ),
                 elements=[
@@ -159,7 +166,7 @@ def process_level_elements():
             Tuple(
                 title=_("Levels on CPU utilization of a single process"),
                 help=_(
-                    "Here you can define levels on the CPU utilization of single "
+                    "Here, you can define levels on the CPU utilization of single "
                     "processes. For performance reasons CPU averaging will not be "
                     "applied to to the levels of single processes."
                 ),
@@ -227,7 +234,7 @@ def process_level_elements():
             Tuple(
                 title=_("Virtual memory utilization of a single process"),
                 help=_(
-                    "Here you can define levels on the virtual memory utilization of single "
+                    "Here, you can define levels on the virtual memory utilization of single "
                     "processes. For performance reasons virtual memory averaging will not be "
                     "applied to to the levels of single processes."
                 ),
@@ -267,7 +274,7 @@ def process_level_elements():
             Tuple(
                 title=_("Resident memory utilization of a single process"),
                 help=_(
-                    "Here you can define levels on the resident memory utilization of single "
+                    "Here, you can define levels on the resident memory utilization of single "
                     "processes. For performance reasons resident memory averaging will not be "
                     "applied to to the levels of single processes."
                 ),
@@ -307,7 +314,7 @@ def process_level_elements():
             Tuple(
                 title=_("Resident memory usage (in percentage of total RAM) of a single process"),
                 help=_(
-                    "Here you can define levels on the resident memory utilization (in percentage "
+                    "Here, you can define levels on the resident memory utilization (in percentage "
                     "of total RAM) of single processes. For performance reasons resident memory "
                     "averaging will not be applied to to the levels of single processes."
                 ),
@@ -320,7 +327,7 @@ def process_level_elements():
         (
             "handle_count",
             Tuple(
-                title=_("Handle Count (Windows only)"),
+                title=_("Handle count (Windows only)"),
                 help=_(
                     "The number of object handles in the processes object table. This includes "
                     "open handles to threads, files and other resources like registry keys."
@@ -345,18 +352,18 @@ def process_level_elements():
                 help=_(
                     "If active, the long output of this service will contain a list of all the "
                     "matching processes and their details (i.e. PID, CPU usage, memory usage). "
-                    "Please note that HTML output will only work if rules in the rulesets "
-                    '"%s" or "%s" are created or the global setting "%s" is disabled. '
-                    "This might expose you to Cross-Site-Scripting attacks (everyone with "
+                    "Please note that HTML output will only work if rules in the rule sets "
+                    '"%(host_ruleset)s" or "%(service_ruleset)s" are created or the global setting "%(global_setting)s" is disabled. '
+                    "This might expose you to cross-site-scripting attacks (everyone with "
                     "write-access to checks could get scripts executed on the monitoring site "
-                    "in the context of the user of the monitoring site), so please do this if "
+                    "in the context of the user of the monitoring site), so please do this only if "
                     "you understand the consequences."
                 )
-                % (
-                    _("Escape HTML codes in host output"),
-                    _("Escape HTML codes in service output"),
-                    _("Escape HTML codes in service output"),
-                ),
+                % {
+                    "host_ruleset": _("Escape HTML codes in host output"),
+                    "service_ruleset": _("Escape HTML codes in service output"),
+                    "global_setting": _("Escape HTML codes in service output"),
+                },
                 choices=[
                     (None, _("Disable")),
                     ("text", _("Text output")),
@@ -370,7 +377,9 @@ def process_level_elements():
             Checkbox(
                 title="Include usernames in service details",
                 label="Acquire and show usernames",
-                help=_("If enabled, the service details will contain username of a process owner."),
+                help=_(
+                    "If enabled, the service details will contain the username of a process owner."
+                ),
                 default_value=True,
             ),
         ),
@@ -391,7 +400,7 @@ def process_level_elements():
     ]
 
 
-def forbid_re_delimiters_inside_groups(pattern, varprefix):
+def forbid_re_delimiters_inside_groups(pattern: str, varprefix: str) -> None:
     # Used as input validation in PS check wato config
     group_re = r"\(.*?\)"
     for match in re.findall(group_re, pattern):
@@ -400,16 +409,16 @@ def forbid_re_delimiters_inside_groups(pattern, varprefix):
                 raise MKUserError(
                     varprefix,
                     _(
-                        '"%s" is not allowed inside the regular expression group %s. '
+                        '"%(char)s" is not allowed inside the regular expression group %(match)s. '
                         "Bounding characters inside groups will vanish after discovery, "
                         "because processes are instanced for every matching group. "
                         "Thus enforce delimiters outside the group."
                     )
-                    % (char, match),
+                    % {"char": char, "match": match},
                 )
 
 
-def match_alt(x):
+def match_alt(x: Literal[False] | None | str) -> int:
     if x is False:
         return 3
     if x is None or x == "":
@@ -419,22 +428,60 @@ def match_alt(x):
     return 0
 
 
-def validate_process_discovery_descr_option(description, varprefix):
+def validate_process_discovery_descr_option(description: str, varprefix: str) -> None:
     if "%s" in description and re.search(r"%(\d+)", description):
         raise MKUserError(
             varprefix,
-            _(
-                'Combining "%s" and "%1" style replacements in the sevice description is not allowed.'
-            ),
+            # astrein: disable=localization-named-placeholder
+            _('Combining "%s" and "%1" style replacements in the service name is not allowed.'),
         )
 
 
-def process_discovery_descr_option():
+def _required_groups(description: str) -> int:
+    if numbered := re.findall(r"%(\d+)", description):
+        return max(int(number) for number in numbered)
+    return description.count("%s")
+
+
+def _available_groups(pattern: object) -> int:
+    if isinstance(pattern, str) and pattern.startswith("~"):
+        return re.compile(pattern[1:]).groups
+    return 0
+
+
+def _validate_process_discovery_groups(description: str, pattern: object, varprefix: str) -> None:
+    required_groups = _required_groups(description)
+    available_groups = _available_groups(pattern)
+    if required_groups > available_groups:
+        raise MKUserError(
+            f"{varprefix}_p_descr",
+            _(
+                "The process name refers to %(required)d group(s) of the regular expression, "
+                "but the process matching provides only %(available)d. Match the command line "
+                "with a regular expression that contains enough groups, or remove the "
+                "replacements from the process name."
+            )
+            % {"required": required_groups, "available": available_groups},
+        )
+
+
+def validate_process_discovery_rule(value: Mapping[str, object], varprefix: str) -> None:
+    _validate_process_discovery_groups(str(value["descr"]), value.get("match"), varprefix)
+
+
+def validate_hr_process_discovery_rule(value: Mapping[str, object], varprefix: str) -> None:
+    match_name_or_path = value.get("match_name_or_path")
+    pattern = match_name_or_path[1] if isinstance(match_name_or_path, tuple) else None
+    _validate_process_discovery_groups(str(value["descr"]), pattern, varprefix)
+
+
+def process_discovery_descr_option() -> TextInput:
     return TextInput(
         title=_("Process name"),
         size=49,
         allow_empty=False,
         validate=validate_process_discovery_descr_option,
+        # astrein: disable=localization-named-placeholder
         help=_(
             "<p>The process name may contain one or more occurrences of <tt>%s</tt>. If "
             "you do this, then the pattern must be a regular expression and be prefixed "
@@ -451,12 +498,12 @@ def process_discovery_descr_option():
             "nevertheless.</p>"
             "<p>As an alternative to <tt>%s</tt> you may also use <tt>%1</tt>, "
             "<tt>%2</tt>, etc. These will be replaced by the first, second, "
-            "... matching group. This allows you to reorder things."
+            "... matching group. This allows you to reorder things.</p>"
         ),
     )
 
 
-def process_match_options():
+def process_match_options() -> Alternative:
     return Alternative(
         title=_("Process Matching"),
         elements=[
@@ -477,12 +524,11 @@ def process_match_options():
                     "This regex must match the <i>beginning</i> of the complete "
                     "command line of the process including arguments.<br>"
                     "When using groups, matches will be instantiated "
-                    "during process discovery. e.g. (py.*) will match python, python_dev "
+                    "during process discovery. For instance, (py.*) will match python, python_dev "
                     "and python_test and discover 3 services. At check time, because "
-                    "python is a substring of python_test and python_dev it will aggregate"
-                    "all process that start with python. If that is not the intended behavior "
+                    "python is a substring of python_test and python_dev, it will aggregate all processes that start with python. If that is not the intended behavior "
                     "please use a delimiter like '$' or '\\b' around the group, e.g. (py.*)$<br>"
-                    "In manual check groups are aggregated"
+                    "In manual check, groups are aggregated."
                 ),
                 to_valuespec=lambda x: x[1:],  # remove ~
                 from_valuespec=lambda x: "~" + x,  # prefix ~
@@ -498,7 +544,7 @@ def process_match_options():
     )
 
 
-def user_match_options(extra_elements=None):
+def user_match_options(extra_elements: list[ValueSpec] | None = None) -> Alternative:
     if extra_elements is None:
         extra_elements = []
 
@@ -514,7 +560,7 @@ def user_match_options(extra_elements=None):
                     mode=RegExp.prefix,
                 ),
                 title=_("Regular expression matching username"),
-                help=_("This regex must match the <i>beginning</i> of the complete username"),
+                help=_("This regex must match the <i>beginning</i> of the full user name"),
                 to_valuespec=lambda x: x[1:],  # remove ~
                 from_valuespec=lambda x: "~" + x,  # prefix ~
             ),
@@ -523,8 +569,8 @@ def user_match_options(extra_elements=None):
                 totext="",
                 title=_("Match all users"),
             ),
-        ]
-        + extra_elements,
+            *extra_elements,
+        ],
         match=match_alt,
         help=_(
             "<p>The user specification is a user name (string). The "
@@ -539,7 +585,7 @@ def user_match_options(extra_elements=None):
     )
 
 
-def cgroup_match_options():
+def cgroup_match_options() -> Tuple[tuple[str, ValueSpec]]:
     return Tuple(
         title=_("Operating system control group information"),
         elements=[
@@ -571,43 +617,36 @@ def cgroup_match_options():
                 ],
                 match=match_alt,
                 help=_(
-                    "<p>The control group information is currently only specified by the linux agent"
+                    "<p>The control group information is currently only specified by the Linux agent"
                     " (cgroup). If it is present and this rule is set, the inventory will only trigger"
                     " if the control group of the corresponding process matches."
                     " For instance: you can use this rule to exclude all processes belonging to"
-                    ' a docker container by specifying the expression "%s" (without the quotes),'
-                    ' and selecting "%s".</p>'
+                    ' a Docker container by specifying the expression "%(expression)s" (without the quotes),'
+                    ' and selecting "%(option)s".</p>'
                 )
-                % (r".*/docker/", _("Invert matching")),
+                % {"expression": r".*/docker/", "option": _("Invert matching")},
             ),
             Checkbox(label=_("Invert matching"), default_value=False),
         ],
     )
 
 
-def _item_spec_ps():
+def _item_spec_ps() -> TextInput:
     return TextInput(
         title=_("Discovered process name"),
     )
 
 
-def _drop_icon_key(p: Mapping[str, object]) -> dict[str, object]:
-    return {k: v for k, v in p.items() if k != "icon"}
-
-
-def _parameter_valuespec_ps() -> Migrate:
-    return Migrate(
-        valuespec=Dictionary(
-            elements=process_level_elements(),
-            ignored_keys=[
-                "process",
-                "match_groups",
-                "user",
-                "cgroup",
-            ],
-            required_keys=["cpu_rescale_max"],
-        ),
-        migrate=_drop_icon_key,
+def _parameter_valuespec_ps() -> Dictionary:
+    return Dictionary(
+        elements=process_level_elements(),
+        ignored_keys=[
+            "process",
+            "match_groups",
+            "user",
+            "cgroup",
+        ],
+        required_keys=["cpu_rescale_max"],
     )
 
 
@@ -624,7 +663,7 @@ rulespec_registry.register(
 
 
 # Rule for static process checks
-def _manual_item_spec_ps():
+def _manual_item_spec_ps() -> TextInput:
     return TextInput(
         title=_("Process name"),
         help=_("This name will be used in the description of the service"),
@@ -637,18 +676,15 @@ def _manual_item_spec_ps():
     )
 
 
-def _manual_parameter_valuespec_ps() -> Migrate:
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                ("process", process_match_options()),
-                ("user", user_match_options()),
-            ]
-            + process_level_elements(),
-            ignored_keys=["match_groups"],
-            required_keys=["cpu_rescale_max"],
-        ),
-        migrate=_drop_icon_key,
+def _manual_parameter_valuespec_ps() -> Dictionary:
+    return Dictionary(
+        elements=[
+            ("process", process_match_options()),
+            ("user", user_match_options()),
+        ]
+        + process_level_elements(),
+        ignored_keys=["match_groups"],
+        required_keys=["cpu_rescale_max"],
     )
 
 
@@ -667,13 +703,13 @@ def _valuespec_inventory_processes_rules() -> Dictionary:
     return Dictionary(
         title=_("Process discovery"),
         help=_(
-            "This ruleset defines criteria for automatically creating checks for running "
+            "This rule set defines criteria for automatically creating checks for running "
             "processes based upon what is running when the service discovery is "
             "done. These services will be created with default parameters. They will get "
             "critical when no process is running and OK otherwise. You can parameterize "
-            "the check with the ruleset <i>State and count of processes</i>."
+            "the check with the rule set <i>State and count of processes</i>."
             "Care should be taken when removing vanished services, for example via "
-            "<i>Bulk Discovery</i>. When a process vanishes, so does the corresponding "
+            "<i>Bulk discovery</i>. When a process vanishes, so does the corresponding "
             "service. So despite that the service is critical, it can be removed by discovery, "
             "effectively turning off monitoring."
         ),
@@ -686,15 +722,16 @@ def _valuespec_inventory_processes_rules() -> Dictionary:
                     [
                         FixedValue(
                             value=False,
-                            title=_("Grab user from found processess"),
+                            title=_("Grab user from found processes"),
                             totext="",
+                            # astrein: disable=localization-named-placeholder
                             help=_(
                                 'Specifying "grab user" makes the created check expect the process to '
-                                "run as the same user as during inventory: the user name will be "
-                                "hardcoded into the check. In that case if you put %u into the service "
-                                "description, that will be replaced by the actual user name during "
+                                "run as the same user as during inventory: the username will be "
+                                "hard-coded into the check. In that case, if you put %u into the service "
+                                "name, that will be replaced by the actual username during "
                                 "inventory. You need that if your rule might match for more than one "
-                                "user - your would create duplicate services with the same description "
+                                "user - you would create duplicate services with the same name "
                                 "otherwise."
                             ),
                         )
@@ -708,32 +745,29 @@ def _valuespec_inventory_processes_rules() -> Dictionary:
                     world=Labels.World.CONFIG,
                     title=_("Host label"),
                     help=_(
-                        "Here you can set host labels that automatically get created when discovering the services."
+                        "Here, you can set host labels that automatically get created when discovering the services."
                     ),
                 ),
             ),
             (
                 "default_params",
-                Migrate(
-                    valuespec=Dictionary(
-                        title=_("Default parameters for detected services"),
-                        help=_(
-                            "Here you can select default parameters that are being set "
-                            "for detected services. Note: the preferred way for setting parameters is to use "
-                            'the rule set <a href="wato.py?varname=checkgroup_parameters:ps&mode=edit_ruleset"> '
-                            "State and Count of Processes</a> instead. "
-                            "A change there will immediately be active, while a change in this rule "
-                            "requires a re-discovery of the services."
-                        ),
-                        elements=process_level_elements(),
-                        ignored_keys=["match_groups"],
-                        required_keys=["cpu_rescale_max"],
+                Dictionary(
+                    title=_("Default parameters for detected services"),
+                    help=_(
+                        "Here, you can select default parameters that are being set "
+                        "for detected services. Note: the preferred way for setting parameters is to use "
+                        'the rule set <a href="wato.py?varname=checkgroup_parameters:ps&mode=edit_ruleset"> State and count of processes</a> instead. '
+                        "A change there will immediately be active, while a change in this rule "
+                        "requires a re-discovery of the services."
                     ),
-                    migrate=_drop_icon_key,
+                    elements=process_level_elements(),
+                    ignored_keys=["match_groups"],
+                    required_keys=["cpu_rescale_max"],
                 ),
             ),
         ],
         required_keys=["descr", "default_params"],
+        validate=validate_process_discovery_rule,
     )
 
 
@@ -741,7 +775,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="inventory_processes_rules",
+        name=RuleGroup.DiscoveryParameters("inventory_processes_rules"),
         valuespec=_valuespec_inventory_processes_rules,
     )
 )
@@ -762,13 +796,13 @@ rulespec_registry.register(
 #   '----------------------------------------------------------------------'
 
 
-def match_hr_alternative(x):
+def match_hr_alternative(x: str) -> int:
     if x.startswith("~"):
         return 1
     return 0
 
 
-def hr_process_match_name_option():
+def hr_process_match_name_option() -> Alternative:
     return Alternative(
         title=_("Process name matching"),
         elements=[
@@ -805,7 +839,7 @@ def hr_process_match_name_option():
     )
 
 
-def hr_process_match_path_option():
+def hr_process_match_path_option() -> Alternative:
     return Alternative(
         title=_("Process path matching"),
         elements=[
@@ -842,7 +876,7 @@ def hr_process_match_path_option():
     )
 
 
-def hr_process_match_elements():
+def hr_process_match_elements() -> list[tuple[str, ValueSpec]]:
     return [
         (
             "match_name_or_path",
@@ -861,16 +895,16 @@ def hr_process_match_elements():
                 title=_("Process status matching"),
                 choices=[
                     ("running", _("Running")),
-                    ("runnable", _("Runnable (Waiting for resource)")),
-                    ("not_runnable", _("Not runnable (Loaded but waiting for event)")),
-                    ("invalid", _("Invalid (Not loaded)")),
+                    ("runnable", _("Runnable (waiting for resource)")),
+                    ("not_runnable", _("Not runnable (loaded, but waiting for event)")),
+                    ("invalid", _("Invalid (not loaded)")),
                 ],
             ),
         ),
     ]
 
 
-def hr_process_parameter_elements():
+def hr_process_parameter_elements() -> list[tuple[str, ValueSpec]]:
     return [
         (
             "levels",
@@ -878,8 +912,8 @@ def hr_process_parameter_elements():
                 title=_("Levels for process count"),
                 help=_(
                     "Please note that if you specify and also if you modify levels "
-                    "here, the change is activated only during an inventory."
-                    "Saving this rule is not enough. This is due to the nature of"
+                    "here, the change is activated only during an inventory. "
+                    "Saving this rule is not enough. This is due to the nature of "
                     "inventory rules."
                 ),
                 elements=[
@@ -915,9 +949,9 @@ def hr_process_parameter_elements():
                         DropdownChoice(
                             choices=[
                                 ("running", _("Running")),
-                                ("runnable", _("Runnable (Waiting for resource)")),
-                                ("not_runnable", _("Not runnable (Loaded but waiting for event)")),
-                                ("invalid", _("Invalid (Not loaded)")),
+                                ("runnable", _("Runnable (waiting for resource)")),
+                                ("not_runnable", _("Not runnable (loaded, but waiting for event)")),
+                                ("invalid", _("Invalid (not loaded)")),
                             ]
                         ),
                         MonitoringState(),
@@ -929,12 +963,12 @@ def hr_process_parameter_elements():
     ]
 
 
-def _valuespec_discovery_hr_processes_rules():
+def _valuespec_discovery_hr_processes_rules() -> Dictionary:
     return Dictionary(
         title=_("Process discovery (only SNMP)"),
         help=_(
-            "This ruleset defines criteria for automatically creating checks for running "
-            "SNMP processes based upon the HOST Resource MIB and what is running when the "
+            "This rule set defines criteria for automatically creating checks for running "
+            "SNMP processes based upon the host resource MIB and what is running when the "
             "service discovery is done. You can either specify the textual description "
             "or the path of process within the matching criteria."
         ),
@@ -948,10 +982,9 @@ def _valuespec_discovery_hr_processes_rules():
                 Dictionary(
                     title=_("Default parameters for detected services"),
                     help=_(
-                        "Here you can select default parameters that are being set "
+                        "Here, you can select default parameters that are being set "
                         "for detected services. Note: the preferred way for setting parameters is to use "
-                        'the rule set <a href="wato.py?varname=checkgroup_parameters:ps&mode=edit_ruleset"> '
-                        "State and Count of Processes</a> instead. "
+                        'the rule set <a href="wato.py?varname=checkgroup_parameters:ps&mode=edit_ruleset"> State and count of processes</a> instead. '
                         "A change there will immediately be active, while a change in this rule "
                         "requires a re-discovery of the services."
                     ),
@@ -962,6 +995,7 @@ def _valuespec_discovery_hr_processes_rules():
         ],
         required_keys=["descr", "default_params"],
         ignored_keys=["match_groups"],
+        validate=validate_hr_process_discovery_rule,
     )
 
 
@@ -969,16 +1003,16 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="discovery_hr_processes_rules",
+        name=RuleGroup.DiscoveryParameters("discovery_hr_processes_rules"),
         valuespec=_valuespec_discovery_hr_processes_rules,
     )
 )
 
 
-def _parameter_valuespec_hr_ps():
+def _parameter_valuespec_hr_ps() -> Dictionary:
     return Dictionary(
         help=_(
-            "This ruleset defines criteria for SNMP processes base upon the HOST Resources MIB."
+            "This rule set defines criteria for SNMP processes based upon the host resources MIB."
         ),
         elements=hr_process_parameter_elements(),
         ignored_keys=["match_name_or_path", "match_status", "match_groups"],
@@ -998,7 +1032,7 @@ rulespec_registry.register(
 
 
 # Rule for static process checks
-def _manual_item_spec_hr_ps():
+def _manual_item_spec_hr_ps() -> TextInput:
     return TextInput(
         title=_("Process name"),
         help=_("This name will be used in the description of the service"),
@@ -1011,7 +1045,7 @@ def _manual_item_spec_hr_ps():
     )
 
 
-def _manual_parameter_valuespec_hr_ps():
+def _manual_parameter_valuespec_hr_ps() -> Dictionary:
     return Dictionary(
         elements=hr_process_match_elements() + hr_process_parameter_elements(),
         required_keys=["descr"],

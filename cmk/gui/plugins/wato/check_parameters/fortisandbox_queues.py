@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_fortisandbox_queues():
+def _parameter_valuespec_fortisandbox_queues() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -38,6 +38,6 @@ rulespec_registry.register(
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fortisandbox_queues,
-        title=lambda: _("Fortinet FortiSandbox Queue Length"),
+        title=lambda: _("Fortinet FortiSandbox queue length"),
     )
 )

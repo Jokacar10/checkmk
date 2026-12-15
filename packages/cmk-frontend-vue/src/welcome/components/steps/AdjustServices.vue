@@ -5,34 +5,38 @@ conditions defined in the file COPYING, which is part of this source code packag
 -->
 
 <script setup lang="ts">
-import type { WelcomeUrls } from 'cmk-shared-typing/typescript/welcome'
+import type { WelcomeCards } from 'cmk-shared-typing/typescript/welcome'
+import CmkAccordionStepPanelItem from 'cmk-ui-library/components/CmkAccordionStepPanel/CmkAccordionStepPanelItem.vue'
+import CmkAlert from 'cmk-ui-library/components/CmkAlert.vue'
+import CmkHelpText from 'cmk-ui-library/components/CmkHelpText.vue'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import CmkLinkCard from 'cmk-ui-library/components/CmkLinkCard'
+import CmkWizard, { CmkWizardButton, CmkWizardStep } from 'cmk-ui-library/components/CmkWizard'
+import CmkHeading from 'cmk-ui-library/components/typography/CmkHeading.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import usePersistentRef from 'cmk-ui-library/lib/usePersistentRef.ts'
 import type { Ref } from 'vue'
-
-import usei18n from '@/lib/i18n.ts'
-import usePersistentRef from '@/lib/usePersistentRef.ts'
-
-import CmkAccordionStepPanelItem from '@/components/CmkAccordionStepPanel/CmkAccordionStepPanelItem.vue'
-import CmkIcon from '@/components/CmkIcon.vue'
-import CmkLinkCard from '@/components/CmkLinkCard.vue'
-import CmkWizard from '@/components/CmkWizard/CmkWizard.vue'
-import CmkWizardButton from '@/components/CmkWizard/CmkWizardButton.vue'
-import CmkWizardStep from '@/components/CmkWizard/CmkWizardStep.vue'
-import CmkHeading from '@/components/typography/CmkHeading.vue'
 
 import StepCardsRow from '@/welcome/components/steps/components/StepCardsRow.vue'
 import StepParagraph from '@/welcome/components/steps/components/StepParagraph.vue'
-import { type StepId, markStepAsComplete } from '@/welcome/components/steps/utils.ts'
+import { type StepId } from '@/welcome/components/steps/utils.ts'
 
 const { _t } = usei18n()
 
 const props = defineProps<{
   step: number
   stepId: StepId
-  urls: WelcomeUrls
+  cards: WelcomeCards
   accomplished: boolean
 }>()
+const emit = defineEmits(['step-completed'])
 
-const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-currentStep`, 0, 'local')
+const currentStep: Ref<number> = usePersistentRef<number>(
+  `${props.stepId}-currentStep`,
+  0,
+  (v) => v as number,
+  'local'
+)
 </script>
 
 <template>
@@ -40,8 +44,8 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
     :step="step"
     :disabled="false"
     :accomplished="accomplished"
-    :title="_t('Adjust services')"
-    :info="_t('5-7 min')"
+    :title="_t('Adjust service thresholds')"
+    :info="_t('3 Steps | Takes 5-7 min')"
   >
     <StepParagraph>
       {{
@@ -55,12 +59,21 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
       }}
     </StepParagraph>
 
+    <CmkAlert
+      :heading="_t('Before adjusting thresholds')"
+      :text="
+        _t(
+          `Make sure you understand what the monitoring data is telling you. If a service reports a problem, first verify and fix real issues. Thresholds should help detect real problems - not hide them. Poorly tuned thresholds can lead to false alarms, masking of problems, and reduces trust in the monitoring system.`
+        )
+      "
+    />
+
     <CmkWizard v-model="currentStep" mode="guided">
-      <CmkWizardStep :index="0" :is-completed="() => currentStep >= 0">
+      <CmkWizardStep :index="0" :is-completed="() => currentStep > 0 || accomplished">
         <template #header>
-          <CmkHeading type="h3">{{ _t('Run a service discovery') }}</CmkHeading>
+          <CmkHeading type="h3">{{ _t('Open and run service discovery') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 0" #content>
+        <template #content>
           <StepParagraph>
             {{ _t('To adjust parameters for a host, start by running a service discovery.') }}
             <br />
@@ -73,45 +86,52 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
             <CmkLinkCard
               icon-name="folder"
               :title="_t('View host table')"
-              :url="urls.setup_hosts"
+              :url="cards.setup_hosts"
               :open-in-new-tab="false"
             />
           </StepCardsRow>
         </template>
         <template #actions>
-          <CmkWizardButton type="next" />
+          <CmkWizardButton type="next" :override-label="_t('Continue')" />
         </template>
       </CmkWizardStep>
 
-      <CmkWizardStep :index="1" :is-completed="() => currentStep >= 1">
+      <CmkWizardStep :index="1" :is-completed="() => currentStep > 1 || accomplished">
         <template #header>
           <CmkHeading type="h3">{{ _t('Open the ruleset for a check parameter') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 1" #content>
+        <template #content>
           <StepParagraph>
             {{ _t('In the Service Discovery view, find the service you want to configure.') }}
             <br />
             {{ _t('Click the') }}
-            <CmkIcon name="check_parameters" variant="inline" size="small" />{{
+            <CmkIcon name="check-parameters" variant="inline" size="small" />{{
               _t('-icon next to it to open the corresponding ruleset.')
             }}
+            <CmkHelpText
+              :help="
+                _t(
+                  'This icon is only visible after the service has been added to monitoring and is listed under <b>Monitored services</b>'
+                )
+              "
+            />
           </StepParagraph>
         </template>
         <template #actions>
-          <CmkWizardButton type="next" />
+          <CmkWizardButton type="next" :override-label="_t('Continue')" />
           <CmkWizardButton type="previous" />
         </template>
       </CmkWizardStep>
 
-      <CmkWizardStep :index="2" :is-completed="() => currentStep >= 2">
+      <CmkWizardStep :index="2" :is-completed="() => currentStep > 2 || accomplished">
         <template #header>
           <CmkHeading type="h3">{{ _t('Create a check parameter rule') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 2" #content>
+        <template #content>
           <StepParagraph>
             {{
               _t(
-                'In the ruleset view, click Add rule for current host to create a rule that applies specifically to the selected host.'
+                'In the ruleset view, click "Add rule for current host" to create a rule that applies specifically to the selected host.'
               )
             }}
             <br />
@@ -121,41 +141,11 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
           </StepParagraph>
         </template>
         <template #actions>
-          <CmkWizardButton type="next" />
-          <CmkWizardButton type="previous" />
-        </template>
-      </CmkWizardStep>
-
-      <CmkWizardStep :index="3" :is-completed="() => currentStep >= 3">
-        <template #header>
-          <CmkHeading type="h3">{{ _t('Activate changes') }}</CmkHeading>
-        </template>
-        <template v-if="currentStep === 3" #content>
-          <StepParagraph>
-            {{
-              _t(
-                `Changes are saved in a temporary environment first,
-                letting you review and adjust them safely.`
-              )
-            }}
-            <br />
-            {{ _t('Activate changes to apply them to live monitoring.') }}
-          </StepParagraph>
-          <StepCardsRow>
-            <CmkLinkCard
-              icon-name="main_changes"
-              :title="_t('Activate changes')"
-              :url="urls.activate_changes"
-              :open-in-new-tab="false"
-            />
-          </StepCardsRow>
-        </template>
-        <template #actions>
           <CmkWizardButton
             v-if="!accomplished && stepId"
             type="finish"
-            :override-label="_t('Mark as complete')"
-            @click="markStepAsComplete(urls.mark_step_completed, stepId)"
+            :override-label="_t('Mark as done')"
+            @click="emit('step-completed', stepId)"
           />
           <CmkWizardButton type="previous" />
         </template>

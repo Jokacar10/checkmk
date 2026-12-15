@@ -2,19 +2,19 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 import abc
 import logging
 from collections import defaultdict
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
-from typing import IO, Literal
+from typing import IO, Literal, override
 
 from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509 import CertificateSigningRequest as x509CertificateSigningRequest
 from cryptography.x509 import load_pem_x509_csr
 from dateutil.relativedelta import relativedelta
-
-from livestatus import SiteConfiguration
 
 from cmk import messaging
 from cmk.ccc.exceptions import MKGeneralException
@@ -35,9 +35,15 @@ from cmk.gui.config import Config
 from cmk.gui.http import Request
 from cmk.gui.http import request as _request
 from cmk.gui.watolib.automation_commands import AutomationCommand
-from cmk.gui.watolib.automations import do_remote_automation, RemoteAutomationConfig
+from cmk.gui.watolib.automations import (
+    do_remote_automation,
+    remote_automation_config_from_site_config,
+)
+from cmk.livestatus_client import SiteConfiguration
 from cmk.utils import paths
+from cmk.utils.automation_config import RemoteAutomationConfig
 from cmk.utils.certs import (
+    issued_certificates_path,
     LocalBrokerCertificate,
     MessagingTrustedCAs,
     SiteBrokerCA,
@@ -88,9 +94,11 @@ class BrokerCertificateSync(abc.ABC):
 
 
 class DefaultBrokerCertificateSync(BrokerCertificateSync):
+    @override
     def broker_certs_created(self, site_id: SiteId, settings: SiteConfiguration) -> bool:
         return broker_certs_created(site_id)
 
+    @override
     def get_site_to_sync(
         self, myself: SiteId, dirty_sites: list[tuple[SiteId, SiteConfiguration]]
     ) -> Mapping[str, Sequence[tuple[SiteId, SiteConfiguration]]]:
@@ -100,12 +108,14 @@ class DefaultBrokerCertificateSync(BrokerCertificateSync):
                 required_certificates["provider"].append((site_id, settings))
         return required_certificates
 
+    @override
     def load_or_create_customer_ca(
         self, customer: str
     ) -> PersistedCertificateWithPrivateKey | None:
         # Only relevant for editions with different customers
         return None
 
+    @override
     def create_broker_certificates(
         self,
         automation_config: RemoteAutomationConfig,
@@ -114,7 +124,10 @@ class DefaultBrokerCertificateSync(BrokerCertificateSync):
         *,
         debug: bool,
     ) -> None:
-        logger.info("Remote broker certificates creation for site %s", automation_config.site_id)
+        logger.info(
+            "Remote broker certificates creation for site %(site_id)s",
+            {"site_id": automation_config.site_id},
+        )
         csr = CertificateSigningRequest(ask_remote_csr(automation_config, debug=debug))
         if csr.subject.common_name is None:
             raise ValueError("CSR must provide a common name")
@@ -123,6 +136,7 @@ class DefaultBrokerCertificateSync(BrokerCertificateSync):
             csr,
             relativedelta(years=2),
             SubjectAlternativeNames([SAN.dns_name(csr.subject.common_name)]),
+            cert_log=issued_certificates_path(paths.omd_root, "messaging"),
         )
 
         remote_broker_certs = messaging.BrokerCertificates(
@@ -130,7 +144,10 @@ class DefaultBrokerCertificateSync(BrokerCertificateSync):
             signing_ca=central_ca_bundle.certificate.dump_pem().bytes,
         )
 
-        logger.info("Sending signed broker certificates for site %s", automation_config.site_id)
+        logger.info(
+            "Sending signed broker certificates for site %(site_id)s",
+            {"site_id": automation_config.site_id},
+        )
         _sync_broker_certs(automation_config, remote_broker_certs, debug=debug)
 
         # the presence of the following cert is used to determine if the broker certificates need
@@ -139,6 +156,7 @@ class DefaultBrokerCertificateSync(BrokerCertificateSync):
             messaging.multisite_cert_file(paths.omd_root, automation_config.site_id)
         ).write(remote_broker_certs.cert)
 
+    @override
     def update_trusted_cas(self) -> None:
         # Only relevant for editions with different customers
         pass
@@ -170,7 +188,7 @@ def ask_remote_csr(
         debug=debug,
     )
 
-    match raw_response:
+    match raw_response:  # type: ignore[exhaustive-match]
         case {"csr": bytes(raw_csr)}:
             return load_pem_x509_csr(raw_csr)
 
@@ -182,19 +200,23 @@ def broker_certs_created(site_id: SiteId) -> bool:
 
 
 def create_remote_broker_certs(
-    signing_ca_bundle: PersistedCertificateWithPrivateKey, site_id: SiteId, site: SiteConfiguration
+    signing_ca_bundle: PersistedCertificateWithPrivateKey,
+    site_id: SiteId,
+    site: SiteConfiguration,  # noqa: ARG001
 ) -> messaging.BrokerCertificates:
     """
     Create a new certificate with private key for the broker of a remote site.
     """
 
-    site_broker_ca = SiteBrokerCertificate(
+    site_broker_certificate = SiteBrokerCertificate(
         messaging.site_cert_file(paths.omd_root), messaging.site_key_file(paths.omd_root)
     )
-    site_ca_bundle = site_broker_ca.create_bundle(site_id, signing_ca_bundle)
+    site_certificate_bundle = site_broker_certificate.create_bundle(
+        site_id, signing_ca_bundle, cert_log=issued_certificates_path(paths.omd_root, "messaging")
+    )
 
     return messaging.BrokerCertificates(
-        cert=site_ca_bundle.certificate.dump_pem().bytes,
+        cert=site_certificate_bundle.certificate.dump_pem().bytes,
         signing_ca=signing_ca_bundle.certificate.dump_pem().bytes,
     )
 
@@ -239,12 +261,13 @@ def trigger_remote_certs_creation(
     central_ca = broker_sync.load_central_ca()
     customer_ca = broker_sync.load_or_create_customer_ca(settings.get("customer", "provider"))
     broker_sync.create_broker_certificates(
-        RemoteAutomationConfig.from_site_config(settings), central_ca, customer_ca, debug=debug
+        remote_automation_config_from_site_config(settings), central_ca, customer_ca, debug=debug
     )
     broker_sync.update_trusted_cas()
 
 
 class BrokerCertificateSyncRegistry(Registry[BrokerCertificateSync]):
+    @override
     def plugin_name(self, instance: BrokerCertificateSync) -> str:
         return "broker_certificate_sync"
 
@@ -257,17 +280,22 @@ def _create_message_broker_certs() -> CertificateWithPrivateKey:
     These might be replaced by the "store-broker-certs" automation.
     """
 
-    # TODO use cmkcert.py
     ca = SiteBrokerCA(messaging.cacert_file(paths.omd_root), messaging.ca_key_file(paths.omd_root))
     ca_bundle = ca.create_and_persist(omd_site())
     MessagingTrustedCAs(messaging.trusted_cas_file(paths.omd_root)).write(
         ca_bundle.certificate_path.read_bytes()
     )
 
-    site_broker_ca = SiteBrokerCertificate(
+    site_broker_certificate = SiteBrokerCertificate(
         messaging.site_cert_file(paths.omd_root), messaging.site_key_file(paths.omd_root)
     )
-    site_broker_ca.persist(bundle := site_broker_ca.create_bundle(omd_site(), issuer=ca_bundle))
+    site_broker_certificate.persist(
+        bundle := site_broker_certificate.create_bundle(
+            omd_site(),
+            issuer=ca_bundle,
+            cert_log=issued_certificates_path(paths.omd_root, "messaging"),
+        )
+    )
 
     return bundle
 
@@ -295,9 +323,8 @@ class AutomationStoreBrokerCertificates(AutomationCommand[StoreBrokerCertificate
             popen = messaging.rabbitmq.rabbitmqctl_process(command, wait=True)
             if popen.stderr and (lines := popen.stderr.readlines()):
                 logger.error(
-                    "Failed to execute command: %s, with error: %s",
-                    command,
-                    "".join(lines),
+                    "Failed to execute command: %(command)s, with error: %(error)s",
+                    {"command": command, "error": "".join(lines)},
                 )
                 raise MKGeneralException(f"Failed to execute command: {command}")
             return popen.stdout
@@ -319,9 +346,11 @@ class AutomationStoreBrokerCertificates(AutomationCommand[StoreBrokerCertificate
             )
         )
 
+    @override
     def command_name(self) -> str:
         return "store-broker-certs"
 
+    @override
     def get_request(self, config: Config, request: Request) -> StoreBrokerCertificatesData:
         request_certificates = _request.get_str_input_mandatory("certificates")
         request_site = _request.get_str_input_mandatory("site_id")
@@ -330,6 +359,7 @@ class AutomationStoreBrokerCertificates(AutomationCommand[StoreBrokerCertificate
             central_site=SiteId(request_site),
         )
 
+    @override
     def execute(self, api_request: StoreBrokerCertificatesData) -> bool:
         trusted_cas_store = MessagingTrustedCAs(messaging.trusted_cas_file(paths.omd_root))
         SiteBrokerCertificate(
@@ -357,12 +387,15 @@ class AutomationStoreBrokerCertificates(AutomationCommand[StoreBrokerCertificate
 
 
 class AutomationCreateBrokerCertificates(AutomationCommand[None]):
+    @override
     def command_name(self) -> str:
         return "create-broker-certs"
 
+    @override
     def get_request(self, config: Config, request: Request) -> None:
         pass
 
+    @override
     def execute(self, api_request: None) -> BrokerCertsCSR:
         private_key = _create_message_broker_certs().private_key
         return {"csr": _create_csr(private_key).csr.public_bytes(Encoding.PEM)}

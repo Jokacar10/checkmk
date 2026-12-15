@@ -3,10 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Mapping
 
-from cmk.ccc.hostaddress import HostAddress
-from cmk.rulesets.v1 import Help, Label, Message, Title
+from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     BooleanChoice,
     DictElement,
@@ -29,7 +29,15 @@ def _parameter_form() -> Dictionary:
                 required=False,
                 parameter_form=String(
                     title=Title("Host name"),
-                    custom_validate=(validators.LengthInRange(min_value=1),),
+                    custom_validate=(
+                        # Do not validate against being a _Checkmk_ hostname here. Users can enter
+                        # * an IP address
+                        # * a legal hostname
+                        # * a macro like $HOSTNAME$
+                        # The only thing validation can achieve here is catching typos that introduce invalid characters beyond that;
+                        # but those do no more harm than any other typo (which we can't prevent anyway).
+                        validators.LengthInRange(min_value=1),
+                    ),
                     help_text=Help(
                         "<p>Usually Checkmk will use the host name of the host it is attached to. "
                         "With this option you can override this parameter.</p>"
@@ -41,8 +49,8 @@ def _parameter_form() -> Dictionary:
                 parameter_form=String(
                     title=Title("IP address"),
                     custom_validate=(
+                        # Do not validate against being a _Checkmk_ hostname here. See above!
                         validators.LengthInRange(min_value=1),
-                        _validate_hostname,
                     ),
                     help_text=Help(
                         "<p>Usually Checkmk will use the primary IP address of the host it is "
@@ -79,7 +87,7 @@ def _parameter_form() -> Dictionary:
                 parameter_form=List(
                     title=Title("File patterns"),
                     help_text=Help(
-                        "<p>Here you can specify a list of filename patterns to be sent by the "
+                        "<p>Here you can specify a list of file name patterns to be sent by the "
                         "agent in the section <tt>fileinfo</tt>. UNC paths with globbing patterns "
                         "are used here, e.g. <tt>\\\\hostname\\share name\\*\\foo\\*.log</tt>. "
                         "Wildcards are not allowed in host or share names. "
@@ -88,7 +96,7 @@ def _parameter_form() -> Dictionary:
                         "of files as an entity and monitor the count, total size, the largest, "
                         "smallest oldest or newest file. Note: if you specify more than one matching rule, then "
                         "<b>all</b> matching rules will be used for defining pattern - not just the "
-                        " first one.</p>"
+                        "first one.</p>"
                     ),
                     element_template=String(field_size=FieldSize.LARGE),
                     add_element_label=Label("Add pattern"),
@@ -103,7 +111,7 @@ def _parameter_form() -> Dictionary:
                     label=Label("Match multiple directories with **"),
                     help_text=Help(
                         "If ** is used in the pattern, the agent will recursively look into all the subfolders, "
-                        "so use this carefully on a deeply nested filesystems."
+                        "so use this carefully on a deeply nested file systems."
                     ),
                 ),
             ),
@@ -111,20 +119,8 @@ def _parameter_form() -> Dictionary:
     )
 
 
-def _validate_hostname(value: str) -> None:
-    try:
-        HostAddress(value)
-    except ValueError as exception:
-        raise validators.ValidationError(
-            message=Message(
-                "Please enter a valid host name or IPv4 address. "
-                "Only letters, digits, dash, underscore and dot are allowed."
-            )
-        ) from exception
-
-
 def _migrate_tuple_to_dict(param: object) -> Mapping[str, object]:
-    match param:
+    match param:  # type: ignore[exhaustive-match]
         case (username, password):
             return {"username": username, "password": password}
         case dict() as already_migrated:

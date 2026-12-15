@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, TextInput
 
 
-def _parameter_valuespec_fcport_words():
+def _parameter_valuespec_fcport_words() -> Dictionary:
     return Dictionary(
         title=_("Levels for transmitted and received words"),
         elements=[

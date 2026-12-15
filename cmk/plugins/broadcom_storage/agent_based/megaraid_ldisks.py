@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Mapping
 
 from cmk.agent_based.v2 import (
@@ -27,12 +28,8 @@ from cmk.plugins.broadcom_storage.lib import megaraid
 # Adapter 1: No Virtual Drive Configured.
 
 
-def megaraid_ldisks_is_new_drive(l):
-    return (
-        l.startswith("Virtual Disk:")
-        or l.startswith("Virtual Drive:")
-        or l.startswith("CacheCade Virtual Drive:")
-    )
+def megaraid_ldisks_is_new_drive(l: str) -> bool:
+    return l.startswith(("Virtual Disk:", "Virtual Drive:", "CacheCade Virtual Drive:"))
 
 
 def parse_megaraid_ldisks(string_table: StringTable) -> megaraid.SectionLDisks:

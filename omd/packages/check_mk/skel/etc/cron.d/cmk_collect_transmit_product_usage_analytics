@@ -1,0 +1,2 @@
+# Run every 30 minutes (keep in sync with CRON_PERIOD in cmk/product_usage/schedule.py)
+*/30 * * * * ###ROOT###/bin/cmk-product-usage --cron

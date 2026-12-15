@@ -18,7 +18,8 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     StatusCodeInt,
     TagGroup,
 )
-from cmk.gui.utils import permission_verification as permissions
+from cmk.licensing.basics.options import OptionName
+from cmk.web.utils import permission_verification as permissions
 
 
 @dataclass
@@ -47,7 +48,8 @@ class SpecEndpoint:
     permissions_required: permissions.BasePerm | None
     permissions_description: Mapping[str, str] | None
     does_redirects: bool
-    supported_editions: set[Edition] | None
+    supported_editions: set[Edition]
+    features_required: set[OptionName]
 
 
 @dataclass

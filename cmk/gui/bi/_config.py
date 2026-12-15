@@ -2,23 +2,29 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """WATO-Module for the rules and aggregations of Checkmk BI"""
 
 import copy
 import json
-from collections.abc import Collection, Iterable
-from typing import Any, overload, TypedDict
+from collections.abc import Callable, Collection, Iterable, Sequence
+from typing import Any, overload, override, TypedDict
 
 import cmk.ccc.version as cmk_version
 from cmk.bi.actions import BICallARuleAction
 from cmk.bi.aggregation import BIAggregation, BIAggregationSchema
 from cmk.bi.aggregation_functions import BIAggregationFunctionSchema
-from cmk.bi.compiler import BICompiler
 from cmk.bi.lib import SitesCallback
-from cmk.bi.packs import BIAggregationPack, BIPackConfig
+from cmk.bi.packs import BIAggregationPack
 from cmk.bi.rule import BIRule, BIRuleSchema
-from cmk.bi.type_defs import AggrConfigDict
+from cmk.bi.type_defs import AggrConfigDict, BIPackConfig
 from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import active_config, Config
@@ -27,7 +33,7 @@ from cmk.gui.default_name import unique_clone_increment_suggestion
 from cmk.gui.exceptions import MKAuthException, MKUserError
 from cmk.gui.groups import GroupName
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter, TSFunctionCall
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _, _l, ungettext
@@ -44,25 +50,14 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
-from cmk.gui.permissions import Permission, PermissionRegistry
-from cmk.gui.site_config import wato_site_ids
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
 from cmk.gui.table import init_rowselect, table_element
-from cmk.gui.type_defs import ActionResult, Choices, HTTPVariables, Icon, PermissionName
-from cmk.gui.utils import escaping
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.user_sites import activation_sites
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.selection_id import SelectionId
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeactionuri,
-    makeactionuri_contextless,
-    makeuri,
-    makeuri_contextless,
-)
 from cmk.gui.valuespec import (
     Alternative,
     Checkbox,
@@ -85,11 +80,11 @@ from cmk.gui.valuespec import (
     ValueSpecText,
     ValueSpecValidateFunc,
 )
-from cmk.gui.wato import ContactGroupSelection, PERMISSION_SECTION_WATO, TileMenuRenderer
-from cmk.gui.watolib import changes as changes_
-from cmk.gui.watolib.audit_log import LogMessage
-from cmk.gui.watolib.config_domains import ConfigDomainGUI
+from cmk.gui.wato import ContactGroupSelection, TileMenuRenderer
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
+from cmk.gui.watolib.config_domain_name import GUI
 from cmk.gui.watolib.groups_io import load_contact_group_information
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
 from cmk.gui.watolib.main_menu import (
     ABCMainModule,
     MainModuleRegistry,
@@ -98,19 +93,46 @@ from cmk.gui.watolib.main_menu import (
     MenuItem,
 )
 from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
+from cmk.livestatus_client import SiteConfigurations
+from cmk.ruleset_matcher.definition import RuleGroup
 from cmk.utils import paths
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.web.utils import escaping
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import (
+    HTTPVariable,
+    makeactionuri,
+    makeactionuri_contextless,
+    makeuri,
+    makeuri_contextless,
+)
 
+from ._cron import reset_compile_bi_aggregations_scheduling
 from ._packs import get_cached_bi_packs
+from ._preview import aggregation_preview, rule_preview
 from ._valuespecs import (
     bi_config_aggregation_function_registry,
+    FolderChoices,
     get_aggregation_function_choices,
     get_bi_aggregation_node_choices,
     get_bi_rule_node_choices_vs,
     is_contact_for_pack,
     may_use_rules_in_pack,
 )
-from .bi_manager import all_sites_with_id_and_online, bi_livestatus_query, BIManager
+from .bi_manager import create_default_sites_callback, get_bi_config_path
 
 
 def register(
@@ -118,10 +140,15 @@ def register(
     main_module_topic_registry: MainModuleTopicRegistry,
     main_module_registry: MainModuleRegistry,
     mode_registry: ModeRegistry,
-    permission_registry: PermissionRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("ajax_bi_rule_preview", AjaxBIRulePreview))
-    page_registry.register(PageEndpoint("ajax_bi_aggregation_preview", AjaxBIAggregationPreview))
+    page_registry.register(
+        PageEndpoint("ajax_bi_rule_preview", AjaxBIRulePreview(create_default_sites_callback))
+    )
+    page_registry.register(
+        PageEndpoint(
+            "ajax_bi_aggregation_preview", AjaxBIAggregationPreview(create_default_sites_callback)
+        )
+    )
 
     main_module_topic_registry.register(MainModuleTopicBI)
     main_module_registry.register(MainModuleBI)
@@ -134,71 +161,53 @@ def register(
     mode_registry.register(BIModeAggregations)
     mode_registry.register(ModeBIRuleTree)
 
-    permission_registry.register(
-        Permission(
-            section=PERMISSION_SECTION_WATO,
-            name="bi_rules",
-            title=_l("Business Intelligence rules and aggregations"),
-            description=_l(
-                "Use the Setup BI module, create, modify and delete BI rules and "
-                "aggregations in packs that you are a contact of."
-            ),
-            defaults=["admin", "user"],
-        )
-    )
-
-    permission_registry.register(
-        Permission(
-            section=PERMISSION_SECTION_WATO,
-            name="bi_admin",
-            title=_l("Business Intelligence administration"),
-            description=_l(
-                "Edit all rules and aggregations for Business Intelligence, "
-                "create, modify and delete rule packs."
-            ),
-            defaults=["admin"],
-        )
-    )
-
 
 MainModuleTopicBI = MainModuleTopic(
     name="bi",
     title=_l("Business Intelligence"),
-    icon_name="topic_bi",
+    icon_name=DynamicIconName("topic_bi"),
     sort_index=30,
 )
 
 
 class MainModuleBI(ABCMainModule):
     @property
+    @override
     def mode_or_url(self) -> str:
         return "bi_packs"
 
     @property
+    @override
     def topic(self) -> MainModuleTopic:
         return MainModuleTopicBI
 
     @property
+    @override
     def title(self) -> str:
         return _("Business Intelligence")
 
     @property
-    def icon(self) -> Icon:
-        return "aggr"
+    @override
+    def icon(self) -> StaticIcon | DynamicIcon:
+        return StaticIcon(IconNames.aggr)
 
     @property
+    @override
     def permission(self) -> None | str:
         return "bi_rules"
 
     @property
+    @override
     def description(self) -> str:
-        return _("Configuration of Checkmk's Business Intelligence component")
+        return _("Configuration of the Business Intelligence component of Checkmk")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 70
 
     @property
+    @override
     def is_show_more(self) -> bool:
         return True
 
@@ -215,8 +224,8 @@ class MainModuleBI(ABCMainModule):
 
 
 class ABCBIMode(WatoMode):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._bi_packs = get_cached_bi_packs()
         self._bi_pack = None
 
@@ -229,38 +238,33 @@ class ABCBIMode(WatoMode):
             try:
                 return self._bi_packs.get_pack_mandatory(pack_id)
             except KeyError:
-                raise MKUserError("pack", _("This BI pack does not exist: %s") % pack_id)
+                raise MKUserError(
+                    "pack", _("This BI pack does not exist: %(pack_id)s") % {"pack_id": pack_id}
+                )
         return None
 
     @property
     def bi_pack(self) -> BIAggregationPack:
-        assert self._bi_pack is not None
+        if self._bi_pack is None:
+            raise MKUserError("pack", _("Please choose a BI pack."))
         return self._bi_pack
 
     def verify_pack_permission(self, bi_pack: BIAggregationPack) -> None:
         if not is_contact_for_pack(bi_pack):
             raise MKAuthException(
-                _("You have no permission for changes in this BI pack %s.") % bi_pack.title
+                _("You have no permission for changes in this BI pack %(title)s.")
+                % {"title": bi_pack.title}
             )
 
+    @override
     def title(self) -> str:
         return _("Business Intelligence")
 
     def title_for_pack(self, bi_pack: BIAggregationPack) -> str:
         return escaping.escape_attribute(bi_pack.title)
 
-    def _add_change(self, action_name: str, text: LogMessage) -> None:
-        changes_.add_change(
-            action_name=action_name,
-            text=text,
-            user_id=user.id,
-            domains=[ConfigDomainGUI()],
-            sites=wato_site_ids(active_config.sites),
-            use_git=active_config.wato_use_git,
-        )
-
-    def url_to_pack(self, addvars: HTTPVariables, bi_pack: BIAggregationPack) -> str:
-        return makeuri_contextless(request, addvars + [("pack", bi_pack.id)])
+    def url_to_pack(self, addvars: Sequence[HTTPVariable], bi_pack: BIAggregationPack) -> str:
+        return makeuri_contextless(request, [*addvars, ("pack", bi_pack.id)])
 
     def _get_selection(self, _type: str) -> list[str]:
         checkbox_name = "_c_%s_" % _type
@@ -295,7 +299,7 @@ class ABCBIMode(WatoMode):
             with foldable_container(
                 treename="bi_rule_trees",
                 id_=f"{tree_prefix}{tree_path}",
-                isopen=False,
+                isopen=user.get_tree_state("bi_rule_trees", f"{tree_prefix}{tree_path}", False),
                 title=title,
                 title_url=edit_url,
             ):
@@ -317,11 +321,8 @@ class ABCBIMode(WatoMode):
         for bi_rule in allowed_rules.values():
             lookup[DropdownChoice.option_id(bi_rule.id)] = bi_rule.params.arguments
 
-        html.javascript(
-            """var bi_rule_argument_lookup = %s;
-        cmk.bi.update_argument_hints();
-"""
-            % json.dumps(lookup)
+        html.call_ts_function(
+            function_name="bi_set_rule_argument_lookup", arguments={"lookup": lookup}
         )
 
     def _allowed_rules(self) -> dict[str, BIRule]:
@@ -331,41 +332,67 @@ class ABCBIMode(WatoMode):
                 allowed_rules.update(bi_pack.get_rules())
         return allowed_rules
 
+    def _save_config_and_schedule_compilation(self) -> None:
+        self._bi_packs.save_config()
+        reset_compile_bi_aggregations_scheduling()
+
 
 class ModeBIEditPack(ABCBIMode):
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIPacks
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_edit_pack"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules", "bi_admin"]
 
+    @override
     def title(self) -> str:
         if self._bi_pack:
-            return _("Edit BI Pack %s") % self.bi_pack.title
-        return _("Add BI Pack")
+            return _("Edit BI pack %(title)s") % {"title": self.bi_pack.title}
+        return _("Add BI pack")
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if transactions.check_transaction():
+        if transactions.check_transaction(request):
             vs_config = self._vs_pack().from_html_vars("bi_pack")
             self._vs_pack().validate_value(vs_config, "bi_pack")
+            pending_changes = _pending_changes(
+                config.sites, use_git=config.wato_use_git, local_site=omd_site(), user_id=user.id
+            )
             if self._bi_pack:
                 self.bi_pack.title = vs_config["title"]
                 self.bi_pack.comment = vs_config["comment"]
                 self.bi_pack.contact_groups = vs_config["contact_groups"]
                 self.bi_pack.public = vs_config["public"]
-                self._add_change("bi-edit-pack", _("Modified BI pack %s") % self.bi_pack.id)
+                pending_changes.add(
+                    Change(
+                        action_name="bi-edit-pack",
+                        text=_("Modified BI pack %(id)s") % {"id": self.bi_pack.id},
+                        domains=[GUI],
+                    ),
+                    ChangeScope.all_activation_sites(),
+                )
             else:
                 if self._bi_packs.pack_exists(vs_config["id"]):
                     raise MKUserError("pack_id", _("A BI pack with this ID already exists."))
-                self._add_change("bi-new-pack", _("Added new BI pack %s") % vs_config["id"])
+                pending_changes.add(
+                    Change(
+                        action_name="bi-new-pack",
+                        text=_("Added new BI pack %(id)s") % {"id": vs_config["id"]},
+                        domains=[GUI],
+                    ),
+                    ChangeScope.all_activation_sites(),
+                )
                 vs_config["rules"] = {}
                 vs_config["aggregations"] = {}
                 self._bi_packs.add_pack(
@@ -381,10 +408,11 @@ class ModeBIEditPack(ABCBIMode):
                         )
                     )
                 )
-            self._bi_packs.save_config()
+            self._save_config_and_schedule_compilation()
 
         return redirect(mode_url("bi_packs"))
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("BI pack"),
@@ -394,6 +422,7 @@ class ModeBIEditPack(ABCBIMode):
             save_title=_("Save") if self._bi_pack else _("Create"),
         )
 
+    @override
     def page(self, config: Config) -> None:
         with html.form_context("bi_pack", method="POST"):
             if self._bi_pack is None:
@@ -427,7 +456,7 @@ class ModeBIEditPack(ABCBIMode):
                 size=24,
             )
         return Dictionary(
-            title=_("BI Pack Properties"),
+            title=_("BI pack properties"),
             optional_keys=False,
             render="form",
             show_more_keys=["comment"],
@@ -482,25 +511,28 @@ class ModeBIEditPack(ABCBIMode):
 
 
 class ModeBIPacks(ABCBIMode):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._contact_group_names = load_contact_group_information()
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_packs"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         bi_config_entries = []
         if user.may("wato.bi_admin"):
             bi_config_entries.append(
                 PageMenuEntry(
                     title=_("Add BI pack"),
-                    icon_name="new",
+                    icon_name=StaticIcon(IconNames.new),
                     item=make_simple_link(makeuri_contextless(request, [("mode", "bi_edit_pack")])),
                     is_shortcut=True,
                     is_suggested=True,
@@ -527,8 +559,8 @@ class ModeBIPacks(ABCBIMode):
                             title=_("Of aggregations"),
                             entries=[
                                 PageMenuEntry(
-                                    title=_("BI Aggregations"),
-                                    icon_name="rulesets",
+                                    title=_("BI aggregations"),
+                                    icon_name=StaticIcon(IconNames.rulesets),
                                     item=make_simple_link(
                                         makeuri_contextless(
                                             request,
@@ -538,20 +570,6 @@ class ModeBIPacks(ABCBIMode):
                                             ],
                                         )
                                     ),
-                                ),
-                                PageMenuEntry(
-                                    title=_("Check State of BI Aggregation"),
-                                    icon_name="rulesets",
-                                    item=make_simple_link(
-                                        makeuri_contextless(
-                                            request,
-                                            [
-                                                ("mode", "edit_ruleset"),
-                                                ("varname", RuleGroup.ActiveChecks("bi_aggr")),
-                                            ],
-                                        )
-                                    ),
-                                    is_show_more=True,
                                 ),
                             ],
                         ),
@@ -564,8 +582,9 @@ class ModeBIPacks(ABCBIMode):
         page_menu.add_doc_reference(title=self.title(), doc_ref=DocReference.BI)
         return page_menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url())
 
         if request.has_var("_bi_packs_reset_sorting") or request.has_var("_bi_packs_sort"):
@@ -584,16 +603,32 @@ class ModeBIPacks(ABCBIMode):
         if pack.num_rules() > 0:
             raise MKUserError(
                 None,
-                _("You cannot delete this pack. It contains <b>%d</b> rules.") % pack.num_rules(),
+                _("You cannot delete this pack. It contains <b>%(count)d</b> rules.")
+                % {"count": pack.num_rules()},
             )
 
-        self._add_change("delete-bi-pack", _("Deleted BI pack %s") % pack_id)
+        _pending_changes(
+            config.sites,
+            use_git=config.wato_use_git,
+            local_site=omd_site(),
+            user_id=user.id,
+        ).add(
+            Change(
+                action_name="delete-bi-pack",
+                text=_("Deleted BI pack %(pack_id)s") % {"pack_id": pack_id},
+                domains=[GUI],
+            ),
+            ChangeScope.all_activation_sites(),
+        )
         self._bi_packs.delete_pack(pack_id)
-        self._bi_packs.save_config()
+        self._save_config_and_schedule_compilation()
         return redirect(self.mode_url())
 
+    @override
     def page(self, config: Config) -> None:
-        with table_element("bi_packs", title=_("BI Configuration Packs")) as table:
+        with table_element(
+            "bi_packs", title=_("BI configuration packs"), limit=config.table_row_limit
+        ) as table:
             for nr, pack in enumerate(sorted(self._bi_packs.packs.values(), key=lambda x: x.id)):
                 if not may_use_rules_in_pack(pack):
                     continue
@@ -608,19 +643,24 @@ class ModeBIPacks(ABCBIMode):
                         request,
                         [("mode", target_mode), ("pack", pack.id)],
                     )
-                    html.icon_button(edit_url, _("Edit properties of this BI pack"), "edit")
+                    html.icon_button(
+                        edit_url, _("Edit properties of this BI pack"), StaticIcon(IconNames.edit)
+                    )
                     delete_url = make_confirm_delete_link(
-                        url=makeactionuri(request, transactions, [("_delete", pack.id)]),
-                        title=_("Delete BI pack #%d") % nr,
+                        i18n=_,
+                        url=makeactionuri(request, transactions.get(), [("_delete", pack.id)]),
+                        title=_("Delete BI pack #%(nr)d") % {"nr": nr},
                         suffix=pack.title,
                         message=_get_pack_confirm_message(pack),
                     )
-                    html.icon_button(delete_url, _("Delete this BI pack"), "delete")
+                    html.icon_button(
+                        delete_url, _("Delete this BI pack"), StaticIcon(IconNames.delete)
+                    )
                 rules_url = makeuri_contextless(request, [("mode", "bi_rules"), ("pack", pack.id)])
                 html.icon_button(
                     rules_url,
                     _("View and edit the rules and aggregations in this BI pack"),
-                    "rules",
+                    StaticIcon(IconNames.rules),
                 )
                 table.cell(_("ID"), pack.id)
                 table.cell(_("Title"), pack.title)
@@ -641,19 +681,19 @@ class ModeBIPacks(ABCBIMode):
 
 def _get_pack_confirm_message(pack: BIAggregationPack) -> str:
     return str(
-        _("ID: %s") % pack.id
+        _("ID: %(id)s") % {"id": pack.id}
         + "<br>"
-        + _("Contains: %d %s and %d %s")
-        % (
-            num_aggregations := pack.num_aggregations(),
-            ungettext("aggregation", "aggregations", num_aggregations),
-            len_rules := len(pack.rules),
-            ungettext(
+        + _("Contains: %(num_aggregations)d %(aggregations)s and %(num_rules)d %(rules)s")
+        % {
+            "num_aggregations": (num_aggregations := pack.num_aggregations()),
+            "aggregations": ungettext("aggregation", "aggregations", num_aggregations),
+            "num_rules": (len_rules := len(pack.rules)),
+            "rules": ungettext(
                 "rule",
                 "rules",
                 len_rules,
             ),
-        ),
+        },
     )
 
 
@@ -669,14 +709,15 @@ def _get_pack_confirm_message(pack: BIAggregationPack) -> str:
 
 class ModeBIRules(ABCBIMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_rules"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, pack: str) -> str: ...
@@ -686,32 +727,37 @@ class ModeBIRules(ABCBIMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._view_type = request.var("view", "list")
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIPacks
 
+    @override
     def _breadcrumb_url(self) -> str:
         return self.mode_url(pack=self.bi_pack.id)
 
+    @override
     def title(self) -> str:
         if self._view_type == "list":
             return self.title_for_pack(self.bi_pack) + " - " + _("Rules")
         return self.title_for_pack(self.bi_pack) + " - " + _("Unused Rules")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         rules_entries = []
         if is_contact_for_pack(self.bi_pack):
             rules_entries.append(
                 PageMenuEntry(
                     title=_("Add rule"),
-                    icon_name="new",
+                    icon_name=StaticIcon(IconNames.new),
                     item=make_simple_link(
                         self.url_to_pack([("mode", "bi_edit_rule")], self.bi_pack)
                     ),
@@ -746,7 +792,7 @@ class ModeBIRules(ABCBIMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Delete rules"),
-                                    icon_name="delete",
+                                    icon_name=StaticIcon(IconNames.delete),
                                     item=make_confirmed_form_submit_link(
                                         form_name="bulk_action_form",
                                         button_name="_bulk_delete_bi_rules",
@@ -756,7 +802,7 @@ class ModeBIRules(ABCBIMode):
                                 ),
                                 PageMenuEntry(
                                     title=_("Move rules"),
-                                    icon_name="move",
+                                    icon_name=StaticIcon(IconNames.move),
                                     name="move_rules",
                                     item=PageMenuPopup(self._render_bulk_move_form()),
                                     is_enabled=bool(
@@ -778,7 +824,7 @@ class ModeBIRules(ABCBIMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Aggregations"),
-                                    icon_name="aggr",
+                                    icon_name=StaticIcon(IconNames.aggr),
                                     item=make_simple_link(
                                         self.url_to_pack(
                                             [("mode", "bi_aggregations")], self.bi_pack
@@ -800,7 +846,10 @@ class ModeBIRules(ABCBIMode):
                             entries=[
                                 PageMenuEntry(
                                     title=unused_rules_title,
-                                    icon_name={"icon": "rules", "emblem": unused_rules_emblem},
+                                    icon_name=StaticIcon(
+                                        IconNames.rules,
+                                        emblem=unused_rules_emblem,
+                                    ),
                                     item=make_simple_link(unused_rules_url),
                                 ),
                             ],
@@ -812,34 +861,45 @@ class ModeBIRules(ABCBIMode):
             inpage_search=PageMenuSearch(),
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
         self.verify_pack_permission(self.bi_pack)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url(pack=self.bi_pack.id))
 
+        pending_changes = _pending_changes(
+            config.sites, use_git=config.wato_use_git, local_site=omd_site(), user_id=user.id
+        )
         if request.var("_del_rule"):
-            self._delete_after_confirm()
+            self._delete_after_confirm(pending_changes)
 
         elif request.var("_bulk_delete_bi_rules"):
-            self._bulk_delete_after_confirm()
+            self._bulk_delete_after_confirm(pending_changes)
 
         elif request.var("_bulk_move_bi_rules"):
-            self._bulk_move_after_confirm()
+            self._bulk_move_after_confirm(pending_changes)
 
         else:
             return None
 
         return redirect(self.mode_url(pack=self.bi_pack.id))
 
-    def _delete_after_confirm(self) -> None:
+    def _delete_after_confirm(self, pending_changes: PendingChanges) -> None:
         rule_id = request.get_str_input_mandatory("_del_rule")
         self._check_delete_rule_id_permission(rule_id)
         self._bi_packs.delete_rule(rule_id)
-        self._add_change("bi-delete-rule", _("Deleted BI rule with ID %s") % rule_id)
-        self._bi_packs.save_config()
+        pending_changes.add(
+            Change(
+                action_name="bi-delete-rule",
+                text=_("Deleted BI rule with ID %(rule_id)s") % {"rule_id": rule_id},
+                domains=[GUI],
+            ),
+            ChangeScope.all_activation_sites(),
+        )
+        self._save_config_and_schedule_compilation()
 
-    def _bulk_delete_after_confirm(self) -> None:
+    def _bulk_delete_after_confirm(self, pending_changes: PendingChanges) -> None:
         selection = self._get_selection("rule")
         for rule_id in selection:
             self._check_delete_rule_id_permission(rule_id)
@@ -849,8 +909,15 @@ class ModeBIRules(ABCBIMode):
 
         for rule_id in selection:
             self._bi_packs.delete_rule(rule_id)
-            self._add_change("bi-delete-rule", _("Deleted BI rule with ID %s") % rule_id)
-        self._bi_packs.save_config()
+            pending_changes.add(
+                Change(
+                    action_name="bi-delete-rule",
+                    text=_("Deleted BI rule with ID %(rule_id)s") % {"rule_id": rule_id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
+            )
+        self._save_config_and_schedule_compilation()
 
     def _check_delete_rule_id_permission(self, rule_id: str) -> None:
         aggr_refs, rule_refs, _level = self._bi_packs.count_rule_references(rule_id)
@@ -863,11 +930,13 @@ class ModeBIRules(ABCBIMode):
                 None, _("You cannot delete this rule: it is still used by other rules.")
             )
 
-    def _bulk_move_after_confirm(self) -> None:
+    def _bulk_move_after_confirm(self, pending_changes: PendingChanges) -> None:
         target_pack_id = None
         if request.has_var("bulk_moveto"):
             target_pack_id = request.get_str_input_mandatory("bulk_moveto", "")
-            html.javascript("cmk.selection.update_bulk_moveto(%s)" % json.dumps(target_pack_id))
+            html.call_ts_function(
+                function_name="update_bulk_moveto", arguments={"value": target_pack_id}
+            )
 
         if target_pack_id is None:
             raise MKUserError(None, _("This BI pack does not exist."))
@@ -886,12 +955,18 @@ class ModeBIRules(ABCBIMode):
             bi_rule = self.bi_pack.get_rule_mandatory(rule_id)
             target_pack.add_rule(bi_rule)
             self.bi_pack.delete_rule(bi_rule.id)
-            self._add_change(
-                "bi-move-rule",
-                _("Moved BI rule with ID %s to BI pack %s") % (rule_id, target_pack_id),
+            pending_changes.add(
+                Change(
+                    action_name="bi-move-rule",
+                    text=_("Moved BI rule with ID %(rule_id)s to BI pack %(target_pack_id)s")
+                    % {"rule_id": rule_id, "target_pack_id": target_pack_id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
             )
-        self._bi_packs.save_config()
+        self._save_config_and_schedule_compilation()
 
+    @override
     def page(self, config: Config) -> None:
         self.verify_pack_permission(self.bi_pack)
         if self.bi_pack.num_aggregations() == 0 and self.bi_pack.num_rules() == 0:
@@ -900,7 +975,7 @@ class ModeBIRules(ABCBIMode):
                 MenuItem(
                     mode_or_url=self.url_to_pack([("mode", "bi_edit_rule")], self.bi_pack),
                     title=_("Add BI rule"),
-                    icon="new",
+                    icon=StaticIcon(IconNames.new),
                     permission="bi_rules",
                     description=_(
                         "Rules are the nodes in BI aggregations. "
@@ -914,11 +989,18 @@ class ModeBIRules(ABCBIMode):
         with html.form_context(
             "bulk_action_form",
             method="POST",
+            action=self.mode_url(pack=self.bi_pack.id),
         ):
             if self._view_type == "list":
-                self.render_rules(_("Rules"), only_unused=False)
+                self.render_rules(
+                    _("Rules"), only_unused=False, table_row_limit=config.table_row_limit
+                )
             else:
-                self.render_rules(_("Unused BI Rules"), only_unused=True)
+                self.render_rules(
+                    _("Unused BI Rules"),
+                    only_unused=True,
+                    table_row_limit=config.table_row_limit,
+                )
 
             html.hidden_field("selection_id", SelectionId.from_request(request))
             html.hidden_fields()
@@ -931,18 +1013,18 @@ class ModeBIRules(ABCBIMode):
                 return HTML.empty()
 
             if request.has_var("bulk_moveto"):
-                html.javascript(
-                    "cmk.selection.update_bulk_moveto(%s)"
-                    % json.dumps(request.var("bulk_moveto", ""))
+                html.call_ts_function(
+                    function_name="update_bulk_moveto",
+                    arguments={"value": request.var("bulk_moveto", "")},
                 )
 
             html.dropdown(
                 "bulk_moveto",
                 move_choices,
-                onchange="cmk.selection.update_bulk_moveto(this.value)",
                 class_=["bulk_moveto"],
                 label=_("Move to pack: "),
                 form="form_bulk_action_form",
+                ts_function=TSFunctionCall(function_name="update_bulk_moveto_on_change"),
             )
 
             html.button(
@@ -958,7 +1040,7 @@ class ModeBIRules(ABCBIMode):
             if pack_id is not self.bi_pack.id and is_contact_for_pack(bi_pack)
         ]
 
-    def render_rules(self, title: str, only_unused: bool) -> None:
+    def render_rules(self, title: str, only_unused: bool, *, table_row_limit: int) -> None:
         aggregations_that_use_rule = self._find_aggregation_rule_usages()
 
         rules = self.bi_pack.get_rules().items()
@@ -969,7 +1051,7 @@ class ModeBIRules(ABCBIMode):
         ]
         rules_refs.sort(key=lambda x: (x[1].properties.title, x[2][2]))
 
-        with table_element("bi_rules", title) as table:
+        with table_element("bi_rules", title, limit=table_row_limit) as table:
             for nr, (rule_id, bi_rule, (aggr_refs, rule_refs, level)) in enumerate(rules_refs):
                 refs = aggr_refs + rule_refs
                 if not only_unused or refs == 0:
@@ -979,7 +1061,9 @@ class ModeBIRules(ABCBIMode):
                             "_toggle_group",
                             type_="button",
                             class_="checkgroup",
-                            onclick="cmk.selection.toggle_all_rows(this.form);",
+                            **ClickAction(
+                                action="selection_toggle_all_rows", arguments={"in_form": "true"}
+                            ).data_attributes(),
                             value="X",
                         ),
                         sortable=False,
@@ -993,12 +1077,14 @@ class ModeBIRules(ABCBIMode):
                     edit_url = self.url_to_pack(
                         [("mode", "bi_edit_rule"), ("id", rule_id)], self.bi_pack
                     )
-                    html.icon_button(edit_url, _("Edit this rule"), "edit")
+                    html.icon_button(edit_url, _("Edit this rule"), StaticIcon(IconNames.edit))
 
                     clone_url = self.url_to_pack(
                         [("mode", "bi_edit_rule"), ("clone", rule_id)], self.bi_pack
                     )
-                    html.icon_button(clone_url, _("Create a copy of this rule"), "clone")
+                    html.icon_button(
+                        clone_url, _("Create a copy of this rule"), StaticIcon(IconNames.clone)
+                    )
 
                     if rule_refs == 0:
                         tree_url = makeuri_contextless(
@@ -1010,30 +1096,36 @@ class ModeBIRules(ABCBIMode):
                             ],
                         )
                         html.icon_button(
-                            tree_url, _("This is a top-level rule. Show rule tree"), "aggr"
+                            tree_url,
+                            _("This is a top-level rule. Show rule tree"),
+                            StaticIcon(IconNames.aggr),
                         )
 
                     if refs == 0:
                         delete_url = make_confirm_delete_link(
+                            i18n=_,
                             url=makeactionuri_contextless(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     ("mode", "bi_rules"),
                                     ("_del_rule", rule_id),
                                     ("pack", self.bi_pack.id),
                                 ],
                             ),
-                            title=_("Delete BI rule #%s") % nr,
+                            title=_("Delete BI rule #%(nr)s") % {"nr": nr},
                             suffix=bi_rule.properties.title,
-                            message=_("ID: %s") % rule_id,
+                            message=_("ID: %(rule_id)s") % {"rule_id": rule_id},
                         )
-                        html.icon_button(delete_url, _("Delete this rule"), "delete")
+                        html.icon_button(
+                            delete_url, _("Delete this rule"), StaticIcon(IconNames.delete)
+                        )
 
                     table.cell("", css=["narrow"])
                     if bi_rule.computation_options.disabled:
-                        html.icon(
-                            "disabled", _("This rule is currently disabled and will not be applied")
+                        html.static_icon(
+                            StaticIcon(IconNames.disabled),
+                            title=_("This rule is currently disabled and will not be applied"),
                         )
                     else:
                         html.empty_icon_button()
@@ -1059,7 +1151,7 @@ class ModeBIRules(ABCBIMode):
                         bi_rule.aggregation_function.kind()
                     ]
 
-                    table.cell(_("Aggregation Function"), str(aggr_func_gui(aggr_func_data)))
+                    table.cell(_("Aggregation function"), str(aggr_func_gui(aggr_func_data)))
                     table.cell(_("Nodes"), str(bi_rule.num_nodes()), css=["number"])
                     table.cell(_("Used by"))
                     have_this = set()
@@ -1134,17 +1226,21 @@ class ModeBIRules(ABCBIMode):
 
 class ModeBIEditRule(ABCBIMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_edit_rule"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._rule_id = request.get_str_input("id")
         self._new = self._rule_id is None
+        tree = make_folder_tree(ctx.config)
+        self._folder_choices: FolderChoices = lambda: tree.folder_choices(user)
 
         if not self._new and self._rule_id is not None and not self.bi_pack.get_rule(self._rule_id):
             raise MKUserError("id", _("This BI rule does not exist"))
@@ -1155,14 +1251,17 @@ class ModeBIEditRule(ABCBIMode):
         return self._rule_id
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIRules
 
+    @override
     def title(self) -> str:
         if self._new:
-            return _("Add BI Rule")
-        return _("Edit Rule") + " " + escaping.escape_attribute(self._rule_id)
+            return _("Add BI rule")
+        return _("Edit rule") + " " + escaping.escape_attribute(self._rule_id)
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Rule"),
@@ -1173,14 +1272,15 @@ class ModeBIEditRule(ABCBIMode):
             save_is_enabled=is_contact_for_pack(self.bi_pack),
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("bi_rules", pack=self.bi_pack.id))
 
         self.verify_pack_permission(self.bi_pack)
-        vs_rule = self.valuespec(rule_id=self._rule_id)
+        vs_rule = self.valuespec(self._folder_choices, rule_id=self._rule_id)
         vs_rule_config = vs_rule.from_html_vars("rule")
         vs_rule.validate_value(copy.deepcopy(vs_rule_config), "rule")
         # We use the schema only for validation here. We need this schema.load(schema.dump(...))
@@ -1190,7 +1290,12 @@ class ModeBIEditRule(ABCBIMode):
         schema_validated_config = schema_inst.load(schema_inst.dump(vs_rule_config))
         self._validate_rule_id(schema_validated_config["id"])
         new_bi_rule = BIRule(schema_validated_config)
-        self._action_modify_rule(new_bi_rule)
+        self._action_modify_rule(
+            _pending_changes(
+                config.sites, use_git=config.wato_use_git, local_site=omd_site(), user_id=user.id
+            ),
+            new_bi_rule,
+        )
         return redirect(mode_url("bi_rules", pack=self.bi_pack.id))
 
     def _validate_rule_id(self, new_rule_id: str) -> None:
@@ -1201,26 +1306,44 @@ class ModeBIEditRule(ABCBIMode):
             raise MKUserError(
                 "rule_p_id",
                 _(
-                    "There is already a rule with the ID <b>%s</b>. "
-                    "It is in the pack <b>%s</b> and as the title <b>%s</b>"
+                    "There is already a rule with the ID <b>%(rule_id)s</b>. "
+                    "It is in the pack <b>%(pack_title)s</b> and as the title <b>%(rule_title)s</b>"
                 )
-                % (new_rule_id, existing_bi_pack.title, existing_bi_rule.title),
+                % {
+                    "rule_id": new_rule_id,
+                    "pack_title": existing_bi_pack.title,
+                    "rule_title": existing_bi_rule.title,
+                },
             )
 
-    def _action_modify_rule(self, new_bi_rule: BIRule) -> None:
+    def _action_modify_rule(self, pending_changes: PendingChanges, new_bi_rule: BIRule) -> None:
         if self._new:
             self._rule_id = new_bi_rule.id
 
         self.bi_pack.add_rule(new_bi_rule)
         try:
-            self._bi_packs.save_config()
+            self._save_config_and_schedule_compilation()
         except MKGeneralException as e:
             raise MKUserError(None, str(e))
 
         if self._new:
-            self._add_change("bi-new-rule", _("Add BI rule %s") % new_bi_rule.id)
+            pending_changes.add(
+                Change(
+                    action_name="bi-new-rule",
+                    text=_("Add BI rule %(id)s") % {"id": new_bi_rule.id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
+            )
         else:
-            self._add_change("bi-edit-rule", _("Modified BI rule %s") % new_bi_rule.id)
+            pending_changes.add(
+                Change(
+                    action_name="bi-edit-rule",
+                    text=_("Modified BI rule %(id)s") % {"id": new_bi_rule.id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
+            )
 
     def _get_forbidden_packs_using_rule(self) -> set[str]:
         forbidden_packs = set()
@@ -1247,6 +1370,7 @@ class ModeBIEditRule(ABCBIMode):
                 forbidden_packs.add(pack_id)
         return forbidden_packs
 
+    @override
     def page(self, config: Config) -> None:
         self.verify_pack_permission(self.bi_pack)
         schema_inst = BIRuleSchema()
@@ -1272,7 +1396,9 @@ class ModeBIEditRule(ABCBIMode):
             # call, because the value for label conditions as given in the schema format cannot be
             # rendered by the LabelGroups valuespec
             rule_vs_config = schema_inst.load(schema_inst.dump(bi_rule))
-            self.valuespec(rule_id=self._rule_id).render_input("rule", rule_vs_config)
+            self.valuespec(self._folder_choices, rule_id=self._rule_id).render_input(
+                "rule", rule_vs_config
+            )
             forms.end()
             html.hidden_fields()
             if self._new:
@@ -1297,13 +1423,17 @@ class ModeBIEditRule(ABCBIMode):
         if rules_without_permissions:
             message = ", ".join(
                 [
-                    _("BI rules %s from BI pack '%s'")
-                    % (", ".join(["'%s'" % ruleid for ruleid in ruleids]), title)
+                    _("BI rules %(rules)s from BI pack '%(title)s'")
+                    % {
+                        "rules": ", ".join(["'%s'" % ruleid for ruleid in ruleids]),
+                        "title": title,
+                    }
                     for (_nodeid, title), ruleids in rules_without_permissions.items()
                 ]
             )
             raise MKAuthException(
-                _("You have no permission for changes in this rule using %s.") % message
+                _("You have no permission for changes in this rule using %(message)s.")
+                % {"message": message}
             )
 
     def _transform_forth_vs_call_rule(self, rule_id: str) -> tuple[str, str] | None:
@@ -1313,7 +1443,7 @@ class ModeBIEditRule(ABCBIMode):
         return None
 
     @classmethod
-    def valuespec(cls, rule_id: str | None) -> Transform:
+    def valuespec(cls, folder_choices: FolderChoices, rule_id: str | None) -> Transform:
         if rule_id:
             id_valuespec: ValueSpec = FixedValue(
                 value=rule_id,
@@ -1355,12 +1485,12 @@ class ModeBIEditRule(ABCBIMode):
                     help=HTML.without_escaping(
                         _(
                             "An optional URL pointing to the documentation or any other page. It will be "
-                            "displayed as an icon %s and opens "
+                            "displayed as an icon %(icon)s and opens "
                             "a new page when clicked. You can use either global URLs (beginning with "
                             "<tt>http://</tt>), absolute local URLs (beginning with <tt>/</tt>) or relative "
                             "URLs (that are relative to <tt>check_mk/</tt>)."
                         )
-                        % html.render_icon("url")
+                        % {"icon": html.render_static_icon(StaticIcon(IconNames.url))}
                     ),
                     size=80,
                 ),
@@ -1372,13 +1502,19 @@ class ModeBIEditRule(ABCBIMode):
                         title=_("Parameters"),
                         help=_(
                             "Parameters are used in order to make rules more flexible. They must "
-                            "be named like variables in programming languages. For example you can "
+                            "be named like variables in programming languages. For example, you can "
                             "make your rule have the two parameters <tt>HOST</tt> and <tt>INST</tt>. "
-                            "When calling the rule - from an aggergation or a higher level rule - "
+                            "When calling the rule - from an aggregation or a higher-level rule - "
                             "you can then specify two arbitrary values for these parameters. In the "
-                            "title of the rule as well as the host and service names, you can insert the "
+                            "title of the rule, as well as in the host and service names, you can insert the "
                             "actual value of the parameters by <tt>$HOST$</tt> and <tt>$INST$</tt> "
                             "(enclosed in dollar signs)."
+                            "<p>"
+                            "<b>Note</b>: A parameter with a colon (:) inside its value is a valid "
+                            "parameter, e.g. <tt>LABEL_KEY:LABEL_VALUE</tt>. This is quite handy "
+                            "when you want to pass a parameter to a label filter, since labels "
+                            "require a colon to be present to be considered valid."
+                            "</p>"
                         ),
                         orientation="horizontal",
                         valuespec=TextInput(
@@ -1407,7 +1543,7 @@ class ModeBIEditRule(ABCBIMode):
             (
                 "nodes",
                 ListOf(
-                    valuespec=get_bi_rule_node_choices_vs(),
+                    valuespec=get_bi_rule_node_choices_vs(folder_choices),
                     add_label=_("Add child node generator"),
                     title=_("Aggregated nodes"),
                     allow_empty=False,
@@ -1422,7 +1558,8 @@ class ModeBIEditRule(ABCBIMode):
                             (
                                 state,
                                 TextInput(
-                                    title=_("Message when rule result is %s") % name,
+                                    title=_("Message when rule result is %(name)s")
+                                    % {"name": name},
                                     size=80,
                                 ),
                             )
@@ -1435,6 +1572,7 @@ class ModeBIEditRule(ABCBIMode):
                         ]
                     ),
                     title=_("Display additional messages"),
+                    # astrein: disable=localization-named-placeholder
                     help=_(
                         # xgettext: no-python-format
                         "This option allows you to display an additional, freely configurable text, to the rule outcome, "
@@ -1503,8 +1641,8 @@ class ModeBIEditRule(ABCBIMode):
                             "disabled",
                         ],
                     ),
-                    (_("Child Node Generation"), ["nodes"]),
-                    (_("Aggregation Function"), ["aggregation_function"]),
+                    (_("Child node generation"), ["nodes"]),
+                    (_("Aggregation function"), ["aggregation_function"]),
                 ],
             ),
             to_valuespec=convert_to_vs,
@@ -1513,70 +1651,71 @@ class ModeBIEditRule(ABCBIMode):
 
 
 class BIRuleForm(Dictionary):
+    @override
     def render_input(self, varprefix: str, value: Any) -> None:
         super().render_input(varprefix, value)
-        html.javascript("new cmk.bi.BIRulePreview('#form_birule', %s)" % json.dumps(varprefix))
-
-
-class BIAggregationForm(Dictionary):
-    def render_input(self, varprefix: str, value: Any) -> None:
-        super().render_input(varprefix, value)
-        html.javascript(
-            "new cmk.bi.BIAggregationPreview('#form_biaggr', %s)" % json.dumps(varprefix)
+        html.call_ts_function(
+            function_name="bi_rule_preview",
+            arguments={"root_node": "#form_birule", "varprefix": varprefix},
         )
 
 
+class BIAggregationForm(Dictionary):
+    @override
+    def render_input(self, varprefix: str, value: Any) -> None:
+        super().render_input(varprefix, value)
+        html.call_ts_function(
+            function_name="bi_aggregation_preview",
+            arguments={"root_node": "#form_biaggr", "varprefix": varprefix},
+        )
+
+
+def _check_preview_access(ctx: PageContext) -> None:
+    user.need_permission("wato.use")
+    user.need_permission("wato.bi_rules")
+    check_csrf_token(ctx.session, ctx.request, i18n=_)
+
+
 class AjaxBIRulePreview(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        sites_callback = SitesCallback(all_sites_with_id_and_online, bi_livestatus_query, _)
-        compiler = BICompiler(BIManager.bi_configuration_file(), sites_callback)
-        compiler.prepare_for_compilation(compiler.compute_current_configstatus()["online_sites"])
+    def __init__(self, sites_callback: Callable[[], SitesCallback]) -> None:
+        super().__init__()
+        self._sites_callback = sites_callback
 
-        # Create preview rule
-        vs = ModeBIEditRule.valuespec(rule_id=None)
-        varprefix = request.get_str_input_mandatory("varprefix")
-        preview_config = vs.from_html_vars(varprefix)
-        preview_bi_rule = BIRule(preview_config)
-
-        mapped_example_arguments = {}
-        example_arguments = json.loads(request.get_str_input_mandatory("example_arguments"))
-        for idx, name in enumerate(preview_bi_rule.params.arguments):
-            if idx >= len(example_arguments):
-                break
-            mapped_example_arguments["$%s$" % name] = example_arguments[idx]
-
-        response = []
-        for node in preview_bi_rule.nodes:
-            try:
-                # TODO: start in thread, check timeout
-                # Provide performance statistics/advice for bad regex and setups
-                search_results = node.search.execute(mapped_example_arguments, compiler.bi_searcher)
-                modified_search_results = []
-                for search_result in search_results:
-                    entry = mapped_example_arguments.copy()
-                    entry.update(search_result)
-                    modified_search_results.append(entry)
-                response.append(_finalize_preview_response(modified_search_results))
-            except MKGeneralException:
-                response.append([{"Error": _("Can not evaluate search")}])
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        _check_preview_access(ctx)
+        tree = make_folder_tree(ctx.config)
+        vs = ModeBIEditRule.valuespec(lambda: tree.folder_choices(user), rule_id=None)
+        varprefix = ctx.request.get_str_input_mandatory("varprefix")
+        preview_bi_rule = BIRule(vs.from_html_vars(varprefix))
+        example_arguments = json.loads(ctx.request.get_str_input_mandatory("example_arguments"))
 
         return {
             "title": _("Available macros and search result(s)"),
-            "data": response,
+            "data": rule_preview(
+                preview_bi_rule,
+                example_arguments,
+                self._sites_callback(),
+                get_bi_config_path(),
+                see_all=user.may("bi.see_all"),
+            ),
             "params": preview_bi_rule.params.arguments,
         }
 
 
 class AjaxBIAggregationPreview(AjaxPage):
-    def page(self, config: Config) -> PageResult:
-        # Prepare compiler
-        sites_callback = SitesCallback(all_sites_with_id_and_online, bi_livestatus_query, _)
-        compiler = BICompiler(BIManager.bi_configuration_file(), sites_callback)
-        compiler.prepare_for_compilation(compiler.compute_current_configstatus()["online_sites"])
+    def __init__(self, sites_callback: Callable[[], SitesCallback]) -> None:
+        super().__init__()
+        self._sites_callback = sites_callback
 
-        # Create preview aggr
-        varprefix = request.get_str_input_mandatory("varprefix")
-        vs = BIModeEditAggregation.get_vs_aggregation(aggregation_id=None)
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        _check_preview_access(ctx)
+        varprefix = ctx.request.get_str_input_mandatory("varprefix")
+        tree = make_folder_tree(ctx.config)
+        vs = BIModeEditAggregation.get_vs_aggregation(
+            lambda: tree.folder_choices(user), aggregation_id=None
+        )
         preview_config = vs.from_html_vars(varprefix)
         preview_bi_aggr = BIAggregation(
             AggrConfigDict(
@@ -1589,59 +1728,52 @@ class AjaxBIAggregationPreview(AjaxPage):
             )
         )
 
-        response = []
-        try:
-            # TODO: start in thread, check timeout
-            # Provide performance statistics/advice for bad regex and setups
-            search_results = preview_bi_aggr.node.search.execute({}, compiler.bi_searcher)
-            response.append(_finalize_preview_response(search_results))
-        except MKGeneralException:
-            response.append([{_("Error"): _("Can not evaluate search")}])
-
         return {
             "title": _("Available macros and search result(s)"),
-            "data": response,
+            "data": aggregation_preview(
+                preview_bi_aggr,
+                self._sites_callback(),
+                get_bi_config_path(),
+                see_all=user.may("bi.see_all"),
+            ),
         }
-
-
-def _finalize_preview_response(response: list[dict]) -> list[dict]:
-    if len(response) == 0:
-        return [{_("No matches"): ""}]
-    if len(response) == 1 and response[0] == {}:
-        return [{_("One match without arguments"): ""}]
-    return response
 
 
 class NodeVisualizationLayoutStyle(ValueSpec[dict[str, Any]]):
     def __init__(
         self,
         *,
-        type: str | None = "hierarchy",
+        type: str | None = "hierarchy",  # noqa: A002
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[dict[str, Any]] = DEF_VALUE,
         validate: ValueSpecValidateFunc[dict[str, Any]] | None = None,
     ):
         super().__init__(title=title, help=help, default_value=default_value, validate=validate)
         self._style_type = type
 
+    @override
     def render_input(self, varprefix: str, value: dict[str, Any]) -> None:
         html.div("", id_=varprefix)
-        html.javascript(
-            "let example = new cmk.nodevis.example_generator(%s);"
-            "example.create_example(%s)" % (json.dumps(varprefix), json.dumps(value))
+        html.call_ts_function(
+            function_name="nodevis_create_example",
+            arguments={"varprefix": varprefix, "value": value},
         )
 
+    @override
     def mask(self, value: dict[str, Any]) -> dict[str, Any]:
         return value
 
+    @override
     def canonical_value(self) -> dict[str, Any]:
         return {}
 
+    @override
     def value_to_html(self, value: dict[str, Any]) -> ValueSpecText:
         return ""
 
+    @override
     def from_html_vars(self, varprefix: str) -> dict[str, Any]:
         value = self.default_value()
         for key, val in request.itervars():
@@ -1655,14 +1787,17 @@ class NodeVisualizationLayoutStyle(ValueSpec[dict[str, Any]]):
                     value["style_config"][clean_key[15:]] = val == "on"
         return value
 
+    @override
     def default_value(self) -> dict[str, Any]:
         return {"type": "none", "style_config": {}}
 
+    @override
     def value_to_json(self, value: dict[str, Any]) -> JSONValue:
-        raise NotImplementedError()  # FIXME! Violates LSP!
+        raise NotImplementedError  # FIXME! Violates LSP!
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> dict[str, Any]:
-        raise NotImplementedError()  # FIXME! Violates LSP!
+        raise NotImplementedError  # FIXME! Violates LSP!
 
 
 # .
@@ -1684,17 +1819,21 @@ class NodeVisualizationLayoutStyle(ValueSpec[dict[str, Any]]):
 
 class BIModeEditAggregation(ABCBIMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_edit_aggregation"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         aggr_id = request.get_str_input_mandatory("id", "")
         clone_id = request.get_str_input_mandatory("clone", "")
+        tree = make_folder_tree(ctx.config)
+        self._folder_choices: FolderChoices = lambda: tree.folder_choices(user)
         self._new = False
         self._clone = False
         if clone_id:
@@ -1719,16 +1858,21 @@ class BIModeEditAggregation(ABCBIMode):
                 raise MKUserError("id", _("This aggregation does not exist."))
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIPacks
 
+    @override
     def title(self) -> str:
         if self._clone:
-            return _("Clone aggregation %s") % request.get_str_input_mandatory("clone")
+            return _("Clone aggregation %(clone)s") % {
+                "clone": request.get_str_input_mandatory("clone")
+            }
         if self._new:
-            return _("Add Aggregation")
-        return _("Edit Aggregation")
+            return _("Add aggregation")
+        return _("Edit aggregation")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Aggregation"),
@@ -1745,17 +1889,19 @@ class BIModeEditAggregation(ABCBIMode):
                 ids[bi_aggregation.id] = (bi_pack, bi_aggregation)
         return ids
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         self.verify_pack_permission(self.bi_pack)
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("bi_aggregations", pack=self.bi_pack.id))
 
         vs_aggregation = self.get_vs_aggregation(
+            self._folder_choices,
             aggregation_id=request.get_str_input_mandatory(
                 varname="aggr_p_id", deflt=self._bi_aggregation.id
-            )
+            ),
         )
         vs_aggregation_config = vs_aggregation.from_html_vars("aggr")
         vs_aggregation.validate_value(vs_aggregation_config, "aggr")
@@ -1787,22 +1933,36 @@ class BIModeEditAggregation(ABCBIMode):
 
         had_previous_aggregations = self._bi_packs.get_num_enabled_aggregations() > 0
         self.bi_pack.add_aggregation(new_bi_aggregation)
-        self._bi_packs.save_config()
+        self._save_config_and_schedule_compilation()
         redirect_kwargs = {"pack": self.bi_pack.id}
         if had_previous_aggregations != (self._bi_packs.get_num_enabled_aggregations() > 0):
             redirect_kwargs["reload_page"] = "1"
 
+        pending_changes = _pending_changes(
+            config.sites, use_git=config.wato_use_git, local_site=omd_site(), user_id=user.id
+        )
         if self._new:
-            self._add_change(
-                "bi-new-aggregation", _("Add new BI aggregation %s") % new_bi_aggregation.id
+            pending_changes.add(
+                Change(
+                    action_name="bi-new-aggregation",
+                    text=_("Add new BI aggregation %(id)s") % {"id": new_bi_aggregation.id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
             )
         else:
-            self._add_change(
-                "bi-edit-aggregation", _("Modified BI aggregation %s") % (new_bi_aggregation.id)
+            pending_changes.add(
+                Change(
+                    action_name="bi-edit-aggregation",
+                    text=_("Modified BI aggregation %(id)s") % {"id": new_bi_aggregation.id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
             )
 
         return redirect(mode_url("bi_aggregations", **redirect_kwargs))
 
+    @override
     def page(self, config: Config) -> None:
         with html.form_context("biaggr", method="POST"):
             # For rendering of the BI aggregation valuespecs we need this
@@ -1812,6 +1972,7 @@ class BIModeEditAggregation(ABCBIMode):
             aggr_vs_config = schema_inst.load(schema_inst.dump(self._bi_aggregation))
 
             self.get_vs_aggregation(
+                self._folder_choices,
                 aggregation_id=self._bi_aggregation.id,
                 aggregation_exists=(self._bi_aggregation.id in self.bi_pack.get_aggregations()),
             ).render_input("aggr", aggr_vs_config)
@@ -1823,7 +1984,10 @@ class BIModeEditAggregation(ABCBIMode):
 
     @classmethod
     def get_vs_aggregation(
-        cls, aggregation_id: str | None, aggregation_exists: bool = True
+        cls,
+        folder_choices: FolderChoices,
+        aggregation_id: str | None,
+        aggregation_exists: bool = True,
     ) -> BIAggregationForm:
         visualization_choices = []
         visualization_choices.append((None, _("Use default layout")))
@@ -1843,7 +2007,7 @@ class BIModeEditAggregation(ABCBIMode):
             )
 
         return BIAggregationForm(
-            title=_("Aggregation Properties"),
+            title=_("Aggregation properties"),
             optional_keys=False,
             render="form",
             show_more_keys=["comment"],
@@ -1852,7 +2016,7 @@ class BIModeEditAggregation(ABCBIMode):
                 ("id", id_valuespec),
                 ("comment", RuleComment()),
                 ("groups", cls._get_vs_aggregation_groups()),
-                ("node", get_bi_aggregation_node_choices()),
+                ("node", get_bi_aggregation_node_choices(folder_choices)),
                 ("computation_options", cls._get_vs_computation_options()),
                 ("aggregation_visualization", cls._get_vs_aggregation_visualization()),
             ],
@@ -1863,7 +2027,7 @@ class BIModeEditAggregation(ABCBIMode):
         if value.endswith(".new"):
             raise MKUserError(
                 varprefix,
-                _("The suffix .new is a reserved keyword and cannot be used as aggregation id"),
+                _("The suffix .new is a reserved keyword and cannot be used as aggregation ID"),
             )
 
     @classmethod
@@ -1918,7 +2082,7 @@ class BIModeEditAggregation(ABCBIMode):
                         title=_("Freeze aggregations"),
                         label=_("New aggregations are frozen"),
                         help=_(
-                            "The structure of frozen aggregations are saved initially and does not change afterwards, unless triggered by the user. "
+                            "The structure of frozen aggregations is saved initially and does not change afterwards, unless triggered by the user. "
                             "An icon indicates whether the aggregate is frozen. This icon can also be used to update the frozen structure of the aggregates."
                         ),
                     ),
@@ -1944,13 +2108,29 @@ class BIModeEditAggregation(ABCBIMode):
                         title=_("Aggregation of downtimes"),
                         label=_("Escalate downtimes based on aggregated WARN state"),
                         help=_(
-                            "When computing the state 'in scheduled downtime' for an aggregate "
-                            "first all leaf nodes that are within downtime are assumed CRIT and all others "
-                            "OK. Then each aggregated node is assumed to be in downtime if the state "
+                            "When computing the state 'in scheduled downtime' for an aggregate, "
+                            "at first, all leaf nodes that are within downtime are assumed CRIT and all others "
+                            "OK. Then, each aggregated node is assumed to be in downtime if the state "
                             "is CRIT under this assumption. You can change this to WARN. The influence of "
                             "this setting is especially relevant if you use aggregation functions of type <i>count</i> "
-                            "and want the downtime information also escalated in case such a node would go into "
-                            "WARN state."
+                            "and want the downtime information also escalated in case such a node would go into WARN state."
+                        ),
+                    ),
+                ),
+                (
+                    "downtime_only_on_full_problem_coverage",
+                    Checkbox(
+                        title=_("Show downtime only when all current problems are covered"),
+                        label=_("Require all failing components to be in a maintenance window"),
+                        help=_(
+                            "By default, a BI aggregate is marked 'in downtime' as soon as enough "
+                            "components have a scheduled maintenance window to satisfy the "
+                            "aggregation function. This is useful when you treat the aggregate as "
+                            "a single service unit: if a key component is under maintenance, the "
+                            "whole branch is intentionally considered to be in planned downtime. "
+                            "Enable this option if you instead want to require that every "
+                            "currently failing component is covered — ensuring that no active, "
+                            "unplanned failure goes unnoticed behind a partial maintenance window."
                         ),
                     ),
                 ),
@@ -1962,7 +2142,7 @@ class BIModeEditAggregation(ABCBIMode):
     @classmethod
     def _get_vs_aggregation_visualization(cls) -> Dictionary:
         return Dictionary(
-            title=_("BI Visualization"),
+            title=_("BI visualization"),
             elements=[
                 (
                     "layout_id",
@@ -1971,12 +2151,16 @@ class BIModeEditAggregation(ABCBIMode):
                         choices=[
                             (
                                 "builtin_default",
-                                _("Default (%s)")
-                                % active_config.default_bi_layout["node_style"][8:].title(),
+                                _("Default (%(style)s)")
+                                % {
+                                    "style": active_config.default_bi_layout["node_style"][
+                                        8:
+                                    ].title()
+                                },
                             ),
-                            ("builtin_force", _("Built-in: Force")),
-                            ("builtin_hierarchy", _("Built-in: Hierarchy")),
-                            ("builtin_radial", _("Built-in: Radial")),
+                            ("builtin_force", _("Built-in: force")),
+                            ("builtin_hierarchy", _("Built-in: hierarchy")),
+                            ("builtin_radial", _("Built-in: radial")),
                             # TODO: continue this list with user configurable layouts
                         ],
                         default_value="builtin_default",
@@ -1989,8 +2173,8 @@ class BIModeEditAggregation(ABCBIMode):
                         choices=[
                             (
                                 "default",
-                                _("Default (%s)")
-                                % active_config.default_bi_layout["line_style"].title(),
+                                _("Default (%(style)s)")
+                                % {"style": active_config.default_bi_layout["line_style"].title()},
                             ),
                             ("straight", "Straight"),
                             ("round", _("Round")),
@@ -2021,18 +2205,20 @@ class BIModeEditAggregation(ABCBIMode):
 
 class BIModeAggregations(ABCBIMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_aggregations"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIPacks
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, pack: str) -> str: ...
@@ -2042,60 +2228,81 @@ class BIModeAggregations(ABCBIMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
+    @override
     def _breadcrumb_url(self) -> str:
         return self.mode_url(pack=self.bi_pack.id)
 
+    @override
     def title(self) -> str:
         return self.title_for_pack(self.bi_pack) + " - " + _("Aggregations")
 
     def have_rules(self) -> bool:
         return sum(x.num_rules() for x in self._bi_packs.get_packs().values()) > 0
 
+    @override
     def action(self, config: Config) -> ActionResult:
         self.verify_pack_permission(self.bi_pack)
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(self.mode_url(pack=self.bi_pack.id))
 
+        pending_changes = _pending_changes(
+            config.sites, use_git=config.wato_use_git, local_site=omd_site(), user_id=user.id
+        )
         if request.var("_del_aggr"):
-            self._delete_after_confirm()
+            self._delete_after_confirm(pending_changes)
 
         elif request.var("_bulk_delete_bi_aggregations"):
-            self._bulk_delete_after_confirm()
+            self._bulk_delete_after_confirm(pending_changes)
 
         elif request.var("_bulk_move_bi_aggregations"):
-            self._bulk_move_after_confirm()
+            self._bulk_move_after_confirm(pending_changes)
 
         else:
             return None
 
         return redirect(self.mode_url(pack=self.bi_pack.id))
 
-    def _delete_after_confirm(self) -> None:
+    def _delete_after_confirm(self, pending_changes: PendingChanges) -> None:
         aggregation_id = request.get_str_input_mandatory("_del_aggr")
         self._bi_packs.delete_aggregation(aggregation_id)
-        self._add_change("bi-delete-aggregation", _("Deleted BI aggregation %s") % (aggregation_id))
-        self._bi_packs.save_config()
+        pending_changes.add(
+            Change(
+                action_name="bi-delete-aggregation",
+                text=_("Deleted BI aggregation %(aggregation_id)s")
+                % {"aggregation_id": aggregation_id},
+                domains=[GUI],
+            ),
+            ChangeScope.all_activation_sites(),
+        )
+        self._save_config_and_schedule_compilation()
 
-    def _bulk_delete_after_confirm(self) -> None:
+    def _bulk_delete_after_confirm(self, pending_changes: PendingChanges) -> None:
         selection = sorted(map(str, self._get_selection("aggregation")))
         if not selection:
             return
 
         for aggregation_id in selection[::-1]:
             self._bi_packs.delete_aggregation(aggregation_id)
-            self._add_change(
-                "bi-delete-aggregation", _("Deleted BI aggregation with ID %s") % (aggregation_id)
+            pending_changes.add(
+                Change(
+                    action_name="bi-delete-aggregation",
+                    text=_("Deleted BI aggregation with ID %(aggregation_id)s")
+                    % {"aggregation_id": aggregation_id},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
             )
-        self._bi_packs.save_config()
+        self._save_config_and_schedule_compilation()
 
-    def _bulk_move_after_confirm(self) -> None:
+    def _bulk_move_after_confirm(self, pending_changes: PendingChanges) -> None:
         target = None
         if request.has_var("bulk_moveto"):
             target = request.var("bulk_moveto", "")
-            html.javascript("cmk.selection.update_bulk_moveto(%s)" % json.dumps(target))
+            html.call_ts_function(function_name="update_bulk_moveto", arguments={"value": target})
 
         target_pack = None
         if target in self._bi_packs.get_packs():
@@ -2111,19 +2318,25 @@ class BIModeAggregations(ABCBIMode):
             bi_aggregation = self.bi_pack.get_aggregation_mandatory(aggregation_id)
             self._bi_packs.delete_aggregation(aggregation_id)
             target_pack.add_aggregation(bi_aggregation)
-            self._add_change(
-                "bi-move-aggregation",
-                _("Moved BI aggregation with ID %s to BI pack %s") % (aggregation_id, target),
+            pending_changes.add(
+                Change(
+                    action_name="bi-move-aggregation",
+                    text=_("Moved BI aggregation with ID %(aggregation_id)s to BI pack %(target)s")
+                    % {"aggregation_id": aggregation_id, "target": target},
+                    domains=[GUI],
+                ),
+                ChangeScope.all_activation_sites(),
             )
-        self._bi_packs.save_config()
+        self._save_config_and_schedule_compilation()
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         aggr_entries = []
         if self.have_rules() and is_contact_for_pack(self.bi_pack):
             aggr_entries.append(
                 PageMenuEntry(
                     title=_("Add aggregation"),
-                    icon_name="new",
+                    icon_name=StaticIcon(IconNames.new),
                     item=make_simple_link(
                         self.url_to_pack([("mode", "bi_edit_aggregation")], self.bi_pack)
                     ),
@@ -2147,7 +2360,7 @@ class BIModeAggregations(ABCBIMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Delete aggregations"),
-                                    icon_name="delete",
+                                    icon_name=StaticIcon(IconNames.delete),
                                     item=make_confirmed_form_submit_link(
                                         form_name="bulk_action_form",
                                         button_name="_bulk_delete_bi_aggregations",
@@ -2157,7 +2370,7 @@ class BIModeAggregations(ABCBIMode):
                                 ),
                                 PageMenuEntry(
                                     title=_("Move aggregations"),
-                                    icon_name="move",
+                                    icon_name=StaticIcon(IconNames.move),
                                     name="move_aggregations",
                                     item=PageMenuPopup(self._render_bulk_move_form()),
                                     is_enabled=bool(
@@ -2179,7 +2392,7 @@ class BIModeAggregations(ABCBIMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Rules"),
-                                    icon_name="rules",
+                                    icon_name=StaticIcon(IconNames.rules),
                                     item=make_simple_link(
                                         self.url_to_pack([("mode", "bi_rules")], self.bi_pack),
                                     ),
@@ -2195,6 +2408,7 @@ class BIModeAggregations(ABCBIMode):
             inpage_search=PageMenuSearch(),
         )
 
+    @override
     def page(self, config: Config) -> None:
         if request.has_var("reload_page"):
             url = mode_url(self.name(), pack=self.bi_pack.id)
@@ -2203,8 +2417,9 @@ class BIModeAggregations(ABCBIMode):
         with html.form_context(
             "bulk_action_form",
             method="POST",
+            action=mode_url(self.name(), pack=self.bi_pack.id),
         ):
-            self._render_aggregations()
+            self._render_aggregations(table_row_limit=config.table_row_limit)
             html.hidden_field("selection_id", SelectionId.from_request(request))
             html.hidden_fields()
         init_rowselect(self.name())
@@ -2216,18 +2431,18 @@ class BIModeAggregations(ABCBIMode):
                 return HTML.empty()
 
             if request.has_var("bulk_moveto"):
-                html.javascript(
-                    "cmk.selection.update_bulk_moveto(%s)"
-                    % json.dumps(request.var("bulk_moveto", ""))
+                html.call_ts_function(
+                    function_name="update_bulk_moveto",
+                    arguments={"value": request.var("bulk_moveto", "")},
                 )
 
             html.dropdown(
                 "bulk_moveto",
                 move_choices,
-                onchange="cmk.selection.update_bulk_moveto(this.value)",
                 class_=["bulk_moveto"],
                 label=_("Move to pack: "),
                 form="form_bulk_action_form",
+                ts_function=TSFunctionCall(function_name="update_bulk_moveto_on_change"),
             )
 
             html.button(
@@ -2235,16 +2450,16 @@ class BIModeAggregations(ABCBIMode):
             )
             return HTML.without_escaping(output_funnel.drain())
 
-    def _show_bulk_move_choices(self) -> Choices:
+    def _show_bulk_move_choices(self) -> list[Choice]:
         return [
             (pack_id, bi_pack.title)
             for pack_id, bi_pack in self._bi_packs.get_packs().items()
             if pack_id is not self.bi_pack.id and is_contact_for_pack(bi_pack)
         ]
 
-    def _render_aggregations(self) -> None:
+    def _render_aggregations(self, *, table_row_limit: int) -> None:
         customer = customer_api()
-        with table_element("bi_aggr", _("Aggregations")) as table:
+        with table_element("bi_aggr", _("Aggregations"), limit=table_row_limit) as table:
             for nr, (aggregation_id, bi_aggregation) in enumerate(
                 self.bi_pack.get_aggregations().items()
             ):
@@ -2254,7 +2469,7 @@ class BIModeAggregations(ABCBIMode):
                         "_toggle_group",
                         type_="button",
                         class_="checkgroup",
-                        onclick="cmk.selection.toggle_all_rows();",
+                        **ClickAction(action="selection_toggle_all_rows").data_attributes(),
                         value="X",
                     ),
                     sortable=False,
@@ -2273,24 +2488,31 @@ class BIModeAggregations(ABCBIMode):
                         ("pack", self.bi_pack.id),
                     ],
                 )
-                html.icon_button(edit_url, _("Edit this aggregation"), "edit")
+                html.icon_button(edit_url, _("Edit this aggregation"), StaticIcon(IconNames.edit))
 
                 clone_url = self.url_to_pack(
                     [("mode", "bi_edit_aggregation"), ("clone", bi_aggregation.id)], self.bi_pack
                 )
-                html.icon_button(clone_url, _("Create a copy of this aggregation"), "clone")
+                html.icon_button(
+                    clone_url, _("Create a copy of this aggregation"), StaticIcon(IconNames.clone)
+                )
 
                 if is_contact_for_pack(self.bi_pack):
                     delete_url = make_confirm_delete_link(
-                        url=makeactionuri(request, transactions, [("_del_aggr", aggregation_id)]),
-                        title=_("Delete BI aggregation #%s") % nr,
+                        i18n=_,
+                        url=makeactionuri(
+                            request, transactions.get(), [("_del_aggr", aggregation_id)]
+                        ),
+                        title=_("Delete BI aggregation #%(nr)s") % {"nr": nr},
                         suffix=aggregation_id,
                     )
-                    html.icon_button(delete_url, _("Delete this aggregation"), "delete")
+                    html.icon_button(
+                        delete_url, _("Delete this aggregation"), StaticIcon(IconNames.delete)
+                    )
 
                 table.cell(_("ID"), aggregation_id)
 
-                if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
+                if cmk_version.edition(paths.omd_root) is cmk_version.Edition.ULTIMATEMT:
                     table.cell(_("Customer"))
                     if bi_aggregation.customer:
                         html.write_text_permissive(
@@ -2300,19 +2522,37 @@ class BIModeAggregations(ABCBIMode):
                 table.cell(_("Options"), css=["buttons"])
 
                 if bi_aggregation.computation_options.disabled:
-                    html.icon("disabled", _("This aggregation is currently disabled."))
+                    html.static_icon(
+                        StaticIcon(IconNames.disabled),
+                        title=_("This aggregation is currently disabled."),
+                    )
                 else:
-                    html.icon("checkmark", _("This aggregation is currently enabled."))
+                    html.static_icon(
+                        StaticIcon(IconNames.checkmark),
+                        title=_("This aggregation is currently enabled."),
+                    )
 
                 if bi_aggregation.computation_options.use_hard_states:
-                    html.icon("hard_states", _("Base state computation on hard states"))
+                    html.static_icon(
+                        StaticIcon(IconNames.hard_states),
+                        title=_("Base state computation on hard states"),
+                    )
                 else:
-                    html.icon("all_states", _("Base state computation on soft and hard states"))
+                    html.static_icon(
+                        StaticIcon(IconNames.all_states),
+                        title=_("Base state computation on soft and hard states"),
+                    )
 
                 if bi_aggregation.computation_options.escalate_downtimes_as_warn:
-                    html.icon("warning", _("Escalate downtimes based on aggregated WARN state"))
+                    html.static_icon(
+                        StaticIcon(IconNames.warning),
+                        title=_("Escalate downtimes based on aggregated WARN state"),
+                    )
                 else:
-                    html.icon("critical", _("Escalate downtimes based on aggregated CRIT state"))
+                    html.static_icon(
+                        StaticIcon(IconNames.critical),
+                        title=_("Escalate downtimes based on aggregated CRIT state"),
+                    )
 
                 table.cell(_("Groups"), ", ".join(bi_aggregation.groups.names))
                 table.cell(
@@ -2354,36 +2594,64 @@ class BIModeAggregations(ABCBIMode):
 
 class ModeBIRuleTree(ABCBIMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "bi_rule_tree"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["bi_rules"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeBIPacks
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._rule_id = request.get_str_input_mandatory("id")
         if not (rule_tree_bi_pack := self._bi_packs.get_pack_of_rule(self._rule_id)):
             raise MKUserError("id", _("This BI rule does not exist"))
         self._rule_tree_bi_pack = rule_tree_bi_pack
 
+    @override
     def title(self) -> str:
         return (
             self.title_for_pack(self._rule_tree_bi_pack) + _("Rule tree of") + " " + self._rule_id
         )
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(_("Rule tree"), breadcrumb)
 
+    @override
     def page(self, config: Config) -> None:
         _aggr_refs, rule_refs, _level = self._bi_packs.count_rule_references(self._rule_id)
         if rule_refs == 0:
-            with table_element(sortable=False, searchable=False) as table:
+            with table_element(
+                sortable=False, searchable=False, limit=config.table_row_limit
+            ) as table:
                 table.row()
                 table.cell(_("Rule Tree"), css=["bi_rule_tree"])
                 self.render_rule_tree(self._rule_id, self._rule_id)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

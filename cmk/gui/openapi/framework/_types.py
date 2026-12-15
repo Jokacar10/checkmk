@@ -2,15 +2,10 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-import dataclasses
-from typing import ClassVar, Protocol, TypedDict
+
+from typing import override, TypedDict
 
 from werkzeug.datastructures import Headers
-
-
-# copied from typeshed
-class DataclassInstance(Protocol):
-    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[object]]]
 
 
 class RawRequestData(TypedDict):
@@ -29,9 +24,11 @@ class _BaseParameterAnnotation:
         self.description = description
         self.example = example
 
+    @override
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(alias={self.alias!r})"
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, self.__class__)
@@ -58,6 +55,7 @@ class QueryParam(_BaseParameterAnnotation):
         super().__init__(description=description, example=example, alias=alias)
         self.is_list = is_list
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, self.__class__)
@@ -67,7 +65,6 @@ class QueryParam(_BaseParameterAnnotation):
 
 
 __all__ = [
-    "DataclassInstance",
     "RawRequestData",
     "PathParam",
     "HeaderParam",

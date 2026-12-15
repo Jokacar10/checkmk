@@ -5,6 +5,8 @@
 
 
 import os
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from omdlib.init_scripts import check_status
@@ -14,26 +16,16 @@ from omdlib.skel_permissions import (
     Permissions,
     skel_permissions_file_path,
 )
-from omdlib.type_defs import Config, Replacements
-from omdlib.version import version_from_site_dir
+from omdlib.type_defs import Replacements
+from omdlib.version_utils import version_from_site_dir
 
 from cmk.ccc.exceptions import MKTerminate
-from cmk.ccc.version import Edition
 
 
 class SiteContext:
     def __init__(self, sitename: str) -> None:
-        self._config_loaded = False
-        self._config: Config = {}
         self._sitename = sitename
         self._paths = SitePaths.from_site_name(sitename)
-
-    @property
-    def conf(self) -> Config:
-        """{ "CORE" : "nagios", ... } (contents of etc/omd/site.conf plus defaults from hooks)"""
-        if not self._config_loaded:
-            raise Exception("Config not loaded yet")
-        return self._config
 
     @property
     def name(self) -> str:
@@ -44,12 +36,8 @@ class SiteContext:
         return "%s/tmp" % self._paths.home
 
     @property
-    def real_dir(self) -> str:
-        return "/opt/" + self._paths.home.lstrip("/")
-
-    @property
     def real_tmp_dir(self) -> str:
-        return "%s/tmp" % self.real_dir
+        return f"/opt{self._paths.home}/tmp"  # noqa: S108
 
     @property
     def hook_dir(self) -> str | None:
@@ -65,22 +53,12 @@ class SiteContext:
         return {
             "###SITE###": self.name,
             "###ROOT###": self._paths.home,
-            "###EDITION###": Edition[version.split(".")[-1].upper()].long,
+            "###EDITION###": version.split(".")[-1],
         }
-
-    def set_config(self, config: Config) -> None:
-        self._config = config
-        self._config_loaded = True
-
-    def is_empty(self) -> bool:
-        for entry in os.listdir(self._paths.home):
-            if entry not in [".", ".."]:
-                return False
-        return True
 
     def is_stopped(self, verbose: bool) -> bool:
         """Check if site is completely stopped"""
-        return check_status(self._paths.home, verbose, display=False) == 1
+        return check_status(self._paths.home, verbose=verbose, display=False) == 1
 
     @property
     def skel_permissions(self) -> Permissions:
@@ -108,13 +86,9 @@ class SiteContext:
         return self.version_meta_dir + "/skel"
 
     def _has_version_meta_data(self) -> bool:
-        if not os.path.exists(self.version_meta_dir):
-            return False
-
-        if self._version_meta_data_version() != version_from_site_dir(Path(self._paths.home)):
-            return False
-
-        return True
+        return os.path.exists(self.version_meta_dir) and (
+            self._version_meta_data_version() == version_from_site_dir(Path(self._paths.home))
+        )
 
     def _version_meta_data_version(self) -> str:
         with open(self.version_meta_dir + "/version") as f:
@@ -123,3 +97,8 @@ class SiteContext:
 
 class RootContext:
     pass
+
+
+@dataclass(frozen=True)
+class SelectedSites:
+    names: Sequence[str]

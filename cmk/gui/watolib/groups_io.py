@@ -2,26 +2,30 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict
 
-from cmk.gui.groups import AllGroupSpecs, GroupName, GroupSpec, GroupSpecs
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import cast, NotRequired, override, TypedDict
+
+from cmk.ccc.plugin_registry import Registry
+from cmk.gui.groups import AllGroupSpecs, GroupName, GroupSpec, GroupSpecs, GroupType
 from cmk.gui.hooks import request_memoize
+from cmk.gui.sites import live
+from cmk.gui.type_defs import GlobalSettings
 from cmk.gui.watolib.simple_config_file import ConfigFileRegistry, WatoMultiConfigFile
+from cmk.inventory.config import InventoryPathsConfig
 from cmk.utils import paths
 
-NothingOrChoices = Literal["nothing"] | tuple[Literal["choices"], Sequence[str]]
+ContactGroupUsageFinder = Callable[[GroupName, GlobalSettings], list[tuple[str, str]]]
 
 
-class PermittedPath(TypedDict):
-    visible_raw_path: str
-    attributes: NotRequired[NothingOrChoices]
-    columns: NotRequired[NothingOrChoices]
-    nodes: NotRequired[NothingOrChoices]
+class ContactGroupUsageFinderRegistry(Registry[ContactGroupUsageFinder]):
+    @override
+    def plugin_name(self, instance: ContactGroupUsageFinder) -> str:
+        return instance.__name__
 
 
-InventoryPaths = Literal["allow_all", "forbid_all"] | tuple[Literal["paths"], list[PermittedPath]]
+contact_group_usage_finder_registry = ContactGroupUsageFinderRegistry()
 
 
 class GroupAliases(TypedDict):
@@ -35,7 +39,7 @@ class GroupConfig(TypedDict):
 
 
 class ContactGroupConfig(GroupConfig):
-    inventory_paths: NotRequired[InventoryPaths]
+    inventory_paths: NotRequired[InventoryPathsConfig]
     nagvis_maps: NotRequired[list[str]]
 
 
@@ -43,6 +47,29 @@ class GroupConfigs(TypedDict):
     multisite_hostgroups: dict[GroupName, GroupConfig]
     multisite_servicegroups: dict[GroupName, GroupConfig]
     multisite_contactgroups: dict[GroupName, ContactGroupConfig]
+
+
+def all_groups(group_type: GroupType) -> list[tuple[str, str]]:
+    """Returns a list of host/service/contact groups (pairs of name/alias)
+
+    Groups are collected via livestatus from all sites. In case no alias is defined
+    the name is used as second element. The list is sorted by lower case alias in the first place.
+    """
+    query = "GET %sgroups\nCache: reload\nColumns: name alias\n" % group_type
+    groups = cast(list[tuple[str, str]], live().query(query))
+    all_groups = load_group_information()[group_type]
+
+    def _compute_alias(name: str, alias: str) -> str:
+        if (group := all_groups.get(name)) and (alias_from_group := group.get("alias")):
+            assert isinstance(alias_from_group, str)
+            return alias_from_group
+        return alias or name
+
+    # The dict() removes duplicate group names. Aliases don't need be deduplicated.
+    return sorted(
+        [(name, _compute_alias(name, alias)) for name, alias in dict(groups).items()],
+        key=lambda e: e[1].lower(),
+    )
 
 
 def load_host_group_information() -> GroupSpecs:
@@ -58,7 +85,7 @@ def load_contact_group_information() -> GroupSpecs:
 
 
 @request_memoize()
-def load_group_information() -> AllGroupSpecs:
+def load_group_information() -> AllGroupSpecs:  # type: ignore[misc]
     aliases = GroupAliasConfigFile().load_for_reading()
     configs = GroupsConfigFile().load_for_reading()
 
@@ -142,7 +169,7 @@ class GroupsConfigFile(WatoMultiConfigFile[GroupConfigs]):
         )
 
     @staticmethod
-    def _group_spec_for_configs_file(groups_spec: dict[str, Any]) -> dict[str, Any]:
+    def _group_spec_for_configs_file(groups_spec: Mapping[str, object]) -> dict[str, object]:
         return {key: value for key, value in groups_spec.items() if key != "alias"}
 
     def save_group_configs(self, all_groups: AllGroupSpecs, pprint_value: bool) -> None:

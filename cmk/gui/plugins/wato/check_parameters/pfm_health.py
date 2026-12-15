@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_pfm_health():
+def _item_spec_pfm_health() -> TextInput:
     return TextInput(
         title=_("Number or ID of the disk"),
         help=_(
@@ -22,7 +22,7 @@ def _item_spec_pfm_health():
     )
 
 
-def _parameter_valuespec_pfm_health():
+def _parameter_valuespec_pfm_health() -> Dictionary:
     return Dictionary(
         elements=[
             (

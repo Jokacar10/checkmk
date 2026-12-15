@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Filesize, TextInput, Tuple
 
 
-def _item_spec_filestats():
+def _item_spec_filestats() -> TextInput:
     return TextInput(
         title=_("File name"),
         help=_("This name corresponds to the single file name to be monitored."),
@@ -21,7 +21,7 @@ def _item_spec_filestats():
     )
 
 
-def _parameter_valuespec_filestats():
+def _parameter_valuespec_filestats() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -66,7 +66,7 @@ def _parameter_valuespec_filestats():
             ),
         ],
         help=_(
-            "Here you can impose various levels on the results reported by the"
+            "Here, you can impose various levels on the results reported by the"
             " mk_filstats plug-in. Note that those levels only concern about a single file."
         ),
     )

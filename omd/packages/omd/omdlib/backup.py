@@ -14,34 +14,60 @@ import socket
 import sqlite3
 import sys
 import tarfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import override
+from typing import IO, override
 
+from omdlib.args_site_user import args_to_command_line, Backup
 from omdlib.contexts import SiteContext
+from omdlib.flock import exclusive_owner
 from omdlib.global_options import GlobalOptions
 from omdlib.options import CommandOptions
 from omdlib.site_paths import SitePaths
+from omdlib.site_user import site_environment_as_root
+from omdlib.users_and_groups import run_as_site_user
 
-from cmk.utils.paths import mkbackup_lock_dir
+from cmk.schema_manager.backend.sqlite import sqlite_backup_paths
+
+
+@dataclass(frozen=True)
+class BackupExclusions:
+    rrds: bool
+    agents: bool
+    logs: bool
+
+    @classmethod
+    def from_options(cls, options: CommandOptions) -> BackupExclusions:
+        if "no-past" in options:
+            return cls(rrds=False, agents=False, logs=False)
+        return cls(
+            rrds="no-rrds" not in options,
+            agents="no-agents" not in options,
+            logs="no-logs" not in options,
+        )
+
+    @classmethod
+    def from_args(cls, args: Backup) -> BackupExclusions:
+        return cls(rrds=args.rrds, agents=args.agents, logs=args.logs)
 
 
 def _try_backup_site_to_tarfile(
     tar: tarfile.TarFile,
-    options: CommandOptions,
+    exclusions: BackupExclusions,
     site: SiteContext,
-    global_opts: GlobalOptions,
+    verbose: bool,
 ) -> None:
     try:
-        site_home = SitePaths.from_site_name(site.name).home
         _backup_site_to_tarfile(
             site.name,
-            site_home,
-            site.is_stopped(global_opts.verbose),
+            SitePaths.from_site_name(site.name).home,
+            site.is_stopped(verbose),
             tar,
-            options,
-            global_opts.verbose,
+            exclusions,
+            verbose,
+            sqlite_relative_paths=[str(path) for path in sqlite_backup_paths()],
         )
     except OSError as e:
         sys.exit("Failed to perform backup: %s" % e)
@@ -49,42 +75,84 @@ def _try_backup_site_to_tarfile(
 
 def main_backup(
     _version_info: object,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
-    args: list[str],
+    args: Sequence[str],
     options: CommandOptions,
-    orig_working_directory: str,
 ) -> None:
+    try:
+        orig_working_directory = os.getcwd()
+    except FileNotFoundError:
+        orig_working_directory = "/"
+
     if len(args) == 0:
         sys.exit(
             'You need to provide either a path to the destination file or "-" for backup to stdout.'
         )
-
     dest = args[0]
 
     if dest == "-":
-        with tarfile.open(
-            fileobj=sys.stdout.buffer,
-            mode="w|" if "no-compression" in options else "w|gz",
-        ) as tar:
-            _try_backup_site_to_tarfile(tar, options, site, global_opts)
+        context: contextlib.AbstractContextManager[IO[bytes]] = contextlib.nullcontext(
+            sys.stdout.buffer
+        )
     else:
         if not (dest_path := Path(dest)).is_absolute():
             dest_path = orig_working_directory / dest_path
-        with tarfile.open(
-            dest_path,
-            mode="w:" if "no-compression" in options else "w:gz",
-        ) as tar:
-            _try_backup_site_to_tarfile(tar, options, site, global_opts)
+        context = contextlib.closing(dest_path.open("wb"))
+    with context as buffer:
+        backup_args = Backup(
+            verbose=global_opts.verbose,
+            descriptor=buffer.fileno(),
+            site=site_name,
+            compression="no-compression" not in options,
+            rrds=not ("no-rrds" in options or "no-past" in options),
+            agents=not ("no-agents" in options or "no-past" in options),
+            logs=not ("no-logs" in options or "no-past" in options),
+        )
+        if os.getuid() == 0:
+            returncode = run_as_site_user(
+                site_name,
+                args_to_command_line(backup_args),
+                capture_output=False,
+                pass_fds=[buffer.fileno()],
+            ).returncode
+        else:
+            returncode = main_site_backup(backup_args)
+    sys.exit(returncode)
+
+
+def main_site_backup(args: Backup) -> int:
+    site = site_environment_as_root(args.site)
+    # This lock protects two resources:
+    # 1. Concurrent backups interleave SUSPEND/RESUME commands to rrdcached.
+    # 2. Parallel site backups cause I/O contention.
+    lock_path = Path(SitePaths.from_site_name(args.site).home) / "tmp" / "run" / "backup.lock"
+    with (
+        exclusive_owner(
+            lock_path,
+            f"Another backup for site '{args.site}' is already running.",
+        ),
+        open(args.descriptor, mode="wb", closefd=False) as fileobj,
+        tarfile.open(fileobj=fileobj, mode="w|gz" if args.compression else "w|") as tar,
+    ):
+        _try_backup_site_to_tarfile(tar, BackupExclusions.from_args(args), site, args.verbose)
+    return 0
 
 
 def ensure_mkbackup_lock_dir_rights() -> None:
+    mkbackup_lock_dir = Path("/run/lock/mkbackup")
     try:
         mkbackup_lock_dir.mkdir(mode=0o0770, exist_ok=True)
         shutil.chown(mkbackup_lock_dir, group="omd")
         mkbackup_lock_dir.chmod(0o0770)
-    except PermissionError:
+    except OSError:
         pass
+
+
+def _snapshot_sidecar_excludes(relative_paths: Iterable[str]) -> list[str]:
+    # A snapshot is a complete database on its own. The live sidecar files
+    # are from a different instant and would be replayed onto it on restore.
+    return [*(f"{path}-*", f"{path}.*") for path in relative_paths]
 
 
 def _backup_site_to_tarfile(
@@ -92,22 +160,31 @@ def _backup_site_to_tarfile(
     site_home: str,
     site_is_stopped: bool,
     tar: tarfile.TarFile,
-    options: CommandOptions,
+    exclusions: BackupExclusions,
     verbose: bool,
+    *,
+    sqlite_relative_paths: Sequence[str] = (),
 ) -> None:
+    """`sqlite_relative_paths` are SQLite databases archived as snapshots."""
     if not os.path.isdir(site_home):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), site_home)
 
-    excludes = get_exclude_patterns(options)
+    excludes = [
+        *get_exclude_patterns(exclusions),
+        *_snapshot_sidecar_excludes(sqlite_relative_paths),
+    ]
+    sqlite_snapshot_paths = frozenset(
+        os.path.join(site_home, relative_path) for relative_path in sqlite_relative_paths
+    )
 
-    def accepted_files(tarinfo: tarfile.TarInfo) -> bool:
-        # patterns are relative to site directory, tarinfo.name includes site name.
+    def accepted_files(arcname: str) -> bool:
+        # patterns are relative to site directory, arcname includes site name.
         return not any(
-            fnmatch.fnmatch(tarinfo.name[len(site_name) + 1 :], glob_pattern)
+            fnmatch.fnmatch(arcname[len(site_name) + 1 :], glob_pattern)
             for glob_pattern in excludes
         )
 
-    with _RRDSocket(site_is_stopped, site_name, verbose) as rrd_socket:
+    with _RRDSocket(site_is_stopped, site_home, site_name, verbose) as rrd_socket:
         # Add the version symlink as first file to be able to
         # check a) the sitename and b) the version before reading
         # the whole tar archive. Important for streaming.
@@ -126,17 +203,26 @@ def _backup_site_to_tarfile(
             site_home,
             site_name,
             predicate=accepted_files,
+            sqlite_snapshot_paths=sqlite_snapshot_paths,
             verbose=verbose,
         )
 
 
-def get_exclude_patterns(options: CommandOptions) -> list[str]:
+def get_exclude_patterns(options: BackupExclusions) -> list[str]:
     excludes = []
     excludes.append("tmp/*")  # Exclude all tmpfs files
 
     # exclude all temporary files that are created during cmk.ccc.store writes
     excludes.append("*.mk.new*")
     excludes.append("var/log/.liveproxyd.state.new*")
+
+    # The Event Console history database is archived via the sqlite backup API
+    # (see _tar_add), which yields a complete database on its own. Its sidecar
+    # files are copied unsynchronised and would be replayed onto a snapshot taken
+    # at a different instant, silently losing or duplicating rows. The glob also
+    # covers the rollback journal.
+    excludes.append("var/mkeventd/history/history.sqlite-*")
+    excludes.append("var/mkeventd/history/history.sqlite.*")
 
     # exclude the "cache" / working directory for the Agent Bakery
     excludes.append("var/check_mk/agents/.files_cache/*")
@@ -148,17 +234,24 @@ def get_exclude_patterns(options: CommandOptions) -> list[str]:
     excludes.append("var/check_mk/persisted/*")
     excludes.append("var/check_mk/persisted_sections/*")
 
-    if "no-rrds" in options or "no-past" in options:
+    # exclude the generated helper config, it is recreated by "cmk -U" during restore
+    excludes.append("var/check_mk/core/helper_config/*")
+
+    # exclude ClickHouse data. This is used in monitoring, and thus old data would only confuse the
+    # monitoring. Once we use a more long-term storage, we will have to come with a backup.
+    excludes.append("var/clickhouse-server/*")
+
+    if not options.rrds:
         excludes.append("var/pnp4nagios/perfdata/*")
         excludes.append("var/pnp4nagios/spool/*")
         excludes.append("var/rrdcached/*")
         excludes.append("var/pnp4nagios/states/*")
         excludes.append("var/check_mk/rrd/*")
 
-    if "no-agents" in options or "no-past" in options:
+    if not options.agents:
         excludes.append("var/check_mk/agents/*")
 
-    if "no-logs" in options or "no-past" in options:
+    if not options.logs:
         # Logs of different components
         excludes.append("var/log/*.log*")
         excludes.append("var/log/*/*")
@@ -180,9 +273,9 @@ def get_exclude_patterns(options: CommandOptions) -> list[str]:
     return excludes
 
 
-class _RRDSocket(contextlib.AbstractContextManager):
-    def __init__(self, site_stopped: bool, site_name: str, verbose: bool) -> None:
-        self._rrdcached_socket_path = str(Path("site_dir") / "tmp/run/rrdcached.sock")
+class _RRDSocket(contextlib.AbstractContextManager["_RRDSocket"]):
+    def __init__(self, site_stopped: bool, site_home: str, site_name: str, verbose: bool) -> None:
+        self._rrdcached_socket_path = Path(site_home, "tmp/run/rrdcached.sock")
         self._site_requires_suspension = not site_stopped and os.path.exists(
             self._rrdcached_socket_path
         )
@@ -208,10 +301,7 @@ class _RRDSocket(contextlib.AbstractContextManager):
         site_rel_path = tarinfo_name[len(self._site_name) + 1 :]
         return (
             self._site_requires_suspension
-            and (
-                site_rel_path.startswith("var/pnp4nagios/perfdata")
-                or site_rel_path.startswith("var/check_mk/rrd")
-            )
+            and site_rel_path.startswith(("var/pnp4nagios/perfdata", "var/check_mk/rrd"))
             and tarinfo_name.endswith(".rrd")
         )
 
@@ -238,7 +328,7 @@ class _RRDSocket(contextlib.AbstractContextManager):
         if self._sock is None:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                sock.connect(self._rrdcached_socket_path)
+                sock.connect(os.fspath(self._rrdcached_socket_path))
             except OSError as e:
                 if self._verbose:
                     sys.stdout.write("skipping rrdcached command (%s)\n" % e)
@@ -293,7 +383,8 @@ def _tar_add(
     name: str,
     arcname: str,
     *,
-    predicate: Callable[[tarfile.TarInfo], bool] = lambda _: True,
+    predicate: Callable[[str], bool] = lambda _: True,
+    sqlite_snapshot_paths: frozenset[str] = frozenset(),
     verbose: bool,
 ) -> None:
     """Reimplement tar.add().
@@ -307,22 +398,33 @@ def _tar_add(
     # Skip if somebody tries to archive the archive...
     if tar.name is not None and os.path.abspath(name) == tar.name:
         return
+    # Exclude files.
+    if not predicate(arcname):
+        return
     directory_files = []
     try:
         with rrd_socket.suspend_rrd_update_if_needed(arcname):
             # Create a TarInfo object from the file.
-            tarinfo = tar.gettarinfo(name, arcname)
-
-            # Exclude files.
-            if tarinfo is None or not predicate(tarinfo):
+            tarinfo = _get_tar_info(tar, name, arcname)
+            if tarinfo is None:
+                # This should never be triggered by cmk owned sockets, since they are placed in
+                # `tmp/run`, which is excluded from the backup via the `tmp/*` pattern.
+                sys.stderr.write(
+                    f"Warning: '{name}' is a UNIX domain socket. Excluding it from the backup.\n"
+                )
                 return
 
-            # Create a backup of history file and add it to the archive as history.sqlite.
-            if name.endswith("var/mkeventd/history/history.sqlite"):
+            # Snapshot via the sqlite backup API instead of copying the live file.
+            if (
+                name.endswith("var/mkeventd/history/history.sqlite")
+                or name in sqlite_snapshot_paths
+            ):
                 backup_name = f"{name}.backup"
                 try:
                     _backup_sqlite(name, backup_name)
-                    backup_tarinfo = tar.gettarinfo(backup_name, arcname=arcname)
+                    backup_tarinfo = _get_tar_info(tar, backup_name, arcname=arcname)
+                    # The backup file was just written as a regular file.
+                    assert backup_tarinfo is not None
                     with open(backup_name, "rb") as file:
                         tar.addfile(backup_tarinfo, file)
                 finally:
@@ -349,6 +451,7 @@ def _tar_add(
             os.path.join(name, filename),
             os.path.join(arcname, filename),
             predicate=predicate,
+            sqlite_snapshot_paths=sqlite_snapshot_paths,
             verbose=verbose,
         )
 
@@ -386,3 +489,12 @@ def _backup_sqlite(src: str | Path, dst: str | Path) -> None:
         contextlib.closing(sqlite3.connect(dst)) as dst_conn,
     ):
         src_conn.backup(dst_conn)
+
+
+def _get_tar_info(tar: tarfile.TarFile, name: str, arcname: str) -> tarfile.TarInfo | None:
+    """Wrapper for tarfile.gettarinfo
+
+    The original implementation is incorrectly typed as to never return None,
+    although in practice this can happen on e. g. unix domain sockets.
+    """
+    return tar.gettarinfo(name, arcname=arcname)

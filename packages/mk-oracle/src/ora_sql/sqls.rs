@@ -1,6 +1,18 @@
-// Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
-// This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
-// conditions defined in the file COPYING, which is part of this source code package.
+// Copyright (C) 2025 Checkmk GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
 
 use crate::types::{InstanceNumVersion, Tenant};
 use anyhow::Result;
@@ -76,14 +88,14 @@ pub mod query {
     }];
     pub const JOBS_META: &[RawMetadata] = &[
         RawMetadata {
-            sql: include_str!("../../sqls/jobs.12010000.all.sql"),
-            min_version: 12010000,
-            tenant: Tenant::All,
+            sql: include_str!("../../sqls/jobs.0.cdb.sql"),
+            min_version: 0,
+            tenant: Tenant::Cdb,
         },
         RawMetadata {
-            sql: include_str!("../../sqls/jobs.10020000.all.sql"),
-            min_version: 10020000,
-            tenant: Tenant::All,
+            sql: include_str!("../../sqls/jobs.0.nocdb.sql"),
+            min_version: 0,
+            tenant: Tenant::NoCdb,
         },
     ];
     pub const RESUMABLE_META: &[RawMetadata] = &[RawMetadata {
@@ -91,98 +103,56 @@ pub mod query {
         min_version: 0,
         tenant: Tenant::All,
     }];
-    pub const UNDOSTAT_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/undostat.12010000.all.sql"),
-            min_version: 12010000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/undostat.10020000.all.sql"),
-            min_version: 10020000,
-            tenant: Tenant::All,
-        },
-    ];
+    pub const UNDOSTAT_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/undostat.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
     pub const RECOVERY_AREA_META: &[RawMetadata] = &[RawMetadata {
         sql: include_str!("../../sqls/recovery_area.0.all.sql"),
         min_version: 0,
         tenant: Tenant::All,
     }];
-    pub const ASM_DISKGROUP_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/asm_diskgroup.12010000.all.sql"),
-            min_version: 12010000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/asm_diskgroup.10020000.all.sql"),
-            min_version: 10020000,
-            tenant: Tenant::All,
-        },
-    ];
+    pub const ASM_DISKGROUP_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/asm_diskgroup.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
     pub const ASM_INSTANCE_META: &[RawMetadata] = &[RawMetadata {
         sql: include_str!("../../sqls/asm_instance.0.all.sql"),
         min_version: 0,
         tenant: Tenant::All,
     }];
     pub const DATAGUARD_STATS_META: &[RawMetadata] = &[RawMetadata {
-        sql: include_str!("../../sqls/dataguard_stats.10020000.all.sql"),
-        min_version: 10020000,
+        sql: include_str!("../../sqls/dataguard_stats.0.all.sql"),
+        min_version: 0,
         tenant: Tenant::All,
     }];
-    pub const INSTANCE_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/instance.12010002.all.sql"),
-            min_version: 1201_0002,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/instance.0.all.sql"),
-            min_version: 0,
-            tenant: Tenant::All,
-        },
-    ];
-    pub const LOCKS_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/locks.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/locks.10020000.all.sql"),
-            min_version: 1002_0000,
-            tenant: Tenant::All,
-        },
-    ];
+    pub const INSTANCE_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/instance.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
+    pub const LOCKS_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/locks.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
     pub const LOGSWITCHES_META: &[RawMetadata] = &[RawMetadata {
         sql: include_str!("../../sqls/logswitches.0.all.sql"),
         min_version: 0,
         tenant: Tenant::All,
     }];
-    pub const LONGACTIVESESSIONS_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/longactivesessions.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/longactivesessions.10010000.all.sql"),
-            min_version: 1001_0000,
-            tenant: Tenant::All,
-        },
-    ];
-    pub const PERFORMANCE_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/performance.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/performance.10010000.all.sql"),
-            min_version: 1001_0000,
-            tenant: Tenant::All,
-        },
-    ];
+    pub const LONGACTIVESESSIONS_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/longactivesessions.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
+    pub const PERFORMANCE_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/performance.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
     pub const PROCESSES_META: &[RawMetadata] = &[RawMetadata {
         sql: include_str!("../../sqls/processes.0.all.sql"),
         min_version: 0,
@@ -193,54 +163,26 @@ pub mod query {
         min_version: 0,
         tenant: Tenant::All,
     }];
-    pub const RECOVERY_STATUS_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/recovery_status.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/recovery_status.10010000.all.sql"),
-            min_version: 1001_0000,
-            tenant: Tenant::All,
-        },
-    ];
-    pub const RMAN_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/rman.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/rman.10020000.all.sql"),
-            min_version: 1002_0000,
-            tenant: Tenant::All,
-        },
-    ];
-    pub const SESSIONS_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/sessions.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/sessions.0.all.sql"),
-            min_version: 0,
-            tenant: Tenant::All,
-        },
-    ];
-    pub const TABLESPACES_META: &[RawMetadata] = &[
-        RawMetadata {
-            sql: include_str!("../../sqls/tablespaces.12010000.all.sql"),
-            min_version: 1201_0000,
-            tenant: Tenant::All,
-        },
-        RawMetadata {
-            sql: include_str!("../../sqls/tablespaces.10020000.all.sql"),
-            min_version: 1002_0000,
-            tenant: Tenant::All,
-        },
-    ];
+    pub const RECOVERY_STATUS_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/recovery_status.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
+    pub const RMAN_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/rman.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
+    pub const SESSIONS_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/sessions.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
+    pub const TABLESPACES_META: &[RawMetadata] = &[RawMetadata {
+        sql: include_str!("../../sqls/tablespaces.0.all.sql"),
+        min_version: 0,
+        tenant: Tenant::All,
+    }];
 
     pub mod internal {
         pub const INSTANCE_INFO_SQL_TEXT_NEW: &str = r"
@@ -263,8 +205,38 @@ SELECT
     FROM v$instance i
     join v$database d
         on i.con_id = d.con_id";
-        pub const INSTANCE_APPROXIMATE_VERSION: &str =
-            r"SELECT BANNER_FULL FROM v$version WHERE banner LIKE 'Oracle%'";
+        pub const INSTANCE_VERSION_FULL: &str = r"SELECT VERSION_FULL FROM v$instance";
+        pub const INSTANCE_VERSION: &str = r"SELECT VERSION FROM v$instance";
+        /// ASM instances have no mounted `v$database`.
+        pub const ASM_INSTANCE_INFO_SQL_TEXT_NEW: &str = r"
+SELECT
+    INSTANCE_NAME,
+    '0',
+    VERSION_FULL,
+    INSTANCE_NAME,
+    'NO'
+    FROM v$instance";
+        pub const ASM_INSTANCE_INFO_SQL_TEXT_OLD: &str = r"
+SELECT
+    INSTANCE_NAME,
+    '0',
+    VERSION,
+    INSTANCE_NAME,
+    'NO'
+    FROM v$instance";
+        /// Lists PDBs of the connected CDB. The root container (CDB$ROOT) is
+        /// not in V$PDBS, but we exclude it defensively. PDB$SEED is the
+        /// read-only template and must always be filtered out.
+        ///
+        /// Only open containers are listed: a MOUNTED or otherwise closed PDB
+        /// cannot serve a query, so switching into it would cost a failed
+        /// container switch per run. The legacy plugin filtered the same way
+        /// (`open_mode LIKE 'READ %'`).
+        pub const PDB_DISCOVERY_SQL: &str = r"
+SELECT NAME
+    FROM V$PDBS
+    WHERE NAME NOT IN ('CDB$ROOT', 'PDB$SEED')
+      AND OPEN_MODE LIKE 'READ %'";
     }
 }
 
@@ -453,19 +425,94 @@ mod tests {
             None,
         )
     }
-    #[test]
-    fn test_find_jobs() {
-        let id = Id::Jobs;
 
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::Cdb).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
+    /// The only section whose non-CDB shape differs in arity.
+    #[test]
+    fn test_find_jobs_tenant_split() {
+        let cdb = find_helper(Id::Jobs, 19010000, Tenant::Cdb).unwrap();
+        let no_cdb = find_helper(Id::Jobs, 19010000, Tenant::NoCdb).unwrap();
+
+        assert_ne!(cdb, no_cdb);
+        assert!(cdb.contains("cdb_scheduler_jobs"), "{cdb}");
+        assert!(no_cdb.contains("dba_scheduler_jobs"), "{no_cdb}");
+        assert!(!no_cdb.contains("container_name"), "{no_cdb}");
+        assert!(!no_cdb.contains("v$containers"), "{no_cdb}");
+        // Also at an unknown version, where dispatch takes the first hit.
+        assert_eq!(find_helper(Id::Jobs, 0, Tenant::NoCdb).unwrap(), no_cdb);
+    }
+
+    /// A tenant tag must never make a whole section vanish.
+    #[test]
+    fn test_every_section_resolves_for_both_tenants() {
+        const ALL_IDS: &[Id] = &[
+            Id::IoStats,
+            Id::TsQuotas,
+            Id::Jobs,
+            Id::Resumable,
+            Id::UndoStat,
+            Id::RecoveryArea,
+            Id::AsmDiskGroup,
+            Id::Locks,
+            Id::LogSwitches,
+            Id::LongActiveSessions,
+            Id::Processes,
+            Id::RecoveryStatus,
+            Id::Rman,
+            Id::Sessions,
+            Id::SystemParameter,
+            Id::TableSpaces,
+            Id::DataGuardStats,
+            Id::Instance,
+            Id::AsmInstance,
+            Id::Performance,
+        ];
+        assert_eq!(ALL_IDS.len(), QUERY_MAP.len(), "new Id not covered here");
+        for id in ALL_IDS {
+            for version in [12_01_00_02u32, 19_01_00_00, 21_03_00_00, 23_08_00_25] {
+                for tenant in [Tenant::Cdb, Tenant::NoCdb] {
+                    assert!(
+                        find_helper(*id, version, tenant).is_ok(),
+                        "{id:?} does not resolve at {version} for {tenant:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The shadowing rule in `build_query_metadata`: jobs declares both of its
+    /// entries at min_version 0, which is only safe while neither is `All`.
+    #[test]
+    fn test_no_all_entry_shares_min_version_with_a_tenant_entry() {
+        for (id, metas) in QUERY_MAP.iter() {
+            for (a, b) in metas
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| metas[i + 1..].iter().map(move |b| (a, b)))
+            {
+                if a.min_version != b.min_version {
+                    continue;
+                }
+                assert!(
+                    a.tenant != Tenant::All && b.tenant != Tenant::All && a.tenant != b.tenant,
+                    "{id:?} has ambiguous entries at min_version {}: {:?} and {:?}",
+                    a.min_version,
+                    a.tenant,
+                    b.tenant
+                );
+            }
+        }
+    }
+
+    /// ASM instances resolve as `NoCdb`, so these must resolve for both tenants.
+    #[test]
+    fn test_asm_reachable_sections_are_tenant_agnostic() {
+        for id in [Id::AsmDiskGroup, Id::AsmInstance, Id::Processes] {
+            assert_eq!(
+                find_helper(id, 19010000, Tenant::NoCdb).unwrap(),
+                find_helper(id, 19010000, Tenant::Cdb).unwrap(),
+                "{id:?} must not depend on the tenant"
+            );
+        }
     }
     #[test]
     fn test_find_resumable() {
@@ -478,20 +525,6 @@ mod tests {
         assert_eq!(query_new, query_last);
     }
     #[test]
-    fn test_find_undostat() {
-        let id = Id::UndoStat;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::Cdb).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-    #[test]
     fn test_find_recovery_area() {
         let id = Id::RecoveryArea;
 
@@ -500,35 +533,6 @@ mod tests {
         assert!(!query_new.is_empty());
         assert!(!query_last.is_empty());
         assert_eq!(query_new, query_last);
-    }
-
-    #[test]
-    fn test_find_asm_diskgroup() {
-        let id = Id::AsmDiskGroup;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::Cdb).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-    #[test]
-    fn test_find_locks() {
-        let id = Id::Locks;
-
-        let query_new = find_helper(id, 12010000, Tenant::NoCdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::Cdb).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
     }
 
     #[test]
@@ -560,64 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn test_long_active_sessions() {
-        let id = Id::LongActiveSessions;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-
-    #[test]
-    fn test_recovery_status() {
-        let id = Id::RecoveryStatus;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-
-    #[test]
-    fn test_find_rman() {
-        let id = Id::Rman;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-
-    #[test]
-    fn test_find_sessions() {
-        let id = Id::Sessions;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
-    }
-
-    #[test]
     fn test_find_system_parameter() {
         let id = Id::SystemParameter;
 
@@ -629,21 +575,6 @@ mod tests {
         assert_eq!(query_old, query_new);
         assert_eq!(query_last, query_new);
         assert_eq!(query_obsolete, query_new);
-    }
-
-    #[test]
-    fn test_find_table_spaces() {
-        let id = Id::TableSpaces;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
     }
 
     #[test]
@@ -682,20 +613,5 @@ mod tests {
         assert!(query_full_version.contains("i.version_full"));
         assert!(!query_version.contains("i.version_full"));
         assert_eq!(query_last, query_full_version);
-    }
-
-    #[test]
-    fn test_find_performance() {
-        let id = Id::Performance;
-
-        let query_new = find_helper(id, 12010000, Tenant::Cdb).unwrap();
-        let query_old = find_helper(id, 10200000, Tenant::All).unwrap();
-        let query_nothing = find_helper(id, 10000000, Tenant::Cdb);
-        let query_last = find_helper(id, 0, Tenant::Cdb).unwrap(); // simulates 0
-        assert!(!query_new.is_empty());
-        assert!(!query_old.is_empty());
-        assert!(query_nothing.is_err());
-        assert_ne!(query_old, query_new);
-        assert_eq!(query_last, query_new);
     }
 }

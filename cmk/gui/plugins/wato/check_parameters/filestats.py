@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -106,9 +108,9 @@ file_size_age_elements: list[tuple[str, ValueSpec]] = [
 ]
 
 
-def _item_spec_filestats():
+def _item_spec_filestats() -> TextInput:
     return TextInput(
-        title=_("File Group Name"),
+        title=_("File group name"),
         help=_(
             "This name must match the name of the section defined "
             "in the mk_filestats configuration."
@@ -117,7 +119,7 @@ def _item_spec_filestats():
     )
 
 
-def _parameter_valuespec_filestats():
+def _parameter_valuespec_filestats() -> Dictionary:
     return Dictionary(
         elements=file_size_age_elements
         + [
@@ -167,7 +169,7 @@ def _parameter_valuespec_filestats():
                                 ),
                             ),
                             RegExp(
-                                title=_("Filename/- expression"),
+                                title=_("File name/- expression"),
                                 mode="infix",
                                 size=70,
                             ),
@@ -179,7 +181,7 @@ def _parameter_valuespec_filestats():
                         "This feature is to apply different rules to files that are "
                         "inconsistent with the files expected in this file group. "
                         "This means that the rules set for the file group are overwritten. "
-                        "You can specify a filename or a regular expresion, and additional "
+                        "You can specify a file name or a regular expression, and additional "
                         "rules that are applied to the matching files. In case of multiple "
                         "matching rules, the first matching rule is applied. "
                         "Note: this feature is intended for outliers, and is therefore not "
@@ -189,8 +191,8 @@ def _parameter_valuespec_filestats():
             ),
         ],
         help=_(
-            "Here you can impose various levels on the results reported by the"
-            " mk_filstats plug-in. Note that some levels only apply to a matching"
+            "Here, you can impose various levels on the results reported by the"
+            " mk_filestats plug-in. Note that some levels only apply to a matching"
             " output format (e.g. max/min count levels are not applied if only the"
             " smallest, largest, oldest and newest file is reported). In order to"
             " receive the required data, you must configure the plug-in mk_filestats."

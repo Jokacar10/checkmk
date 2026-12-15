@@ -3,17 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import argparse
 import contextlib
-import logging
 import socketserver
 import subprocess
 import sys
 from collections.abc import Iterator
-from multiprocessing import Process
+from multiprocessing import get_context
 from pathlib import Path
-
-logger = logging.getLogger(__name__)
+from typing import override
 
 
 def parse_args() -> argparse.Namespace:
@@ -30,6 +30,7 @@ def parse_args() -> argparse.Namespace:
 
 
 class _CMKAgentSocketHandler(socketserver.BaseRequestHandler):
+    @override
     def handle(self) -> None:
         self.request.sendall(
             subprocess.run(
@@ -50,7 +51,12 @@ def _clear_controller_connections(ctl_path: Path) -> None:
 def _provide_agent_unix_socket() -> Iterator[None]:
     socket_address = Path("/run/check-mk-agent.socket")
     socket_address.unlink(missing_ok=True)
-    proc = Process(
+    # NOTE: Things don't work out-of-the-box here for Python 3.14's default start method
+    # "forkserver", see
+    # https://docs.python.org/3/library/multiprocessing.html#the-spawn-and-forkserver-start-methods
+    # The concrete problem here is that the threading.Lock object contained (transitively) in the
+    # UnixStreamServer can't be pickled.
+    proc = get_context("fork").Process(
         target=socketserver.UnixStreamServer(
             server_address=str(socket_address),
             RequestHandlerClass=_CMKAgentSocketHandler,
@@ -67,24 +73,17 @@ def _provide_agent_unix_socket() -> Iterator[None]:
 
 
 def _run_controller_daemon(ctl_path: Path) -> Iterator[subprocess.Popen]:
-    with subprocess.Popen(
-        [ctl_path.as_posix(), "daemon"],
-        stderr=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        close_fds=True,
-        encoding="utf-8",
-    ) as proc:
+    # The controller writes to the output of this script, which the caller collects. A pipe would
+    # block the controller once full, since nobody reads it while the controller runs.
+    with subprocess.Popen([ctl_path.as_posix(), "daemon"], close_fds=True) as proc:
         try:
             yield proc
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
-            except TimeoutError:
+            except subprocess.TimeoutExpired:
                 proc.kill()
-            stdout, stderr = proc.communicate()
-            logger.info("Stdout from controller daemon process:\n%s", stdout)
-            logger.info("Stderr from controller daemon process:\n%s", stderr)
 
 
 @contextlib.contextmanager
@@ -97,7 +96,7 @@ def _clean_agent_controller(ctl_path: Path) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def agent_controller_daemon(ctl_path: Path) -> Iterator[subprocess.Popen]:
+def agent_controller_daemon(ctl_path: Path) -> Iterator[subprocess.Popen]:  # type: ignore[misc]
     """Manually take over systemds job if we are in a container (where we have no systemd)."""
     with _clean_agent_controller(ctl_path), _provide_agent_unix_socket():
         yield from _run_controller_daemon(ctl_path)

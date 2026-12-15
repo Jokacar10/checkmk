@@ -3,34 +3,36 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
 
-from __future__ import annotations
 
 import contextlib
-import json
 import re
+import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from enum import auto, Enum
 from typing import Any, Final, Literal, NamedTuple
 
-from cmk.gui.config import active_config
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
-from cmk.gui.htmllib.html import html
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter, TSFunctionCall
+from cmk.gui.htmllib.html import DropHandler, html
 from cmk.gui.htmllib.tag_rendering import HTMLContent
+from cmk.gui.htmllib.type_defs import CSSSpec
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.num_split import key_num_split
-from cmk.gui.type_defs import CSSSpec
-from cmk.gui.utils import escaping
-from cmk.gui.utils.escaping import escape_to_html_permissive
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import output_funnel
+from cmk.gui.utils.regex import compile_search_pattern
 from cmk.gui.utils.rendering import set_inpage_search_result_info
 from cmk.gui.utils.selection_id import SelectionId
-from cmk.gui.utils.urls import makeuri, requested_file_name
+from cmk.web.utils import escaping
+from cmk.web.utils.escaping import escape_to_html_permissive
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri, requested_file_name
 
 
 class TableHeader(NamedTuple):
@@ -44,6 +46,7 @@ class CellSpec(NamedTuple):
     content: HTML
     css: CSSSpec
     colspan: int | None
+    search_text: str | None
 
 
 class TableRow(NamedTuple):
@@ -52,16 +55,13 @@ class TableRow(NamedTuple):
     state: int
     fixed: bool
     id_: str | None
-    onmouseover: str | None
-    onmouseout: str | None
+    ts_function: TSFunctionCall | None = None
 
 
 class GroupHeader(NamedTuple):
     title: str
     fixed: bool
     id_: str | None
-    onmouseover: str | None
-    onmouseout: str | None
 
 
 TableRows = list[TableRow | GroupHeader]
@@ -80,16 +80,19 @@ def table_element(
     searchable: bool = True,
     sortable: bool = True,
     foldable: Foldable = Foldable.NOT_FOLDABLE,
-    limit: None | int | Literal[False] = None,
     output_format: str = "html",
     omit_if_empty: bool = False,
     omit_empty_columns: bool = False,
     omit_headers: bool = False,
     omit_update_header: bool = False,
     empty_text: str | None = None,
-    help: str | None = None,
+    help: str | None = None,  # noqa: A002
     css: str | None = None,
     isopen: bool = True,
+    *,
+    limit: int,
+    action_message: str | HTML | None = None,
+    action_message_type: Literal["success", "warning"] = "success",
 ) -> Iterator[Table]:
     with output_funnel.plugged():
         table = Table(
@@ -108,12 +111,14 @@ def table_element(
             help=help,
             css=css,
             isopen=isopen,
+            action_message=action_message,
+            action_message_type=action_message_type,
         )
         try:
             yield table
         finally:
-            table._finish_previous()
-            table._end()
+            table._finish_previous()  # noqa: SLF001
+            table._end()  # noqa: SLF001
 
 
 # .
@@ -128,7 +133,7 @@ def table_element(
 #   |                                                                      |
 #   | Usage:                                                               |
 #   |                                                                      |
-#   |        with table_element() as table:                                |
+#   |        with table_element(limit=config.table_row_limit) as table:                                       |
 #   |            table.row()                                               |
 #   |            table.cell("header", "content")                           |
 #   |                                                                      |
@@ -143,16 +148,19 @@ class Table:
         searchable: bool = True,
         sortable: bool = True,
         foldable: Foldable = Foldable.NOT_FOLDABLE,
-        limit: None | int | Literal[False] = None,
         output_format: str = "html",
         omit_if_empty: bool = False,
         omit_empty_columns: bool = False,
         omit_headers: bool = False,
         omit_update_header: bool = False,
         empty_text: str | None = None,
-        help: str | None = None,
+        help: str | None = None,  # noqa: A002
         css: str | None = None,
         isopen: bool = True,
+        *,
+        limit: int,
+        action_message: str | HTML | None = None,
+        action_message_type: Literal["success", "warning"],
     ):
         super().__init__()
         self.next_func: Callable[[], None] = lambda: None
@@ -162,16 +170,15 @@ class Table:
         table_id = table_id if table_id is not None else requested_file_name(request)
         assert table_id is not None
 
-        # determine row limit
-        if limit is None:
-            limit = active_config.table_row_limit
+        # determine row limit (0 means unlimited)
+        effective_limit: int | None = limit or None
         if request.get_ascii_input("limit") == "none" or output_format != "html":
-            limit = None
+            effective_limit = None
 
         self.id = table_id
         self.title = title
         self.rows: TableRows = []
-        self.limit = limit
+        self.limit = effective_limit
         self.limit_reached = False
         self.limit_hint: int | None = None
         self.headers: list[TableHeader] = []
@@ -192,6 +199,8 @@ class Table:
         self.css = [] if css is None else [css]
         self.mode = "row"
         self.isopen: Final = isopen
+        self.action_message = action_message
+        self.action_message_type = action_message_type
 
     def row(
         self,
@@ -200,12 +209,17 @@ class Table:
         collect_headers: bool = True,
         fixed: bool = False,
         id_: str | None = None,
-        onmouseover: str | None = None,
-        onmouseout: str | None = None,
+        ts_function: TSFunctionCall | None = None,
     ) -> None:
+        """ts_function: Called on the rendered row, e.g. to register hover handlers"""
         self._finish_previous()
         self.next_func = lambda: self._add_row(
-            [] if css is None else css, state, collect_headers, fixed, id_, onmouseover, onmouseout
+            [] if css is None else css,
+            state,
+            collect_headers,
+            fixed,
+            id_,
+            ts_function,
         )
 
     def cell(
@@ -216,7 +230,13 @@ class Table:
         help_txt: str | None = None,
         colspan: int | None = None,
         sortable: bool = True,
+        search_text: str | None = None,
     ) -> None:
+        """Adds a cell to the current row
+
+        The search of the table matches its HTML, unless a search text replaces it, e.g. the text of
+        a cell styling it with tags. An empty one leaves the cell out of the search, e.g. a link
+        whose URL would match every row."""
         self._finish_previous()
         self.next_func = lambda: self._add_cell(
             title=title,
@@ -225,6 +245,7 @@ class Table:
             help_txt=help_txt,
             colspan=colspan,
             sortable=sortable,
+            search_text=search_text,
         )
 
     def _finish_previous(self) -> None:
@@ -238,8 +259,7 @@ class Table:
         collect_headers: bool,
         fixed: bool,
         id_: str | None,
-        onmouseover: str | None,
-        onmouseout: str | None,
+        ts_function: TSFunctionCall | None,
     ) -> None:
         if self.next_header:
             self.rows.append(
@@ -247,18 +267,16 @@ class Table:
                     title=self.next_header,
                     fixed=True,
                     id_=id_,
-                    onmouseover=onmouseover,
-                    onmouseout=onmouseout,
                 )
             )
             self.next_header = None
-        self.rows.append(TableRow([], css, state, fixed, id_, onmouseover, onmouseout))
+        self.rows.append(TableRow([], css, state, fixed, id_, ts_function))
         if collect_headers:
             if self.options["collect_headers"] is False:
                 self.options["collect_headers"] = True
             elif self.options["collect_headers"] is True:
                 self.options["collect_headers"] = "finished"
-        elif not collect_headers and self.options["collect_headers"] is True:
+        elif self.options["collect_headers"] is True:
             self.options["collect_headers"] = False
 
         self.limit_reached = False if self.limit is None else len(self.rows) > self.limit
@@ -271,6 +289,7 @@ class Table:
         help_txt: str | None,
         colspan: int | None,
         sortable: bool,
+        search_text: str | None,
     ) -> None:
         if isinstance(text, HTML):
             content = text
@@ -301,7 +320,7 @@ class Table:
 
         current_row = self.rows[-1]
         assert isinstance(current_row, TableRow)
-        current_row.cells.append(CellSpec(htmlcode, css, colspan))
+        current_row.cells.append(CellSpec(htmlcode, css, colspan, search_text))
 
     def groupheader(self, title: str) -> None:
         """Intermediate title, shown as soon as there is a following row.
@@ -309,8 +328,29 @@ class Table:
         """
         self.next_header = title
 
+    def element_dragger_url(self, dragging_tag: str, base_url: str) -> None:
+        """Adds a handle to drag the row to another position, which the URL gets as "_index"
+
+        The position counts the shown rows, so a table showing only the rows its search finds gets
+        a disabled handle telling to clear the search. Sorting the rows by a column would show them
+        in another order, so the table offers no sorting, also while searching."""
+        self.options["sortable"] = False
+        if self.options["searchable"] and table_search_term():
+            html.static_icon(
+                StaticIcon(IconNames.drag),
+                title=_("Clear the search to move this entry"),
+                css_classes=["element_dragger", "disabled"],
+            )
+            return
+        html.write_html(
+            html.render_element_dragger(
+                dragging_tag,
+                drop_handler=DropHandler(name="url_drop_handler", arguments={"base_url": base_url}),
+            )
+        )
+
     def _end(self) -> None:
-        if not self.rows and self.options["omit_if_empty"]:
+        if not self.rows and not self.action_message and self.options["omit_if_empty"]:
             return
 
         if self.options["output_format"] == "csv":
@@ -323,11 +363,11 @@ class Table:
                 Foldable.FOLDABLE_SAVE_STATE,
                 Foldable.FOLDABLE_STATELESS,
             ]:
-                html.open_div(class_="foldable_wrapper")
+                html.open_div(class_="foldable_wrapper", id_=f"wrapper.table.{self.id}")
                 container = foldable_container(
                     treename="table",
                     id_=self.id,
-                    isopen=self.isopen,
+                    isopen=user.get_tree_state("table", self.id, self.isopen),
                     indent=False,
                     title=HTMLWriter.render_h3(self.title, class_=["treeangle", "title"]),
                     save_state=self.options["foldable"] == Foldable.FOLDABLE_SAVE_STATE,
@@ -339,7 +379,7 @@ class Table:
             if self.help:
                 html.help(self.help)
 
-            if not self.rows:
+            if not self.rows and not self.action_message:
                 html.div(self.empty_text, class_="info")
                 return
 
@@ -369,10 +409,14 @@ class Table:
             if limit and num_rows_unlimited > limit:
                 html.show_message(
                     _(
-                        "This table is limited to show only %d of %d rows. "
-                        'Click <a href="%s">here</a> to disable the limitation.'
+                        "This table is limited to show only %(limit)d of %(total)d rows. "
+                        'Click <a href="%(url)s">here</a> to disable the limitation.'
                     )
-                    % (limit, num_rows_unlimited, makeuri(request, [("limit", "none")]))
+                    % {
+                        "limit": limit,
+                        "total": num_rows_unlimited,
+                        "url": makeuri(request, [("limit", "none")]),
+                    }
                 )
 
             self._write_table(
@@ -388,10 +432,7 @@ class Table:
         return
 
     def _show_action_row(self) -> bool:
-        if self.options["sortable"] and self._get_sort_column(user.tableoptions[self.id]):
-            return True
-
-        return False
+        return bool(self.options["sortable"] and self._get_sort_column(user.tableoptions[self.id]))
 
     def _evaluate_user_opts(self) -> tuple[TableRows, bool, str | None]:
         assert self.id is not None
@@ -413,9 +454,7 @@ class Table:
             table_opts["actions_visible"] = actions_visible
 
         if self.options["searchable"]:
-            search_term = request.get_str_input_mandatory("search", "")
-            # Search is always lower case -> case insensitive
-            search_term = search_term.lower()
+            search_term = table_search_term()
             if search_term:
                 request.set_var("search", search_term)
                 rows = _filter_rows(rows, search_term)
@@ -451,8 +490,12 @@ class Table:
         search_term: str | None,
     ) -> None:
         if not self.options["omit_update_header"]:
-            row_info = _("1 row") if len(rows) == 1 else _("%d rows") % num_rows_unlimited
-            html.javascript("cmk.utils.update_row_info(%s);" % json.dumps(row_info))
+            row_info = (
+                _("1 row")
+                if len(rows) == 1
+                else _("%(num_rows_unlimited)d rows") % {"num_rows_unlimited": num_rows_unlimited}
+            )
+            html.call_ts_function(function_name="update_row_info", arguments={"text": row_info})
 
         if request.var("search") is not None:
             set_inpage_search_result_info(len(rows))
@@ -466,6 +509,8 @@ class Table:
             num_cols -= len([v for v in empty_columns if v])
 
         html.open_table(class_=["data", "oddeven"] + self.css)
+        html.open_thead()
+        self._render_action_message(num_cols)
 
         # If we have no group headers then paint the headers now
         if self.rows and not isinstance(self.rows[0], GroupHeader):
@@ -474,6 +519,7 @@ class Table:
                 actions_visible,
                 empty_columns,
             )
+        html.close_thead()
 
         if actions_enabled and actions_visible:
             html.open_tr(class_=["data", "even0", "actions"])
@@ -515,12 +561,14 @@ class Table:
             class_ = ["data", "%s%d" % (oddeven_name, row.state)]
 
             if isinstance(row.css, list):
-                class_.extend([c for c in row.css if c is not None])
-            elif row.css is not None:
+                class_.extend([c for c in row.css if c is not None])  # type: ignore[redundant-expr]
+            elif row.css is not None:  # type: ignore[unreachable]
                 class_.append(row.css)
 
             html.open_tr(
-                class_=class_, id_=row.id_, onmouseover=row.onmouseover, onmouseout=row.onmouseout
+                class_=class_,
+                id_=row.id_,
+                **(row.ts_function.data_attributes() if row.ts_function else {}),
             )
             for col_index, cell in enumerate(row.cells):
                 if self.options["omit_empty_columns"] and empty_columns[col_index]:
@@ -537,7 +585,7 @@ class Table:
 
         html.close_table()
 
-    def _get_num_cols(self, rows: TableRows) -> int:
+    def _get_num_cols(self, rows: TableRows) -> int:  # noqa: ARG002
         if self.headers:
             return len(self.headers)
         if self.rows:
@@ -588,6 +636,24 @@ class Table:
 
         response.set_data("".join(resp))
 
+    def _render_action_message(self, num_cols: int) -> None:
+        if not self.action_message:
+            return
+
+        message_id = f"{self.id}_action_message_{uuid.uuid4()}"
+        html.open_tr(id_=message_id, class_=["data", "even0"])
+        html.open_th(colspan=str(num_cols))
+        html.div(
+            html.render_div(None, class_="icon") + HTML.with_escaping(self.action_message),
+            class_=f"action_message action_message_{self.action_message_type}",
+        )
+        html.call_ts_function(
+            function_name="fade_out_element",
+            arguments={"element_id": message_id, "delay_ms": 5000, "selector": ".action_message"},
+        )
+        html.close_th()
+        html.close_tr()
+
     def _render_headers(
         self, actions_enabled: bool, actions_visible: bool, empty_columns: list[bool]
     ) -> None:
@@ -608,12 +674,12 @@ class Table:
                 header_title = header.title
 
             if not isinstance(header.css, list):
-                css_class: CSSSpec = [header.css]
+                css_class: CSSSpec = [header.css]  # type: ignore[unreachable]
             else:
                 css_class = header.css
 
             assert isinstance(css_class, list)
-            css_class = [("header_%s" % c) for c in css_class if c is not None]
+            css_class = [("header_%s" % c) for c in css_class if c is not None]  # type: ignore[redundant-expr]
 
             if not self.options["sortable"] or not header.sortable:
                 html.open_th(class_=css_class)
@@ -629,8 +695,10 @@ class Table:
                 action_uri = makeuri(request, [("_%s_sort" % table_id, "%d,%d" % (nr, reverse))])
                 html.open_th(
                     class_=css_class,
-                    title=_("Sort by %s") % header.title,
-                    onclick="location.href='%s'" % action_uri,
+                    title=_("Sort by %(title)s") % {"title": header.title},
+                    **ClickAction(
+                        action="follow_url", arguments={"url": action_uri}
+                    ).data_attributes(),
                 )
 
             # Add the table action link
@@ -645,17 +713,17 @@ class Table:
                     if actions_visible:
                         state = "0"
                         help_txt = _("Hide table actions")
-                        img = "table_actions_on"
+                        img = IconNames.table_actions_on
                     else:
                         state = "1"
                         help_txt = _("Display table actions")
-                        img = "table_actions_off"
+                        img = IconNames.table_actions_off
 
                     html.open_div(class_=["toggle_actions"])
                     html.icon_button(
                         makeuri(request, [("_%s_actions" % table_id, state)]),
                         help_txt,
-                        img,
+                        StaticIcon(img),
                         cssclass="toggle_actions",
                     )
                     html.span(header_title)
@@ -669,9 +737,17 @@ class Table:
         html.close_tr()
 
 
+def table_search_term() -> str:
+    """The term searchable tables show only the matching rows of, "" for none
+
+    It is lower case, as the search ignores the case. Unlike get_search_expression(), it keeps
+    blanks, so a search of blanks filters the rows, too."""
+    return request.get_str_input_mandatory("search", "").lower()
+
+
 def _filter_rows(rows: TableRows, search_term: str) -> TableRows:
     filtered_rows: TableRows = []
-    match_regex = re.compile(search_term, re.IGNORECASE)
+    match_regex = compile_search_pattern(search_term)
 
     for row in rows:
         if isinstance(row, GroupHeader) or row.fixed:
@@ -680,17 +756,18 @@ def _filter_rows(rows: TableRows, search_term: str) -> TableRows:
 
         for cell in row.cells:
             # Filter out buttons
-            if cell.css is not None and "buttons" in cell.css:
+            if any("buttons" in css.split() for css in cell.css):
                 continue
 
-            cell_string = str(cell.content)
+            cell_string = str(cell.content) if cell.search_text is None else cell.search_text
             # The inpage search of the folder page adds href with
             # "search=searchterm" to cell.content and would always match => remove for matching
-            if "inpage_search_form" in cell.content:
-                cell_string = (
-                    str(cell.content)
-                    .replace("search=" + search_term, "")
-                    .replace("search%253D" + search_term, "")  # url encoded string
+            if cell.search_text is None and "inpage_search_form" in cell.content:
+                cell_string = re.sub(
+                    r"&?search(?:=|%253D)[^&\"]*",
+                    "",
+                    str(cell.content),
+                    flags=re.IGNORECASE,
                 )
 
             if match_regex.search(cell_string):
@@ -713,13 +790,11 @@ def _sort_rows(rows: TableRows, sort_col: int, sort_reverse: int) -> TableRows:
     # column is persisted in a user file. So we ignore exceptions during
     # sorting. This gives the user the chance to change the sorting and
     # see the table in the first place.
-    try:
+    with suppress(IndexError):
         rows.sort(
             key=lambda x: key_num_split(escaping.strip_tags(x[0][sort_col][0])),
             reverse=sort_reverse == 1,
         )
-    except IndexError:
-        pass
 
     # Now re-add the removed "fixed" rows to the list again
     if fixed_rows:
@@ -737,7 +812,9 @@ def init_rowselect(selection_key: str) -> None:
         "selection_id": selection_id,
         "selected_rows": selected,
     }
-    html.javascript("cmk.selection.init_rowselect(%s);" % (json.dumps(selection_properties)))
+    html.call_ts_function(
+        function_name="init_rowselect", arguments={"properties": selection_properties}
+    )
 
 
 def show_row_count(
@@ -750,6 +827,6 @@ def show_row_count(
     Needs empty div "row_id" set before the table.
     """
     row_info = "%d %s" % (row_count, row_info)
-    html.javascript("cmk.utils.update_row_info(%s);" % json.dumps(row_info))
+    html.call_ts_function(function_name="update_row_info", arguments={"text": row_info})
     if selection_id is not None:
         init_rowselect(selection_id)

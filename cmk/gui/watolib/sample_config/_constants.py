@@ -4,7 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 from collections.abc import Mapping
 
-from cmk.utils.rulesets.ruleset_matcher import RuleConditionsSpec, RuleOptionsSpec, RuleSpec
+from cmk.ruleset_matcher.matcher import RuleConditionsSpec, RuleOptionsSpec, RuleSpec
 
 _CMK_SERVER_CONDITION = RuleConditionsSpec(
     host_label_groups=[("and", [("and", "cmk/check_mk_server:yes"), ("and", "")])]
@@ -22,13 +22,61 @@ _SHIPPED_RULE_OPTIONS = RuleOptionsSpec(
 
 _PS_COMMON_OPTS = {"user": False, "default_params": {"cpu_rescale_max": True}}
 
-PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
+
+PROXMOX_RULES: list[RuleSpec[Mapping[str, object]]] = [
+    {
+        "id": id_,
+        "value": {
+            "descr": "Proxmox %2",
+            "match": match,
+            "default_params": {"cpu_rescale_max": True, "levels": levels},
+        },
+        "condition": condition,
+        "options": {
+            "description": description,
+            **_SHIPPED_RULE_OPTIONS,
+        },
+    }
+    for id_, match, levels, condition, description in [
+        (
+            "c7850d9b-847b-4ae6-b1a7-dc7b1d82a04e",
+            "~^([0-9a-z\\/_-]*)\\/?(pve-firewall|pvestatd|pve-ha-crm|pve-ha-lrm|pvescheduler|pvefw-logger|proxmox-firewall|pve-lxc-syscalld).*$",
+            # pvescheduler forks one child for replication and one for scheduled jobs
+            (1, 1, 3, 3),
+            RuleConditionsSpec(),
+            "Shipped rule to monitor basic Proxmox processes",
+        ),
+        (
+            "bed89ece-0997-4052-ac1e-9a0ce369dd8a",
+            "~^([0-9a-z\\/_-]*)\\/?(lxcfs|lxc-monitord).*$",
+            (0, 0, 1, 1),
+            RuleConditionsSpec(host_label_groups=[("and", [("and", "cmk/pve/entity:node")])]),
+            "Shipped rule to monitor basic Proxmox processes for LXC",
+        ),
+        (
+            "e041c6f5-3b62-4de0-b4da-6e031c820c7c",
+            "~^([0-9a-z\\/_-]*)\\/?(kvm|lxc-start).*$",
+            (0, 0, 100, 200),
+            RuleConditionsSpec(host_label_groups=[("and", [("and", "cmk/pve/entity:node")])]),
+            "Shipped rule to monitor Proxmox processes for VMs and Containers",
+        ),
+        (
+            "23bd2fc2-a834-421c-8b7f-c790377f9d59",
+            "~^([0-9a-z\\/_-]*)\\/?(pvedaemon|pveproxy).*$",
+            (1, 1, 50, 100),
+            RuleConditionsSpec(),
+            "Shipped rule to monitor scablable Proxmox processes",
+        ),
+    ]
+]
+
+PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [
     {
         "id": id_,
         "value": {"descr": f"%u {ps_name}", "match": match, **_PS_COMMON_OPTS},
         "condition": _CMK_SERVER_CONDITION,
         "options": {
-            "description": f"Shipped rule to monitor sites {ps_name}",
+            "description": f"Shipped rule to monitor site's {ps_name}",
             **_SHIPPED_RULE_OPTIONS,
         },
     }
@@ -44,6 +92,11 @@ PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
             "~gunicorn:.*cmk.agent_receiver",
         ),
         (
+            "11683ac1-4306-47c2-bad5-d117c2fdd1d6",
+            "ai-control-plane",
+            "~python3 /omd/sites/[^/]+/bin/uvicorn.*cmk\\.ai_control_plane\\.api\\.app:create_app",
+        ),
+        (
             "6b3a78b3-b4e9-4aca-b427-2f656809bf49",
             "alert helper",
             "~python3 /omd/sites/[^/]+/bin/cmk --handle-alerts",
@@ -56,12 +109,24 @@ PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
         (
             "94190e27-2836-488a-b6b4-f23f694a455e",
             "automation helpers",
-            "~.*cmk-automation-helper.*",
+            # In Checkmk 2.4, the automation helper still ran with gunicorn and wasn't called "cmk-automation-helper".
+            # We want to discover 2.4 automation helper processes also in newer Checkmk versions, so we add both patterns here.
+            "~(?:.*cmk-automation-helper.*|gunicorn:.*automation-helper)",
+        ),
+        (
+            "8b5616fb-a457-404e-a136-24065da7f170",
+            "ui-job-scheduler",
+            "~.*cmk-ui-job-scheduler.*",
         ),
         (
             "feaa2248-08b8-47a3-bc3c-a5502d2b9f3a",
             "checker helpers",
             "~python3 /omd/sites/[^/]+/bin/cmk .*--checker",
+        ),
+        (
+            "fb28480f-175f-4e41-b0a9-a7a5afdf5fac",
+            "clickhouse server",
+            "~clickhouse server",
         ),
         (
             "9440a0b2-5eb2-4f52-ac4b-17c6ddecd1f2",
@@ -76,7 +141,7 @@ PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
         (
             "2105c8a7-5672-4242-98f6-fd6ce8b8f3a7",
             "event console",
-            "~python3 /omd/sites/[^/]+/bin/mkeventd$",
+            "~python3 /omd/sites/[^/]+/bin/mkeventd(.*)?$",
         ),
         (
             "0846dd4c-cc62-4adf-9400-7f20a651f996",
@@ -92,6 +157,11 @@ PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
             "df8832aa-3054-4a62-96b8-d960381e6726",
             "livestatus proxy",
             "~liveproxyd",
+        ),
+        (
+            "9c90e72e-443e-4400-8374-cd4f9d9fdbf5",
+            "mcp-server",
+            "~python3 /omd/sites/[^/]+/bin/uvicorn.*cmk\\.mcp\\.main",
         ),
         (
             "f64f23d9-55c5-490c-a7dd-b38a108155e2",
@@ -133,7 +203,33 @@ PS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = [  # sorted by descr
             "rrdcached",
             "~/omd/sites/[^/]+/bin/rrdcached",
         ),
+        (
+            "a0a69c72-d9ba-412a-a8cb-7a9a6abb4c6b",
+            "otel-collector",
+            "~/omd/sites/[^/]+/bin/otelcol",
+        ),
     ]
+]
+
+INVENTORY_PROCESS_DISCOVERY_RULES: list[RuleSpec[Mapping[str, object]]] = (
+    PS_DISCOVERY_RULES + PROXMOX_RULES
+)
+
+CMK_INV_RULES: list[RuleSpec[Mapping[str, object]]] = [
+    {
+        "id": "de3be70a-5efb-4a00-8173-441329887c4a",
+        "condition": {"host_label_groups": [("and", [("and", "cmk/cloud:azure")])]},
+        "value": {"status_data_inventory": True},
+        "options": {
+            "description": "Factory default. Required for the shipped dashboards.",
+            "disabled": False,
+            "comment": (
+                "If you do not want this rule, consider disabling it, rather "
+                "than deleting it. If you delete it, it will come back after "
+                "the next update."
+            ),
+        },
+    },
 ]
 
 
@@ -180,15 +276,6 @@ SHIPPED_RULES = {
             "options": {"description": 'Hosts with the tag "snmp-v1" must not use bulkwalk'},
         },
     ],
-    # All SNMP managment boards should use SNMP v2c if not specially tagged
-    "management_bulkwalk_hosts": [
-        {
-            "id": "59d84cde-ee3a-4f8d-8bec-fce35a2b0d15",
-            "condition": {},
-            "value": True,
-            "options": {"description": "All management boards use SNMPv2 and bulk walk"},
-        },
-    ],
     # Put all hosts and the contact group 'all'
     "host_contactgroups": [
         {
@@ -208,9 +295,17 @@ SHIPPED_RULES = {
                 "description": 'Make all docker container host states base on the "Docker container status" service',
             },
         },
+        {
+            "id": "1c07de55-49b2-4ceb-839f-9afa81bf1d03",
+            "condition": {"host_label_groups": [("and", [("and", "cmk/podman/object:container")])]},
+            "value": ("service", "Status"),
+            "options": {
+                "description": 'Make all podman container host states be based on the "Status" service',
+            },
+        },
     ],
     # Enable HW/SW Inventory + status data inventory for docker
-    # containers, kubernetes objects, robotmk and Check-MK servers by default to
+    # containers, kubernetes objects, robotmk, azure and Check-MK servers by default to
     # simplify the setup procedure for them
     "active_checks": {
         "cmk_inv": [
@@ -246,6 +341,8 @@ SHIPPED_RULES = {
                     "description": "Factory default. Required for the shipped dashboards.",
                 },
             },
+            # TODO: Should the above rules also move into this list?
+            *CMK_INV_RULES,
         ]
     },
     # Interval for HW/SW Inventory check
@@ -285,113 +382,118 @@ SHIPPED_RULES = {
             "options": {"description": "Perform every two hours a service discovery"},
         },
     ],
-    # Include monitoring of checkmk's tmpfs
-    "inventory_df_rules": [
-        {
-            "id": "b0ee8a51-703c-47e4-aec4-76430281604d",
-            "condition": _CMK_SERVER_CONDITION,
-            "value": {
-                "ignore_fs_types": ["tmpfs", "nfs", "smbfs", "cifs", "iso9660"],
-                "never_ignore_mountpoints": ["~.*/omd/sites/[^/]+/tmp$"],
+    "discovery_parameters": {
+        # Include monitoring of checkmk's tmpfs
+        "inventory_df_rules": [
+            {
+                "id": "b0ee8a51-703c-47e4-aec4-76430281604d",
+                "condition": _CMK_SERVER_CONDITION,
+                "value": {
+                    "ignore_fs_types": ["tmpfs", "nfs", "smbfs", "cifs", "iso9660"],
+                    "never_ignore_mountpoints": ["~.*/omd/sites/[^/]+/tmp$"],
+                },
             },
-        },
-    ],
-    "inventory_processes_rules": PS_DISCOVERY_RULES,
+        ],
+        "inventory_processes_rules": INVENTORY_PROCESS_DISCOVERY_RULES,
+    },
 }
 
 
 USE_NEW_DESCRIPTIONS_FOR_SETTING = {
-    "use_new_descriptions_for": [
-        "aix_memory",
-        "barracuda_mailqueues",
-        "brocade_sys_mem",
-        "casa_cpu_temp",
-        "cisco_mem",
-        "cisco_mem_asa",
-        "cisco_mem_asa64",
-        "cmciii_psm_current",
-        "cmciii_temp",
-        "cmciii_lcp_airin",
-        "cmciii_lcp_airout",
-        "cmciii_lcp_water",
-        "cmk_inventory",
-        "db2_mem",
-        "df",
-        "df_netapp",
-        "df_netapp32",
-        "docker_container_mem",
-        "enterasys_temp",
-        "esx_vsphere_datastores",
-        "esx_vsphere_hostsystem_mem_usage",
-        "esx_vsphere_hostsystem_mem_usage_cluster",
-        "etherbox_temp",
-        "fortigate_memory",
-        "fortigate_memory_base",
-        "fortigate_node_memory",
-        "hr_fs",
-        "hr_mem",
+    "use_new_descriptions_for": {
+        "aix_memory": True,
+        "barracuda_mailqueues": True,
+        "brocade_sys_mem": True,
+        "casa_cpu_temp": True,
+        "cisco_mem": True,
+        "cisco_mem_asa": True,
+        "cisco_mem_asa64": True,
+        "cmciii_psm_current": True,
+        "cmciii_temp": True,
+        "cmciii_lcp_airin": True,
+        "cmciii_lcp_airout": True,
+        "cmciii_lcp_water": True,
+        "cmk_inventory": True,
+        "db2_mem": True,
+        "df": True,
+        "df_netapp": True,
+        "df_netapp32": True,
+        "docker_container_mem": True,
+        "enterasys_temp": True,
+        "esx_vsphere_datastores": True,
+        "esx_vsphere_hostsystem_mem_usage": True,
+        "esx_vsphere_hostsystem_mem_usage_cluster": True,
+        "etherbox_temp": True,
+        "fortigate_memory": True,
+        "fortigate_memory_base": True,
+        "fortigate_node_memory": True,
+        "hr_fs": True,
+        "hr_mem": True,
         # TODO: can be removed when
-        #  cmk.update_config.plugins.actions.rulesets._force_old_http_service_description
+        #  cmk.update_config.rulesets._force_old_http_service_description
         #  can be removed
-        "http",
-        "huawei_switch_mem",
-        "hyperv_vms",
-        "ibm_svc_mdiskgrp",
-        "ibm_svc_system",
-        "ibm_svc_systemstats_cache",
-        "ibm_svc_systemstats_disk_latency",
-        "ibm_svc_systemstats_diskio",
-        "ibm_svc_systemstats_iops",
-        "innovaphone_mem",
-        "innovaphone_temp",
-        "juniper_mem",
-        "juniper_screenos_mem",
-        "juniper_trpz_mem",
-        "liebert_bat_temp",
-        "logwatch",
-        "logwatch_groups",
-        "mem_used",
-        "mem_win",
-        "megaraid_bbu",
-        "megaraid_pdisks",
-        "megaraid_ldisks",
-        "megaraid_vdisks",
-        "mknotifyd",
-        "mknotifyd_connection",
-        "mssql_backup",
-        "mssql_blocked_sessions",
-        "mssql_counters_cache_hits",
-        "mssql_counters_file_sizes",
-        "mssql_counters_locks",
-        "mssql_counters_locks_per_batch",
-        "mssql_counters_pageactivity",
-        "mssql_counters_sqlstats",
-        "mssql_counters_transactions",
-        "mssql_databases",
-        "mssql_datafiles",
-        "mssql_tablespaces",
-        "mssql_transactionlogs",
-        "mssql_versions",
-        "netscaler_mem",
-        "nullmailer_mailq",
-        "prism_alerts",
-        "prism_containers",
-        "prism_info",
-        "prism_storage_pools",
-        "nvidia_temp",
-        "postfix_mailq",
-        "ps",
-        "qmail_stats",
-        "raritan_emx",
-        "raritan_pdu_inlet",
-        "services",
-        "solaris_mem",
-        "sophos_memory",
-        "statgrab_mem",
-        "tplink_mem",
-        "ups_bat_temp",
-        "vms_diskstat_df",
-        "wmic_process",
-        "zfsget",
-    ],
+        "http": True,
+        "huawei_switch_mem": True,
+        "hyperv_vms": True,
+        "ibm_svc_mdiskgrp": True,
+        "ibm_svc_system": True,
+        "ibm_svc_systemstats_cache": True,
+        "ibm_svc_systemstats_disk_latency": True,
+        "ibm_svc_systemstats_diskio": True,
+        "ibm_svc_systemstats_iops": True,
+        "innovaphone_mem": True,
+        "innovaphone_temp": True,
+        "juniper_mem": True,
+        "juniper_screenos_mem": True,
+        "juniper_trpz_mem": True,
+        "liebert_bat_temp": True,
+        "logwatch": True,
+        "logwatch_groups": True,
+        "mem_used": True,
+        "mem_win": True,
+        "megaraid_bbu": True,
+        "megaraid_pdisks": True,
+        "megaraid_ldisks": True,
+        "megaraid_vdisks": True,
+        "mknotifyd": True,
+        "mknotifyd_connection": True,
+        "mssql_backup": True,
+        "mssql_blocked_sessions": True,
+        "mssql_counters_cache_hits": True,
+        "mssql_counters_file_sizes": True,
+        "mssql_counters_locks": True,
+        "mssql_counters_locks_per_batch": True,
+        "mssql_counters_pageactivity": True,
+        "mssql_counters_sqlstats": True,
+        "mssql_counters_transactions": True,
+        "mssql_databases": True,
+        "mssql_datafiles": True,
+        "mssql_tablespaces": True,
+        "mssql_transactionlogs": True,
+        "mssql_versions": True,
+        "netapp_ontap_volumes": True,
+        "netapp_ontap_snapshots": True,
+        "netscaler_mem": True,
+        "nullmailer_mailq": True,
+        "prism_alerts": True,
+        "prism_containers": True,
+        "prism_info": True,
+        "prism_storage_pools": True,
+        "nvidia_temp": True,
+        "postfix_mailq": True,
+        "ps": True,
+        "qmail_stats": True,
+        "raritan_emx": True,
+        "raritan_pdu_inlet": True,
+        "services": True,
+        "solaris_mem": True,
+        "sophos_memory": True,
+        "statgrab_mem": True,
+        "tplink_mem": True,
+        "ups_bat_temp": True,
+        "ups_eaton_environment": True,
+        "vms_diskstat_df": True,
+        "wmic_process": True,
+        "zfsget": True,
+    },
 }

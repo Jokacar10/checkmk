@@ -6,10 +6,14 @@
 cleanup is implemented here: the bulk removal of explicit attribute
 values."""
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Collection, Mapping, Sequence
 from hashlib import sha256
 from typing import override
 
+from cmk.ccc.site import omd_site, SiteId
+from cmk.ccc.user import UserId
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
@@ -18,24 +22,36 @@ from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.page_menu import make_simple_form_page_menu, PageMenu
-from cmk.gui.type_defs import ActionResult, PermissionName
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
 from cmk.gui.wato.pages.folders import ModeFolder
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.host_attributes import (
     ABCHostAttribute,
     all_host_attributes,
     collect_attributes,
+    deprecated_attributes_set_anew,
     sorted_host_attributes,
 )
 from cmk.gui.watolib.hosts_and_folders import (
     disk_or_search_folder_from_request,
     Folder,
     Host,
+    make_folder_tree,
     SearchFolder,
 )
 from cmk.gui.watolib.mode import ModeRegistry, redirect, WatoMode
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.permission_verification import PermissionName
 
 from ._bulk_actions import get_hostnames_from_checkboxes, get_hosts_from_checkboxes
 from ._host_attributes import configure_attributes
@@ -65,12 +81,16 @@ class ModeBulkEdit(WatoMode):
     @override
     def _from_vars(self) -> None:
         self._folder = disk_or_search_folder_from_request(
-            request.var("folder"), request.get_ascii_input("host")
+            make_folder_tree(self._ctx.config),
+            request.var("folder"),
+            request.get_ascii_input("host"),
+            acting_user=user,
+            request=request,
         )
 
     @override
     def title(self) -> str:
-        return _("Bulk edit hosts")
+        return _("Bulk edit of hosts")
 
     @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
@@ -80,9 +100,9 @@ class ModeBulkEdit(WatoMode):
 
     @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         user.need_permission("wato.edit_hosts")
@@ -94,20 +114,27 @@ class ModeBulkEdit(WatoMode):
             ),
             "bulk",
             new=False,
+            validation_config=config,
         )
         host_names = get_hostnames_from_checkboxes(self._folder)
         for host_name in host_names:
             host = self._folder.load_host(host_name)
+            attributes = changed_attributes.copy()
+            for name in deprecated_attributes_set_anew(host.attributes, changed_attributes):
+                del attributes[name]  # type: ignore[misc]
             host.update_attributes(
-                changed_attributes,
+                attributes,
                 pprint_value=config.wato_pprint_config,
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
+                acting_user=user,
             )
             # call_hook_hosts_changed() is called too often.
             # Either offer API in class Host for bulk change or
             # delay saving until end somehow
 
-        flash(_("Edited %d hosts") % len(host_names))
+        flash(_("Edited %(count)d hosts") % {"count": len(host_names)})
         return redirect(self._folder.url())
 
     @override
@@ -129,13 +156,13 @@ class ModeBulkEdit(WatoMode):
             "%s%s %s"
             % (
                 _(
-                    "You have selected <b>%d</b> hosts for bulk edit. You can now change "
+                    "You have selected <b>%(count)d</b> hosts for bulk edit. You can now change "
                     "host attributes for all selected hosts at once. "
                 )
-                % len(hosts),
+                % {"count": len(hosts)},
                 _(
-                    "If a selection is set to <i>This value differs between the selected hosts.</i> "
-                    "then currenty not all selected hosts share the same setting for this attribute. "
+                    "If a selection is set to <i>, this value differs between the selected hosts.</i> "
+                    "Then, currently not all selected hosts share the same setting for this attribute. "
                     "If you keep that selection, all hosts will keep their individual settings."
                 ),
                 _(
@@ -180,7 +207,11 @@ class ModeBulkCleanup(WatoMode):
     @override
     def _from_vars(self) -> None:
         self._folder = disk_or_search_folder_from_request(
-            request.var("folder"), request.get_ascii_input("host")
+            make_folder_tree(self._ctx.config),
+            request.var("folder"),
+            request.get_ascii_input("host"),
+            acting_user=user,
+            request=request,
         )
 
     @override
@@ -209,9 +240,9 @@ class ModeBulkCleanup(WatoMode):
 
     @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         user.need_permission("wato.edit_hosts")
@@ -219,17 +250,22 @@ class ModeBulkCleanup(WatoMode):
             all_host_attributes(config.wato_host_attrs, config.tags.get_tag_groups_by_topic())
         )
         if "contactgroups" in to_clean:
-            self._folder.permissions.need_permission("write")
+            self._folder.permissions.need_permission("write", user)
 
         hosts = get_hosts_from_checkboxes(self._folder)
 
         # Check all permissions before doing any edit
         for host in hosts:
-            host.permissions.need_permission("write")
+            host.permissions.need_permission("write", user)
 
         for host in hosts:
             host.clean_attributes(
-                to_clean, pprint_value=config.wato_pprint_config, use_git=config.wato_use_git
+                to_clean,
+                pprint_value=config.wato_pprint_config,
+                pending_changes=_pending_changes(
+                    config=config, local_site=omd_site(), acting_user=user.id
+                ),
+                acting_user=user,
             )
 
         return redirect(self._folder.url())
@@ -238,7 +274,9 @@ class ModeBulkCleanup(WatoMode):
         self, host_attributes: Mapping[str, ABCHostAttribute]
     ) -> list[str]:
         to_clean = []
-        for attrname in host_attributes.keys():
+        for attrname, attr in host_attributes.items():
+            if not attr.show_in_host_cleanup():
+                continue
             if html.get_checkbox("_clean_" + attrname) is True:
                 to_clean.append(attrname)
         return to_clean
@@ -249,12 +287,12 @@ class ModeBulkCleanup(WatoMode):
 
         html.p(
             _(
-                "You have selected <b>%d</b> hosts for bulk cleanup. This means removing "
+                "You have selected <b>%(count)d</b> hosts for bulk cleanup. This means removing "
                 "explicit attribute values from hosts. The hosts will then inherit attributes "
                 "configured at the host list or folders or simply fall back to the built-in "
                 "default values."
             )
-            % len(hosts)
+            % {"count": len(hosts)}
         )
 
         with html.form_context("bulkcleanup", method="POST"):
@@ -324,3 +362,22 @@ class ModeBulkCleanup(WatoMode):
 
             attributes.append((attr, is_inherited, num_haveit))
         return attributes
+
+
+def _pending_changes(
+    *,
+    config: Config,
+    local_site: SiteId,
+    acting_user: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(config.sites),
+        local_site=local_site,
+        acting_user=acting_user,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=config.wato_use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

@@ -1,0 +1,116 @@
+/**
+ * Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+ * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+ * conditions defined in the file COPYING, which is part of this source code package.
+ */
+/* stylelint-disable custom-property-pattern */
+/* stylelint-disable selector-class-pattern */
+.playbook-empty {
+  padding: 6px 8px;
+  color: var(--vscode-descriptionForeground);
+  font-style: italic;
+}
+
+.playbook-new {
+  margin-top: 8px;
+}
+
+.playbook-group {
+  margin-bottom: 8px;
+}
+
+.playbook-group-title {
+  display: flex;
+  place-items: center;
+  justify-content: space-between;
+  padding: 2px 8px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.8em;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.playbook-row {
+  display: flex;
+  place-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: var(--radius);
+  font-size: 0.9em;
+}
+
+.playbook-row[hidden],
+.playbook-empty[hidden] {
+  display: none;
+}
+
+.playbook-search {
+  box-sizing: border-box;
+  width: calc(100% - 16px);
+  margin: 2px 8px 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: var(--radius);
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+
+.playbook-search:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.playbook-row:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.playbook-icon {
+  color: var(--vscode-descriptionForeground);
+}
+
+.playbook-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.playbook-name,
+.playbook-description {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playbook-description {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+}
+
+.playbook-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.playbook-folder {
+  display: flex;
+  place-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+}
+
+.playbook-folder-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.banner-info {
+  background: var(--vscode-editorInfo-background, rgb(0 120 212 / 10%));
+  border-color: var(--vscode-editorInfo-foreground, rgb(0 120 212 / 50%));
+}

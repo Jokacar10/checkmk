@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -14,7 +16,7 @@ from cmk.gui.valuespec import Dictionary, Filesize, Tuple
 MEMORY_DEFAULT = 1024**3
 
 
-def _memory_tuple(title):
+def _memory_tuple(title: str) -> Tuple:
     return Tuple(
         title=title,
         elements=[
@@ -24,7 +26,7 @@ def _memory_tuple(title):
     )
 
 
-def _parameter_valuespec_esx_host_memory():
+def _parameter_valuespec_esx_host_memory() -> Dictionary:
     return Dictionary(
         elements=[
             ("host", _memory_tuple(_("Host memory usage"))),

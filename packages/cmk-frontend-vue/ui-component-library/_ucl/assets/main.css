@@ -1,0 +1,17 @@
+/**
+ * Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
+ * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+ * conditions defined in the file COPYING, which is part of this source code package.
+ */
+
+body {
+  margin: 0;
+  padding: 0 0 0 10px;
+  font-family: var(--font-family-default);
+  font-feature-settings: 'cv05' 1;
+  font-weight: 400;
+  font-size: var(--ucl-font-size-body);
+  letter-spacing: 0.5px;
+  color: var(--ucl-body-text-color);
+  background-color: var(--ucl-app-bg-color);
+}

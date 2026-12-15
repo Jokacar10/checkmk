@@ -3,7 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.gui.utils.rule_specs.legacy_converter import convert_dictionary_formspec_to_valuespec
+from cmk.ccc.version import Edition
+from cmk.gui.rule_specs.legacy_converter import convert_dictionary_formspec_to_valuespec
 from cmk.gui.watolib.notification_parameter import (
     NotificationParameter,
     NotificationParameterRegistry,
@@ -11,13 +12,11 @@ from cmk.gui.watolib.notification_parameter import (
 
 from . import _cisco_webex_teams as cisco_webex_teams
 from . import _ilert as ilert
-from . import _jira_issues as jira_issues
 from . import _mail as mail
 from . import _ms_teams as ms_teams
 from . import _opsgenie_issues as opsgenie_issues
 from . import _pagerduty as pagerduty
 from . import _pushover as pushover
-from . import _servicenow as servicenow
 from . import _signl4 as signl4
 from . import _slack as slack
 from . import _sms_api as sms_api
@@ -25,7 +24,10 @@ from . import _spectrum as spectrum
 from . import _victorops as victorops
 
 
-def register(notification_parameter_registry: NotificationParameterRegistry) -> None:
+def register(
+    edition: Edition,
+    notification_parameter_registry: NotificationParameterRegistry,
+) -> None:
     notification_parameter_registry.register(
         NotificationParameter(
             ident="slack",
@@ -64,8 +66,10 @@ def register(notification_parameter_registry: NotificationParameterRegistry) -> 
     notification_parameter_registry.register(
         NotificationParameter(
             ident="asciimail",
-            spec=lambda: convert_dictionary_formspec_to_valuespec(mail.form_spec_asciimail),
-            form_spec=mail.form_spec_asciimail,
+            spec=lambda: convert_dictionary_formspec_to_valuespec(
+                lambda: mail.form_spec_asciimail(edition)
+            ),
+            form_spec=lambda: mail.form_spec_asciimail(edition),
         )
     )
     notification_parameter_registry.register(
@@ -73,20 +77,6 @@ def register(notification_parameter_registry: NotificationParameterRegistry) -> 
             ident="ilert",
             spec=lambda: convert_dictionary_formspec_to_valuespec(ilert.form_spec),
             form_spec=ilert.form_spec,
-        )
-    )
-    notification_parameter_registry.register(
-        NotificationParameter(
-            ident="jira_issues",
-            spec=lambda: convert_dictionary_formspec_to_valuespec(jira_issues.form_spec),
-            form_spec=jira_issues.form_spec,
-        )
-    )
-    notification_parameter_registry.register(
-        NotificationParameter(
-            ident="servicenow",
-            spec=lambda: convert_dictionary_formspec_to_valuespec(servicenow.form_spec),
-            form_spec=servicenow.form_spec,
         )
     )
     notification_parameter_registry.register(

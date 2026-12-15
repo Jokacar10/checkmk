@@ -6,23 +6,32 @@
 # ATTENTION. Template file from which config builds host check.
 # ATTENTION. Relative imports are strictly _forbidden_.
 
+import os
+import py_compile
 import sys
+import traceback
 from contextlib import suppress
 
-import cmk.base.utils
-import cmk.ccc.debug
 import cmk.utils.log
+import cmk.utils.password_store
 from cmk.base import config
+from cmk.base.app import make_app
+from cmk.base.checking import run_checking
+from cmk.base.core.active_config_layout import RELATIVE_PATH_SECRETS, RELATIVE_PATH_TRUSTED_CAS
 from cmk.base.core.nagios import HostCheckConfig
-from cmk.base.modes.check_mk import run_checking
-from cmk.ccc.config_path import VersionedConfigPath
+from cmk.ccc.config_path import detect_latest_config_path
 from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.checkengine.checker_helper_config import load_packed_config
+from cmk.checkengine.fetcher_utils.secrets import StoredSecrets
+from cmk.checkengine.filecache import FileCacheOptions
+from cmk.checkengine.parser import NO_SELECTION
 from cmk.checkengine.plugin_backend import (
-    extract_known_discovery_rulesets,
     load_selected_plugins,
 )
+from cmk.checkengine.plugins import CheckPluginName, ServiceID
 from cmk.discover_plugins import PluginLocation
-from cmk.utils.password_store import core_password_store_path
+from cmk.server_side_calls_backend import load_secrets_file
+from cmk.utils.everythingtype import EVERYTHING
 from cmk.utils.paths import omd_root
 
 # This will be replaced by the config generation, when the template is instantiated.
@@ -32,7 +41,7 @@ CONFIG = HostCheckConfig(
     dst="",
     verify_site_python=False,
     locations=[PluginLocation("dummy.callsite.of.plugin.location", "dummy_name")],
-    checks_to_load=[],
+    disabled_service_ids=[ServiceID(CheckPluginName("dummy_plugin"), None)],
     ipaddresses={HostName("somehost"): HostAddress("::")},
     ipv6addresses={},
     hostname=HostName("somehost"),
@@ -41,12 +50,8 @@ CONFIG = HostCheckConfig(
 
 def _self_compile(src: str, dst: str) -> None:
     """replace symlink with precompiled python-code, if we are run for the first time"""
-    import os
-
     if not os.path.islink(dst):
         return
-
-    import py_compile
 
     os.remove(dst)
     py_compile.compile(src, dst, dst, True)
@@ -82,39 +87,81 @@ def main() -> int:
     cmk.utils.log.setup_console_logging()
 
     cmk.utils.log.logger.setLevel(cmk.utils.log.verbosity_to_log_level(loglevel))
-    if debug:
-        cmk.ccc.debug.enable()
 
     try:
-        _errors, sections, checks = config.load_and_convert_legacy_checks(CONFIG.checks_to_load)
-        plugins = load_selected_plugins(CONFIG.locations, sections, checks, validate=debug)
+        # It's safe to resolve the latest link here, as the nagios core will not remove
+        # serials while running checks.
+        active_config_path = detect_latest_config_path(omd_root)
 
-        loading_result = config.load_packed_config(
-            VersionedConfigPath.make_latest_path(omd_root),
-            discovery_rulesets=extract_known_discovery_rulesets(plugins),
+        plugins = load_selected_plugins(CONFIG.locations, validate=debug)
+
+        app = make_app(omd_root)
+        raw_config = {
+            **load_packed_config(active_config_path),
+            # The precompiled host check resolves the addresses dynamically at
+            # config-generation time (potentially via DNS) and ships them in the
+            # template. CONFIG.ip{,v6}addresses is populated not only with the
+            # values that would be loaded here anyway, but additionally with some
+            # looked up addresses.
+            "ipaddresses": CONFIG.ipaddresses,
+            "ipv6addresses": CONFIG.ipv6addresses,
+        }
+        loading_result = config.perform_post_config_loading_actions(
+            raw_config,
+            # Passing these files here is the result of a refactoring.
+            # I think we should be passing the paths corresponding to
+            # the latest _active_ config, though.
+            autochecks_dir=cmk.utils.paths.autochecks_dir,
+            discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+            builtin_host_labels_file=cmk.utils.paths.builtin_host_labels_file,
+            excluded_service_ids=frozenset(CONFIG.disabled_service_ids),
+            debug=debug,
         )
 
-        config.ipaddresses = CONFIG.ipaddresses
-        config.ipv6addresses = CONFIG.ipv6addresses
+        secrets = load_secrets_file(
+            cmk.utils.password_store.active_secrets_path_site(
+                RELATIVE_PATH_SECRETS, active_config_path
+            )
+        )
 
         return run_checking(
+            app,
             loading_result.loaded_config,
             loading_result.config_cache.ruleset_matcher,
             loading_result.config_cache.label_manager,
             plugins,
             loading_result.config_cache,
-            config.make_hosts_config(loading_result.loaded_config),
+            loading_result.hosts_config,
+            loading_result.host_tags,
             # NOTE: At the time of writing we do respect the "monitoring_core" setting even in
             # the raw edition (which will fail if it is set to "cmc").
             # But here we are run by the Nagios core, so we can safely hardcode it.
             "nagios",
             config.ServiceDependsOn(
-                tag_list=loading_result.config_cache.host_tags.tag_list,
+                tag_list=loading_result.host_tags.tag_list,
                 service_dependencies=loading_result.loaded_config.service_dependencies,
+                debug=debug,
             ),
-            {},
             [CONFIG.hostname],
-            password_store_file=core_password_store_path(),
+            file_cache_options=FileCacheOptions(),
+            snmp_backend=None,
+            usewalk=False,
+            selected_sections=NO_SELECTION,
+            run_plugin_names=EVERYTHING,
+            dry_run=False,
+            show_perfdata=False,
+            secrets_config_relay=StoredSecrets(
+                path=cmk.utils.password_store.active_secrets_path_relay(), secrets=secrets
+            ),
+            secrets_config_site=StoredSecrets(
+                path=cmk.utils.password_store.active_secrets_path_site(
+                    RELATIVE_PATH_SECRETS, active_config_path
+                ),
+                secrets=secrets,
+            ),
+            trusted_ca_file=(active_config_path / RELATIVE_PATH_TRUSTED_CAS),
+            fake_dns=None,
+            debug=debug,
         )
     except KeyboardInterrupt:
         with suppress(IOError):
@@ -122,8 +169,6 @@ def main() -> int:
             sys.stderr.flush()
         return 1
     except Exception as e:
-        import traceback
-
         sys.stdout.write(
             # status output message
             f"UNKNOWN - Exception in precompiled check: {e} (details in long output)\n"

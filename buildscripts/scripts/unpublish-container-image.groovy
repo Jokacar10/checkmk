@@ -2,7 +2,7 @@
 
 /// file: unpublish-container-image.groovy
 
-def main() {
+void main() {
     // Check for required job params
     check_job_parameters([
         "EDITION",
@@ -13,10 +13,10 @@ def main() {
     currentBuild.description += (
         """
         |Run composition tests for<br>
-        |ACTION: ${ACTION}<br>
-        |EDITION: ${EDITION}<br>
-        |DRY_RUN: ${DRY_RUN}<br>
-        |TAG_TO_DELETE: ${TAG_TO_DELETE}<br>
+        |ACTION: ${params.ACTION}<br>
+        |EDITION: ${params.EDITION}<br>
+        |DRY_RUN: ${params.DRY_RUN}<br>
+        |TAG_TO_DELETE: ${params.TAG_TO_DELETE}<br>
         """.stripMargin());
 
     def helper = load("${checkout_dir}/buildscripts/scripts/utils/test_helper.groovy");
@@ -28,28 +28,31 @@ def main() {
         ) {
             withCredentials([
                 usernamePassword(
-                    credentialsId: helper.registry_credentials_id(EDITION),
+                    credentialsId: helper.registry_credentials_id(params.EDITION),
                     passwordVariable: 'DOCKER_PASSPHRASE',
                     usernameVariable: 'DOCKER_USERNAME'),
                 usernamePassword(
-                    credentialsId: 'nexus',
-                    passwordVariable: 'NEXUS_PASSWORD',
-                    usernameVariable: 'NEXUS_USERNAME'),
+                    credentialsId: 'harbor',
+                    passwordVariable: 'HARBOR_PASSWORD',
+                    usernameVariable: 'HARBOR_USERNAME'),
             ]) {
+                // Moving tags to the internal registry needs an authenticated docker daemon
+                sh('echo "${HARBOR_PASSWORD}" | docker login "${CONTAINER_REGISTRY}" -u "${HARBOR_USERNAME}" --password-stdin');
+
                 withEnv(["PYTHONUNBUFFERED=1"]) {
                     dir("${checkout_dir}") {
                         def command = """scripts/run-uvenv \
-                        buildscripts/scripts/unpublish-container-image.py \
-                        --editions_file editions.yml --edition ${EDITION} \
-                        ${ACTION}
+                        buildscripts/scripts/unpublish_container_image.py \
+                        --editions_file editions.yml --edition ${params.EDITION} \
+                        ${params.ACTION}
                         """;
 
-                        if (ACTION == "delete") {
-                            if (DRY_RUN) {
+                        if (params.ACTION == "delete") {
+                            if (params.DRY_RUN) {
                                 command += " --dry-run";
                             }
 
-                            command += " --image-tag ${TAG_TO_DELETE}";
+                            command += " --image-tag ${params.TAG_TO_DELETE}";
                         }
 
                         sh(script: command);

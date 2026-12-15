@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -11,7 +14,9 @@ from cmk.agent_based.v2 import (
     CheckPlugin,
     CheckResult,
     DiscoveryResult,
+    Result,
     Service,
+    State,
     StringTable,
 )
 
@@ -69,11 +74,17 @@ def discover_winperf_msx_queues(
 
 
 def check_winperf_msx_queues(
-    item: str,
+    item: str,  # noqa: ARG001
     params: Mapping[str, Any],
     section: ParsedSection,
 ) -> CheckResult:
-    length = section.get(params["offset"])
+    if (offset := params.get("offset")) is None:
+        yield Result(
+            state=State.UNKNOWN,
+            summary="Queue offset is not configured (set 'Offset' in the enforced service rule)",
+        )
+        return
+    length = section.get(offset)
     if length is not None:
         yield from check_levels_v1(
             length,

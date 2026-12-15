@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Filesize, Integer, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_couchbase_vbuckets():
+def _parameter_valuespec_couchbase_vbuckets() -> Dictionary:
     return Dictionary(
         title=_("Couchbase vBuckets"),
         elements=[

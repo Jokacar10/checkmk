@@ -35,30 +35,73 @@ const std::vector<tst::EventRecordData> &ApplicationLogData() {
     return application_log_data;
 }
 
+/// For the tests that read the real Application log. They need a crit-level
+/// record there, which a long-lived machine has but a fresh Windows may not:
+/// write one only then, so that other machines' logs stay untouched.
+class EventLogApplicationTest : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        const auto log = OpenEvl(L"Application", false);
+        ASSERT_TRUE(log->isLogValid());
+        const auto [last_before, worst] =
+            ScanEventLog(*log, 0, cfg::EventLevels::kCrit);
+        if (worst == cfg::EventLevels::kCrit) {
+            return;
+        }
+
+        ASSERT_EQ(tst::WriteApplicationLogRecord(
+                      EVENTLOG_ERROR_TYPE, nullptr,
+                      L"watest EventLogApplicationTest record, written by the "
+                      L"test itself so that the Application log has "
+                      L"error-level content to read"),
+                  ERROR_SUCCESS);
+
+        // Look for our own source: other programs may write to the
+        // Application log meanwhile.
+        const auto own_record_visible = [&log, from = last_before + 1] {
+            log->seek(from);
+            while (true) {
+                const EventLogRecordBase::ptr record{log->readRecord()};
+                if (!record) {
+                    return false;
+                }
+                if (record->source() == tst::kOwnEventSource) {
+                    return true;
+                }
+            }
+        };
+        ASSERT_TRUE(tst::WaitForSuccessSilent(std::chrono::seconds{5},
+                                              own_record_visible))
+            << "the record written is not in the log";
+    }
+};
+
 TEST(EventLogTest, ChoosePos) {
     EXPECT_EQ(choosePos(1), 2);
     EXPECT_EQ(choosePos(cfg::kFromBegin), 0);
 }
 
-TEST(EventLogTest, ScanEventLogComponent) {
+TEST_F(EventLogApplicationTest, ScanEventLogComponent) {
     for (auto vista_mode : {false, true}) {
         auto ptr = OpenEvl(L"Application", vista_mode);
         ASSERT_TRUE(ptr != nullptr);
         auto [last, level] = ScanEventLog(*ptr, 0, cfg::EventLevels::kCrit);
         EXPECT_TRUE(last > 0);
-        EXPECT_TRUE(level > cfg::EventLevels::kAll);
+        EXPECT_EQ(level, cfg::EventLevels::kCrit);
     }
 }
 
 TEST(EventLogTest, PrintEventLogSkip) {
     EventLogDebug evd(tst::SimpleLogData());
     std::vector<std::string> table;
-    auto last = PrintEventLog(evd, cfg::kFromBegin, cfg::EventLevels::kCrit,
-                              cfg::EventContext::with,
-                              SkipDuplicatedRecords::yes, [&](const auto &in) {
-                                  table.emplace_back(in);
-                                  return true;
-                              });
+    auto last = PrintEventLog(
+        evd, cfg::kFromBegin, cfg::EventLevels::kCrit, cfg::EventContext::with,
+        SkipDuplicatedRecords::yes,
+        [&](const auto &in) {
+            table.emplace_back(in);
+            return true;
+        },
+        [](const auto *) { return true; });
     EXPECT_EQ(last, tst::SimpleLogData().size() - 1);
     EXPECT_EQ(table.size(), 5);
     EXPECT_EQ(fmt::format(kSkippedMessageFormat, 1), table[1]);
@@ -70,11 +113,13 @@ TEST(EventLogTest, PrintEventLogOneLine) {
     std::string str;
     const auto last = PrintEventLog(
         evd, cfg::kFromBegin, cfg::EventLevels::kCrit, cfg::EventContext::with,
-        SkipDuplicatedRecords::no, [&str](const std::string &in) {
+        SkipDuplicatedRecords::no,
+        [&str](const std::string &in) {
             str += in;
             return in.find(wtools::ToUtf8(ApplicationLogData()[0].message)) !=
                    std::string::npos;
-        });
+        },
+        [](const auto *) { return true; });
     EXPECT_EQ(last, 1);
     EXPECT_NE(str.find(wtools::ToUtf8(ApplicationLogData()[0].message)),
               std::string::npos);
@@ -85,10 +130,12 @@ TEST(EventLogTest, PrintEventLogAll) {
     std::vector<std::string> table;
     const auto last = PrintEventLog(
         evd, cfg::kFromBegin, cfg::EventLevels::kCrit, cfg::EventContext::with,
-        SkipDuplicatedRecords::no, [&](const std::string &in) {
+        SkipDuplicatedRecords::no,
+        [&](const std::string &in) {
             table.emplace_back(in);
             return true;
-        });
+        },
+        [](const auto *) { return true; });
     EXPECT_EQ(last, ApplicationLogData().size() - 1);
     EXPECT_EQ(table.size(), ApplicationLogData().size());
 }
@@ -96,17 +143,19 @@ TEST(EventLogTest, PrintEventLogAll) {
 TEST(EventLogTest, PrintEventLogOffset) {
     EventLogDebug evd(ApplicationLogData());
     std::vector<std::string> table;
-    const auto last =
-        PrintEventLog(evd, 2, cfg::EventLevels::kCrit, cfg::EventContext::with,
-                      SkipDuplicatedRecords::no, [&](const std::string &in) {
-                          table.emplace_back(in);
-                          return true;
-                      });
+    const auto last = PrintEventLog(
+        evd, 2, cfg::EventLevels::kCrit, cfg::EventContext::with,
+        SkipDuplicatedRecords::no,
+        [&](const std::string &in) {
+            table.emplace_back(in);
+            return true;
+        },
+        [](const auto *) { return true; });
     EXPECT_EQ(last, ApplicationLogData().size() - 1);
     EXPECT_EQ(table.size(), ApplicationLogData().size() - 3);
 }
 
-TEST(EventLogTest, PrintEventLogComponent) {
+TEST_F(EventLogApplicationTest, PrintEventLogComponent) {
     for (auto vista_mode : {false, true}) {
         auto ptr = OpenEvl(L"Application", vista_mode);
         ASSERT_TRUE(ptr != nullptr);
@@ -114,20 +163,24 @@ TEST(EventLogTest, PrintEventLogComponent) {
         std::string str;
         const auto last = PrintEventLog(
             *ptr, 0, cfg::EventLevels::kCrit, cfg::EventContext::with,
-            SkipDuplicatedRecords::no, [&str](const std::string &in) {
+            SkipDuplicatedRecords::no,
+            [&str](const std::string &in) {
                 str += in;
                 return str.length() < cfg::logwatch::kMaxSize / 10;
-            });
+            },
+            [](const auto *) { return true; });
         EXPECT_TRUE(last > 0);
         EXPECT_TRUE(!str.empty());
         {
             std::string str;
             auto last = PrintEventLog(
                 *ptr, 0, cfg::EventLevels::kCrit, cfg::EventContext::with,
-                SkipDuplicatedRecords::no, [&str](const std::string &in) {
+                SkipDuplicatedRecords::no,
+                [&str](const std::string &in) {
                     str += in;
                     return str.length() < 10'000;
-                });
+                },
+                [](const auto *) { return true; });
             EXPECT_TRUE(last > 0);
             EXPECT_TRUE(str.size() >= 100);
         }
@@ -139,23 +192,27 @@ TEST(EventLogTest, BeginningOfTheHardwareLogComponent) {
     std::string str;
     const auto last = PrintEventLog(
         *ptr, cfg::kFromBegin, cfg::EventLevels::kAll, cfg::EventContext::with,
-        SkipDuplicatedRecords::no, [&str](const std::string &in) {
+        SkipDuplicatedRecords::no,
+        [&str](const std::string &in) {
             str += in;
             return true;
-        });
+        },
+        [](const auto *) { return true; });
     EXPECT_TRUE(last == cfg::kFromBegin);
     EXPECT_TRUE(str.empty());
 }
 
-TEST(EventLogTest, BeginningOfTheApplicationLogComponent) {
+TEST_F(EventLogApplicationTest, BeginningOfTheApplicationLogComponent) {
     auto ptr = OpenEvl(L"Application", false);
     std::string str;
-    auto _ = PrintEventLog(*ptr, cfg::kFromBegin, cfg::EventLevels::kAll,
-                           cfg::EventContext::with, SkipDuplicatedRecords::no,
-                           [&str](const std::string &in) {
-                               str += in;
-                               return false;
-                           });
+    auto _ = PrintEventLog(
+        *ptr, cfg::kFromBegin, cfg::EventLevels::kAll, cfg::EventContext::with,
+        SkipDuplicatedRecords::no,
+        [&str](const std::string &in) {
+            str += in;
+            return false;
+        },
+        [](const auto *) { return true; });
     EXPECT_FALSE(str.empty());
 }
 

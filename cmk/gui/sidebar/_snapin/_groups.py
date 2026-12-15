@@ -4,13 +4,14 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 import abc
+from typing import override
 
-from cmk.gui import sites
 from cmk.gui.config import Config
 from cmk.gui.groups import GroupType
 from cmk.gui.htmllib.html import html
 from cmk.gui.i18n import _
-from cmk.gui.utils.urls import urlencode
+from cmk.gui.watolib.groups_io import all_groups
+from cmk.web.utils.urls import urlencode
 
 from ._base import SidebarSnapin
 from ._helpers import bulletlink
@@ -20,6 +21,7 @@ class GroupSnapin(SidebarSnapin, abc.ABC):
     @abc.abstractmethod
     def _group_type_ident(self) -> str: ...
 
+    @override
     def show(self, config: Config) -> None:
         group_type = self._group_type_ident()
 
@@ -32,46 +34,56 @@ class GroupSnapin(SidebarSnapin, abc.ABC):
             case _:
                 raise ValueError(f"Unknown group type: {group_type}")
 
-        html.open_ul()
-        for name, alias in sites.all_groups(grouped_type):
-            url = f"view.py?view_name={group_type}&{group_type}={urlencode(name)}"
-            bulletlink(alias or name, url)
-        html.close_ul()
+        if len(all_groups_ := all_groups(grouped_type)):
+            html.open_ul()
+            for name, alias in all_groups_:
+                url = f"view.py?view_name={group_type}&{group_type}={urlencode(name)}"
+                bulletlink(alias or name, url)
+            html.close_ul()
 
     @classmethod
-    def refresh_on_restart(cls):
+    @override
+    def refresh_on_restart(cls) -> bool:
         return True
 
 
 class HostGroups(GroupSnapin):
+    @override
     def _group_type_ident(self) -> str:
         return "hostgroup"
 
     @staticmethod
+    @override
     def type_name() -> str:
         return "hostgroups"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Host groups")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("Directs links to all host groups")
 
 
 class ServiceGroups(GroupSnapin):
+    @override
     def _group_type_ident(self) -> str:
         return "servicegroup"
 
     @staticmethod
+    @override
     def type_name() -> str:
         return "servicegroups"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Service groups")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("Direct links to all service groups")

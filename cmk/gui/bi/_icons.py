@@ -3,21 +3,23 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import shlex
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from cmk.gui.http import request
 from cmk.gui.i18n import _, _l
 from cmk.gui.logged_in import user
-from cmk.gui.type_defs import Icon as IconSpec
 from cmk.gui.type_defs import Row
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.gui.views.icon import Icon, IconRegistry
-from cmk.utils.tags import TagID
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.views.icon import Icon, IconConfig, IconRegistry
+from cmk.ruleset_matcher.tags import TagID
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri_contextless
 
 from ._compiler import is_part_of_aggregation
+
+IconSpec = StaticIcon | DynamicIcon
 
 
 def register(
@@ -30,8 +32,10 @@ def register(
 def _render_aggregations_icon(
     what: Literal["host", "service"],
     row: Row,
-    tags: Sequence[TagID],
-    custom_vars: Mapping[str, str],
+    tags: Sequence[TagID],  # noqa: ARG001
+    custom_vars: Mapping[str, str],  # noqa: ARG001
+    user_permissions: UserPermissions,  # noqa: ARG001
+    icon_config: IconConfig,  # noqa: ARG001
 ) -> None | IconSpec | HTML | tuple[IconSpec, str] | tuple[IconSpec, str, str]:
     # Link to aggregations of the host/service
     # When precompile on demand is enabled, this icon is displayed for all hosts/services
@@ -51,9 +55,9 @@ def _render_aggregations_icon(
             urivars += [("aggr_service_service", row["service_description"])]
         url = makeuri_contextless(request, urivars, filename="view.py")
         return (
-            "aggr",
-            _("BI Aggregations containing this %s")
-            % (what == "host" and _("Host") or _("Service")),
+            StaticIcon(IconNames.aggr),
+            _("BI aggregations containing this %(object_type)s")
+            % {"object_type": what == "host" and _("Host") or _("Service")},
             url,
         )
     return None
@@ -69,33 +73,24 @@ AggregationsIcon = Icon(
 def _render_aggregation_icon(
     what: Literal["host", "service"],
     row: Row,
-    tags: Sequence[TagID],
-    custom_vars: Mapping[str, str],
+    tags: Sequence[TagID],  # noqa: ARG001
+    custom_vars: Mapping[str, str],  # noqa: ARG001
+    user_permissions: UserPermissions,  # noqa: ARG001
+    icon_config: IconConfig,  # noqa: ARG001
 ) -> None | IconSpec | HTML | tuple[IconSpec, str] | tuple[IconSpec, str, str]:
-    # service_check_command looks like:
-    # u"check_mk_active-bi_aggr!... '-b' 'http://localhost/$HOSTNAME$' ... '-a' 'Host foobar' ..."
-    bi_aggr_check = row.get("service_check_command", "").startswith("check_mk_active-bi_aggr!")
+    is_bi_aggr_check = row.get("service_check_command", "").startswith("check_mk-bi_aggregation")
 
-    if what != "service" or not bi_aggr_check:
+    if what != "service" or not is_bi_aggr_check:
         return None
 
-    command = row["service_check_command"]
-    address = row["host_address"]
-    name = row["host_name"]
-
-    args = shlex.split(command)
-
-    raw_aggr_name = args[4] if "stored_passwords" in args[0] else args[3]
-    aggr_name = raw_aggr_name.replace("$HOSTADDRESS$", address).replace("$HOSTNAME$", name)
-
     return (
-        "aggr",
+        StaticIcon(IconNames.aggr),
         _("Open this Aggregation"),
         makeuri_contextless(
             request,
             [
                 ("view_name", "aggr_single"),
-                ("aggr_name", aggr_name),
+                ("aggr_name", row["service_description"].removeprefix("Aggr ")),
             ],
             filename="view.py",
         ),

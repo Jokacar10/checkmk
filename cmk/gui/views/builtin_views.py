@@ -3,9 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, override
 
 import cmk.ccc.version as cmk_version
 from cmk.ccc.plugin_registry import Registry
@@ -23,6 +25,7 @@ from cmk.gui.type_defs import (
 )
 from cmk.gui.utils.labels import filter_http_vars_for_simple_label_group
 from cmk.utils import paths
+from cmk.web.utils.icons import DynamicIconName
 
 builtin_views: dict[ViewName, ViewSpec] = {}
 
@@ -108,7 +111,7 @@ builtin_views.update(
             "title": _l("All hosts"),
             "topic": "overview",
             "sort_index": 20,
-            "icon": "folder",
+            "icon": DynamicIconName("folder"),
             "user_sortable": True,
             "single_infos": [],
             "context": {"siteopt": {}, "hostregex": {}},
@@ -161,7 +164,7 @@ builtin_views.update(
             "title": _l("Unmonitored services"),
             "topic": "analyze",
             "sort_index": 60,
-            "icon": {"icon": "services", "emblem": "warning"},
+            "icon": {"icon": DynamicIconName("services"), "emblem": "warning"},
             "single_infos": [],
             "link_from": {},
             "add_context_to_title": True,
@@ -209,7 +212,7 @@ builtin_views.update(
             "title": _l("Pending service discovery"),
             "topic": "analyze",
             "sort_index": 50,
-            "icon": {"icon": "service_discovery", "emblem": "pending"},
+            "icon": {"icon": DynamicIconName("service_discovery"), "emblem": "pending"},
             "single_infos": [],
             "link_from": {},
             "add_context_to_title": True,
@@ -248,7 +251,7 @@ builtin_views.update(
                 SorterSpec(sorter="svcdescr", negate=False),
             ],
             "title": _l("All services"),
-            "icon": "services",
+            "icon": DynamicIconName("services"),
             "user_sortable": True,
             "single_infos": [],
             "context": {
@@ -334,7 +337,7 @@ builtin_views.update(
             "topic": "history",
             "sort_index": 70,
             "is_show_more": True,
-            "icon": "service_duration",
+            "icon": DynamicIconName("service_duration"),
             "owner": UserId.builtin(),
             "link_from": {},
             "add_context_to_title": True,
@@ -349,7 +352,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="comment_what")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "comment",
+            "icon": DynamicIconName("comment"),
             "layout": "table",
             "mustsearch": False,
             "name": "comments",
@@ -397,7 +400,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "comment",
+            "icon": DynamicIconName("comment"),
             "layout": "table",
             "mustsearch": False,
             "name": "comments_of_host",
@@ -432,7 +435,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "comment",
+            "icon": DynamicIconName("comment"),
             "layout": "table",
             "mustsearch": False,
             "name": "comments_of_service",
@@ -467,7 +470,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="downtime_what")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "name": "downtimes",
@@ -522,7 +525,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_what")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "num_columns": 1,
@@ -571,11 +574,11 @@ builtin_views.update(
             "browser_reload": 0,
             "column_headers": "pergroup",
             "datasource": "downtimes",
-            "description": _l("All host- and service-downtimes (including ids)"),
+            "description": _l("All host- and service-downtimes (including IDs)"),
             "group_painters": [ColumnSpec(name="downtime_what")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "name": "api_downtimes",
@@ -631,7 +634,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "name": "downtimes_of_host",
@@ -647,6 +650,7 @@ builtin_views.update(
                 ColumnSpec(name="downtime_duration"),
                 ColumnSpec(name="downtime_recurring"),
                 ColumnSpec(name="downtime_comment"),
+                ColumnSpec(name="downtime_what"),
             ],
             "public": True,
             "sorters": [],
@@ -670,7 +674,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "name": "downtimes_of_service",
@@ -716,7 +720,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "services",
+            "icon": DynamicIconName("services"),
             "layout": "boxed",
             "mustsearch": False,
             "name": "host",
@@ -757,7 +761,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": True,
-            "icon": "services",
+            "icon": DynamicIconName("services"),
             "layout": "boxed",
             "mustsearch": False,
             "num_columns": 1,
@@ -1139,7 +1143,7 @@ builtin_views.update(
                 SorterSpec(sorter="site", negate=False),
                 SorterSpec(sorter="site_host", negate=False),
             ],
-            "title": _l("Host group of up hosts"),
+            "title": _l("Host group of UP hosts"),
             "single_infos": ["hostgroup"],
             "link_from": {},
             "topic": "",
@@ -1187,7 +1191,7 @@ builtin_views.update(
                 SorterSpec(sorter="site", negate=False),
                 SorterSpec(sorter="site_host", negate=False),
             ],
-            "title": _l("Host group of down hosts"),
+            "title": _l("Host group of DOWN hosts"),
             "single_infos": ["hostgroup"],
             "link_from": {},
             "topic": "",
@@ -1283,7 +1287,7 @@ builtin_views.update(
                 SorterSpec(sorter="site", negate=False),
                 SorterSpec(sorter="site_host", negate=False),
             ],
-            "title": _l("Host group of pending"),
+            "title": _l("Host group of PENDING"),
             "single_infos": ["hostgroup"],
             "link_from": {},
             "topic": "",
@@ -1764,7 +1768,7 @@ builtin_views.update(
             "sorters": [],
             "title": _l("Host groups"),
             "topic": "overview",
-            "icon": "hostgroups",
+            "icon": DynamicIconName("hostgroups"),
             "sort_index": 60,
             "user_sortable": True,
             "single_infos": [],
@@ -1796,7 +1800,7 @@ builtin_views.update(
             "sorters": [],
             "title": _l("Host problems"),
             "topic": "problems",
-            "icon": "host_problems",
+            "icon": DynamicIconName("host_problems"),
             "sort_index": 20,
             "user_sortable": True,
             "single_infos": [],
@@ -1823,7 +1827,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "status",
+            "icon": DynamicIconName("status"),
             "layout": "dataset",
             "mustsearch": False,
             "name": "hoststatus",
@@ -1895,7 +1899,7 @@ builtin_views.update(
             ],
             "public": True,
             "sorters": [],
-            "title": _l("Status of host"),
+            "title": _l("State of host"),
             "topic": "monitoring",
             "user_sortable": True,
             "single_infos": ["host"],
@@ -1936,7 +1940,7 @@ builtin_views.update(
             "sorters": [],
             "title": _l("Pending services"),
             "topic": "analyze",
-            "icon": {"icon": "services", "emblem": "pending"},
+            "icon": {"icon": DynamicIconName("services"), "emblem": "pending"},
             "sort_index": 50,
             "is_show_more": True,
             "user_sortable": True,
@@ -1967,7 +1971,7 @@ builtin_views.update(
             "title": _l("Host search"),
             "topic": "overview",
             "sort_index": 30,
-            "icon": {"icon": "folder", "emblem": "search"},
+            "icon": {"icon": DynamicIconName("folder"), "emblem": "search"},
             "user_sortable": True,
             "single_infos": [],
             "context": {
@@ -2018,7 +2022,7 @@ builtin_views.update(
             ],
             "title": _l("Service search"),
             "topic": "overview",
-            "icon": {"icon": "services", "emblem": "search"},
+            "icon": {"icon": DynamicIconName("services"), "emblem": "search"},
             "sort_index": 40,
             "user_sortable": True,
             "single_infos": [],
@@ -2030,6 +2034,7 @@ builtin_views.update(
                 "host_tags": {},
                 "siteopt": {},
                 "serviceregex": {"service_regex": ""},
+                "svcstate": {},
                 "output": {"service_output": ""},
                 "service_labels": {},
             },
@@ -2125,7 +2130,7 @@ builtin_views.update(
             "hidden": True,
             "hidebutton": False,
             "layout": "table",
-            "icon": "status",
+            "icon": DynamicIconName("status"),
             "mustsearch": False,
             "name": "servicedesc",
             "num_columns": 1,
@@ -2269,7 +2274,7 @@ builtin_views.update(
             "sorters": [],
             "title": _l("Service groups"),
             "topic": "overview",
-            "icon": "servicegroups",
+            "icon": DynamicIconName("servicegroups"),
             "sort_index": 70,
             "user_sortable": True,
             "single_infos": [],
@@ -2303,7 +2308,7 @@ builtin_views.update(
             ],
             "title": _l("Service problems"),
             "topic": "problems",
-            "icon": "svc_problems",
+            "icon": DynamicIconName("svc_problems"),
             "sort_index": 30,
             "user_sortable": True,
             "single_infos": [],
@@ -2346,7 +2351,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": {"icon": "service_graph", "emblem": "search"},
+            "icon": {"icon": DynamicIconName("service_graph"), "emblem": "search"},
             "layout": "boxed_graph",
             "mustsearch": True,
             "name": "searchpnp",
@@ -2397,7 +2402,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "service_graph",
+            "icon": DynamicIconName("service_graph"),
             "layout": "boxed_graph",
             "mustsearch": False,
             "name": "hostpnp",
@@ -2450,7 +2455,7 @@ builtin_views.update(
             "title": _l("Recently changed services"),
             "topic": "history",
             "sort_index": 80,
-            "icon": {"icon": "services", "emblem": "warning"},
+            "icon": {"icon": DynamicIconName("services"), "emblem": "warning"},
             "user_sortable": True,
             "single_infos": [],
             "context": {
@@ -2482,7 +2487,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": "stale",
+            "icon": DynamicIconName("stale"),
             "layout": "table",
             "mobile": False,
             "mustsearch": False,
@@ -2558,7 +2563,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "layout": "table",
             "mustsearch": False,
             "name": "events",
@@ -2585,7 +2590,7 @@ builtin_views.update(
                 SorterSpec(sorter="log_time", negate=True),
                 SorterSpec(sorter="log_lineno", negate=True),
             ],
-            "title": _l("Events of host & services"),
+            "title": _l("Events of hosts & services"),
             "topic": "history",
             "sort_index": 10,
             "user_sortable": True,
@@ -2616,7 +2621,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "layout": "table",
             "mustsearch": False,
             "name": "hostevents",
@@ -2659,7 +2664,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "num_columns": 1,
@@ -2701,7 +2706,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "layout": "table",
             "mustsearch": False,
             "name": "svcevents",
@@ -2744,7 +2749,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "downtime",
+            "icon": DynamicIconName("downtime"),
             "layout": "table",
             "mustsearch": False,
             "num_columns": 1,
@@ -2788,7 +2793,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "history",
+            "icon": DynamicIconName("history"),
             "layout": "table",
             "mustsearch": False,
             "name": "hostsvcevents",
@@ -2812,7 +2817,7 @@ builtin_views.update(
                 SorterSpec(sorter="log_time", negate=True),
                 SorterSpec(sorter="log_lineno", negate=True),
             ],
-            "title": _l("Events of host & services"),
+            "title": _l("Events of hosts & services"),
             "topic": "history",
             "user_sortable": True,
             "single_infos": ["host"],
@@ -2834,11 +2839,11 @@ builtin_views.update(
             "browser_reload": 0,
             "column_headers": "off",
             "datasource": "log",
-            "description": _l("Displays entries from the logfile of the monitoring core."),
+            "description": _l("Displays entries from the log file of the monitoring core."),
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": False,
             "hidebutton": False,
-            "icon": {"icon": "event", "emblem": "search"},
+            "icon": {"icon": DynamicIconName("event"), "emblem": "search"},
             "layout": "table",
             "mustsearch": True,
             "name": "logfile",
@@ -3283,7 +3288,7 @@ builtin_views.update(
             "title": _l("Alert statistics"),
             "topic": "problems",
             "sort_index": 50,
-            "icon": "alerts",
+            "icon": DynamicIconName("alerts"),
             "is_show_more": True,
             "user_sortable": True,
             "single_infos": [],
@@ -3444,7 +3449,7 @@ builtin_views.update(
             },
             "datasource": "servicesbyhostgroup",
             "description": _l(
-                "A matrix of performance data values from all hosts in a certain host group"
+                "A matrix of metric data values from all hosts in a certain host group"
             ),
             "group_painters": [
                 ColumnSpec(
@@ -3454,7 +3459,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "matrix",
+            "icon": DynamicIconName("matrix"),
             "layout": "matrix",
             "num_columns": 12,
             "painters": [
@@ -3469,7 +3474,7 @@ builtin_views.update(
                 SorterSpec(sorter="site_host", negate=False),
                 SorterSpec(sorter="svcdescr", negate=False),
             ],
-            "title": _l("Matrix of performance data"),
+            "title": _l("Matrix of metrics"),
             "user_sortable": True,
             "owner": UserId.builtin(),
             "public": True,
@@ -3498,7 +3503,7 @@ builtin_views.update(
                 "service_labels": {},
             },
             "datasource": "services",
-            "description": _l("A matrix of performance data values, grouped by hosts and services"),
+            "description": _l("A matrix of metric data values, grouped by hosts and services"),
             "group_painters": [
                 ColumnSpec(
                     name="host",
@@ -3507,7 +3512,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": "performance_data",
+            "icon": DynamicIconName("performance_data"),
             "layout": "matrix",
             "num_columns": 12,
             "painters": [
@@ -3524,7 +3529,7 @@ builtin_views.update(
             ],
             "user_sortable": True,
             "mustsearch": True,
-            "title": _l("Search performance data"),
+            "title": _l("Search metrics"),
             "topic": "history",
             "sort_index": 60,
             "owner": UserId.builtin(),
@@ -3565,7 +3570,7 @@ builtin_views.update(
             "hidden": True,
             "hidebutton": False,
             "force_checkboxes": True,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_all",
@@ -3636,7 +3641,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_all_frozen",
@@ -3707,7 +3712,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_all",
@@ -3773,7 +3778,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_group",
@@ -3839,7 +3844,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": True,
-            "icon": "aggr_single",
+            "icon": DynamicIconName("aggr_single"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_singlehosts",
@@ -3917,7 +3922,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": True,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "num_columns": 1,
@@ -3990,7 +3995,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="aggr_name")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_singlehost",
@@ -4030,7 +4035,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_host",
@@ -4097,7 +4102,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_service",
@@ -4166,7 +4171,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_problems",
@@ -4239,7 +4244,7 @@ builtin_views.update(
             ],
             "hidden": False,
             "hidebutton": True,
-            "icon": "aggr_single_problem",
+            "icon": DynamicIconName("aggr_single_problem"),
             "layout": "table",
             "mustsearch": False,
             "name": "aggr_hostproblems",
@@ -4310,10 +4315,15 @@ builtin_views.update(
             "column_headers": "pergroup",
             "datasource": "bi_aggregations",
             "description": _l("Shows a single aggregation."),
-            "group_painters": [],
+            "group_painters": [
+                ColumnSpec(
+                    name="aggr_group",
+                    link_spec=VisualLinkSpec(type_name="views", name="aggr_group"),
+                ),
+            ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mobile": False,
             "mustsearch": False,
@@ -4332,7 +4342,9 @@ builtin_views.update(
             "topic": "bi",
             "user_sortable": True,
             "single_infos": ["aggr"],
-            "context": {},
+            "context": {
+                "aggr_group": {"aggr_group": ""},
+            },
             "link_from": {},
             "add_context_to_title": True,
             "sort_index": 99,
@@ -4352,7 +4364,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": True,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mobile": False,
             "mustsearch": False,
@@ -4395,7 +4407,7 @@ builtin_views.update(
             "group_painters": [],
             "hidden": True,
             "hidebutton": True,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "table",
             "mobile": False,
             "mustsearch": False,
@@ -4477,7 +4489,7 @@ builtin_views.update(
             ],
             "hidden": True,
             "hidebutton": False,
-            "icon": "aggr",
+            "icon": DynamicIconName("aggr"),
             "layout": "boxed",
             "name": "aggr_hostgroup_boxed",
             "num_columns": 2,
@@ -4524,7 +4536,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "layout": "table",
             "mustsearch": False,
             "name": "hostnotifications",
@@ -4583,7 +4595,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "layout": "table",
             "mustsearch": False,
             "name": "hostsvcnotifications",
@@ -4612,7 +4624,7 @@ builtin_views.update(
                 SorterSpec(sorter="log_time", negate=True),
                 SorterSpec(sorter="log_lineno", negate=True),
             ],
-            "title": _l("Notifications of host & services"),
+            "title": _l("Notifications of hosts & services"),
             "topic": "history",
             "user_sortable": True,
             "single_infos": ["host"],
@@ -4649,7 +4661,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "layout": "table",
             "mustsearch": False,
             "name": "notifications",
@@ -4678,7 +4690,7 @@ builtin_views.update(
                 SorterSpec(sorter="log_time", negate=True),
                 SorterSpec(sorter="log_lineno", negate=True),
             ],
-            "title": _l("Notifications of host & services"),
+            "title": _l("Notifications of hosts & services"),
             "topic": "history",
             "sort_index": 20,
             "user_sortable": True,
@@ -4716,7 +4728,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": False,
             "hidebutton": True,
-            "icon": {"icon": "notifications", "emblem": "warning"},
+            "icon": {"icon": DynamicIconName("notifications"), "emblem": "warning"},
             "layout": "table",
             "mustsearch": False,
             "name": "failed_notifications",
@@ -4793,7 +4805,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "layout": "table",
             "mustsearch": False,
             "name": "svcnotifications",
@@ -4849,7 +4861,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": True,
             "hidebutton": False,
-            "icon": "notifications",
+            "icon": DynamicIconName("notifications"),
             "layout": "table",
             "mustsearch": False,
             "name": "contactnotifications",
@@ -4921,7 +4933,7 @@ builtin_views.update(
             "group_painters": [ColumnSpec(name="log_date")],
             "hidden": False,
             "hidebutton": False,
-            "icon": "alert_handlers",
+            "icon": DynamicIconName("alert_handlers"),
             "layout": "table",
             "mustsearch": False,
             "name": "alerthandlers",
@@ -5009,13 +5021,8 @@ _host_view_context = {
     "siteopt": {"site": ""},
 }
 
-
-def _simple_host_view(custom_attributes, add_context=None):
-    context = _host_view_context.copy()
-    if add_context:
-        context.update(add_context)
-
-    view_spec = {
+_host_view_spec = ViewSpec(
+    {
         "browser_reload": 30,
         "column_headers": "pergroup",
         "datasource": "hosts",
@@ -5029,7 +5036,7 @@ def _simple_host_view(custom_attributes, add_context=None):
         "num_columns": 1,
         "play_sounds": False,
         "user_sortable": True,
-        "context": context,
+        "context": {},
         "group_painters": [
             ColumnSpec(name="sitealias"),
         ],
@@ -5045,20 +5052,26 @@ def _simple_host_view(custom_attributes, add_context=None):
         "is_show_more": False,
         "packaged": False,
         "main_menu_search_terms": [],
+        # Will be overwritten
+        "name": "",
+        "add_context_to_title": True,
+        "title": "",
+        "description": "",
+        "topic": "",
+        "sort_index": 0,
     }
-
-    view_spec.update(custom_attributes)
-    return view_spec
+)
 
 
-builtin_views["docker_nodes"] = _simple_host_view(
+builtin_views["docker_nodes"] = ViewSpec(
     {
+        **_host_view_spec,
         "title": _l("Docker nodes"),
         "topic": "applications",
-        "icon": "docker",
+        "icon": DynamicIconName("docker"),
         "sort_index": 10,
         "description": _l(
-            "Overall state of all docker nodes, with counts of services in the various states."
+            "Overall state of all Docker nodes, with counts of services in the various states."
         ),
         "add_context_to_title": False,
         "painters": [
@@ -5070,23 +5083,25 @@ builtin_views["docker_nodes"] = _simple_host_view(
             ColumnSpec(name="inv_software_applications_docker_num_containers_stopped"),
         ],
         "name": "docker_nodes",
-    },
-    add_context={
-        "host_labels": filter_http_vars_for_simple_label_group(
-            labels=["cmk/docker_object:node"],
-            object_type="host",
-        )
+        "context": {
+            **_host_view_context,
+            "host_labels": filter_http_vars_for_simple_label_group(
+                labels=["cmk/docker_object:node"],
+                object_type="host",
+            ),
+        },
     },
 )
 
-builtin_views["docker_containers"] = _simple_host_view(
+builtin_views["docker_containers"] = ViewSpec(
     {
+        **_host_view_spec,
         "title": _l("Docker containers"),
         "topic": "applications",
-        "icon": "docker",
+        "icon": DynamicIconName("docker"),
         "sort_index": 20,
         "description": _l(
-            "Overall state of all docker containers, with counts of services in the various states."
+            "Overall state of all Docker containers, with counts of services in the various states."
         ),
         "add_context_to_title": False,
         "painters": [
@@ -5106,20 +5121,22 @@ builtin_views["docker_containers"] = _simple_host_view(
             ),
         ],
         "name": "docker_containers",
-    },
-    add_context={
-        "host_labels": filter_http_vars_for_simple_label_group(
-            labels=["cmk/docker_object:container"],
-            object_type="host",
-        )
+        "context": {
+            **_host_view_context,
+            "host_labels": filter_http_vars_for_simple_label_group(
+                labels=["cmk/docker_object:container"],
+                object_type="host",
+            ),
+        },
     },
 )
 
-builtin_views["vsphere_servers"] = _simple_host_view(
+builtin_views["vsphere_servers"] = ViewSpec(
     {
-        "title": _l("vSphere Servers"),
+        **_host_view_spec,
+        "title": _l("vSphere servers"),
         "topic": "applications",
-        "icon": "vsphere",
+        "icon": DynamicIconName("vsphere"),
         "sort_index": 30,
         "description": _l(
             "Overall state of all vSphere servers, with counts of services in the various states."
@@ -5127,20 +5144,22 @@ builtin_views["vsphere_servers"] = _simple_host_view(
         "add_context_to_title": False,
         "painters": host_view_painters,
         "name": "vsphere_servers",
-    },
-    add_context={
-        "host_labels": filter_http_vars_for_simple_label_group(
-            labels=["cmk/vsphere_object:server"],
-            object_type="host",
-        )
+        "context": {
+            **_host_view_context,
+            "host_labels": filter_http_vars_for_simple_label_group(
+                labels=["cmk/vsphere_object:server"],
+                object_type="host",
+            ),
+        },
     },
 )
 
-builtin_views["vpshere_vms"] = _simple_host_view(
+builtin_views["vpshere_vms"] = ViewSpec(
     {
+        **_host_view_spec,
         "title": _l("vSphere VMs"),
         "topic": "applications",
-        "icon": "vsphere",
+        "icon": DynamicIconName("vsphere"),
         "sort_index": 40,
         "description": _l("Overall state of all vSphere based virtual machines."),
         "add_context_to_title": False,
@@ -5166,12 +5185,13 @@ builtin_views["vpshere_vms"] = _simple_host_view(
             ),
         ],
         "name": "vpshere_vms",
-    },
-    add_context={
-        "host_labels": filter_http_vars_for_simple_label_group(
-            labels=["cmk/vsphere_object:vm"],
-            object_type="host",
-        )
+        "context": {
+            **_host_view_context,
+            "host_labels": filter_http_vars_for_simple_label_group(
+                labels=["cmk/vsphere_object:vm"],
+                object_type="host",
+            ),
+        },
     },
 )
 
@@ -5180,7 +5200,24 @@ builtin_views["crash_reports"] = {
     "title": _l("Crash reports"),
     "browser_reload": 0,
     "column_headers": "pergroup",
-    "context": {},
+    "context": {
+        "siteopt": {"site": ""},
+        "crash_id": {"crash_id": ""},
+        "crash_host": {"crash_host": ""},
+        "crash_service_name": {"crash_service_name": ""},
+        "crash_check_type": {"crash_check_type": ""},
+        "crash_item": {"crash_item": ""},
+        "crash_type": {"crash_type": ""},
+        "crash_version": {"crash_version": ""},
+        "crash_source": {"crash_source": ""},
+        "crash_time": {
+            "crash_time_from": "",
+            "crash_time_until": "",
+            "crash_time_from_range": "3600",
+            "crash_time_until_range": "3600",
+        },
+        "crash_exception": {"crash_exception": ""},
+    },
     "datasource": "crash_reports",
     "force_checkboxes": False,
     "group_painters": [
@@ -5188,7 +5225,7 @@ builtin_views["crash_reports"] = {
     ],
     "hidden": False,
     "hidebutton": False,
-    "icon": "crash",
+    "icon": DynamicIconName("crash"),
     "layout": "table",
     "mobile": False,
     "mustsearch": False,
@@ -5196,6 +5233,8 @@ builtin_views["crash_reports"] = {
     "num_columns": 1,
     "painters": [
         ColumnSpec(name="crash_ident"),
+        ColumnSpec(name="crash_host"),
+        ColumnSpec(name="crash_service_name"),
         ColumnSpec(name="crash_type"),
         ColumnSpec(name="crash_source"),
         ColumnSpec(name="crash_version"),
@@ -5236,7 +5275,7 @@ builtin_views["cmk_servers"] = {
     "group_painters": [],
     "hidden": True,
     "hidebutton": True,
-    "icon": "checkmk",
+    "icon": DynamicIconName("checkmk"),
     "layout": "table",
     "mobile": False,
     "mustsearch": False,
@@ -5307,7 +5346,7 @@ builtin_views["cmk_servers"] = {
 
 def cmk_sites_painters() -> Sequence[ColumnSpec]:
     service_painters: list[Any] = []
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
+    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.COMMUNITY:
         service_painters += [
             ColumnSpec(name="invcmksites_cmc"),
             ColumnSpec(name="invcmksites_dcd"),
@@ -5328,7 +5367,7 @@ def cmk_sites_painters() -> Sequence[ColumnSpec]:
         ColumnSpec(name="invcmksites_stunnel"),
     ]
 
-    if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CRE:
+    if cmk_version.edition(paths.omd_root) is cmk_version.Edition.COMMUNITY:
         service_painters += [
             ColumnSpec(name="invcmksites_npcd"),
         ]
@@ -5375,7 +5414,7 @@ builtin_views["cmk_sites"] = {
     "group_painters": [],
     "hidden": True,
     "hidebutton": True,
-    "icon": "checkmk",
+    "icon": DynamicIconName("checkmk"),
     "layout": "table",
     "mobile": False,
     "mustsearch": False,
@@ -5411,7 +5450,7 @@ builtin_views["cmk_sites_of_host"] = {
     "group_painters": [],
     "hidden": True,
     "hidebutton": True,
-    "icon": "checkmk",
+    "icon": DynamicIconName("checkmk"),
     "layout": "table",
     "mobile": False,
     "mustsearch": False,
@@ -5448,7 +5487,7 @@ builtin_views["cmk_sites_of_host"] = {
 builtin_views["it_efficiency_servers_cpumem_linux"] = {
     "name": "it_efficiency_servers_cpumem_linux",
     "title": "Linux [CPU & Memory]",
-    "description": _l("Measure the CPU and Memory efficiency of your Linux servers\n"),
+    "description": _l("Measure the CPU and memory efficiency of your Linux servers\n"),
     "datasource": "hosts",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5535,7 +5574,7 @@ builtin_views["it_efficiency_servers_cpumem_esxi"] = {
     "name": "it_efficiency_servers_cpumem_esxi",
     "title": "VMware ESXi [CPU & Memory]",
     "topic": "it_efficiency",
-    "description": _l("Measure the CPU and Memory efficiency of your VMware ESXi servers\n"),
+    "description": _l("Measure the CPU and memory efficiency of your VMware ESXi servers\n"),
     "datasource": "hosts",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5621,7 +5660,7 @@ builtin_views["it_efficiency_servers_cpumem_nutanix"] = {
     "name": "it_efficiency_servers_cpumem_nutanix",
     "title": "Nutanix [CPU & Memory]",
     "topic": "it_efficiency",
-    "description": _l("Measure the CPU and Memory efficiency of your Nutanix servers\n"),
+    "description": _l("Measure the CPU and memory efficiency of your Nutanix servers\n"),
     "datasource": "hosts",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5690,7 +5729,7 @@ builtin_views["it_efficiency_servers_cpumem_windows"] = {
     "name": "it_efficiency_servers_cpumem_windows",
     "title": "Windows [CPU & Memory]",
     "topic": "it_efficiency",
-    "description": _l("Measure the CPU and Memory efficiency of your Windows servers\n"),
+    "description": _l("Measure the CPU and memory efficiency of your Windows servers\n"),
     "datasource": "hosts",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5734,17 +5773,8 @@ builtin_views["it_efficiency_servers_cpumem_windows"] = {
             column_title="CPU cores",
         ),
         ColumnSpec(
-            name="svc_metrics_hist",
-            parameters=PainterParameters(
-                metric="mem_total",
-                rrd_consolidation="average",
-                time_range=("age", 31536000),
-                aggregation="avg",
-                column_title="Memory installed (last 365d)",
-                uuid="34a13b2c-4b41-4315-a1e9-804d2770ce67",
-            ),
-            link_spec=VisualLinkSpec(type_name="views", name="service"),
-            join_value="Memory",
+            name="inv_hardware_memory_total_ram_usable",
+            column_title="Memory installed",
         ),
     ],
     "add_context_to_title": False,
@@ -5776,7 +5806,7 @@ builtin_views["it_efficiency_servers_fs_linux"] = {
     "name": "it_efficiency_servers_fs_linux",
     "title": "Linux [Filesystems]",
     "topic": "it_efficiency",
-    "description": _l("Measure the Filesystem efficiency of your Linux servers.\n"),
+    "description": _l("Measure the file system efficiency of your Linux servers.\n"),
     "datasource": "services",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5846,7 +5876,7 @@ builtin_views["it_efficiency_servers_fs_windows"] = {
     "name": "it_efficiency_servers_fs_windows",
     "title": "Windows [Filesystems]",
     "topic": "it_efficiency",
-    "description": _l("Measure the Filesystem efficiency of your Windows servers\n"),
+    "description": _l("Measure the file system efficiency of your Windows servers\n"),
     "datasource": "services",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -5916,7 +5946,7 @@ builtin_views["it_efficiency_servers_fs_esxi"] = {
     "name": "it_efficiency_servers_fs_esxi",
     "title": "VMware ESXi [Filesystems]",
     "topic": "it_efficiency",
-    "description": _l("Measure the Filesystem efficiency of your VMware ESXi servers\n"),
+    "description": _l("Measure the file system efficiency of your VMware ESXi servers\n"),
     "datasource": "services",
     "context": {
         "host_labels": filter_http_vars_for_simple_label_group(
@@ -6143,12 +6173,15 @@ class BuiltinViewExtender:
 
 
 class BuiltinViewExtenderRegistry(Registry[BuiltinViewExtender]):
+    @override
     def plugin_name(self, instance: BuiltinViewExtender) -> str:
         return instance.ident
 
 
 def noop_builtin_view_extender(
-    views: Mapping[ViewName, ViewSpec], data_source_registry: DataSourceRegistry, config: Config
+    views: Mapping[ViewName, ViewSpec],
+    data_source_registry: DataSourceRegistry,  # noqa: ARG001
+    config: Config,  # noqa: ARG001
 ) -> dict[ViewName, ViewSpec]:
     return {**views}
 

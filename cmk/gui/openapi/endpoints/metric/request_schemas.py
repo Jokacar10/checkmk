@@ -2,7 +2,8 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from marshmallow_oneofschema import OneOfSchema  # typing: ignore[attr-defined]
+
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk.fields import String
 from cmk.gui.fields import HostField, SiteField
@@ -17,7 +18,7 @@ from cmk.gui.openapi.endpoints.metric.common import (
 class _BaseGetSchema(BaseRequestSchema):
     site = SiteField(
         description="The name of the site. Even though this is optional, specifying a site will greatly improve performance in large distributed systems.",
-        example="heute",
+        example="mysite",
     )
     host_name = HostField(
         description="The host name to use.",
@@ -45,7 +46,7 @@ class GetMetricSchema(_GetOneOfBaseSchema):
 class GetSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "predefined_graph": GetGraphSchema,
         "single_metric": GetMetricSchema,
     }

@@ -19,7 +19,7 @@ GCC_VERSION="${GCC_MAJOR}.${GCC_MINOR}.${GCC_PATCHLEVEL}"
 GCC_ARCHIVE_NAME="gcc-${GCC_VERSION}.tar.gz"
 GCC_URL="${MIRROR_URL}gcc/gcc-${GCC_VERSION}/${GCC_ARCHIVE_NAME}"
 
-BINUTILS_VERSION="2.43.1"
+BINUTILS_VERSION="2.45.1"
 BINUTILS_ARCHIVE_NAME="binutils-${BINUTILS_VERSION}.tar.gz"
 BINUTILS_URL="${MIRROR_URL}binutils/${BINUTILS_ARCHIVE_NAME}"
 
@@ -28,8 +28,26 @@ TARGET_DIR="${TARGET_DIR:-/opt}"
 PREFIX=${TARGET_DIR}/${DIR_NAME}
 BUILD_DIR="${TARGET_DIR}/src"
 
-# Increase this to enforce a recreation of the build cache
-BUILD_ID="${BINUTILS_VERSION}-1"
+# GCC keeps copies of some glibc headers in include-fixed. Rebuild the toolchain
+# whenever the glibc headers change, or GCC mixes old and new definitions.
+# Yes, a mkheaders would be sufficient to fix the includes, but let's not overengineer here.
+# Key on the version of the package providing the headers: distro updates
+# (e.g. 2.36-9+deb12u14 -> 2.36-9+deb12u15) keep the upstream version that
+# "ldd --version" reports, but may still change the headers.
+glibc_headers_version() {
+    local version
+    if command -v dpkg-query >/dev/null 2>&1; then
+        version=$(dpkg-query -W -f='${Version}' libc6-dev) || return 1
+    else
+        version=$(rpm -q --qf '%{VERSION}-%{RELEASE}' glibc-devel) || return 1
+    fi
+    if [ -z "${version}" ]; then
+        log "ERROR: could not determine the version of the glibc headers" >&2
+        return 1
+    fi
+    # The version ends up in an artifact URL, keep it to safe characters
+    echo "${version}" | tr -c 'A-Za-z0-9._\n-' '_'
+}
 
 download_sources() {
     # Get the sources from nexus or upstream
@@ -40,7 +58,8 @@ download_sources() {
     local FILE_NAME="gcc-${GCC_VERSION}-with-prerequisites.tar.gz"
     local MIRROR_BASE_URL=${NEXUS_ARCHIVES_URL}
     local MIRROR_URL=${MIRROR_BASE_URL}$FILE_NAME
-    local MIRROR_CREDENTIALS="${NEXUS_USERNAME}:${NEXUS_PASSWORD}"
+    local MIRROR_CREDENTIALS
+    MIRROR_CREDENTIALS="$(_mirror_credentials)"
     if ! _download_from_mirror "${FILE_NAME}" "${MIRROR_URL}" "${MIRROR_CREDENTIALS}"; then
         log "File not available from ${MIRROR_URL}, creating"
 
@@ -64,8 +83,12 @@ build_binutils() {
     cd binutils-${BINUTILS_VERSION}-build
     # sles-12* had (we don't build it anymore anyways) ancient makeinfo versions, so let's just skip
     # info generation for all distros, we don't really need it.
+    # --disable-gprofng: gprofng/libcollector/iolib.c fails to compile on glibc 2.43+
+    # (Ubuntu 26.04) because strstr is wrapped in a _Generic expression there, which
+    # breaks the CALL_UTIL(strstr)(...) macro.
     MAKEINFO=true ../binutils-${BINUTILS_VERSION}/configure \
-        --prefix="${PREFIX}"
+        --prefix="${PREFIX}" \
+        --disable-gprofng
     make -j4 MAKEINFO=true
     make install MAKEINFO=true
 }
@@ -85,7 +108,8 @@ build_gcc() {
         --program-suffix=-"${GCC_MAJOR}" \
         --enable-linker-build-id \
         --disable-multilib \
-        --enable-languages=c,c++
+        --enable-languages=c,c++ \
+        --disable-libsanitizer
     make -j4
     make install
 }
@@ -146,6 +170,9 @@ test_packages() {
 }
 
 if [ "$1" != "link-only" ]; then
+    GLIBC_HEADERS_VERSION=$(glibc_headers_version)
+    # Increase the suffix to enforce a recreation of the build cache
+    BUILD_ID="binutils_${BINUTILS_VERSION}-glibc_${GLIBC_HEADERS_VERSION}-1"
     cached_build "${TARGET_DIR}" "${DIR_NAME}" "${BUILD_ID}" "${DISTRO}" "${BRANCH_VERSION}"
 fi
 set_symlinks

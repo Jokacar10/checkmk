@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.mssql_datafiles import levels_absolute_or_dynamic
 from cmk.gui.plugins.wato.check_parameters.mssql_utils import mssql_item_spec_instance_database_file
@@ -14,11 +15,12 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Checkbox, Dictionary
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_mssql_transactionlogs_discovery():
+def _valuespec_mssql_transactionlogs_discovery() -> Dictionary:
     return Dictionary(
-        title=_("MSSQL datafile and transactionlog discovery"),
+        title=_("MSSQL datafile and transaction log discovery"),
         elements=[
             (
                 "summarize_datafiles",
@@ -42,13 +44,13 @@ def _valuespec_mssql_transactionlogs_discovery():
 rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
-        name="mssql_transactionlogs_discovery",
+        name=RuleGroup.DiscoveryParameters("mssql_transactionlogs_discovery"),
         valuespec=_valuespec_mssql_transactionlogs_discovery,
     )
 )
 
 
-def _parameter_valuespec_mssql_transactionlogs():
+def _parameter_valuespec_mssql_transactionlogs() -> Dictionary:
     return Dictionary(
         title=_("File size levels"),
         help=_(
@@ -74,6 +76,6 @@ rulespec_registry.register(
         item_spec=mssql_item_spec_instance_database_file,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_transactionlogs,
-        title=lambda: _("MSSQL Transactionlog Sizes"),
+        title=lambda: _("MSSQL transaction log sizes"),
     )
 )

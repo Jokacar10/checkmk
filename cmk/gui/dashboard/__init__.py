@@ -4,13 +4,15 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 import cmk.ccc.version as cmk_version
-from cmk.gui import utils, visuals
+import cmk.gui.plugins.dashboard as api_module  # astrein: disable=module-layers
+import cmk.gui.plugins.dashboard.utils as plugin_utils  # astrein: disable=module-layers
+from cmk.gui import visuals
 from cmk.gui.config import default_authorized_builtin_role_ids
 from cmk.gui.i18n import _
-from cmk.gui.permissions import declare_dynamic_permissions, declare_permission, permission_registry
+from cmk.gui.legacy_plugins import load_web_plugins
+from cmk.gui.permissions import declare_permission, dynamic_permission_registry, permission_registry
 from cmk.utils import paths
 
-from ._network_topology import get_topology_context_and_filters
 from .builtin_dashboards import (
     builtin_dashboard_extender_registry,
     builtin_dashboards,
@@ -27,17 +29,18 @@ from .dashlet import (
     DashletConfig,
     DashletRegistry,
     IFrameDashlet,
-    LinkedViewDashletConfig,
     StaticTextDashletConfig,
-    ViewDashletConfig,
 )
-from .store import get_all_dashboards, get_dashlet, get_permitted_dashboards
+from .store import (
+    dashboard_permissions,
+    get_all_dashboards,
+    get_permitted_dashboards,
+)
 from .title_macros import render_title_with_macros_string
 from .type_defs import DashboardConfig, DashboardName
 from .visual_type import VisualTypeDashboards
 
 __all__ = [
-    "load_plugins",
     "DashletConfig",
     "DashletRegistry",
     "DashboardName",
@@ -46,14 +49,11 @@ __all__ = [
     "builtin_dashboards",
     "BuiltinDashboardExtender",
     "BuiltinDashboardExtenderRegistry",
+    "declare_builtin_dashboard_permissions",
     "MAX",
     "GROW",
     "dashlet_registry",
-    "LinkedViewDashletConfig",
-    "ViewDashletConfig",
     "StaticTextDashletConfig",
-    "get_dashlet",
-    "get_topology_context_and_filters",
     "get_all_dashboards",
     "get_permitted_dashboards",
     "noop_builtin_dashboard_extender",
@@ -64,24 +64,40 @@ __all__ = [
 ]
 
 
-def load_plugins() -> None:
-    """Plugin initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
+def register() -> None:
     _register_pre_21_plugin_api()
 
     # Load plug-ins for dashboards. Currently these files
     # just may add custom dashboards by adding to builtin_dashboards.
-    utils.load_web_plugins("dashboard", globals())
+    load_web_plugins("dashboard", globals())
 
     visuals.declare_visual_permissions("dashboards", _("dashboards"))
 
-    # Declare permissions for all dashboards
+    # NOTE: declare_builtin_dashboard_permissions() is NOT called here. It has
+    # to run after GuiFeaturePlugins have loaded (see
+    # cmk.gui.main_modules.register()), since those can still add builtin
+    # dashboards after this function returns.
+
+    # Make sure that custom views also have permissions
+    dynamic_permission_registry.register("dashboard", dashboard_permissions)
+
+
+def declare_builtin_dashboard_permissions() -> None:
+    """Declare a `dashboard.<name>` permission for every currently registered builtin dashboard.
+
+    Must be called once all builtin dashboards have been registered - including
+    ones added by GuiFeaturePlugins, which load after register() above returns.
+    """
     for name, board in builtin_dashboards.items():
         # Special hack for the "main" dashboard: It contains graphs that are only correct in case
         # you are permitted on all hosts and services. All elements on the dashboard are filtered by
         # the individual user permissions. Only the problem graphs are not able to respect these
         # permissions. To not confuse the users we make the "main" dashboard in the enterprise
         # editions only visible to the roles that have the "general.see_all" permission.
-        if name == "main" and cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
+        if (
+            name == "main"
+            and cmk_version.edition(paths.omd_root) is not cmk_version.Edition.COMMUNITY
+        ):
             # Please note: This permitts the following roles: ["admin", "guest"]. Even if the user
             # overrides the permissions of these built-in roles in his configuration , this can not
             # be respected here. This is because the config of the user is not loaded yet. The user
@@ -97,10 +113,6 @@ def load_plugins() -> None:
             default_permissions,
         )
 
-    # Make sure that custom views also have permissions
-    declare_dynamic_permissions(lambda: visuals.declare_custom_permissions("dashboards"))
-    declare_dynamic_permissions(lambda: visuals.declare_packaged_visuals_permissions("dashboards"))
-
 
 def _register_pre_21_plugin_api() -> None:
     """Register pre 2.1 "plugin API"
@@ -115,10 +127,6 @@ def _register_pre_21_plugin_api() -> None:
 
     CMK-12228
     """
-    # Needs to be a local import to not influence the regular plug-in loading order
-    import cmk.gui.plugins.dashboard as api_module  # pylint: disable=cmk-module-layer-violation
-    import cmk.gui.plugins.dashboard.utils as plugin_utils  # pylint: disable=cmk-module-layer-violation
-
     for name, val in (
         ("ABCFigureDashlet", ABCFigureDashlet),
         ("builtin_dashboards", builtin_dashboards),

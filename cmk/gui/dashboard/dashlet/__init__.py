@@ -5,7 +5,6 @@
 
 from cmk.gui.dashboard.type_defs import (
     DashletConfig,
-    DashletId,
     DashletPosition,
     DashletRefreshAction,
     DashletRefreshInterval,
@@ -15,18 +14,15 @@ from cmk.gui.dashboard.type_defs import (
 from .base import Dashlet, IFrameDashlet
 from .dashlets import (
     copy_view_into_dashlet,
-    LinkedViewDashletConfig,
     register_dashlets,
     StaticTextDashlet,
     StaticTextDashletConfig,
     StatsDashletConfig,
-    ViewDashletConfig,
 )
-from .figure_dashlet import ABCFigureDashlet, FigureDashletPage
+from .figure_dashlet import ABCFigureDashlet
 from .registry import dashlet_registry, DashletRegistry
 
 __all__ = [
-    "DashletId",
     "DashletRefreshInterval",
     "DashletRefreshAction",
     "DashletSize",
@@ -39,10 +35,7 @@ __all__ = [
     "Dashlet",
     "IFrameDashlet",
     "DashletConfig",
-    "ViewDashletConfig",
     "StatsDashletConfig",
-    "LinkedViewDashletConfig",
     "copy_view_into_dashlet",
-    "FigureDashletPage",
     "ABCFigureDashlet",
 ]

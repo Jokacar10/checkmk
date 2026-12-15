@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 import os
 import platform
 import re
@@ -74,7 +77,6 @@ def expected_output_engine():
         "include_with_newline",
         "include_with_newline_forward_slash",
     ],
-    autouse=True,
 )
 def manage_plugin(request):
     Globals.newline = request.param
@@ -105,6 +107,7 @@ def manage_plugin(request):
             os.unlink(os.path.join(target_dir, Globals.cfgfile))
 
 
-def test_section_mrpe(request, testconfig, expected_output, actual_output, testfile) -> None:  # type: ignore[no-untyped-def]
+@pytest.mark.usefixtures("manage_plugin", "testconfig")
+def test_section_mrpe(request, expected_output, actual_output, testfile) -> None:  # type: ignore[misc]
     # request.node.name gives test name
     local_test(expected_output, actual_output, testfile, request.node.name)

@@ -73,6 +73,8 @@ global:
         - logwatch
         - openhardwaremonitor
         - agent_plugins
+        - w32time_status
+        - w32time_peers
 
     # sections to be skipped
     disabled_sections: []
@@ -123,8 +125,8 @@ global:
         # Allowed: no, yes and all. Default: yes, this is different from the Legacy Agent settings
         debug: yes
 
-        # you may send logging messages in realtime in windows debug sink, default is yes
-        windbg: yes
+        # you may send logging messages in realtime in windows debug sink, default is no
+        windbg: no
 
         # you may disable your eventlog ability
         eventlog: yes
@@ -162,6 +164,8 @@ winperf:
     # Format:
     # - id:name
     # where id is OS counter and name is part of CHECK_MK Header
+    # if name is $DISABLE, then the counter with this id is not monitored,
+    # unless a config file read later names the counter again
     counters:
         - 234: phydisk
         - 510: if
@@ -192,6 +196,14 @@ logwatch:
         - 'Parameters': ignore
         - 'State': ignore
         - '*': warn nocontext # This is default params for not missing entries
+    filter_ids: # to filter event log by id
+        - '*': ;;       # 1;2-10;;3;5-7 means include 1, 2, 4, 8, 9, 10. ;; means nothing
+
+    clusters: # cluster name and node IPs that belong to the cluster
+        # test_cluster:
+        #    - ip1
+        #    - ip2
+        #    - ip3
 
 plugins:
     enabled: yes

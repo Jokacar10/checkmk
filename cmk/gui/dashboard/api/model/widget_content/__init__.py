@@ -13,6 +13,7 @@ from ._base import BaseWidgetContent
 from .graph import (
     CombinedGraphContent,
     CustomGraphContent,
+    EmbeddedCustomGraphContent,
     PerformanceGraphContent,
     ProblemGraphContent,
     SingleTimeseriesContent,
@@ -25,6 +26,7 @@ from .metric import (
     SingleMetricContent,
     TopListContent,
 )
+from .monitoring_table import MonitoringTableContent
 from .ntop import NtopAlertsContent, NtopFlowsContent, NtopTopTalkersContent
 from .overview import AlertOverviewContent, SiteOverviewContent
 from .sidebar import SidebarElementContent
@@ -50,8 +52,8 @@ class NotSupportedContent(BaseWidgetContent):
     def internal_type(cls) -> str:
         raise ValueError("NotSupportedContent does not have an internal type.")
 
-    @override
     @model_validator(mode="after")
+    @override
     def _validate(self) -> Self:
         # error during create/update requests, this also overwrites the version check
         raise ValueError("Cannot use unsupported content type.")
@@ -70,6 +72,7 @@ type WidgetContent = Annotated[
     | CombinedGraphContent
     | SingleTimeseriesContent
     | CustomGraphContent
+    | EmbeddedCustomGraphContent
     | PerformanceGraphContent
     | BarplotContent
     | GaugeContent
@@ -83,6 +86,7 @@ type WidgetContent = Annotated[
     | InventoryContent
     | AlertOverviewContent
     | SiteOverviewContent
+    | MonitoringTableContent
     | HostStatsContent
     | ServiceStatsContent
     | EventStatsContent
@@ -106,6 +110,7 @@ _CONTENT_TYPES = (
     CombinedGraphContent,
     SingleTimeseriesContent,
     CustomGraphContent,
+    EmbeddedCustomGraphContent,
     PerformanceGraphContent,
     BarplotContent,
     GaugeContent,
@@ -119,6 +124,7 @@ _CONTENT_TYPES = (
     InventoryContent,
     AlertOverviewContent,
     SiteOverviewContent,
+    MonitoringTableContent,
     HostStatsContent,
     ServiceStatsContent,
     EventStatsContent,
@@ -131,6 +137,13 @@ _CONTENT_TYPES = (
     NtopFlowsContent,
     NtopTopTalkersContent,
 )
+
+
+def content_type_from_internal_type(internal_type: str) -> type[BaseWidgetContent] | None:
+    for content_type in _CONTENT_TYPES:
+        if content_type.internal_type() == internal_type:
+            return content_type
+    return None
 
 
 def content_from_internal(config: DashletConfig) -> WidgetContent:

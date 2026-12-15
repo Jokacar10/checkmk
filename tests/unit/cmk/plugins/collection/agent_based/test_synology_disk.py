@@ -3,59 +3,30 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Callable
-from pathlib import Path
-
 import pytest
 
-from cmk.agent_based.v2 import Metric, Result, State
-from cmk.plugins.collection.agent_based import synology_disks
-from tests.unit.cmk.plugins.collection.agent_based.snmp import get_parsed_snmp_section
+from cmk.agent_based.v2 import IgnoreResultsError, Metric, Result, State, StringTable
+from cmk.plugins.synology.agent_based import synology_disks
+
+
+@pytest.fixture
+def empty_value_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = dict[str, object]()
+    monkeypatch.setattr(synology_disks, "get_value_store", lambda: store)
+
 
 # SUP-13080
-DATA_0 = """
-.1.3.6.1.2.1.1.1.0 Linux PPPPPP 1.1.111+ #00000 SMP Tue Nov 11 11:11:11 CST 1111 x86_64
-.1.3.6.1.4.1.6574.2.1.1.2.0 Disk 1
-.1.3.6.1.4.1.6574.2.1.1.2.1 Disk 2
-.1.3.6.1.4.1.6574.2.1.1.2.2 Disk 3
-.1.3.6.1.4.1.6574.2.1.1.2.3 Disk 4
-.1.3.6.1.4.1.6574.2.1.1.3.0 HAT5300-8T
-.1.3.6.1.4.1.6574.2.1.1.3.1 HAT5300-8T
-.1.3.6.1.4.1.6574.2.1.1.3.2 HAT5300-8T
-.1.3.6.1.4.1.6574.2.1.1.3.3 HAT5300-8T
-.1.3.6.1.4.1.6574.2.1.1.5.0 1
-.1.3.6.1.4.1.6574.2.1.1.5.1 1
-.1.3.6.1.4.1.6574.2.1.1.5.2 1
-.1.3.6.1.4.1.6574.2.1.1.5.3 1
-.1.3.6.1.4.1.6574.2.1.1.6.0 27
-.1.3.6.1.4.1.6574.2.1.1.6.1 26
-.1.3.6.1.4.1.6574.2.1.1.6.2 26
-.1.3.6.1.4.1.6574.2.1.1.6.3 25
-.1.3.6.1.4.1.6574.2.1.1.7.0 data
-.1.3.6.1.4.1.6574.2.1.1.7.1 data
-.1.3.6.1.4.1.6574.2.1.1.7.2 data
-.1.3.6.1.4.1.6574.2.1.1.7.3 data
-.1.3.6.1.4.1.6574.2.1.1.13.0 1
-.1.3.6.1.4.1.6574.2.1.1.13.1 1
-.1.3.6.1.4.1.6574.2.1.1.13.2 3
-.1.3.6.1.4.1.6574.2.1.1.13.3 1
-"""
+TABLE_DATA_0: StringTable = [
+    ["Disk 1", "HAT5300-8T", "1", "27", "data", "1"],
+    ["Disk 2", "HAT5300-8T", "1", "26", "data", "1"],
+    ["Disk 3", "HAT5300-8T", "1", "26", "data", "3"],
+    ["Disk 4", "HAT5300-8T", "1", "25", "data", "1"],
+]
 
-DATA_1 = """
-.1.3.6.1.4.1.6574.2.1.1.2.0 Disk 1
-.1.3.6.1.4.1.6574.2.1.1.3.0 HAT5300-8T
-.1.3.6.1.4.1.6574.2.1.1.5.0 1
-.1.3.6.1.4.1.6574.2.1.1.6.0 27
-"""
+TABLE_DATA_1: StringTable = [["Disk 1", "HAT5300-8T", "1", "27", "", ""]]
 
 # SUP-13490
-DATA_2 = """
-.1.3.6.1.4.1.6574.2.1.1.2.3 Disk 4
-.1.3.6.1.4.1.6574.2.1.1.3.3 WD40000000-6666666
-.1.3.6.1.4.1.6574.2.1.1.5.3 3
-.1.3.6.1.4.1.6574.2.1.1.6.3 35
-.1.3.6.1.4.1.6574.2.1.1.7.3 hotspare
-"""
+TABLE_DATA_2: StringTable = [["Disk 4", "WD40000000-6666666", "3", "35", "hotspare", ""]]
 
 SECTION_TABLE = [
     ["Disk 1", "WD40EFAX-68JH4N0", "1", "33", "data", "1"],
@@ -92,11 +63,11 @@ def make_section(
     }
 
 
-@pytest.mark.usefixtures("initialised_item_state")
 @pytest.mark.parametrize(
     "state, expected",
     [(1, State.OK), (2, State.OK), (3, State.WARN), (4, State.CRIT), (5, State.CRIT)],
 )
+@pytest.mark.usefixtures("empty_value_store")
 def test_result_state(state: int, expected: State) -> None:
     section = make_section(state=state)
     item = list(section.keys())[0]
@@ -104,7 +75,7 @@ def test_result_state(state: int, expected: State) -> None:
     assert State.worst(*(r.state for r in result if isinstance(r, Result))) == expected
 
 
-@pytest.mark.usefixtures("initialised_item_state")
+@pytest.mark.usefixtures("empty_value_store")
 def test_temperature_metric() -> None:
     temperature = 42.0
     section = make_section(temperature=temperature)
@@ -115,11 +86,11 @@ def test_temperature_metric() -> None:
     assert result.name == "temp"
 
 
-@pytest.mark.usefixtures("initialised_item_state")
 @pytest.mark.parametrize(
     "role, expected",
     [("hotspare", State.OK), ("ssd_cache", State.OK), ("none", State.WARN), ("data", State.WARN)],
 )
+@pytest.mark.usefixtures("empty_value_store")
 def test_check_role_is_ok_even_if_not_initialized(role: str, expected: State) -> None:
     section = make_section(role=role, state=3)
     item = list(section.keys())[0]
@@ -127,10 +98,9 @@ def test_check_role_is_ok_even_if_not_initialized(role: str, expected: State) ->
     assert State.worst(*(r.state for r in result if isinstance(r, Result))) == expected
 
 
-@pytest.mark.usefixtures("initialised_item_state")
-def test_disk_health_status(as_path: Callable[[str], Path]) -> None:
-    parsed = get_parsed_snmp_section(synology_disks.snmp_section_synology_disks, as_path(DATA_0))
-    assert parsed is not None
+@pytest.mark.usefixtures("empty_value_store")
+def test_disk_health_status() -> None:
+    parsed = synology_disks.parse_synology(TABLE_DATA_0)
     assert list(synology_disks.check_synology_disks("Disk 3", {}, parsed)) == [
         Metric("temp", 26.0),
         Result(state=State.OK, summary="Temperature: 26.0 °C"),
@@ -140,10 +110,9 @@ def test_disk_health_status(as_path: Callable[[str], Path]) -> None:
     ]
 
 
-@pytest.mark.usefixtures("initialised_item_state")
-def test_disk_health_status_missing(as_path: Callable[[str], Path]) -> None:
-    parsed = get_parsed_snmp_section(synology_disks.snmp_section_synology_disks, as_path(DATA_1))
-    assert parsed is not None
+@pytest.mark.usefixtures("empty_value_store")
+def test_disk_health_status_missing() -> None:
+    parsed = synology_disks.parse_synology(TABLE_DATA_1)
     assert list(synology_disks.check_synology_disks("Disk 1", {}, parsed)) == [
         Metric("temp", 27.0),
         Result(state=State.OK, summary="Temperature: 27.0 °C"),
@@ -153,10 +122,9 @@ def test_disk_health_status_missing(as_path: Callable[[str], Path]) -> None:
     ]
 
 
-@pytest.mark.usefixtures("initialised_item_state")
-def test_hotspare(as_path: Callable[[str], Path]) -> None:
-    parsed = get_parsed_snmp_section(synology_disks.snmp_section_synology_disks, as_path(DATA_2))
-    assert parsed is not None
+@pytest.mark.usefixtures("empty_value_store")
+def test_hotspare() -> None:
+    parsed = synology_disks.parse_synology(TABLE_DATA_2)
     assert list(synology_disks.check_synology_disks("Disk 4", {}, parsed)) == [
         Metric("temp", 35.0),
         Result(state=State.OK, summary="Temperature: 35.0 °C"),
@@ -164,3 +132,15 @@ def test_hotspare(as_path: Callable[[str], Path]) -> None:
         Result(state=State.OK, summary="Model: WD40000000-6666666"),
         Result(state=State.OK, summary="Health: Not provided (available with DSM 7.1 and above)"),
     ]
+
+
+def test_check_missing_item_raises_ignore_results_error() -> None:
+    # Regression test for CMK-25285 / Werk 18134:
+    # When a discovered item (e.g. "Drive 1") is no longer present in the section
+    # (section only contains "Disk 1"), the check used to raise KeyError.
+    # Now it raises IgnoreResultsError so the service goes stale instead of crashing.
+    section = synology_disks.parse_synology(
+        [["Disk 1", "WD81PURZ-85LWMY0", "1", "32", "data", "1"]]
+    )
+    with pytest.raises(IgnoreResultsError):
+        list(synology_disks.check_synology_disks(item="Drive 1", section=section, params={}))

@@ -5,8 +5,7 @@ conditions defined in the file COPYING, which is part of this source code packag
 -->
 <script setup lang="ts">
 import type { NotificationStats } from 'cmk-shared-typing/typescript/notifications'
-
-import CmkIcon from '@/components/CmkIcon.vue'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
 
 defineProps<{
   notification_stats: NotificationStats
@@ -15,7 +14,11 @@ defineProps<{
 
 <template>
   <div class="notification-stats">
-    <div class="notification-stats__section">
+    <div
+      class="notification-stats__section"
+      role="group"
+      :aria-label="notification_stats['i18n']['failed_notifications']"
+    >
       <h3>{{ notification_stats['i18n']['failed_notifications'] }}</h3>
       <div class="notification-stats__content">
         <p class="notification-stats__count">
@@ -34,7 +37,11 @@ defineProps<{
         >
       </div>
     </div>
-    <div class="notification-stats__section">
+    <div
+      class="notification-stats__section"
+      role="group"
+      :aria-label="notification_stats['i18n']['sent_notifications']"
+    >
       <h3 class="table">{{ notification_stats['i18n']['sent_notifications'] }}</h3>
       <div class="notification-stats__content">
         <p class="notification-stats__count">

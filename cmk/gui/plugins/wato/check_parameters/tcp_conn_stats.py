@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_tcp_conn_stats():
+def _parameter_valuespec_tcp_conn_stats() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -58,8 +59,8 @@ def _parameter_valuespec_tcp_conn_stats():
                 Tuple(
                     title=_("LAST_ACK"),
                     help=_(
-                        "our socket is closed; remote endpoint has also shut down; "
-                        " we are waiting for a final acknowledgement"
+                        "our socket is closed; remote endpoint has also shut down;"
+                        " we are waiting for a final acknowledgment"
                     ),
                     elements=[
                         Integer(title=_("Warning at"), label=_("connections")),

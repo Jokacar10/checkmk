@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary
 
 
-def _parameter_valuespec_globalprotect_utilization():
+def _parameter_valuespec_globalprotect_utilization() -> Dictionary:
     return Dictionary(
         elements=[
             (

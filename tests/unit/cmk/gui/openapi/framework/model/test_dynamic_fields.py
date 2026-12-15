@@ -2,6 +2,7 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 import dataclasses
 import datetime
 import json
@@ -14,7 +15,7 @@ from cmk.gui.openapi.framework.model.dynamic_fields import WithDynamicFields
 _DT_2025 = datetime.datetime(2025, 1, 1, 0, 0, 0, tzinfo=datetime.UTC)
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True, frozen=True)
 class _TestModel(WithDynamicFields):
     field: int
 
@@ -28,7 +29,7 @@ def test_dynamic_field_serialization() -> None:
         },
     )
 
-    result = TypeAdapter(_TestModel).dump_json(model)  # nosemgrep: type-adapter-detected
+    result = TypeAdapter(_TestModel).dump_json(model)  # astrein: disable=pydantic-type-adapter
     # to not rely on the key order, we compare the loaded json
     assert json.loads(result) == {
         "field": 123,
@@ -56,7 +57,7 @@ def test_dynamic_field_serialization_without_omitted() -> None:
 
 
 def test_dynamic_field_deserialization() -> None:
-    adapter = TypeAdapter(_TestModel)  # nosemgrep: type-adapter-detected
+    adapter = TypeAdapter(_TestModel)  # astrein: disable=pydantic-type-adapter
     model = adapter.validate_python(
         {
             "field": 123,
@@ -93,7 +94,7 @@ def test_dynamic_field_serialization_nested() -> None:
         ],
     )
 
-    result = TypeAdapter(_NestedModel).dump_json(model)  # nosemgrep: type-adapter-detected
+    result = TypeAdapter(_NestedModel).dump_json(model)  # astrein: disable=pydantic-type-adapter
     # to not rely on the key order, we compare the loaded json
     assert json.loads(result) == {
         "nested": {"field": 123, "other_type": "2025-01-01T00:00:00Z"},
@@ -128,7 +129,7 @@ def test_dynamic_field_serialization_nested_without_omitted() -> None:
 
 
 def test_dynamic_field_deserialization_nested() -> None:
-    adapter = TypeAdapter(_NestedModel)  # nosemgrep: type-adapter-detected
+    adapter = TypeAdapter(_NestedModel)  # astrein: disable=pydantic-type-adapter
     model = adapter.validate_python(
         {
             "nested": {
@@ -151,7 +152,7 @@ def test_dynamic_field_deserialization_nested() -> None:
 
 
 def test_json_schema_dynamic_field() -> None:
-    model = TypeAdapter(_TestModel)  # nosemgrep: type-adapter-detected
+    model = TypeAdapter(_TestModel)  # astrein: disable=pydantic-type-adapter
     schema = model.json_schema()
     # the `WithDynamicFields` class should only add the `additionalProperties` key
     # properties and required must not change
@@ -167,7 +168,7 @@ def test_json_schema_dynamic_field() -> None:
 
 
 def test_json_schema_dynamic_field_custom_type() -> None:
-    @dataclasses.dataclass(kw_only=True)
+    @dataclasses.dataclass(kw_only=True, frozen=True)
     class _CustomType(WithDynamicFields):
         field: int
         dynamic_fields: dict[str, str] = dataclasses.field(
@@ -178,7 +179,7 @@ def test_json_schema_dynamic_field_custom_type() -> None:
             },
         )
 
-    model = TypeAdapter(_CustomType)  # nosemgrep: type-adapter-detected
+    model = TypeAdapter(_CustomType)  # astrein: disable=pydantic-type-adapter
     schema = model.json_schema()
     assert "dynamic_fields" not in schema["properties"]
     assert "dynamic_fields" not in schema["required"]

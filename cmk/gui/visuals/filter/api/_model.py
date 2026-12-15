@@ -4,10 +4,13 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from dataclasses import dataclass
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
+
+from pydantic import Discriminator
 
 from cmk.gui.openapi.framework.model import api_field, ApiOmitted
-from cmk.gui.utils.autocompleter_config import AutocompleterConfig, DynamicParamsCallbackName
+from cmk.shared_typing.legacy_frontend_hooks import DynamicParamsCallbackName
+from cmk.web.utils.autocompleter_config import AutocompleterConfig
 
 from ..components import (
     Checkbox,
@@ -19,6 +22,7 @@ from ..components import (
     Hidden,
     HorizontalGroup,
     LabelGroupFilterComponent,
+    MultiselectWithFreeText,
     RadioButton,
     Slider,
     StaticText,
@@ -42,7 +46,7 @@ class AutocompleterConfigModel:
             ident=autocompleter.ident,
             params=dict(autocompleter.params),
             dynamic_params_callback_name=ApiOmitted.from_optional(
-                autocompleter._dynamic_params_callback_name
+                autocompleter._dynamic_params_callback_name  # noqa: SLF001
             ),
         )
 
@@ -52,7 +56,7 @@ class HorizontalGroupComponentModel:
     component_type: Literal["horizontal_group"] = api_field(
         description="A horizontal group of components."
     )
-    components: list["FilterComponentModel"] = api_field(
+    components: list[FilterComponentModel] = api_field(
         description="The components within this horizontal group."
     )
 
@@ -117,6 +121,28 @@ class TextInputComponentModel:
     )
     suffix: str | ApiOmitted = api_field(
         description="An optional suffix to be placed after the input field, mostly for units.",
+        default_factory=ApiOmitted,
+    )
+
+
+@dataclass(kw_only=True, slots=True)
+class MultiselectWithFreeTextComponentModel:
+    component_type: Literal["multiselect_with_free_text"] = api_field(
+        description="A multi-select whose values may also be typed rather than picked."
+    )
+    id: str = api_field(description="The identifier for the component.")
+    autocompleter: AutocompleterConfigModel = api_field(
+        description="Configuration for the autocompleter backing the picker."
+    )
+    separator: str = api_field(
+        description="Separator joining the picked and typed values within the one variable."
+    )
+    label: str | ApiOmitted = api_field(
+        description="The label for the text input.",
+        default_factory=ApiOmitted,
+    )
+    pick_hint: str | ApiOmitted = api_field(
+        description="Placeholder shown in the input.",
         default_factory=ApiOmitted,
     )
 
@@ -191,21 +217,23 @@ class TagFilterComponentModel:
     variable_prefix: str = api_field(description="Prefix for the variables used in the filter.")
 
 
-type FilterComponentModel = (
+type FilterComponentModel = Annotated[
     HorizontalGroupComponentModel
     | DropdownComponentModel
     | DynamicDropdownComponentModel
     | CheckboxComponentModel
     | CheckboxGroupComponentModel
     | TextInputComponentModel
+    | MultiselectWithFreeTextComponentModel
     | RadioButtonComponentModel
     | SliderComponentModel
     | StaticTextComponentModel
     | HiddenComponentModel
     | DualListComponentModel
     | LabelGroupFilterComponentModel
-    | TagFilterComponentModel
-)
+    | TagFilterComponentModel,
+    Discriminator("component_type"),
+]
 
 
 def filter_component_from_internal(component: FilterComponent) -> FilterComponentModel:
@@ -248,6 +276,15 @@ def filter_component_from_internal(component: FilterComponent) -> FilterComponen
             id=component.id,
             label=ApiOmitted.from_optional(component.label),
             suffix=ApiOmitted.from_optional(component.suffix),
+        )
+    if isinstance(component, MultiselectWithFreeText):
+        return MultiselectWithFreeTextComponentModel(
+            component_type=component.component_type,
+            id=component.id,
+            autocompleter=AutocompleterConfigModel.from_autocompleter(component.autocompleter),
+            separator=component.separator,
+            label=ApiOmitted.from_optional(component.label),
+            pick_hint=ApiOmitted.from_optional(component.pick_hint),
         )
     if isinstance(component, RadioButton):
         return RadioButtonComponentModel(

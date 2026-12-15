@@ -3,10 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import dataclasses
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NamedTuple, TypedDict
 
 from cmk.agent_based.v1 import check_levels as check_levels_v1
 from cmk.agent_based.v2 import (
@@ -28,10 +31,19 @@ _ItemKey = tuple[str | None, str, str]
 
 
 class MSSQLInstanceData(TypedDict):
+    # sys.database_files:
+    # https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-database-files-transact-sql?view=sql-server-ver17
+    # FILEPROPERTY:
+    # https://learn.microsoft.com/en-us/sql/t-sql/functions/fileproperty-transact-sql?view=sql-server-ver17
+    # before relying on that documentation, make sure it's still the same sql query!
     unlimited: bool
+    # sys.database_files.max_size == -1 # -1 = File can grow until the disk is full.
     max_size: float | None
+    # sys.database_files.max_size # Maximum file size, in 8-KB pages
     allocated_size: float | None
+    # sys.database_files.size # Current size of the file, in 8-KB pages.
     used_size: float | None
+    # FILEPROPERTY(sys.database_files.size.name, 'spaceused') # Amount of space that is used by the specified file.
     mountpoint: str
 
 
@@ -89,6 +101,7 @@ class DatafileUsage:
     used: float
     allocated: float
     max: float
+    capped_by_filesystem: bool
 
 
 def _format_item_mssql_datafiles(
@@ -108,22 +121,24 @@ def _mssql_datafiles_process_sizes(
     datafile_usage: DatafileUsage,
 ) -> CheckResult:
     def calculate_levels(
-        levels: tuple[float, float],
+        levels: tuple[float, float] | tuple[int, int] | tuple[None, None],
         reference_value: float | None,
     ) -> tuple[float, float] | None:
-        if isinstance(levels[0], float):
-            if reference_value:
+        match levels:
+            case (float(warn), float(crit)):
+                if not reference_value:
+                    return None
                 return (
-                    levels[0] * reference_value / 100.0,
-                    levels[1] * reference_value / 100.0,
+                    warn * reference_value / 100.0,
+                    crit * reference_value / 100.0,
                 )
-        elif levels[0] is not None:
-            return (
-                levels[0] * 1024 * 1024,
-                levels[1] * 1024 * 1024,
-            )
-
-        return None
+            case (int(warn), int(crit)):
+                return (
+                    warn * 1024 * 1024,
+                    crit * 1024 * 1024,
+                )
+            case _:
+                return None
 
     for param_key, name, perf_key, value, reference_value in [
         (
@@ -172,6 +187,16 @@ def _mssql_datafiles_process_sizes(
         summary=f"Maximum size: {render.bytes(datafile_usage.max)}",
     )
 
+    if datafile_usage.capped_by_filesystem:
+        # at least one of the databases is capped by the filesystem size
+        yield Result(
+            state=State.OK,
+            notice=(
+                "The defined maximum size cannot be reached due to insufficient "
+                "filesystem space. Capped at the available filesystem space."
+            ),
+        )
+
 
 def _get_mountpoint(
     df_dict: Mapping[str, object],
@@ -206,7 +231,7 @@ def discover_mssql_common(
 def discover_mssql_datafiles(
     params: list[Mapping[str, Any]],
     section_mssql_datafiles: SectionDatafiles | None,
-    section_df: tuple[BlocksSubsection, InodesSubsection] | None,
+    section_df: tuple[BlocksSubsection, InodesSubsection] | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if not section_mssql_datafiles:
         return
@@ -216,7 +241,7 @@ def discover_mssql_datafiles(
 def discover_mssql_transactionlogs(
     params: list[Mapping[str, Any]],
     section_mssql_transactionlogs: SectionDatafiles | None,
-    section_df: tuple[BlocksSubsection, InodesSubsection] | None,
+    section_df: tuple[BlocksSubsection, InodesSubsection] | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if not section_mssql_transactionlogs:
         return
@@ -225,56 +250,72 @@ def discover_mssql_transactionlogs(
 
 def _datafile_usage(
     instances: Sequence[MSSQLInstanceData],
-    available_bytes: Mapping[str, float],
+    free_bytes_per_mountpoint: Mapping[str, float],
 ) -> DatafileUsage:
-    max_size_sum = 0.0
     allocated_size_sum = 0.0
     used_size_sum = 0.0
-    unlimited = False
-    used_mointpoints = []
 
+    instances_per_mountpoint: defaultdict[str, list[MSSQLInstanceData]] = defaultdict(list)
+    instances_without_mountpoint: list[MSSQLInstanceData] = []
     for instance in instances:
-        unlimited |= instance["unlimited"]
         allocated_size_sum += instance["allocated_size"] or 0
-        used_size_sum += (used_size := instance["used_size"] or 0)
-        mountpoint = _get_mountpoint(available_bytes, instance["mountpoint"])
-        filesystem_free_size = available_bytes.get(mountpoint)
-        if mountpoint in used_mointpoints:
-            filesystem_free_size = 0
+        used_size_sum += instance["used_size"] or 0
+        mountpoint = _get_mountpoint(free_bytes_per_mountpoint, instance["mountpoint"])
+        if mountpoint in free_bytes_per_mountpoint:
+            instances_per_mountpoint[mountpoint].append(instance)
         else:
-            used_mointpoints.append(mountpoint)
-        max_size = _effective_max_size(
-            instance["max_size"],
-            filesystem_free_size,
-            used_size,
-            unlimited,
+            instances_without_mountpoint.append(instance)
+
+    max_size_sum = 0.0
+    capped_by_filesystem = False
+    for mountpoint_key, mountpoint_instances in instances_per_mountpoint.items():
+        aggregate = _aggregate_max_size(
+            mountpoint_instances, free_bytes_per_mountpoint[mountpoint_key]
         )
-        max_size_sum += max_size
+        max_size_sum += aggregate.max_size
+        capped_by_filesystem = capped_by_filesystem or aggregate.capped_by_filesystem
+
+    # no mountpoint information, maybe no df section available?
+    # we fall back to each file's configured maximum
+    max_size_sum += sum(instance["max_size"] or 0 for instance in instances_without_mountpoint)
 
     return DatafileUsage(
         used=used_size_sum,
         allocated=allocated_size_sum,
         max=max_size_sum,
+        capped_by_filesystem=capped_by_filesystem,
     )
 
 
-def _effective_max_size(
-    max_size: float | None,
-    free_size: float | None,
-    used_size: float,
-    unlimited: bool,
-) -> float:
-    max_size_float = max_size or 0
+class AggregateMaxSize(NamedTuple):
+    max_size: float
+    capped_by_filesystem: bool
 
-    if free_size is None:
-        return max_size_float
 
-    total_size = free_size + used_size
+def _aggregate_max_size(
+    instances: Sequence[MSSQLInstanceData],
+    filesystem_free_size: float,
+) -> AggregateMaxSize:
+    allocated_sum = 0.0
+    headroom_sum = 0.0
+    has_unlimited = False
+    for instance in instances:
+        allocated = instance["allocated_size"] or 0
+        allocated_sum += allocated
+        if instance["unlimited"]:
+            has_unlimited = True
+        else:
+            headroom_sum += max(0.0, (instance["max_size"] or 0) - allocated)
 
-    if unlimited:
-        return total_size
+    capped_by_filesystem = filesystem_free_size < headroom_sum
 
-    return min(max_size_float, total_size)
+    if has_unlimited:
+        return AggregateMaxSize(allocated_sum + filesystem_free_size, capped_by_filesystem)
+
+    return AggregateMaxSize(
+        allocated_sum + min(filesystem_free_size, headroom_sum),
+        capped_by_filesystem,
+    )
 
 
 def check_mssql_common(
@@ -301,7 +342,7 @@ def check_mssql_common(
         params,
         _datafile_usage(
             instances_for_item,
-            available_bytes=(
+            free_bytes_per_mountpoint=(
                 {f.mountpoint.lower(): f.avail_mb * 1024 * 1024 for f in section_df[0]}
                 if section_df
                 else {}

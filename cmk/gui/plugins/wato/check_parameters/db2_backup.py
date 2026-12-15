@@ -10,31 +10,28 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersApplications,
 )
 from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
-from cmk.gui.valuespec import Age, Dictionary, Migrate, TextInput
+from cmk.gui.valuespec import Age, Dictionary, TextInput
 
 
-def _item_spec_db2_backup():
+def _item_spec_db2_backup() -> TextInput:
     return TextInput(
         title=_("Instance"), help=_("DB2 instance followed by database name, e.g db2taddm:CMDBS1")
     )
 
 
-def _parameter_valuespec_db2_backup():
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "levels",
-                    SimpleLevels(
-                        title=_("Levels on time since last successful backup"),
-                        spec=Age,
-                        default_levels=(86400 * 14, 86400 * 28),
-                    ),
+def _parameter_valuespec_db2_backup() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "levels",
+                SimpleLevels(
+                    title=_("Levels on time since last successful backup"),
+                    spec=Age,
+                    default_levels=(86400 * 14, 86400 * 28),
                 ),
-            ],
-            optional_keys=[],
-        ),
-        migrate=lambda p: p if isinstance(p, dict) else {"levels": p},
+            ),
+        ],
+        optional_keys=[],
     )
 
 
@@ -44,6 +41,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         item_spec=_item_spec_db2_backup,
         parameter_valuespec=_parameter_valuespec_db2_backup,
-        title=lambda: _("DB2 Time since last database Backup"),
+        title=lambda: _("DB2 time since last database backup"),
     )
 )

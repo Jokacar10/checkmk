@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice
 
 
-def _parameter_valuespec_heartbeat_rscstatus():
+def _parameter_valuespec_heartbeat_rscstatus() -> Dictionary:
     return Dictionary(
         elements=[
             (

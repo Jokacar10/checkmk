@@ -1,0 +1,156 @@
+<!--
+Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
+This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+conditions defined in the file COPYING, which is part of this source code package.
+-->
+<script setup lang="ts">
+import type { DualListElement } from 'cmk-ui-library/components/CmkDualList'
+import CmkDualList from 'cmk-ui-library/components/CmkDualList/CmkDualList.vue'
+import CmkToggleButtonGroup, {
+  type ToggleButtonOption
+} from 'cmk-ui-library/components/CmkToggleButtonGroup.vue'
+import CmkInlineValidation from 'cmk-ui-library/components/user-input/CmkInlineValidation.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import type { TranslatedString } from 'cmk-ui-library/lib/i18nString'
+import { computed, ref } from 'vue'
+
+import type { DashboardPermissions } from '@/dashboard/types/page'
+import { type DashboardShare } from '@/dashboard/types/shared'
+
+const { _t } = usei18n()
+
+interface AccessSettingsProps {
+  errors: TranslatedString[]
+  permissions: DashboardPermissions
+  shareableContactGroups: DualListElement[]
+  shareableSites: DualListElement[]
+}
+
+const props = defineProps<AccessSettingsProps>()
+
+const share = defineModel<DashboardShare>('share', { required: true })
+
+const selectedContactGroups = ref<string[]>([])
+const selectedSites = ref<string[]>([])
+
+const isContactGroupOptionDisabled = computed(() => props.shareableContactGroups.length === 0)
+
+if (share.value !== 'no' && share.value.type === 'with_contact_groups') {
+  selectedContactGroups.value = share.value.contact_groups
+}
+
+if (share.value !== 'no' && share.value.type === 'with_sites') {
+  selectedSites.value = share.value.sites
+}
+
+const selectedElements = computed({
+  get(): DualListElement[] {
+    if (share.value === 'no' || share.value.type === 'with_all_users') {
+      return []
+    }
+
+    if (shareMode.value === 'with_contact_groups') {
+      return availableElements.value.filter((el) => selectedContactGroups.value.includes(el.name))
+    }
+
+    return availableElements.value.filter((el) => selectedSites.value.includes(el.name))
+  },
+
+  set(newSelected: DualListElement[]) {
+    if (shareMode.value === 'with_contact_groups') {
+      selectedContactGroups.value = newSelected.map((el) => el.name)
+      share.value = {
+        type: 'with_contact_groups',
+        contact_groups: selectedContactGroups.value
+      }
+    } else if (shareMode.value === 'with_sites') {
+      selectedSites.value = newSelected.map((el) => el.name)
+      share.value = { type: 'with_sites', sites: selectedSites.value }
+    }
+  }
+})
+
+const shareMode = computed({
+  get(): string {
+    if (share.value === 'no') {
+      return 'no'
+    } else {
+      return share.value.type
+    }
+  },
+
+  set(newMode: string) {
+    switch (newMode) {
+      case 'with_sites':
+        share.value = { type: 'with_sites', sites: selectedSites.value }
+        break
+
+      case 'with_contact_groups':
+        share.value = { type: 'with_contact_groups', contact_groups: selectedContactGroups.value }
+        break
+
+      case 'with_all_users':
+        share.value = { type: 'with_all_users' }
+        break
+
+      default:
+        share.value = 'no'
+        break
+    }
+  }
+})
+
+const availableElements = computed((): DualListElement[] => {
+  switch (shareMode.value) {
+    case 'with_contact_groups':
+      return props.shareableContactGroups
+    case 'with_sites':
+      return props.shareableSites
+    default:
+      return []
+  }
+})
+
+const displayDualList = computed((): boolean => {
+  return ['with_contact_groups', 'with_sites'].includes(shareMode.value)
+})
+
+// Only offer share targets the user may publish to (also enforced on save).
+const shareOptions = computed((): ToggleButtonOption[] => {
+  const options: ToggleButtonOption[] = [{ label: _t('Owner (private)'), value: 'no' }]
+
+  if (props.permissions.publish_to_all) {
+    options.push({ label: _t('All users'), value: 'with_all_users' })
+  }
+
+  if (
+    props.permissions.publish_to_contact_groups ||
+    props.permissions.publish_to_foreign_contact_groups
+  ) {
+    options.push({
+      label: _t('Members of contact groups'),
+      value: 'with_contact_groups',
+      disabled: isContactGroupOptionDisabled.value,
+      disabledTooltip: _t('No contact groups to share with')
+    })
+  }
+
+  if (props.permissions.publish_to_sites) {
+    options.push({ label: _t('Users of site'), value: 'with_sites' })
+  }
+
+  return options
+})
+</script>
+
+<template>
+  <CmkToggleButtonGroup v-model="shareMode" :options="shareOptions" />
+
+  <CmkInlineValidation v-if="displayDualList && errors.length > 0" :validation="errors" />
+  <CmkDualList
+    v-if="displayDualList"
+    v-model="selectedElements"
+    :elements="availableElements"
+    :title="_t('Visual information')"
+  />
+</template>

@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Filesize, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_db_bloat():
+def _parameter_valuespec_db_bloat() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule allows you to configure bloat levels for a databases tablespace and "

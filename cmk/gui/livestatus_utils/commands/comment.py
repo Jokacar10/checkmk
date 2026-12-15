@@ -2,29 +2,31 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 """This module contains helpers to set comments for host and service."""
 
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
-
-from livestatus import MultiSiteConnection
 
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.livestatus_client.commands import (
+from cmk.livestatus_client import (
     AddHostComment,
     AddServiceComment,
     DeleteHostComment,
     DeleteServiceComment,
+    LivestatusClient,
+    MultiSiteConnection,
 )
-from cmk.utils.livestatus_helpers.expressions import QueryExpression
-from cmk.utils.livestatus_helpers.queries import detailed_connection, Query
-from cmk.utils.livestatus_helpers.tables.comments import Comments
-from cmk.utils.livestatus_helpers.tables.hosts import Hosts
-from cmk.utils.livestatus_helpers.tables.services import Services
+from cmk.livestatus_client.expressions import QueryExpression
+from cmk.livestatus_client.queries import detailed_connection, Query
+from cmk.livestatus_client.tables.comments import Comments
+from cmk.livestatus_client.tables.hosts import Hosts
+from cmk.livestatus_client.tables.services import Services
 
 SHORT_COLUMNS = [Comments.id, Comments.is_service]
 
@@ -55,11 +57,11 @@ class Comment:
     is_service: bool
     site: str
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.persistent = bool(self.persistent)
         self.entry_time = time.strftime("%b %d %Y %H:%M:%S", time.gmtime(float(self.entry_time)))
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[tuple[str, object]]:
         for k, v in self.__dict__.items():
             if k == "service_description":
                 if self.is_service:
@@ -96,7 +98,7 @@ def get_comments(
 
     q = comments_query().filter(query) if query else comments_query()
 
-    match collection_name:
+    match collection_name:  # type: ignore[exhaustive-match]
         case CollectionName.host:
             q = q.filter(Comments.is_service.equals(0))
 
@@ -111,9 +113,7 @@ def get_comments(
 
     connection.prepend_site = True
 
-    results = {com["id"]: Comment(**com) for com in q.iterate(connection)}
-
-    return results
+    return {com["id"]: Comment(**com) for com in q.iterate(connection)}
 
 
 def add_host_comment_by_query(
@@ -134,7 +134,7 @@ def add_host_comment_by_query(
         raise CommentQueryException
 
     for site, host in hosts:
-        connection.command_obj(
+        LivestatusClient(connection).command(
             AddHostComment(host_name=host, comment=comment, persistent=persistent, user=user),
             site,
         )
@@ -169,17 +169,8 @@ def add_host_comment(
 
         user:
 
-    Examples:
-
-        >>> from cmk.gui.session import SuperUserContext
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> cmd = "COMMAND [...] ADD_HOST_COMMENT;example.com;0;;test"
-        >>> with simple_expect() as live, SuperUserContext():
-        ...     _ = live.expect_query(cmd, match_type="ellipsis")
-        ...     add_host_comment(live, 'example.com', 'test', "NO_SITE")
-
     """
-    connection.command_obj(
+    LivestatusClient(connection).command(
         AddHostComment(host_name=host_name, user=user, persistent=persistent, comment=comment),
         site_id,
     )
@@ -237,19 +228,9 @@ def add_service_comment(
 
         user:
 
-    Examples:
-
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> from cmk.gui.session import SuperUserContext
-        >>> cmd = "COMMAND [...] ADD_SVC_COMMENT;example.com;CPU Load;0;;test"
-        >>> with simple_expect() as live, SuperUserContext():
-        ...     _ = live.expect_query(cmd, match_type="ellipsis")
-        ...     add_service_comment(live, 'example.com', 'CPU Load', 'test', "NO_SITE")
-
-
     """
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         AddServiceComment(
             host_name=host_name,
             description=service_description,
@@ -293,18 +274,9 @@ def delete_host_comment(
         site_id:
             The site name
 
-    Examples:
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> from cmk.gui.session import SuperUserContext
-
-        >>> cmd = "COMMAND [...] DEL_HOST_COMMENT;1234"
-        >>> expect = simple_expect(cmd, match_type="ellipsis")
-        >>> with expect as live, SuperUserContext():
-        ...     delete_host_comment(live, 1234, "NO_SITE")
-
     """
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         DeleteHostComment(comment_id=comment_id),
         site_id,
     )
@@ -325,18 +297,9 @@ def delete_service_comment(
         site_id:
             The site name
 
-    Examples:
-        >>> from cmk.gui.livestatus_utils.testing import simple_expect
-        >>> from cmk.gui.session import SuperUserContext
-
-        >>> cmd = "COMMAND [...] DEL_SVC_COMMENT;1234"
-        >>> expect = simple_expect(cmd, match_type="ellipsis")
-        >>> with expect as live, SuperUserContext():
-        ...     delete_service_comment(live, 1234, "NO_SITE")
-
     """
 
-    connection.command_obj(
+    LivestatusClient(connection).command(
         DeleteServiceComment(comment_id=comment_id),
         site_id,
     )

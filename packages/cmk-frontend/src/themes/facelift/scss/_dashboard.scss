@@ -3,13 +3,13 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-@use "_mixins" as *;
+@use '_mixins' as *;
 
 /* Styles used by the dashboard only */
 body.dashboard {
   overflow: hidden;
 
-  &.main div#main_page_content:not(.simplebar-scrollable-x) {
+  &.main div#main_page_content {
     padding-bottom: 0;
   }
 
@@ -23,6 +23,12 @@ body.dashboard {
       background-size: 20px;
     }
   }
+}
+
+// Would eat the few pixels of slack that keep the viewport-sized dashboard
+// scrollbar-free, letting a horizontal scrollbar pull in a vertical one.
+#main_page_content:has(div#dashboard) {
+  padding-bottom: 0;
 }
 
 div#dashboard {
@@ -115,13 +121,6 @@ div.dashlet {
     transform: scale(0.8, 0.8);
     transform-origin: center;
   }
-
-  div.graph > div.v_axis_label {
-    position: absolute;
-    top: 50%;
-    left: 10px;
-    transform: rotate(-90deg) translateX(50%);
-  }
 }
 
 div.dashlet > div.title span {
@@ -133,12 +132,6 @@ div.dashlet > div.title span {
 /* Inside a dashlet, we need a different color here in order to see a difference w.r.t. the title*/
 div.dashlet div.success {
   background-color: $base-color;
-}
-
-div.dashlet_inner div.stats table.hoststats a,
-div.dashlet_inner div.stats table.hoststats body.main .popup_menu span,
-body.main .popup_menu div.dashlet_inner div.stats table.hoststats span {
-  color: $font-color;
 }
 
 div.dashlet_inner div.stats {
@@ -157,15 +150,22 @@ div.dashlet_inner div.stats {
   }
 }
 
-div.site_overview div.dashlet_inner,
-div.average_scatterplot div.dashlet_inner {
-  overflow: visible;
-}
-
 body.main.dashlet {
   padding: 8px;
   background-color: $dashlet-body-bg-color;
   box-sizing: border-box;
+
+  // Widget iframes render through the same main-navigation entry point as full
+  // pages, so their kiosk document also wraps the content in #content_area.
+  // That wrapper is main-page chrome and has no place inside a widget: its
+  // height: 100% / overflow: hidden clamps and clips the content between
+  // #dashlet_content_wrapper (the scroll container) and the view, so
+  // the widget stops scrolling, and its background / padding-left leak page
+  // chrome into the widget. Dropping the box from the layout makes the widget
+  // behave as it did before #content_area was introduced.
+  #content_area {
+    display: contents;
+  }
 
   div#row_info {
     display: none;
@@ -192,39 +192,34 @@ body.main.dashlet {
     overflow: hidden;
     background-color: $dashlet-inner-bg-color;
 
-    div#dashlet_content_wrapper[data-simplebar="init"] {
+    div#dashlet_content_wrapper {
       height: 100%;
       overflow: auto;
 
-      &.simplebar-scrollable-x div#data_container {
-        padding-bottom: $simplebar-track-width;
-      }
-
-      &.simplebar-scrollable-y div#data_container {
-        padding-right: $simplebar-track-width;
-      }
-
-      > div.simplebar-track.simplebar-horizontal {
-        height: $simplebar-track-width;
-
-        div.simplebar-scrollbar:before {
-          top: 3px;
-        }
+      div.click_shield {
+        pointer-events: none;
       }
     }
   }
 }
 
-div[id^="dashlet"] div.dashlet_inner > div {
+body.dashboard_public_view {
+  // Override the browser's pointer cursor on links — navigation is disabled here.
+  .dashlet a {
+    cursor: default;
+  }
+}
+
+div[id^='dashlet'] div.dashlet_inner > div {
   box-sizing: border-box;
   transition: 0.15s ease-in-out;
 }
 
-div[id^="dashlet"] div.title + div.dashlet_inner > div {
+div[id^='dashlet'] div.title + div.dashlet_inner > div {
   border-radius: 0;
 }
 
-iframe[id^="dashlet_iframe"] {
+iframe[id^='dashlet_iframe'] {
   background: $bg-color-secondary;
   transition: 0.15s ease-in-out;
 }
@@ -268,22 +263,22 @@ div.dashlet.edit {
       cursor: pointer;
       background-repeat: no-repeat;
       background-size: $dashlet-editor-icon-size;
-      border-radius: 5px;
+      border-radius: $theme-border-radius;
 
       &:hover {
         opacity: 0.7;
       }
 
       &.edit {
-        background-image: url("images/dashlet_edit.svg");
+        background-image: url('images/dashlet_edit.svg');
       }
 
       &.clone {
-        background-image: url("images/dashlet_clone.svg");
+        background-image: url('images/dashlet_clone.svg');
       }
 
       &.del {
-        background-image: url("images/dashlet_delete.svg");
+        background-image: url('images/dashlet_delete.svg');
       }
     }
   }
@@ -306,13 +301,13 @@ div.dashlet.edit {
       color: $font-color-light-bg;
       text-align: center;
       background-color: $success;
-      border-radius: 12px;
+      border-radius: $theme-border-radius;
 
       &.anchor_image {
         width: 15px;
         height: 15px;
         padding: 0;
-        background-image: url("images/dashlet_anchor.svg");
+        background-image: url('../facelift/images/dashlet_anchor.svg');
         background-repeat: no-repeat;
       }
     }
@@ -454,7 +449,7 @@ div.dashlet.edit {
 }
 
 div#dashboard.grid {
-  background-image: url("images/dashboard_grid.png");
+  background-image: url('../facelift/images/dashboard_grid.png');
 }
 
 .sizer {
@@ -466,7 +461,7 @@ div#dashboard.grid {
   margin: 4px auto;
   text-align: center;
   cursor: pointer;
-  border-radius: 12px;
+  border-radius: $theme-border-radius;
   box-sizing: border-box;
 
   &.max {
@@ -499,7 +494,7 @@ div#dashboard.grid {
     width: 10px;
     height: 10px;
     margin: auto;
-    background-image: url("images/dashlet_resize.svg");
+    background-image: url('../facelift/images/dashlet_resize.svg');
     background-repeat: no-repeat;
   }
 }
@@ -521,7 +516,7 @@ div#dashboard.grid {
     &.circle_handle {
       width: $dashlet-resize-handle-height;
       height: $dashlet-resize-handle-width;
-      border-radius: 0 $dashlet-resize-handle-width $dashlet-resize-handle-width 0;
+      border-radius: 0 $theme-border-radius $theme-border-radius 0;
 
       .resize_image {
         transform: rotate(90deg);
@@ -541,7 +536,7 @@ div#dashboard.grid {
     &.circle_handle {
       width: $dashlet-resize-handle-height;
       height: $dashlet-resize-handle-width;
-      border-radius: $dashlet-resize-handle-width 0 0 $dashlet-resize-handle-width;
+      border-radius: $theme-border-radius 0 0 $theme-border-radius;
 
       .resize_image {
         transform: rotate(-90deg);
@@ -572,7 +567,7 @@ div#dashboard.grid {
     &.circle_handle {
       width: $dashlet-resize-handle-width;
       height: $dashlet-resize-handle-height;
-      border-radius: 0 0 $dashlet-resize-handle-width $dashlet-resize-handle-width;
+      border-radius: 0 0 $theme-border-radius $theme-border-radius;
 
       .resize_image {
         transform: rotate(180deg);
@@ -592,7 +587,7 @@ div#dashboard.grid {
     &.circle_handle {
       width: $dashlet-resize-handle-width;
       height: $dashlet-resize-handle-height;
-      border-radius: $dashlet-resize-handle-width $dashlet-resize-handle-width 0 0;
+      border-radius: $theme-border-radius $theme-border-radius 0 0;
 
       div.slim_controls & {
         width: $dashlet-resize-handle-width-slim;
@@ -632,25 +627,6 @@ div#dashboard.grid {
   cursor: sw-resize;
 }
 
-.dashlet.pnpgraph .dashlet_inner {
-  color: $font-color;
-  text-align: left;
-  background-color: $dashlet-inner-bg-color;
-}
-
-.dashlet.pnpgraph .graph {
-  border: none;
-  box-shadow: none;
-}
-
-.dashlet.pnpgraph .container {
-  background-color: $dashlet-inner-bg-color;
-}
-
-.dashlet.pnpgraph div.title a {
-  color: $font-color;
-}
-
 svg {
   .title,
   .single_value,
@@ -683,23 +659,6 @@ svg {
       fill: $gauge-single-value-color;
     }
   }
-
-  .inventory {
-    foreignObject > div {
-      width: 100%;
-      height: 100%;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-
-      & > div {
-        width: 100%;
-        font-weight: $font-weight-bold;
-        text-align: center;
-        overflow-wrap: break-word;
-      }
-    }
-  }
 }
 
 svg.renderer {
@@ -717,214 +676,5 @@ svg.renderer {
 div.dashlet.nodata {
   > div.dashlet_inner div.msg {
     padding: 10px;
-  }
-}
-
-div.site_overview,
-div.alert_overview,
-div.stats_dashlet {
-  g.element_box:hover {
-    path + path {
-      fill-opacity: 0.96;
-    }
-  }
-
-  div.tooltip {
-    h3 {
-      margin-top: 2px;
-      margin-bottom: 2px;
-    }
-
-    td.color {
-      width: 10px;
-
-      &.critical {
-        background-color: $hexagon-critical-color;
-      }
-
-      &.unknown {
-        background-color: $hexagon-unknown-color;
-      }
-
-      &.warning {
-        background-color: $color-state-1-background;
-      }
-
-      &.downtime {
-        background-color: $hexagon-downtime-color;
-      }
-
-      &.ok {
-        background-color: $success;
-      }
-    }
-
-    td.count {
-      padding-left: 4px;
-      text-align: right;
-      vertical-align: top;
-    }
-  }
-
-  path.hexagon.hexagon_0 {
-    stroke: $grey-3;
-  }
-
-  path.hexagon {
-    &.critical,
-    &.down {
-      fill: $hexagon-critical-color;
-      fill-opacity: 0.8;
-      stroke: $hexagon-critical-color;
-    }
-
-    &.unknown,
-    &.unreachable {
-      fill: $hexagon-unknown-color;
-      fill-opacity: 0.8;
-      stroke: $hexagon-unknown-color;
-    }
-
-    &.warning {
-      fill: $color-state-1-background;
-      fill-opacity: 0.6;
-      stroke: $color-state-1-background;
-    }
-
-    &.downtime {
-      fill: $hexagon-downtime-color;
-      fill-opacity: 0.6;
-      stroke: $hexagon-downtime-color;
-    }
-
-    &.host_down {
-      fill: $hexagon-host-down-color;
-      fill-opacity: 0.5;
-      stroke: $hexagon-host-down-color;
-    }
-
-    &.ok {
-      fill: $success;
-      fill-opacity: 0.06;
-      stroke: $success;
-      stroke-opacity: 0.9;
-    }
-  }
-
-  g.element_box.host_element path.hexagon,
-  path.hexagon.host_element {
-    fill-opacity: 0.8;
-    stroke-opacity: 0.8;
-
-    &.ok {
-      fill: $host-hexagon-ok-stroke-color;
-      stroke: none;
-
-      + path.up:hover,
-      &:hover + path.up {
-        fill-opacity: 0.6;
-      }
-    }
-
-    &.up {
-      fill: $headline-color;
-      fill-opacity: 0.85;
-      stroke: none;
-    }
-  }
-
-  path.icon_element {
-    fill: $headline-color;
-    stroke-dasharray: 3, 3;
-    stroke: $grey-3;
-  }
-}
-
-div.stats_dashlet {
-  height: 100%;
-
-  path.hexagon.empty {
-    fill: $hexagon-empty-color;
-    fill-opacity: $hexagon-empty-fill-opacity;
-    stroke: $hexagon-empty-stroke-color;
-    stroke-opacity: $hexagon-empty-stroke-opacity;
-  }
-
-  div.stats_table {
-    position: absolute;
-    right: 0;
-
-    table {
-      pointer-events: all;
-      border-collapse: collapse;
-    }
-
-    td {
-      padding: 3px;
-    }
-
-    td:last-child {
-      width: 115px; // aligns the host and service stats tables
-    }
-
-    a {
-      text-decoration: none;
-      cursor: pointer;
-
-      &.box {
-        display: inline-block;
-        width: $spacing-half;
-        height: 14px;
-        padding: 0;
-        background-color: $font-color;
-        border-radius: $theme-border-radius;
-
-        &.critical {
-          background-color: $hexagon-critical-color;
-        }
-
-        &.unknown {
-          background-color: $hexagon-unknown-color;
-        }
-
-        &.warning {
-          background-color: $color-state-1-background;
-        }
-
-        &.downtime {
-          background-color: $hexagon-downtime-color;
-        }
-
-        &.host_down {
-          background-color: $hexagon-host-down-color;
-        }
-
-        &.ok {
-          background-color: $success;
-        }
-      }
-
-      &.count {
-        float: right;
-      }
-
-      &.count:hover,
-      &.text:hover {
-        color: $font-color-green;
-      }
-    }
-
-    .warning {
-      background-color: transparent;
-    }
-  }
-
-  &.hoststats div.stats_table,
-  &.eventstats div.stats_table {
-    top: 44px;
-  }
-
-  &.servicestats div.stats_table {
-    top: 28px;
   }
 }

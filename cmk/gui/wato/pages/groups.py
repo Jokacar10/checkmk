@@ -3,13 +3,16 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import abc
 from collections.abc import Collection, Iterator, Sequence
+from typing import override
 
 import cmk.utils.paths
-from cmk.ccc import version
+from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
-from cmk.ccc.version import edition_supports_nagvis
+from cmk.ccc.version import Edition, edition_supports_nagvis
 from cmk.gui import forms, userdb
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
@@ -20,6 +23,7 @@ from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.inventory import vs_element_inventory_visible_raw_path, vs_inventory_path_or_keys_help
+from cmk.gui.logged_in import user
 from cmk.gui.page_menu import (
     make_simple_form_page_menu,
     make_simple_link,
@@ -29,12 +33,12 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.table import Table, table_element
-from cmk.gui.type_defs import ActionResult, PermissionName
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import make_confirm_delete_link, makeactionuri, makeuri
 from cmk.gui.valuespec import (
     CascadingDropdown,
     Dictionary,
@@ -44,13 +48,27 @@ from cmk.gui.valuespec import (
     ListOfStrings,
 )
 from cmk.gui.watolib import groups
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.groups_io import (
     load_contact_group_information,
     load_host_group_information,
     load_service_group_information,
 )
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
 from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.gui.watolib.sidebar_reload import sidebar_reload_change_hook
+from cmk.livestatus_client import SiteConfigurations
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeactionuri, makeuri, makeuri_contextless
 
 
 def register(mode_registry: ModeRegistry) -> None:
@@ -66,24 +84,25 @@ class ModeGroups(WatoMode, abc.ABC):
     @property
     @abc.abstractmethod
     def type_name(self) -> GroupType:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _rules_url(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._groups = self._load_groups()
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -96,10 +115,12 @@ class ModeGroups(WatoMode, abc.ABC):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add group"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
-                                        folder_preserving_link(
-                                            [("mode", "edit_%s_group" % self.type_name)]
+                                        makeuri_contextless(
+                                            request,
+                                            [("mode", "edit_%s_group" % self.type_name)],
+                                            filename="wato.py",
                                         )
                                     ),
                                     is_shortcut=True,
@@ -112,7 +133,7 @@ class ModeGroups(WatoMode, abc.ABC):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Rules"),
-                                    icon_name="rulesets",
+                                    icon_name=StaticIcon(IconNames.rulesets),
                                     item=make_simple_link(self._rules_url()),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -136,18 +157,21 @@ class ModeGroups(WatoMode, abc.ABC):
             inpage_search=PageMenuSearch(),
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             request.del_var("_transid")
             return redirect(makeuri(request=request, addvars=list(request.itervars())))
 
         if request.var("_delete"):
             delname = request.get_ascii_input_mandatory("_delete")
-            usages = groups.find_usages_of_group(delname, self.type_name)
+            tree = make_folder_tree(config)
+            usages = groups.find_usages_of_group(tree, delname, self.type_name)
 
             if usages:
                 message = "<b>{}</b><br>{}:<ul>".format(
-                    _("You cannot delete this %s group.") % self.type_name,
+                    _("You cannot delete this %(type_name)s group.")
+                    % {"type_name": self.type_name},
                     _("It is still in use by"),
                 )
                 for title, link in usages:
@@ -158,8 +182,14 @@ class ModeGroups(WatoMode, abc.ABC):
             groups.delete_group(
                 delname,
                 self.type_name,
+                tree=tree,
                 pprint_value=config.wato_pprint_config,
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
             self._groups = self._load_groups()
 
@@ -176,31 +206,42 @@ class ModeGroups(WatoMode, abc.ABC):
         pass
 
     def _show_row_cells(
-        self, nr: int, table: Table, name: GroupName, group: GroupSpec, config: Config
+        self,
+        nr: int,
+        table: Table,
+        name: GroupName,
+        group: GroupSpec,
+        config: Config,  # noqa: ARG002
     ) -> None:
         table.cell("#", css=["narrow nowrap"])
         html.write_text_permissive(nr)
 
         table.cell(_("Actions"), css=["buttons"])
-        edit_url = folder_preserving_link(
-            [("mode", "edit_%s_group" % self.type_name), ("edit", name)]
+        edit_url = makeuri_contextless(
+            request,
+            [("mode", "edit_%s_group" % self.type_name), ("edit", name)],
+            filename="wato.py",
         )
         delete_url = make_confirm_delete_link(
-            url=makeactionuri(request, transactions, [("_delete", name)]),
-            title=_("Delete %s group #%d") % (self.type_name, nr),
+            i18n=_,
+            url=makeactionuri(request, transactions.get(), [("_delete", name)]),
+            title=_("Delete %(type_name)s group #%(nr)d") % {"type_name": self.type_name, "nr": nr},
             suffix=group["alias"],
-            message=_("Name: %s") % name,
+            message=_("Name: %(name)s") % {"name": name},
         )
-        clone_url = folder_preserving_link(
-            [("mode", "edit_%s_group" % self.type_name), ("clone", name)]
+        clone_url = makeuri_contextless(
+            request,
+            [("mode", "edit_%s_group" % self.type_name), ("clone", name)],
+            filename="wato.py",
         )
-        html.icon_button(edit_url, _("Properties"), "edit")
-        html.icon_button(clone_url, _("Create a copy of this group"), "clone")
-        html.icon_button(delete_url, _("Delete"), "delete")
+        html.icon_button(edit_url, _("Properties"), StaticIcon(IconNames.edit))
+        html.icon_button(clone_url, _("Create a copy of this group"), StaticIcon(IconNames.clone))
+        html.icon_button(delete_url, _("Delete"), StaticIcon(IconNames.delete))
 
         table.cell(_("Name"), name)
         table.cell(_("Alias"), group["alias"])
 
+    @override
     def page(self, config: Config) -> None:
         if not self._groups:
             self._page_no_groups()
@@ -208,7 +249,7 @@ class ModeGroups(WatoMode, abc.ABC):
 
         self._collect_additional_data()
 
-        with table_element(self.type_name + "groups") as table:
+        with table_element(self.type_name + "groups", limit=config.table_row_limit) as table:
             for nr, (name, group) in enumerate(
                 sorted(self._groups.items(), key=lambda x: x[1]["alias"])
             ):
@@ -220,20 +261,21 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
     @property
     @abc.abstractmethod
     def type_name(self) -> GroupType:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
-    def __init__(self) -> None:
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
         self._name: GroupName | None = None
         self._new = False
         self.group: GroupSpec = {}
         self._groups: dict[GroupName, GroupSpec] = self._load_groups()
 
-        super().__init__()
+        super().__init__(edition, ctx)
 
+    @override
     def _from_vars(self) -> None:
         edit_group = request.get_ascii_input("edit")  # missing -> new group
         self._name = GroupName(edit_group) if edit_group else None
@@ -261,10 +303,11 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
     def _determine_additional_group_data(self) -> None:
         pass
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("%s_groups" % self.type_name))
 
         alias = request.get_str_input_mandatory("alias").strip()
@@ -279,7 +322,12 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
                 self.type_name,
                 self.group,
                 pprint_value=config.wato_pprint_config,
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
         else:
             assert self._name is not None
@@ -288,7 +336,12 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
                 self.type_name,
                 self.group,
                 pprint_value=config.wato_pprint_config,
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
 
         return redirect(mode_url("%s_groups" % self.type_name))
@@ -296,11 +349,13 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
     def _show_extra_page_elements(self) -> None:
         pass
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Group"), breadcrumb, form_name="group", button_name="_save"
         )
 
+    @override
     def page(self, config: Config) -> None:
         with html.form_context("group", method="POST"):
             forms.header(_("Properties"))
@@ -312,7 +367,7 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
                 )
             )
             if self._new:
-                html.text_input("name", size=50)
+                html.text_input(varname="name", size=50)
                 html.set_focus("name")
             else:
                 html.write_text_permissive(self._name)
@@ -320,7 +375,7 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
 
             forms.section(_("Alias"), is_required=True)
             html.help(_("An alias or description of this group."))
-            html.text_input("alias", self.group["alias"], size=50)
+            html.text_input(varname="alias", default_value=self.group["alias"], size=50)
 
             self._show_extra_page_elements()
 
@@ -330,105 +385,140 @@ class ABCModeEditGroup(WatoMode, abc.ABC):
 
 class ModeHostgroups(ModeGroups):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "host"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "host_groups"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["groups"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_host_group_information()
 
+    @override
     def title(self) -> str:
         return _("Host groups")
 
+    @override
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
         yield PageMenuEntry(
             title=_("Service groups"),
-            icon_name="servicegroups",
-            item=make_simple_link(folder_preserving_link([("mode", "service_groups")])),
+            icon_name=StaticIcon(IconNames.servicegroups),
+            item=make_simple_link(
+                makeuri_contextless(request, [("mode", "service_groups")], filename="wato.py")
+            ),
         )
 
+    @override
     def _rules_url(self) -> str:
-        return folder_preserving_link([("mode", "edit_ruleset"), ("varname", "host_groups")])
+        return makeuri_contextless(
+            request, [("mode", "edit_ruleset"), ("varname", "host_groups")], filename="wato.py"
+        )
 
 
 class ModeServicegroups(ModeGroups):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "service"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "service_groups"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["groups"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_service_group_information()
 
+    @override
     def title(self) -> str:
         return _("Service groups")
 
+    @override
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
         yield PageMenuEntry(
             title=_("Host groups"),
-            icon_name="hostgroups",
-            item=make_simple_link(folder_preserving_link([("mode", "host_groups")])),
+            icon_name=StaticIcon(IconNames.hostgroups),
+            item=make_simple_link(
+                makeuri_contextless(request, [("mode", "host_groups")], filename="wato.py")
+            ),
         )
 
+    @override
     def _rules_url(self) -> str:
-        return folder_preserving_link([("mode", "edit_ruleset"), ("varname", "service_groups")])
+        return makeuri_contextless(
+            request, [("mode", "edit_ruleset"), ("varname", "service_groups")], filename="wato.py"
+        )
 
 
 class ModeContactgroups(ModeGroups):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "contact"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "contact_groups"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["users"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_contact_group_information()
 
+    @override
     def title(self) -> str:
         # TODO: Move to constructor (incl. _collect_additional_data)
         self._members: dict[GroupName, list[tuple[UserId, str]]] = {}
         return _("Contact groups")
 
+    @override
     def _page_menu_entries_related(self) -> Iterator[PageMenuEntry]:
         yield PageMenuEntry(
             title=_("Users"),
-            icon_name="users",
-            item=make_simple_link(folder_preserving_link([("mode", "users")])),
+            icon_name=StaticIcon(IconNames.users),
+            item=make_simple_link(
+                makeuri_contextless(request, [("mode", "users")], filename="wato.py")
+            ),
         )
 
+    @override
     def _rules_url(self) -> str:
-        return folder_preserving_link(
-            [("mode", "rule_search"), ("filled_in", "search"), ("search", "contactgroups")]
+        return makeuri_contextless(
+            request,
+            [("mode", "rule_search"), ("filled_in", "search"), ("search", "contactgroups")],
+            filename="wato.py",
         )
 
+    @override
     def _collect_additional_data(self) -> None:
         users = userdb.load_users()
         self._members = {}
-        for userid, user in users.items():
-            cgs = user.get("contactgroups", [])
+        for userid, user_spec in users.items():
+            cgs = user_spec.get("contactgroups", [])
             for cg in cgs:
-                self._members.setdefault(cg, []).append((userid, user.get("alias", userid)))
+                self._members.setdefault(cg, []).append((userid, user_spec.get("alias", userid)))
 
+    @override
     def _show_row_cells(
         self, nr: int, table: Table, name: GroupName, group: GroupSpec, config: Config
     ) -> None:
@@ -439,7 +529,9 @@ class ModeContactgroups(ModeGroups):
                 [
                     HTMLWriter.render_a(
                         alias,
-                        href=folder_preserving_link([("mode", "edit_user"), ("edit", userid)]),
+                        href=makeuri_contextless(
+                            request, [("mode", "edit_user"), ("edit", userid)], filename="wato.py"
+                        ),
                     )
                     for userid, alias in self._members.get(name, [])
                 ]
@@ -449,24 +541,30 @@ class ModeContactgroups(ModeGroups):
 
 class ModeEditServicegroup(ABCModeEditGroup):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "service"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_service_group"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeServicegroups
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["groups"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_service_group_information()
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add service group")
@@ -475,24 +573,30 @@ class ModeEditServicegroup(ABCModeEditGroup):
 
 class ModeEditHostgroup(ABCModeEditGroup):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "host"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_host_group"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeHostgroups
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["groups"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_host_group_information()
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add host group")
@@ -501,29 +605,36 @@ class ModeEditHostgroup(ABCModeEditGroup):
 
 class ModeEditContactgroup(ABCModeEditGroup):
     @property
+    @override
     def type_name(self) -> GroupType:
         return "contact"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_contact_group"
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeContactgroups
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["users"]
 
+    @override
     def _load_groups(self) -> dict[GroupName, GroupSpec]:
         return load_contact_group_information()
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add contact group")
         return _("Edit contact group")
 
+    @override
     def _determine_additional_group_data(self) -> None:
         super()._determine_additional_group_data()
 
@@ -536,31 +647,29 @@ class ModeEditContactgroup(ABCModeEditGroup):
         if permitted_inventory_paths:
             self.group["inventory_paths"] = permitted_inventory_paths
 
-        if edition_supports_nagvis(version.edition(cmk.utils.paths.omd_root)):
+        if edition_supports_nagvis(self._edition):
             permitted_maps = self._vs_nagvis_maps().from_html_vars("nagvis_maps")
             self._vs_nagvis_maps().validate_value(permitted_maps, "nagvis_maps")
             if permitted_maps:
                 self.group["nagvis_maps"] = permitted_maps
 
+    @override
     def _show_extra_page_elements(self) -> None:
         super()._show_extra_page_elements()
 
         forms.header(_("Permissions"))
-        forms.section(_("Permitted HW/SW Inventory paths"))
+        forms.section(_("Permitted HW/SW inventory paths"))
         self._vs_inventory_paths_and_keys().render_input(
             "inventory_paths", self.group.get("inventory_paths")
         )
 
-        if (
-            edition_supports_nagvis(version.edition(cmk.utils.paths.omd_root))
-            and self._get_nagvis_maps()
-        ):
+        if edition_supports_nagvis(self._edition) and self._get_nagvis_maps():
             forms.section(_("Access to NagVis Maps"))
             html.help(_("Configure access permissions to NagVis maps."))
             self._vs_nagvis_maps().render_input("nagvis_maps", self.group.get("nagvis_maps", []))
 
     def _vs_inventory_paths_and_keys(self) -> CascadingDropdown:
-        def vs_choices(title):
+        def vs_choices(title: str) -> CascadingDropdown:
             return CascadingDropdown(
                 title=title,
                 choices=[
@@ -623,3 +732,23 @@ class ModeEditContactgroup(ABCModeEditGroup):
             if f.name[0] != "." and f.name.endswith(".cfg"):
                 maps.append((f.name[:-4], f.name[:-4]))
         return sorted(maps)
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return PendingChanges(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        store=PendingChangesStore(),
+        hooks=(
+            make_audit_log_change_hook(use_git=use_git),
+            sidebar_reload_change_hook,
+            index_update_change_hook,
+        ),
+    )

@@ -6,6 +6,7 @@
 """This script checks the deps before and after running `make relock_venv` and writes the diff to a
 file to be then picked up as git commit message."""
 
+import argparse
 import re
 import subprocess
 from dataclasses import dataclass
@@ -42,11 +43,12 @@ class RequriementsTxtParser:
                 assert line.strip().startswith("--index-url")
                 continue
 
-            name_version = line.replace(" @ git+", "==git+").split(maxsplit=1)[0]
+            # e.g. pyjwt[crypto], pydantic-ai-slim[anthropic, openai]
+            stripped_line = re.sub(r"\[[^\]]+\]", "", line.strip())
+            name_version = stripped_line.replace(" @ git+", "==git+").split(maxsplit=1)[0]
             name, version = name_version.split("==", 1)
             info = Info(
-                # e.g. pyjwt[crypto]
-                name=re.sub(r"\[\w+\]", "", name),
+                name=name,
                 version=version,
                 hashes=[],
             )
@@ -98,21 +100,77 @@ def test_diff() -> None:
     )
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Update Python libraries and make a nice commit message"
+    )
+    parser.add_argument(
+        "--commit", action="store_true", help="Call git commit with the generated message"
+    )
+    parser.add_argument(
+        "--package", action="append", dest="packages", help="Only update the given package(s)"
+    )
+    return parser.parse_args()
+
+
+def _get_lock_files() -> list[str]:
+    return [
+        filename
+        for filename in subprocess.check_output(
+            [
+                "bazel",
+                "cquery",
+                'kind("source file", deps(//:lock_python_requirements))',
+                "--output=files",
+            ],
+            text=True,
+        ).splitlines()
+        if filename.endswith("requirements.txt")
+    ]
+
+
 def _main() -> None:
+    args = _parse_args()
     requirements_txt_path = Path("requirements.txt")
     before = RequriementsTxtParser.parse(requirements_txt_path)
-    requirements_txt_path.write_text("")
-    subprocess.check_call(["bazel", "run", "//:lock_python_requirements"])
+    if args.packages:
+        subprocess.check_call(
+            ["bazel", "run", "//:lock_python_requirements", "--"]
+            + [*("--upgrade-package", p) for p in args.packages]
+        )
+    else:
+        requirements_txt_path.write_text("")
+        subprocess.check_call(["bazel", "mod", "deps", "--lockfile_mode=update"])
+        subprocess.check_call(["bazel", "run", "//:lock_python_requirements"])
+
+    subprocess.check_call(["bazel", "mod", "deps", "--lockfile_mode=update"])
     after = RequriementsTxtParser.parse(requirements_txt_path)
-    # there is also a omd/requirements_lock.txt file, it looks like it will vanish soon
-    # I'm not sure how we would want to update that anyways. Special commit or all in one?
-    # Therefore let's keep it simple for now.
-    # Relocking would work like this:
-    # echo > omd/requirements_lock.txt; bazel run //omd:requirements_lock
     with open(".git-commit-msg", "w") as f:
-        f.write("Update Python libraries\n\n")
+        if args.packages:
+            f.write(f"Update Python libraries: {', '.join(args.packages)}\n\n")
+        else:
+            f.write("Update Python libraries\n\n")
         f.write(_diff(before.info, after.info))
-    print("git commit -F .git-commit-msg")
+
+    subprocess.check_call(
+        ["bazel", "run", "--cmk_edition=ultimate", "//omd/dependency_management:research_licenses"]
+    )
+
+    if args.commit:
+        subprocess.check_call(
+            [
+                "git",
+                "add",
+            ]
+            + _get_lock_files()
+            + [
+                "MODULE.bazel.lock",
+                "omd/dependency_management/automatically_researched_licenses.json",
+            ]
+        )
+        subprocess.check_call(["git", "commit", "-F", ".git-commit-msg"])
+    else:
+        print("git commit -F .git-commit-msg")  # noqa: T201  # It's OK for scripts to print()
 
 
 if __name__ == "__main__":

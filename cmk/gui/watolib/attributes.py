@@ -3,12 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from types import NoneType
 from typing import Literal
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.gui.form_specs.converter import SimplePassword
-from cmk.gui.form_specs.private import not_empty
+from cmk.gui.form_specs.unstable import not_empty
 from cmk.gui.i18n import _
 from cmk.gui.valuespec import (
     Alternative,
@@ -22,6 +23,7 @@ from cmk.gui.valuespec import (
     ValueSpec,
     ValueSpecHelp,
 )
+from cmk.rulesets.internal.form_specs import SimplePassword
 from cmk.rulesets.v1 import form_specs, Title
 
 
@@ -70,7 +72,7 @@ def create_ipmi_parameters() -> form_specs.Dictionary:
 
 def SNMPCredentials(
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     only_v3: bool = False,
     default_value: str | None = "public",
     allow_none: bool = False,
@@ -146,7 +148,7 @@ def _snmp_no_credentials_element() -> ValueSpec:
 
 def _snmpv1_v2_credentials_element() -> ValueSpec:
     return Password(
-        title=_("SNMP community (SNMP Versions 1 and 2c)"),
+        title=_("SNMP community (SNMP versions 1 and 2c)"),
         allow_empty=False,
     )
 
@@ -199,6 +201,11 @@ def _snmpv3_auth_priv_credentials_element(for_ec: bool = False) -> ValueSpec:
                 ("AES-256-Blumenthal", _("AES-256-Blumenthal")),
             ]
         )
+    else:
+        # AES-256-C is Cisco's key-localization variant of AES-256.
+        # It is supported by the SNMP-pull backends (net-snmp) but not by the EC (pysnmp).
+        # There use AES-256 instead!
+        priv_protocol_choices.append(("AES-256-C", _("AES-256-C (Cisco)")))
     elements1: list[ValueSpec] = [
         FixedValue(
             value="authPriv",

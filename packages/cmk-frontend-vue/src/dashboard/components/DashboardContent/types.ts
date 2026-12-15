@@ -1,0 +1,32 @@
+/**
+ * Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
+ * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+ * conditions defined in the file COPYING, which is part of this source code package.
+ */
+import type { DateTimeRange } from 'cmk-ui-library/components/date-time'
+
+import type { DashboardKey } from '@/dashboard/types/dashboard'
+import type {
+  EffectiveWidgetFilterContext,
+  WidgetContent,
+  WidgetGeneralSettings
+} from '@/dashboard/types/widget.ts'
+
+// General
+export interface ContentProps<T = WidgetContent> {
+  tick: number
+  range: DateTimeRange
+  widget_id: string
+  general_settings: WidgetGeneralSettings
+  content: T
+  effectiveTitle: string | undefined
+  effective_filter_context: EffectiveWidgetFilterContext
+  dashboardKey: DashboardKey
+  isPreview?: boolean
+}
+export type ContentPropsRecord = Readonly<Record<string, ContentProps>>
+
+// Ntop
+export const NTOP_TYPES: string[] = ['ntop_alerts', 'ntop_flows', 'ntop_top_talkers']
+
+export type NtopType = (typeof NTOP_TYPES)[number]

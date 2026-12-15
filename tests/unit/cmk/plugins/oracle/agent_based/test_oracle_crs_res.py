@@ -39,7 +39,7 @@ _DEFAULT_PARAMETERS_ORACLE_CRS_RES = {"number_of_nodes_not_in_target_state": (1,
 
 
 @pytest.fixture(name="string_table")
-def fixture_string_table():
+def fixture_string_table() -> StringTable:
     agent_output = """nodename|crsnode
 csslocal|NAME=ora.cluster_interconnect.haip
 csslocal|TYPE=ora.haip.type

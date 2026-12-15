@@ -5,14 +5,13 @@
 
 """Coordinates the collection and packing of snapshots"""
 
-from __future__ import annotations
-
 import logging
 import multiprocessing.pool
 import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import override
 
 import cmk.utils.paths
 from cmk import trace
@@ -28,9 +27,11 @@ from cmk.gui.watolib.config_sync import (
     replication_path_registry,
     ReplicationPath,
     ReplicationPathType,
+    snapshot_file_creator_registry,
     SnapshotSettings,
 )
-from cmk.gui.watolib.global_settings import save_site_global_settings
+from cmk.gui.watolib.global_settings import save_site_global_settings_raw
+from cmk.gui.watolib.hosts_and_folders import FolderTree
 
 tracer = trace.get_tracer()
 
@@ -38,6 +39,7 @@ tracer = trace.get_tracer()
 def make_cre_snapshot_manager(
     work_dir: str,
     site_snapshot_settings: dict[SiteId, SnapshotSettings],
+    _tree: FolderTree,
 ) -> SnapshotManager:
     return SnapshotManager(
         work_dir,
@@ -85,7 +87,7 @@ def _clone_site_config_directory(
     snapshot_settings: SnapshotSettings,
     origin_site_work_dir: str,
 ) -> None:
-    site_logger.debug("Processing site %s", site_id)
+    site_logger.debug("Processing site %(site_id)s", {"site_id": site_id})
 
     if os.path.exists(snapshot_settings.work_dir):
         shutil.rmtree(snapshot_settings.work_dir)
@@ -102,6 +104,7 @@ def _clone_site_config_directory(
 
 
 class CRESnapshotDataCollector(ABCSnapshotDataCollector):
+    @override
     def prepare_snapshot_files(self) -> None:
         """Collect the files to be synchronized for all sites
 
@@ -127,7 +130,7 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
             self._site_snapshot_settings.items(), key=lambda x: x[0]
         ):
             with tracer.span(f"prepare_site_{site_id}"):
-                save_site_global_settings(
+                save_site_global_settings_raw(
                     get_site_globals(site_id, snapshot_settings.site_config),
                     custom_site_path=snapshot_settings.work_dir,
                 )
@@ -137,6 +140,10 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
                 create_rabbitmq_new_definitions_file(
                     Path(snapshot_settings.work_dir), snapshot_settings.rabbitmq_definition
                 )
+                for snapshot_file_creator in snapshot_file_creator_registry.values():
+                    snapshot_file_creator.create_files(
+                        Path(snapshot_settings.work_dir), snapshot_settings.site_config
+                    )
 
     def _prepare_site_config_directory(self, site_id: SiteId) -> None:
         """
@@ -147,7 +154,7 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
           - Remove files that do not exist anymore
           - Add hard links
         """
-        self._logger.debug("Processing first site %s", site_id)
+        self._logger.debug("Processing first site %(site_id)s", {"site_id": site_id})
         snapshot_settings = self._site_snapshot_settings[site_id]
 
         # Currently we don't have an incremental sync on disk. The performance of some mkdir/link
@@ -202,10 +209,12 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
             )
             if completed_process.returncode:
                 self._logger.error(
-                    "Failed to clone files from %s to %s: %s",
-                    source_path,
-                    str(target_path),
-                    completed_process.stdout,
+                    "Failed to clone files from %(source)s to %(target)s: %(output)s",
+                    {
+                        "source": source_path,
+                        "target": str(target_path),
+                        "output": completed_process.stdout,
+                    },
                 )
                 raise MKGeneralException("Failed to create site config directory")
 
@@ -228,9 +237,18 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
         with multiprocessing.pool.ThreadPool(processes=num_threads) as copy_pool:
             copy_pool.starmap(_clone_site_config_directory, clone_args)
 
+    @override
     def get_generic_components(self) -> list[ReplicationPath]:
-        return list(replication_path_registry.values())
+        # Replication paths whose ident matches a registered `SnapshotFileCreator` are
+        # assembled per site (see `prepare_snapshot_files`), not copied 1:1 from the central
+        # site. Collecting them here would hard link the whole central tree into every site's
+        # snapshot (e.g. the certs of *all* SAML connections) and defeat the per-site
+        # selection the creator performs. They still take part in the sync delta via each
+        # site's `snapshot_components`.
+        creator_idents = set(snapshot_file_creator_registry)
+        return [p for p in replication_path_registry.values() if p.ident not in creator_idents]
 
+    @override
     def get_site_components(
         self, snapshot_settings: SnapshotSettings
     ) -> tuple[list[ReplicationPath], list[ReplicationPath]]:
@@ -239,7 +257,8 @@ class CRESnapshotDataCollector(ABCSnapshotDataCollector):
 
         for component in snapshot_settings.snapshot_components:
             if component.ident == "sitespecific":
-                # Only the site specific global files are individually handled in the non CME snapshot
+                # Only the site specific global files are individually handled in the non
+                # multi-tenancy snapshot
                 custom_site_components.append(component)
             else:
                 generic_site_components.append(component)

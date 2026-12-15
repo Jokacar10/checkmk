@@ -2,16 +2,17 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 """Configuration entities / Notification Parameter
 
 These endpoints can be used to manipulate notification parameter via the configuration
 entity API, for more information see "Configuration entities" endpoints."""
 
 from collections.abc import Mapping
-from typing import Any
 
 from cmk import fields
 from cmk.gui.http import Response
+from cmk.gui.logged_in import user
 from cmk.gui.openapi.endpoints.configuration_entity._common import (
     get_endpoint_decorator,
     list_endpoint_decorator,
@@ -24,18 +25,18 @@ from cmk.shared_typing.configuration_entity import ConfigEntityType
 
 
 class NotificationParamResponse(DomainObject):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         ConfigEntityType.notification_parameter.value,
         description="The domain type of the object.",
     )
 
 
 class NotificationParamResponseCollection(DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         ConfigEntityType.notification_parameter.value,
         description="The domain type of the objects in the collection.",
     )
-    value = fields.List(
+    value = fields.List(  # type: ignore[mutable-override]
         fields.Nested(NotificationParamResponse),
         description="A list of notification parameter objects.",
     )
@@ -44,17 +45,19 @@ class NotificationParamResponseCollection(DomainObjectCollection):
 @list_endpoint_decorator(
     ConfigEntityType.notification_parameter, NotificationParamResponseCollection
 )
-def _list_notification_parameters(params: Mapping[str, Any]) -> Response:
+def _list_notification_parameters(params: Mapping[str, object]) -> Response:
     """List existing notification parameters"""
-    return serve_configuration_entity_list(ConfigEntityType.notification_parameter, params)
+    return serve_configuration_entity_list(
+        None, ConfigEntityType.notification_parameter, params, user
+    )
 
 
 @get_endpoint_decorator(ConfigEntityType.notification_parameter)
-def _get_notification_parameter(params: Mapping[str, Any]) -> Response:
+def _get_notification_parameter(params: Mapping[str, object]) -> Response:
     """Get a notification parameter"""
-    return serve_configuration_entity(ConfigEntityType.notification_parameter, params)
+    return serve_configuration_entity(ConfigEntityType.notification_parameter, params, user)
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(_list_notification_parameters, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(_get_notification_parameter, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(_list_notification_parameters)
+    endpoint_registry.register(_get_notification_parameter)

@@ -19,7 +19,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostCondition, Topic
 
 
-def _parameter_rulespec_sles_license():
+def _parameter_rulespec_sles_license() -> Dictionary:
     return Dictionary(
         elements={
             "status": DictElement(

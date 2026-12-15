@@ -4,23 +4,24 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from cmk.gui.form_specs.private import SingleChoiceElementExtended, SingleChoiceExtended
-from cmk.gui.watolib.password_store import passwordstore_choices_without_user
+from cmk.gui.watolib.notification_parameter import migrate_webhook_url_to_password
+from cmk.rulesets.internal.form_specs import (
+    InternalProxy,
+    migrate_to_internal_proxy,
+)
 from cmk.rulesets.v1 import Help, Message, Title
 from cmk.rulesets.v1.form_specs import (
-    CascadingSingleChoice,
-    CascadingSingleChoiceElement,
-    DefaultValue,
     DictElement,
     Dictionary,
     FixedValue,
-    migrate_to_proxy,
-    Proxy,
-    String,
+    Password,
 )
 from cmk.rulesets.v1.form_specs.validators import LengthInRange, MatchRegex
 
-from ._helpers import _get_url_prefix_setting
+from ._helpers import (
+    get_url_prefix_setting,
+    validate_password_text,
+)
 
 
 def form_spec() -> Dictionary:
@@ -29,49 +30,27 @@ def form_spec() -> Dictionary:
         elements={
             "webhook_url": DictElement(
                 required=True,
-                parameter_form=CascadingSingleChoice(
+                parameter_form=Password(
                     title=Title("Splunk On-Call REST endpoint"),
-                    prefill=DefaultValue("webhook_url"),
                     help_text=Help(
-                        "Learn how to setup a REST endpoint "
+                        "Learn how to set up a REST endpoint "
                         '<a href="https://help.victorops.com/knowledge-base/victorops-restendpoint-integration/" target="_blank">here</a>.'
                         "<br />This URL can also be collected from the password store of Checkmk."
                     ),
-                    elements=[
-                        CascadingSingleChoiceElement(
-                            name="webhook_url",
-                            title=Title("Explicit"),
-                            parameter_form=String(
-                                custom_validate=[
-                                    LengthInRange(
-                                        min_value=1,
-                                        error_msg=Message("Please enter a valid REST endpoint"),
-                                    ),
-                                    MatchRegex(
-                                        regex=r"^https://alert\.victorops\.com/integrations/.+",
-                                        error_msg=Message(
-                                            "The REST endpoint must begin with "
-                                            "<tt>https://alert.victorops.com/integrations</tt>"
-                                        ),
-                                    ),
-                                ],
-                            ),
+                    migrate=migrate_webhook_url_to_password,
+                    custom_validate=[
+                        LengthInRange(
+                            min_value=1,
+                            error_msg=Message("Please enter a valid REST endpoint"),
                         ),
-                        CascadingSingleChoiceElement(
-                            name="store",
-                            title=Title("From password store"),
-                            parameter_form=SingleChoiceExtended(
-                                no_elements_text=Message(
-                                    "There are no passwords defined for this selection yet."
+                        validate_password_text(
+                            MatchRegex(
+                                regex=r"^https://alert\.victorops\.com/integrations/.+",
+                                error_msg=Message(
+                                    "The REST endpoint must begin with "
+                                    "<tt>https://alert.victorops.com/integrations</tt>"
                                 ),
-                                elements=[
-                                    SingleChoiceElementExtended(
-                                        title=Title("%s") % title, name=ident
-                                    )
-                                    for ident, title in passwordstore_choices_without_user()
-                                    if ident is not None
-                                ],
-                            ),
+                            )
                         ),
                     ],
                 ),
@@ -83,7 +62,9 @@ def form_spec() -> Dictionary:
                     help_text=Help("Ignore unverified HTTPS request warnings. Use with caution."),
                 ),
             ),
-            "proxy_url": DictElement(parameter_form=Proxy(migrate=migrate_to_proxy)),
-            "url_prefix": _get_url_prefix_setting(),
+            "proxy_url": DictElement(
+                parameter_form=InternalProxy(migrate=migrate_to_internal_proxy)
+            ),
+            "url_prefix": get_url_prefix_setting(),
         },
     )

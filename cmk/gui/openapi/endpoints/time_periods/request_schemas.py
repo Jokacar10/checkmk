@@ -3,8 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-untyped-call"
+
 from collections.abc import Callable, Collection
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 import marshmallow
 from marshmallow.utils import from_iso_time
@@ -48,7 +51,8 @@ class TimePeriodName(fields.String):
             **kwargs,
         )
 
-    def _validate(self, value):
+    @override
+    def _validate(self, value: str) -> None:
         super()._validate(value)
 
         _exists = verify_timeperiod_name_exists(value)
@@ -95,7 +99,8 @@ class TimePeriodAlias(fields.String):
             **kwargs,
         )
 
-    def _validate(self, value):
+    @override
+    def _validate(self, value: str) -> None:
         super()._validate(value)
 
         # Empty String because validation works for non-timeperiod alias & time period name is
@@ -130,7 +135,7 @@ class TimeRange(BaseSchema):
     )
 
     @marshmallow.validates_schema
-    def validate_start_before_end(self, data, **_kwargs):
+    def validate_start_before_end(self, data: Any, **_kwargs: Any) -> None:  # type: ignore[misc]
         self._validate_times(data)
         self._validate_time_order(data)
 

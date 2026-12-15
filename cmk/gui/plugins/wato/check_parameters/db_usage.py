@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary
 
 
-def _parameter_valuespec_db_usage():
+def _parameter_valuespec_db_usage() -> Dictionary:
     return Dictionary(
         elements=[
             (

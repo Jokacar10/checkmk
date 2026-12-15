@@ -15,6 +15,7 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
+import glob
 import os
 import sys
 from datetime import datetime
@@ -43,25 +44,17 @@ extensions = [
     "sphinxcontrib.plantuml",
 ]
 
-plantuml_path = os.getenv("PLANTUML_JAR_PATH")
-if not plantuml_path:
-    raise Exception("PLANTUML_JAR_PATH must be defined")
+_runfiles = os.path.dirname(sys.prefix)
+_matches = glob.glob(os.path.join(_runfiles, "plantuml+/plantuml"))
+if not _matches:
+    raise Exception("@plantuml//:plantuml must be in sphinx_build data")
 
-plantuml = " ".join(
-    [
-        "java",
-        "-Djava.awt.headless=true",
-        "-jar",
-        os.path.join(
-            plantuml_path,
-            "plantuml.jar",
-        ),
-    ]
-)
+plantuml = _matches[0]
 
 plantuml_output_format = "svg"
 
 spelling_show_suggestions = True
+spelling_warning = True
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ["_templates"]
@@ -78,11 +71,6 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 # a list of builtin themes.
 #
 html_theme = "alabaster"
-
-# Add any paths that contain custom static files (such as style sheets) here,
-# relative to this directory. They are copied after the builtin static files,
-# so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ["_static"]
 
 language = "en"
 

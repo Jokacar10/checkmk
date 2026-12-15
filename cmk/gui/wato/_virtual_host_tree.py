@@ -3,30 +3,41 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Collection, Sequence
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import nullcontext
-from typing import TypedDict
+from typing import override, TypedDict
 
 from cmk.gui import sites
 from cmk.gui.config import active_config, Config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
+from cmk.gui.pages import PageContext
 from cmk.gui.sidebar import PageHandlers, SidebarSnapin
-from cmk.gui.type_defs import HTTPVariables, VirtualHostTreeSpec
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.gui.watolib.hosts_and_folders import folder_tree, get_folder_title_path
-from cmk.utils.tags import TagGroup, TagGroupID, TagID
+from cmk.gui.type_defs import VirtualHostTreeSpec
+from cmk.gui.watolib.hosts_and_folders import (
+    FolderTree,
+    get_folder_title_path,
+    make_folder_tree,
+)
+from cmk.ruleset_matcher.tags import TagGroup, TagGroupID, TagID
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import HTTPVariable, makeuri_contextless
+
+
+def _tree_enter_action(path: Sequence[str]) -> ClickAction:
+    return ClickAction(action="virtual_host_tree_enter", arguments={"path": "|".join(path)})
 
 
 class Tree(TypedDict, total=False):
-    _children: dict[tuple[str, str | None], "Tree"]
+    _children: dict[tuple[str, str | None], Tree]
     _num_hosts: int
     _state: int
     _svc_problems: bool
@@ -34,6 +45,7 @@ class Tree(TypedDict, total=False):
 
 class VirtualHostTree(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "tag_tree"
 
@@ -63,10 +75,12 @@ class VirtualHostTree(SidebarSnapin):
         user.save_file("virtual_host_tree", {"tree": self._current_tree_id, "cwd": self._cwds})
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Virtual host tree")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _(
             "This snap-in shows tree views of your hosts based on their tag "
@@ -74,21 +88,22 @@ class VirtualHostTree(SidebarSnapin):
             "global settings of the graphical user interface (GUI)."
         )
 
+    @override
     def show(self, config: Config) -> None:
         self._load(config.virtual_host_trees)
         if not config.virtual_host_trees:
-            url = "wato.py?varname=virtual_host_trees&mode=edit_configvar"
+            url = "global_settings.py?varname=virtual_host_trees"
             html.p(
                 _(
                     "You have not defined any virtual host trees. You can do this "
-                    'in the <a href="%s" target="main">global settings</a>.'
+                    'in the <a href="%(url)s">Global settings</a>.'
                 )
-                % url
+                % {"url": url}
             )
             return
 
         self._show_tree_selection()
-        self._show_tree(config.tags.tag_groups)
+        self._show_tree(make_folder_tree(config), config.tags.tag_groups)
 
     def _show_tree_selection(self) -> None:
         with html.form_context("vtree"):
@@ -96,31 +111,32 @@ class VirtualHostTree(SidebarSnapin):
                 "vtree",
                 self._tree_choices(),
                 deflt="%s" % self._current_tree_id,
-                onchange="virtual_host_tree_changed(this)",
+                data_cmk_call_ts_function="register_virtual_host_tree_choice",
                 style="width:210px" if self._current_tree_path else None,
             )
 
             # Give chance to change one level up, if we are in a subtree
             if self._current_tree_path:
-                upurl = "javascript:virtual_host_tree_enter('%s')" % "|".join(
-                    self._current_tree_path[:-1]
+                html.icon_button(
+                    None,
+                    _("Go up one tree level"),
+                    StaticIcon(IconNames.back),
+                    click_action=_tree_enter_action(self._current_tree_path[:-1]),
                 )
-                html.icon_button(upurl, _("Go up one tree level"), "back")
 
             html.br()
-        html.final_javascript(self._javascript())
 
-    def _show_tree(self, tag_groups: Sequence[TagGroup]) -> None:
+    def _show_tree(self, folder_tree: FolderTree, tag_groups: Sequence[TagGroup]) -> None:
         tree_spec = self._trees[self._current_tree_id]["tree_spec"]
 
-        tree = self._compute_tag_tree(tree_spec, tag_groups)
+        tree = self._compute_tag_tree(folder_tree, tree_spec, tag_groups)
         html.open_div(class_="tag_tree")
         self._show_tag_tree_level(
             tree_spec, [], self._current_tree_path, _("Virtual host tree"), tree, tag_groups
         )
         html.close_div()
 
-    def _tree_choices(self):
+    def _tree_choices(self) -> list[tuple[str, str]]:
         return sorted(
             [(tree["id"], tree["title"]) for tree in self._trees.values()], key=lambda x: x[1]
         )
@@ -146,15 +162,14 @@ class VirtualHostTree(SidebarSnapin):
                 bullet += html.render_icon_button(
                     self._tag_tree_url(tree_spec, path, "svcproblems", tag_groups),
                     _("Show the service problems contained in this branch"),
-                    "svc_problems",
-                    target="main",
+                    StaticIcon(IconNames.svc_problems),
                 )
 
             if path:
                 container = foldable_container(
                     treename="tag-tree",
                     id_=".".join(map(str, path)),
-                    isopen=False,
+                    isopen=user.get_tree_state("tag-tree", ".".join(map(str, path)), False),
                     title=bullet + title,
                 )
 
@@ -166,7 +181,7 @@ class VirtualHostTree(SidebarSnapin):
                 if "_num_hosts" in subtree:
                     node_title_text += " (%d)" % subtree["_num_hosts"]
 
-                node_title = HTMLWriter.render_a(node_title_text, href=url, target="main")
+                node_title = HTMLWriter.render_a(node_title_text, href=url)
 
                 if "_children" not in subtree:
                     if self._is_tag_subdir(path, cwd):
@@ -178,8 +193,7 @@ class VirtualHostTree(SidebarSnapin):
                             html.icon_button(
                                 url,
                                 _("Show the service problems contained in this branch"),
-                                "svc_problems",
-                                target="main",
+                                StaticIcon(IconNames.svc_problems),
                             )
                         html.write_html(node_title)
                         html.br()
@@ -203,9 +217,9 @@ class VirtualHostTree(SidebarSnapin):
             class_=["tagtree"] + (["leaf"] if leaf else []) + ["statebullet", "state%d" % state],
         )
         if not leaf:
-            code = HTMLWriter.render_a(
+            code = HTMLWriter.render_action_link(
                 code,
-                href="javascript:virtual_host_tree_enter('%s');" % "|".join(path),
+                click_action=_tree_enter_action(path),
                 title=_("Display the tree only below this node"),
             )
         return code + " "
@@ -217,7 +231,7 @@ class VirtualHostTree(SidebarSnapin):
         viewname: str,
         tag_groups: Sequence[TagGroup],
     ) -> str:
-        urlvars: HTTPVariables = [
+        urlvars: list[HTTPVariable] = [
             ("view_name", viewname),
             ("filled_in", "filter"),
             ("_show_filter_form", "0"),
@@ -274,7 +288,7 @@ class VirtualHostTree(SidebarSnapin):
         urlvars = []
         folder_components = {}
         for level_spec in node_values:
-            if level_spec.startswith("folder:") or level_spec.startswith("foldertree:"):
+            if level_spec.startswith(("folder:", "foldertree:")):
                 level_str, component = level_spec.split(":")[1:]
                 folder_components[int(level_str)] = component
 
@@ -309,37 +323,18 @@ class VirtualHostTree(SidebarSnapin):
 
         return any(self._tag_tree_has_svc_problems(x) for x in tree.get("_children", {}).values())
 
-    def _javascript(self) -> str:
-        return """
-function virtual_host_tree_changed(field)
-{
-    var tree_id = field.value;
-    cmk.ajax.call_ajax('sidebar_ajax_tag_tree.py?tree_id=' + escape(tree_id), {
-        response_handler : function(handler_data, response_body) {
-            cmk.sidebar.refresh_single_snapin("tag_tree");
-        }
-    });
-}
-
-function virtual_host_tree_enter(path)
-{
-    cmk.ajax.call_ajax('sidebar_ajax_tag_tree_enter.py?path=' + escape(path), {
-        response_handler : function(handler_data, response_body) {
-            cmk.sidebar.refresh_single_snapin("tag_tree");
-        }
-    });
-}
-"""
-
-    def _compute_tag_tree(self, tree_spec: Sequence[str], tag_groups: Sequence[TagGroup]) -> Tree:
+    def _compute_tag_tree(
+        self, folder_tree: FolderTree, tree_spec: Sequence[str], tag_groups: Sequence[TagGroup]
+    ) -> Tree:
         tag_group_map, topics = self._get_tag_config(tag_groups)
         tree = Tree({})
         for host_row in self._get_all_hosts():
-            self._add_host_to_tree(tree_spec, tree, host_row, tag_group_map, topics)
+            self._add_host_to_tree(folder_tree, tree_spec, tree, host_row, tag_group_map, topics)
         return tree
 
     def _add_host_to_tree(
         self,
+        folder_tree: FolderTree,
         tree_spec: Sequence[str],
         tree: Tree,
         host_row: tuple[
@@ -374,8 +369,9 @@ function virtual_host_tree_enter(path)
         if wato_folder.startswith("/wato/"):
             folder_path = wato_folder[6:-9]
             folder_path_components = folder_path.split("/")
-            if folder_tree().folder_exists(folder_path):
-                folder_titles = get_folder_title_path(folder_path)[1:]  # omit main folder
+            if folder_tree.folder_exists(folder_path):
+                # omit the main folder
+                folder_titles = get_folder_title_path(folder_tree, folder_path)[1:]
 
         state, have_svc_problems = self._calculate_state(state, num_crit, num_unknown, num_warn)
 
@@ -414,7 +410,7 @@ function virtual_host_tree_enter(path)
 
                     if level <= len(folder_titles):
                         node_title = folder_titles[level - 1]
-                        node_value = "folder:%d:%s" % (level, folder_path_components[level - 1])
+                        node_value = "folder:%d:%s" % (level, folder_path_components[level - 1])  # type: ignore[possibly-undefined]
                     else:
                         node_title = _("Hosts in this folder")
                         node_value = "folder:%d:" % level
@@ -428,7 +424,7 @@ function virtual_host_tree_enter(path)
                 elif level_spec.startswith("foldertree:"):
                     path_components = []
                     foldertree_tree_entry = tree_entry
-                    for path_component in folder_path_components:
+                    for path_component in folder_path_components:  # type: ignore[possibly-undefined]
                         path_components.append(path_component)
 
                         level = len(path_components)
@@ -470,7 +466,7 @@ function virtual_host_tree_enter(path)
             parent_level_branches = this_level_branches
 
         # Add the numbers/state of this host to the last level the host is invovled with
-        for tree_entry in this_level_branches:
+        for tree_entry in this_level_branches:  # type: ignore[possibly-undefined]
             tree_entry.setdefault("_num_hosts", 0)
             tree_entry.setdefault("_state", 0)
 
@@ -560,13 +556,14 @@ function virtual_host_tree_enter(path)
         # No empty entry found -> get default (i.e. first entry)
         return tag_group.tags[0].id, tag_group.tags[0].title
 
+    @override
     def page_handlers(self) -> PageHandlers:
         return {
             "sidebar_ajax_tag_tree": self._ajax_tag_tree,
             "sidebar_ajax_tag_tree_enter": self._ajax_tag_tree_enter,
         }
 
-    def _ajax_tag_tree(self, config: Config) -> None:
+    def _ajax_tag_tree(self, ctx: PageContext) -> None:  # noqa: ARG002
         response.set_content_type("application/json")
         self._load(active_config.virtual_host_trees)
         new_tree = request.var("tree_id")
@@ -579,7 +576,7 @@ function virtual_host_tree_enter(path)
         response.set_data("OK")
 
     # TODO: Validate path in current tree
-    def _ajax_tag_tree_enter(self, config: Config) -> None:
+    def _ajax_tag_tree_enter(self, ctx: PageContext) -> None:  # noqa: ARG002
         response.set_content_type("application/json")
         self._load(active_config.virtual_host_trees)
         path = request.get_str_input_mandatory("path").split("|") if request.var("path") else []
@@ -588,5 +585,6 @@ function virtual_host_tree_enter(path)
         response.set_data("OK")
 
     @classmethod
+    @override
     def refresh_regularly(cls) -> bool:
         return True

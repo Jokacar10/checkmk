@@ -5,27 +5,16 @@
 
 import os
 from argparse import ArgumentParser
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-import cmk.ccc.debug
+from cmk.ccc.i18n import _ as localizer
 from cmk.ccc.site import omd_site, SiteId
-from cmk.ccc.version import Edition, edition
-
-# This special script needs persistence and conversion code from different places of Checkmk. We may
-# centralize the conversion and move the persistence to a specific layer in the future, but for the
-# the moment we need to deal with it.
-from cmk.gui import main_modules
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils.script_helpers import gui_context
-from cmk.gui.watolib.automations import ENV_VARIABLE_FORCE_CLI_INTERFACE
-from cmk.utils import paths
+from cmk.discover_plugins import discover_all_plugins, PluginGroup
+from cmk.post_rename_site.internal import entry_point_prefixes, RenameAction
 from cmk.utils.log import VERBOSE
-from cmk.utils.plugin_loader import load_plugins_with_exceptions, PluginFailures
 
 from .logger import logger, setup_logging
-from .registry import rename_action_registry
 
 
 @dataclass(slots=True)
@@ -64,19 +53,17 @@ def main(args: Sequence[str]) -> int:
     arguments = parse_arguments(args)
     setup_logging(verbose=arguments.verbose)
 
-    if arguments.debug:
-        cmk.ccc.debug.enable()
-    logger.debug("parsed arguments: %s", arguments)
+    logger.debug("parsed arguments: %(arguments)s", {"arguments": arguments})
 
     new_site_id = omd_site()
     if arguments.old_site_id == new_site_id:
         logger.info("OLD_SITE_ID is equal to current OMD_SITE - Nothing to do.")
         return 0
 
-    load_plugins()
+    plugins = load_plugins(debug=arguments.debug)
 
     try:
-        has_errors = run(arguments.debug, arguments.old_site_id, new_site_id)
+        has_errors = run(plugins, arguments.debug, arguments.old_site_id, new_site_id)
     except Exception:
         if arguments.debug:
             raise
@@ -88,40 +75,42 @@ def main(args: Sequence[str]) -> int:
     return 1 if has_errors else 0
 
 
-def load_plugins() -> None:
-    for plugin, exc in _load_plugins():
-        logger.error("Error in action plug-in %s: %s\n", plugin, exc)
-        if cmk.ccc.debug.enabled():
-            raise exc
+def load_plugins(*, debug: bool) -> Iterable[RenameAction[SiteId]]:
+    discovered_actions = discover_all_plugins(
+        PluginGroup.POST_RENAME_SITE,
+        entry_point_prefixes(),
+        skip_wrong_types=False,
+        raise_errors=debug,
+    )
+    for exc in discovered_actions.errors:
+        logger.error("Error in action plug-in: %(exc)s\n", {"exc": exc})
+    return discovered_actions.plugins.values()
 
 
-def _load_plugins() -> PluginFailures:
-    yield from load_plugins_with_exceptions("cmk.post_rename_site.plugins.actions")
-    if edition(paths.omd_root) is not Edition.CRE:
-        yield from load_plugins_with_exceptions("cmk.post_rename_site.cee.plugins.actions")
-    if edition(paths.omd_root) in (Edition.CME, Edition.CCE):
-        yield from load_plugins_with_exceptions("cmk.post_rename_site.cce.plugins.actions")
-
-
-def run(debug: bool, old_site_id: SiteId, new_site_id: SiteId) -> bool:
+def run(
+    plugins: Iterable[RenameAction[SiteId]], debug: bool, old_site_id: SiteId, new_site_id: SiteId
+) -> bool:
     has_errors = False
-    logger.debug("Initializing application...")
-
-    main_modules.load_plugins()
-
-    with _force_automations_cli_interface(), gui_context(), SuperUserContext():
-        logger.debug("Starting actions...")
-        actions = sorted(rename_action_registry.values(), key=lambda a: a.sort_index)
-        total = len(actions)
-        for count, rename_action in enumerate(actions, start=1):
-            logger.log(VERBOSE, " %i/%i %s...", count, total, rename_action.title)
-            try:
-                rename_action.run(old_site_id, new_site_id)
-            except Exception:
-                has_errors = True
-                logger.error(' + "%s" failed', rename_action.title, exc_info=True)
-                if debug:
-                    raise
+    logger.debug("Starting actions...")
+    actions = sorted(plugins, key=lambda a: a.sort_index)
+    total = len(actions)
+    for count, rename_action in enumerate(actions, start=1):
+        logger.log(
+            VERBOSE,
+            " %(count)i/%(total)i %(title)s...",
+            {
+                "count": count,
+                "total": total,
+                "title": rename_action.title.localize(localizer),
+            },
+        )
+        try:
+            rename_action.run(old_site_id, new_site_id, logger, debug)
+        except Exception:
+            has_errors = True
+            logger.exception(' + "%(title)s" failed', {"title": rename_action.title})
+            if debug:
+                raise
 
     logger.log(VERBOSE, "Done")
     return has_errors

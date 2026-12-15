@@ -1,0 +1,71 @@
+/**
+ * Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+ * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+ * conditions defined in the file COPYING, which is part of this source code package.
+ */
+/**
+ * The image behind a static map.
+ *
+ * The NagVis-compatible renderer draws the image at its own pixel size, as does
+ * every other layout but stretching, so it has to be measured before the canvas
+ * can be laid out. The URL needs no cache-busting: every upload stores the image
+ * under a new name.
+ */
+import { type Ref, computed, ref, watch } from 'vue'
+
+import type { MapConfig } from '@/maps/types/api'
+import { backgroundAssetUrl } from '@/maps/utils/assetUrl'
+
+/** URLs a live settings preview may patch in for a not-yet-uploaded image. */
+const INLINE_URL = /^(blob:|data:|https?:)/
+
+export interface CanvasBackground {
+  /** What to load, or ``null`` when the map has no background. */
+  url: Ref<string | null>
+  /** The image's own pixel size, once known and once it matters. */
+  naturalSize: Ref<{ width: number; height: number } | null>
+}
+
+export function useCanvasBackground(source: {
+  config: () => MapConfig
+  /** Whether the layout needs the image's own size. */
+  measure: () => boolean
+}): CanvasBackground {
+  const url = computed(() => {
+    const background = source.config().background_image
+    if (!background) {
+      return null
+    }
+    return INLINE_URL.test(background) ? background : backgroundAssetUrl(background)
+  })
+
+  const naturalSize = ref<{ width: number; height: number } | null>(null)
+  // A slow load for a background that has since been replaced must not
+  // overwrite the size of the current one.
+  let loadToken = 0
+  watch(
+    [url, () => source.measure()],
+    ([current, measure]) => {
+      const token = ++loadToken
+      if (!measure || !current) {
+        naturalSize.value = null
+        return
+      }
+      const image = new Image()
+      image.onload = () => {
+        if (token === loadToken && image.naturalWidth > 0 && image.naturalHeight > 0) {
+          naturalSize.value = { width: image.naturalWidth, height: image.naturalHeight }
+        }
+      }
+      image.onerror = () => {
+        if (token === loadToken) {
+          naturalSize.value = null
+        }
+      }
+      image.src = current
+    },
+    { immediate: true }
+  )
+
+  return { url, naturalSize }
+}

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 """Handling of the audit logfiles"""
 
 import copy
@@ -10,28 +12,16 @@ import dataclasses
 import time
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
-from typing import Any
+from http import HTTPStatus
+from typing import Any, override
 
 from cmk.ccc.resulttype import Error, OK, Result
+from cmk.ccc.version import Edition
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
 from cmk.gui.display_options import display_options
 from cmk.gui.exceptions import FinalizeRequest, MKUserError
-from cmk.gui.form_specs.generators.cascading_choice_utils import (
-    CascadingDataConversion,
-    enable_deprecated_cascading_elements,
-)
-from cmk.gui.form_specs.generators.regex_utils import create_regex
-from cmk.gui.form_specs.private import (
-    CascadingSingleChoiceExtended,
-    LegacyValueSpec,
-    SingleChoiceElementExtended,
-    SingleChoiceExtended,
-)
-from cmk.gui.form_specs.private.cascading_single_choice_extended import (
-    CascadingSingleChoiceElementExtended,
-)
-from cmk.gui.form_specs.vue import (
+from cmk.gui.form_specs import (
     DEFAULT_VALUE,
     get_visitor,
     IncomingData,
@@ -40,6 +30,12 @@ from cmk.gui.form_specs.vue import (
     render_form_spec,
     VisitorOptions,
 )
+from cmk.gui.form_specs.generators.cascading_choice_utils import (
+    CascadingDataConversion,
+    enable_deprecated_cascading_elements,
+)
+from cmk.gui.form_specs.generators.regex_utils import create_regex
+from cmk.gui.form_specs.unstable import LegacyValueSpec
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import ContentDispositionType, Request, request, response
@@ -54,24 +50,27 @@ from cmk.gui.page_menu import (
     PageMenuSidePopup,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.table import table_element
-from cmk.gui.type_defs import ActionResult, PermissionName
+from cmk.gui.type_defs import ActionResult
 from cmk.gui.userdb.store import load_users
-from cmk.gui.utils import escaping
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import output_funnel
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import make_confirm_delete_link, makeactionuri, makeuri
 from cmk.gui.valuespec import AbsoluteDate
 from cmk.gui.valuespec import Integer as IntegerVS
 from cmk.gui.wato.pages.activate_changes import render_object_ref
 from cmk.gui.watolib.audit_log import AuditLogFilterRaw, AuditLogStore, build_audit_log_filter
-from cmk.gui.watolib.hosts_and_folders import folder_preserving_link
+from cmk.gui.watolib.hosts_and_folders import FolderTree, make_folder_tree
 from cmk.gui.watolib.mode import ModeRegistry, redirect, WatoMode
 from cmk.gui.watolib.objref import ObjectRefType
 from cmk.gui.watolib.paths import wato_var_dir
+from cmk.rulesets.internal.form_specs import (
+    CascadingSingleChoiceElementExtended,
+    CascadingSingleChoiceExtended,
+    SingleChoiceElementExtended,
+    SingleChoiceExtended,
+)
 from cmk.rulesets.v1 import Label, Message, Title
 from cmk.rulesets.v1.form_specs import (
     CascadingSingleChoiceElement,
@@ -83,6 +82,14 @@ from cmk.rulesets.v1.form_specs import (
     String,
 )
 from cmk.utils import render
+from cmk.web.utils import escaping
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeactionuri, makeuri, makeuri_contextless
 
 
 def register(mode_registry: ModeRegistry) -> None:
@@ -102,6 +109,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
     def _filename_selection_id(self) -> str:
         return "selected_filename"
 
+    @override
     def _parse_data_from_request(self, req: Request) -> Result[AuditLogRequestData, None]:
         if not req.has_var(self._filename_selection_id()):
             return Error(None)
@@ -119,12 +127,14 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
 
             # Add special vars from table pagination
             # This modifies the data from the AbsoluteDate ValueSpec...
-            if req.has_var("audit_options_start_1_day"):
-                if req.var("audit_options_start_sel", "0") == "1":
-                    audit_log_options["start"] = (
-                        "time",
-                        AbsoluteDate().from_html_vars("audit_options_start_1"),
-                    )
+            if (
+                req.has_var("audit_options_start_1_day")
+                and req.var("audit_options_start_sel", "0") == "1"
+            ):
+                audit_log_options["start"] = (
+                    "time",
+                    AbsoluteDate().from_html_vars("audit_options_start_1"),
+                )
 
             if req.has_var("audit_options_start_sel"):
                 audit_log_options["sel"] = int(
@@ -142,18 +152,23 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             return Error(None)
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "auditlog"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["auditlog"]
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._options = get_visitor(
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
+        options = get_visitor(
             self._audit_log_options_fs(), VisitorOptions(migrate_values=False, mask_values=False)
         ).to_disk(DEFAULT_VALUE)
+        if not isinstance(options, dict):
+            raise TypeError("Audit log options are not a dictionary")
+        self._options = options
         if self._request_data.is_ok():
             self._options.update(self._request_data.ok.audit_log_options)
         self._current_audit_log = wato_var_dir() / "log" / "wato_audit.log"
@@ -161,9 +176,11 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         self._show_object_type = request.get_integer_input_mandatory("show_object_type", 1) == 1
         self._show_object = request.get_integer_input_mandatory("show_object", 1) == 1
 
+    @override
     def title(self) -> str:
         return _("Audit log")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
@@ -209,8 +226,10 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         if user.may("wato.sites"):
             yield PageMenuEntry(
                 title=_("Activate pending changes"),
-                icon_name="activate",
-                item=make_simple_link(folder_preserving_link([("mode", "changelog")])),
+                icon_name=StaticIcon(IconNames.activate),
+                item=make_simple_link(
+                    makeuri_contextless(request, [("mode", "changelog")], filename="wato.py")
+                ),
             )
 
     def _page_menu_entries_actions(self) -> Iterator[PageMenuEntry]:
@@ -227,12 +246,13 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         ):
             yield PageMenuEntry(
                 title=_("Archive log"),
-                icon_name="delete",
+                icon_name=StaticIcon(IconNames.delete),
                 item=make_simple_link(
                     make_confirm_delete_link(
+                        i18n=_,
                         url=makeactionuri(
                             request,
-                            transactions,
+                            transactions.get(),
                             [
                                 ("_action", "clear"),
                             ],
@@ -259,11 +279,11 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         if self._request_data.is_ok() and self._request_data.ok.selected_filename:
             yield PageMenuEntry(
                 title=_("Export CSV"),
-                icon_name="download_csv",
+                icon_name=StaticIcon(IconNames.download_csv),
                 item=make_simple_link(
                     makeactionuri(
                         request,
-                        transactions,
+                        transactions.get(),
                         [
                             ("_action", "csv"),
                             ("file_selection", self._request_data.ok.selected_filename),
@@ -282,7 +302,11 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                 entries=[
                     PageMenuEntry(
                         title=_("Filter view"),
-                        icon_name="filters_set" if html.form_submitted("options") else "filter",
+                        icon_name=StaticIcon(
+                            IconNames.filters_set
+                            if html.form_submitted("options")
+                            else IconNames.filter
+                        ),
                         item=PageMenuSidePopup(self._render_filter_form()),
                         name="filters",
                         is_shortcut=True,
@@ -298,11 +322,13 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                 entries=[
                     PageMenuEntry(
                         title=_("Show details"),
-                        icon_name="toggle_on" if self._show_details else "toggle_off",
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_details else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     ("show_details", "0" if self._show_details else "1"),
                                 ],
@@ -313,11 +339,13 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                     ),
                     PageMenuEntry(
                         title=_("Show object type"),
-                        icon_name="toggle_on" if self._show_object_type else "toggle_off",
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_object_type else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     ("show_object_type", "0" if self._show_object_type else "1"),
                                 ],
@@ -328,11 +356,13 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                     ),
                     PageMenuEntry(
                         title=_("Show object"),
-                        icon_name="toggle_on" if self._show_object else "toggle_off",
+                        icon_name=StaticIcon(
+                            IconNames.toggle_on if self._show_object else IconNames.toggle_off
+                        ),
                         item=make_simple_link(
                             makeactionuri(
                                 request,
-                                transactions,
+                                transactions.get(),
                                 [
                                     ("show_object", "0" if self._show_object else "1"),
                                 ],
@@ -350,9 +380,10 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             self._display_audit_log_options()
             return HTML.without_escaping(output_funnel.drain())
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
-        if not transactions.check_transaction():
+        check_csrf_token(session, request, i18n=_)
+        if not transactions.check_transaction(request):
             return None
 
         if request.var("_action") == "clear":
@@ -367,6 +398,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
 
         return redirect(makeuri(request, []))
 
+    @override
     def page(self, config: Config) -> None:
         with html.form_context("fileselection_form", method="POST"):
             if self._request_data.is_error() or not self._request_data.ok.selected_filename:
@@ -387,9 +419,9 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             html.hidden_fields()
 
         if self._request_data.is_ok() and self._request_data.ok.selected_filename:
-            self._show_audit_log()
+            self._show_audit_log(make_folder_tree(config))
 
-    def _fs_file_selection(self):
+    def _fs_file_selection(self) -> SingleChoiceExtended[str]:
         return SingleChoiceExtended(
             title=Title("File selection"),
             elements=self._get_audit_log_files(),
@@ -411,7 +443,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             [
                 SingleChoiceElementExtended(
                     name=f.name,
-                    title=Title(  # pylint: disable=localization-of-non-literal-string
+                    title=Title(  # astrein: disable=localization
                         f.name
                         if f.name != "wato_audit.log"
                         else "wato_audit.log (%s)" % _("current"),
@@ -423,44 +455,49 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             reverse=True,
         )
 
-    def _show_audit_log(self) -> None:
+    def _show_audit_log(self, tree: FolderTree) -> None:
         audit = self._parse_audit_log()
 
         if not audit:
             html.show_message(_("Found no matching entry."))
 
         elif self._options["display"] == "daily":
-            self._display_daily_audit_log(audit)
+            self._display_daily_audit_log(tree, audit)
 
         else:
-            self._display_multiple_days_audit_log(audit)
+            self._display_multiple_days_audit_log(tree, audit)
 
-    def _display_daily_audit_log(self, log):
+    def _display_daily_audit_log(self, tree: FolderTree, log: list[AuditLogStore.Entry]) -> None:
         log, times = self._get_next_daily_paged_log(log)
 
         self._display_page_controls(*times)
 
         if display_options.enabled(display_options.T):
-            html.h3(_("Audit log for %s") % render.date(times[0]))
+            html.h3(_("Audit log for %(date)s") % {"date": render.date(times[0])})
 
-        self._display_log(log)
+        self._display_log(tree, log)
 
         self._display_page_controls(*times)
 
-    def _display_multiple_days_audit_log(self, log):
+    def _display_multiple_days_audit_log(
+        self, tree: FolderTree, log: list[AuditLogStore.Entry]
+    ) -> None:
         log = self._get_multiple_days_log_entries(log)
 
         if display_options.enabled(display_options.T):
             html.h3(
-                _("Audit log for %s and %d days ago")
-                % (render.date(self._get_start_date()), self._options["display"][1])
+                _("Audit log for %(date)s and %(days)d days ago")
+                % {"date": render.date(self._get_start_date()), "days": self._options["display"][1]}
             )
 
-        self._display_log(log)
+        self._display_log(tree, log)
 
-    def _display_log(self, log):
+    def _display_log(self, tree: FolderTree, log: list[AuditLogStore.Entry]) -> None:
         with table_element(
-            css="data wato auditlog audit", limit=None, sortable=False, searchable=False
+            css="data wato auditlog audit",
+            limit=0,
+            sortable=False,
+            searchable=False,
         ) as table:
             for entry in log:
                 table.row()
@@ -480,13 +517,15 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                     )
                 if self._show_object:
                     table.cell(
-                        _("Object"), render_object_ref(entry.object_ref) or "", css=["narrow"]
+                        _("Object"),
+                        render_object_ref(tree, entry.object_ref) or "",
+                        css=["narrow object"],
                     )
 
                 text = HTML.without_escaping(
                     escaping.escape_text(entry.text).replace("\n", "<br>\n")
                 )
-                table.cell(_("Summary"), text)
+                table.cell(_("Summary"), text, css=["summary"])
 
                 if self._show_details:
                     diff_text = HTML.without_escaping(
@@ -496,7 +535,9 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
                     )
                     table.cell(_("Details"), diff_text)
 
-    def _get_next_daily_paged_log(self, log):
+    def _get_next_daily_paged_log(
+        self, log: list[AuditLogStore.Entry]
+    ) -> tuple[list[AuditLogStore.Entry], tuple[int, int, int | None, int | None]]:
         start = self._get_start_date()
 
         while True:
@@ -506,7 +547,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             # No entries today, but log not empty -> go back in time
             start -= 24 * 3600
 
-    def _get_start_date(self):
+    def _get_start_date(self) -> int:
         if self._options["start"] == "now":
             st = time.localtime()
             return int(
@@ -514,7 +555,9 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             )
         return int(self._options["start"][1])
 
-    def _get_multiple_days_log_entries(self, log):
+    def _get_multiple_days_log_entries(
+        self, log: list[AuditLogStore.Entry]
+    ) -> list[AuditLogStore.Entry]:
         start_time = self._get_start_date() + 86399
         end_time = start_time - ((self._options["display"][1] * 86400) + 86399)
 
@@ -526,7 +569,9 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
 
         return logs
 
-    def _paged_log_from(self, log, start):
+    def _paged_log_from(
+        self, log: list[AuditLogStore.Entry], start: int
+    ) -> tuple[list[AuditLogStore.Entry], tuple[int, int, int | None, int | None]]:
         start_time, end_time = self._get_timerange(start)
         previous_log_time = None
         next_log_time = None
@@ -562,10 +607,16 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             next_log_time,
         )
 
-    def _display_page_controls(self, start_time, end_time, previous_log_time, next_log_time):
+    def _display_page_controls(
+        self,
+        start_time: int,  # noqa: ARG002
+        end_time: int,  # noqa: ARG002
+        previous_log_time: int | None,
+        next_log_time: int | None,
+    ) -> None:
         html.open_div(class_="paged_controls")
 
-        def time_url_args(t):
+        def time_url_args(t: int) -> list[tuple[str, int | str | None]]:
             return [
                 ("audit_options_start_1_day", time.strftime("%d", time.localtime(t))),
                 ("audit_options_start_1_month", time.strftime("%m", time.localtime(t))),
@@ -577,23 +628,23 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             html.icon_button(
                 makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     [
                         ("audit_options_start_sel", "0"),
                     ],
                 ),
                 _("Most recent events"),
-                "start",
+                StaticIcon(IconNames.start),
             )
 
             html.icon_button(
                 makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     time_url_args(next_log_time),
                 ),
                 "{}: {}".format(_("Newer events"), render.date(next_log_time)),
-                "back",
+                StaticIcon(IconNames.back),
             )
         else:
             html.empty_icon_button()
@@ -603,18 +654,18 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             html.icon_button(
                 makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     time_url_args(previous_log_time),
                 ),
                 "{}: {}".format(_("Older events"), render.date(previous_log_time)),
-                "forth",
+                StaticIcon(IconNames.forth),
             )
         else:
             html.empty_icon_button()
 
         html.close_div()
 
-    def _get_timerange(self, t):
+    def _get_timerange(self, t: int) -> tuple[int, int]:
         st = time.localtime(int(t))
         start = int(
             time.mktime(time.struct_time((st[0], st[1], st[2], 0, 0, 0, st[6], st[7], st[8])))
@@ -622,7 +673,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         end = start + 86399
         return start, end
 
-    def _display_audit_log_options(self):
+    def _display_audit_log_options(self) -> None:
         if display_options.disabled(display_options.C):
             return
 
@@ -641,7 +692,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
             html.close_div()
             html.hidden_fields()
 
-    def _show_audit_log_options_controls(self):
+    def _show_audit_log_options_controls(self) -> None:
         html.open_div(class_="side_popup_controls")
 
         html.open_div(class_="update_buttons")
@@ -658,12 +709,15 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
 
         html.close_div()
 
-    def _audit_log_options_fs(self):
+    def _audit_log_options_fs(self) -> Dictionary:
         object_types = [
             SingleChoiceElementExtended[Any](name="", title=Title("All object types")),
             SingleChoiceElementExtended[Any](name=None, title=Title("No object type")),
         ] + [
-            SingleChoiceElementExtended[Any](name=t.name, title=Title(t.name))  # pylint: disable=localization-of-non-literal-string
+            SingleChoiceElementExtended[Any](
+                name=t.name,
+                title=Title(t.name),  # astrein: disable=localization
+            )
             for t in ObjectRefType
         ]
 
@@ -673,7 +727,10 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         ] + sorted(
             [SingleChoiceElementExtended(name="-", title=Title("internal"))]
             + [
-                SingleChoiceElementExtended(name=name, title=Title(name))  # pylint: disable=localization-of-non-literal-string
+                SingleChoiceElementExtended(
+                    name=name,
+                    title=Title(name),  # astrein: disable=localization
+                )
                 for (name, us) in users.items()
             ],
             key=lambda x: str(x.title),
@@ -761,7 +818,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
         ]
 
         return Dictionary(
-            title=Title("Display Options"),
+            title=Title("Display options"),
             elements={
                 name: DictElement(required=True, parameter_form=fs) for name, fs in all_options
             },
@@ -821,7 +878,7 @@ class ModeAuditLog(WatoMode[AuditLogRequestData]):
 
         response.set_data("".join(resp))
 
-        return FinalizeRequest(code=200)
+        return FinalizeRequest(code=HTTPStatus.OK)
 
     def _parse_audit_log(self) -> list[AuditLogStore.Entry]:
         options: AuditLogFilterRaw = {

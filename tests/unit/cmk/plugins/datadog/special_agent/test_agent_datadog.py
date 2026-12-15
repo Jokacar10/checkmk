@@ -3,13 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 import datetime
 import json
 import time
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -35,22 +33,27 @@ from cmk.plugins.datadog.special_agent.agent_datadog import (
 def test_parse_arguments() -> None:
     parse_arguments(
         [
-            "testhost",
+            "--apikey-id",
             "12345",
+            "--appkey-id",
             "powerg",
+            "testhost",
             "api.datadoghq.eu",
-            "--monitor_tags",
+            "--monitor_tag",
             "t1",
+            "--monitor_tag",
             "t2",
-            "--monitor_monitor_tags",
+            "--monitor_monitor_tag",
             "mt1",
+            "--monitor_monitor_tag",
             "mt2",
             "--event_max_age",
             "90",
-            "--event_tags",
+            "--event_tag",
             "t3",
+            "--event_tag",
             "t4",
-            "--event_tags_show",
+            "--event_tag_show",
             ".*",
             "--event_syslog_facility",
             "1",
@@ -61,22 +64,27 @@ def test_parse_arguments() -> None:
             "--event_add_text",
             "--log_max_age",
             "90",
-            "--log_indexes",
+            "--log_index",
             "check",
+            "--log_index",
             "MK",
             "--log_query",
             "test",
-            "--log_text",
+            "--log_text_element",
             "name:key",
+            "--log_text_element",
             "foo:bar",
+            "--log_text_element",
             "other:foo.bar",
             "--log_syslog_facility",
             "1",
             "--log_service_level",
             "0",
-            "--sections",
+            "--section",
             "monitors",
+            "--section",
             "events",
+            "--section",
             "logs",
         ]
     )
@@ -89,9 +97,9 @@ class MockDatadogAPI:
 
     def get_request(
         self,
-        api_endpoint: str,
+        api_endpoint: str,  # noqa: ARG002
         params: Mapping[str, str | int],
-        version: str = "v1",
+        version: str = "v1",  # noqa: ARG002
     ) -> requests.Response:
         if (resp := self.page_to_data.get(params["page"])) is None:
             raise RuntimeError
@@ -99,11 +107,13 @@ class MockDatadogAPI:
 
     def post_request(
         self,
-        api_endpoint: str,
-        body: Mapping[str, Any],
-        version: str = "v1",
+        api_endpoint: str,  # noqa: ARG002
+        body: Mapping[str, object],
+        version: str = "v1",  # noqa: ARG002
     ) -> requests.Response:
-        if (resp := self.page_to_data.get(body["page"].get("cursor"))) is None:
+        page = body["page"]
+        assert isinstance(page, dict)
+        if (resp := self.page_to_data.get(page.get("cursor"))) is None:
             raise RuntimeError
         if self._returned_too_many_requests:
             return self._response(HTTPStatus.OK, json_data=resp)
@@ -115,7 +125,7 @@ class MockDatadogAPI:
         response = requests.Response()
         response.status_code = int(status_code)
         if json_data is not None:
-            response._content = json.dumps(json_data).encode()
+            response._content = json.dumps(json_data).encode()  # noqa: SLF001
         return response
 
 
@@ -209,7 +219,7 @@ class TestEventsQuerier:
     ) -> None:
         now = 1601310544
         monkeypatch.setattr(time, "time", lambda: now)
-        assert events_querier._events_query_time_range() == (
+        assert events_querier._events_query_time_range() == (  # noqa: SLF001
             now - events_querier.max_age,
             now,
         )
@@ -219,6 +229,7 @@ class TestEventsQuerier:
         events_querier: EventsQuerier,
         events: Sequence[Event],
     ) -> None:
+        events_querier.id_store.write([])
         assert list(events_querier.query_events([])) == events
         assert events_querier.id_store.read() == frozenset({1, 2, 3})
 
@@ -354,7 +365,7 @@ class TestLogsQuerier:
     ) -> None:
         now = 1601310544
         with time_machine.travel(datetime.datetime.fromtimestamp(now, tz=ZoneInfo("UTC"))):
-            start, end = logs_querier._query_time_range()
+            start, end = logs_querier._query_time_range()  # noqa: SLF001
             assert start.timestamp() == now - logs_querier.max_age
             assert end.timestamp() == now
 
@@ -363,6 +374,7 @@ class TestLogsQuerier:
         logs_querier: LogsQuerier,
         logs: Sequence[Log],
     ) -> None:
+        logs_querier.id_store.write([])
         assert list(logs_querier.query_logs()) == logs
         assert logs_querier.id_store.read() == frozenset({"1", "2", "3", "4"})
 
@@ -392,7 +404,7 @@ class TestLogsQuerier:
     ],
 )
 def test_log_to_syslog_message(raw_translator: Sequence[str], message_text: str) -> None:
-    translator = list(LogMessageElement.from_arg(el) for el in raw_translator)
+    translator = [LogMessageElement.from_arg(el) for el in raw_translator]
     message = repr(
         _log_to_syslog_message(
             Log(

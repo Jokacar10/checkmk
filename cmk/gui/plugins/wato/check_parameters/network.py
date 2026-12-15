@@ -14,7 +14,7 @@ from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
 from cmk.gui.valuespec import Dictionary, Integer, Percentage
 
 
-def _parameter_valuespec_byte_count():
+def _parameter_valuespec_byte_count() -> Dictionary:
     return Dictionary(
         title=_("Levels byte count"),
         elements=[
@@ -33,25 +33,26 @@ def _parameter_valuespec_byte_count():
 rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="byte_count",
-        item_spec=lambda: TextInput(title=_("Byte Count")),
+        item_spec=lambda: TextInput(title=_("Byte count")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_byte_count,
-        title=lambda: _("Byte Count"),
+        title=lambda: _("Byte count"),
+        is_deprecated=True,
     )
 )
 
 
-def _parameter_valuespec_snat_usage():
+def _parameter_valuespec_snat_usage() -> Dictionary:
     return Dictionary(
         title=_("Levels SNAT usage"),
         elements=[
             (
                 "upper_levels",
-                SimpleLevels(Percentage, title=_("SNAT usage upper levels")),
+                SimpleLevels(Percentage, title=_("SNAT usage upper levels"), unit="%"),
             ),
             (
                 "lower_levels",
-                SimpleLevels(Percentage, title=_("SNAT usage lower levels")),
+                SimpleLevels(Percentage, title=_("SNAT usage lower levels"), unit="%"),
             ),
         ],
     )
@@ -63,6 +64,7 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("SNAT Consumption")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_snat_usage,
-        title=lambda: _("SNAT Usage"),
+        title=lambda: _("SNAT usage"),
+        is_deprecated=True,
     )
 )

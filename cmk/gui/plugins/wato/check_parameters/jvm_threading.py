@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, TextInput
 
 
-def _item_spec_jvm_threading():
+def _item_spec_jvm_threading() -> TextInput:
     return TextInput(
         title=_("Name of the virtual machine"),
         help=_("The name of the application server"),
@@ -21,7 +21,7 @@ def _item_spec_jvm_threading():
     )
 
 
-def _parameter_valuespec_jvm_threading():
+def _parameter_valuespec_jvm_threading() -> Dictionary:
     return Dictionary(
         elements=[
             (

@@ -2,7 +2,11 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Email server roundtrip active check"""
+"""check_mail_loop
+
+Email server roundtrip active check"""
+
+# mypy: disable-error-code="type-arg"
 
 import argparse
 import email.utils
@@ -22,12 +26,15 @@ from exchangelib import Message as EWSMessage
 from cmk.plugins.emailchecks.lib.ac_args import add_trx_arguments, parse_trx_arguments, Scope
 from cmk.plugins.emailchecks.lib.connections import (
     EWS,
+    GraphApiMessage,
     MailID,
     make_fetch_connection,
     make_send_connection,
     SMTP,
 )
 from cmk.plugins.emailchecks.lib.utils import active_check_main, Args, CheckResult, fetch_mails
+
+LOGGER = logging.getLogger(__name__)
 
 # "<sent-timestamp>-<key>" -> (sent-timestamp, key)
 MailDict = MutableMapping[str, MailID]
@@ -36,7 +43,8 @@ DEPRECATION_AGE = 2 * 3600
 
 
 def create_argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    prog, description = __doc__.split("\n\n")
+    parser = argparse.ArgumentParser(prog=prog, description=description)
 
     add_trx_arguments(parser, Scope.SEND)
 
@@ -71,7 +79,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         default=(
             Path(os.environ["OMD_ROOT"]) / "var/check_mk"
             if "OMD_ROOT" in os.environ
-            else Path("/tmp")  # nosec B108 # BNS:13b2c8
+            else Path("/tmp")  # noqa: S108
         ),
         help="This plug-in needs a file to store information about sent, received "
         "and expected mails. Defaults to either '/tmp/' or "
@@ -106,13 +114,12 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 
 def load_expected_mails(status_path: Path) -> MailDict:
-    with suppress(IOError):
-        with status_path.open() as file:
-            return {
-                ts + "-" + key: (int(ts), int(key))  #
-                for line in file  #
-                for ts, key in (line.rstrip().split(" ", 1),)
-            }
+    with suppress(IOError), status_path.open() as file:
+        return {
+            ts + "-" + key: (int(ts), int(key))  #
+            for line in file  #
+            for ts, key in (line.rstrip().split(" ", 1),)
+        }
     return {}
 
 
@@ -125,7 +132,7 @@ def save_expected_mails(expected_mails: MailDict, status_path: str) -> None:
 
 
 def subject_and_received_timestamp_from_msg(
-    msg: POPIMAPMessage | EWSMessage,
+    msg: POPIMAPMessage | EWSMessage | GraphApiMessage,
 ) -> tuple[str, None | int]:
     # using pattern matching here results in an mypy error that I don't understand
     if isinstance(msg, POPIMAPMessage):
@@ -141,11 +148,14 @@ def subject_and_received_timestamp_from_msg(
         except Exception:
             return msg.subject, None  # type: ignore[return-value]
 
-    return assert_never(msg)
+    if isinstance(msg, GraphApiMessage):
+        return msg.subject, int(msg.received_at) if msg.received_at else None
+
+    return assert_never(msg)  # type: ignore[unreachable]
 
 
 def check_mails(
-    warning: int,
+    warning: int | None,
     critical: int,
     expected_mails: MailDict,
     fetched_mails: MailDict,
@@ -166,7 +176,7 @@ def check_mails(
             duration = recv_ts - send_ts
             durations.append(duration)
 
-            if critical is not None and duration >= critical:
+            if duration >= critical:
                 state = 2
             elif warning is not None and duration >= warning:
                 state = max(state, 1)
@@ -180,10 +190,9 @@ def check_mails(
         elif now - send_ts >= critical:
             # drop expecting messages when older than critical threshold,
             # but keep waiting for other mails which have not yet reached it
-            logging.warning(
-                "found mail with critical roundtrip time: %r (%dsec)",
-                ident,
-                now - send_ts,
+            LOGGER.warning(
+                "found mail with critical roundtrip time: %(ident)r (%(roundtrip)dsec)",
+                {"ident": ident, "roundtrip": now - send_ts},
             )
             del expected_mails[ident]
             num_lost += 1
@@ -226,10 +235,10 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
     # TODO: maybe we should use cmk.utils.paths.tmp_dir?
     status_file_components = ("check_mail_loop", args.status_suffix, "status")
     status_path = args.status_dir / ".".join(filter(bool, status_file_components))
-    logging.debug("status_path: '%s'", status_path)
+    LOGGER.debug("status_path: '%(status_path)s'", {"status_path": status_path})
 
     expected_mails = load_expected_mails(status_path) or {}
-    logging.debug("expected_mails: %r", expected_mails)
+    LOGGER.debug("expected_mails: %(expected_mails)r", {"expected_mails": expected_mails})
 
     # Store the unmodified list of expected mails for later deletion
     expected_mails_keys = set(expected_mails.keys())
@@ -242,7 +251,7 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
 
         def filter_subject(subject: None | str, re_pattern: re.Pattern[str]) -> None | re.Match:
             if not (match := re_pattern.match(subject or "")):
-                logging.debug("ignore message with subject %r", subject)
+                LOGGER.debug("ignore message with subject %(subject)r", {"subject": subject})
                 return None
             return match
 
@@ -258,7 +267,10 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
             if (match := filter_subject(subject, re_subject))
             for tx_timestamp, key in (match.groups(),)
         }
-        logging.debug("received %d check_mail_loop messages", len(message_details))
+        LOGGER.debug(
+            "received %(message_count)d check_mail_loop messages",
+            {"message_count": len(message_details)},
+        )
 
         # relevant messages are a subset of above received messages which we expected
         relevant_mail_loop_messages = {
@@ -266,7 +278,10 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
             for ts_key, (index, rx_timestamp, subject, raw_message) in message_details.items()
             if ts_key in expected_mails
         }
-        logging.debug("relevant messages: %r", relevant_mail_loop_messages)
+        LOGGER.debug(
+            "relevant messages: %(relevant_messages)r",
+            {"relevant_messages": relevant_mail_loop_messages},
+        )
 
         # send a 'sensor-email' with a timestamp we expect to receive next time
         if fetch == send and isinstance(connection, SMTP | EWS):
@@ -287,7 +302,7 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
                     # I am not sure what this is about. I suspect we're trying to generate a unique key? Poormans UUID?
                     key=random.randint(1, 1000),
                 )
-        logging.debug("sent new mail: %r", new_mail)
+        LOGGER.debug("sent new mail: %(new_mail)r", {"new_mail": new_mail})
 
         expected_mails.update((new_mail,))
         state, output, perfdata = check_mails(
@@ -304,18 +319,20 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
             for ts_key, (index, rx_timestamp, _subject, raw_message) in message_details.items()
             if ts_key in expected_mails_keys or now - rx_timestamp > DEPRECATION_AGE
         }
-        logging.debug(
-            "candidates for deletion (expected messages + those older than %ds): %s",
-            DEPRECATION_AGE,
-            list(deletion_candidates.keys()),
+        LOGGER.debug(
+            "candidates for deletion (expected messages + those older than %(deprecation_age)ds): %(candidates)s",
+            {
+                "deprecation_age": DEPRECATION_AGE,
+                "candidates": list(deletion_candidates.keys()),
+            },
         )
         if args.delete_messages:
             # Do not delete all messages in the inbox. Only the ones which were
             # processed before! In the meantime new ones might have come in.
-            logging.debug("delete messages...")
+            LOGGER.debug("delete messages...")
             connection.delete(deletion_candidates)  # type: ignore[arg-type]
         else:
-            logging.debug("deletion not active (--delete-messages not provided)")
+            LOGGER.debug("deletion not active (--delete-messages not provided)")
 
     return state, output, perfdata
 
@@ -323,3 +340,7 @@ def check_mail_roundtrip(args: Args) -> CheckResult:
 def main() -> None:
     logging.getLogger().name = "check_mail_loop"
     active_check_main(create_argument_parser(), check_mail_roundtrip)
+
+
+if __name__ == "__main__":
+    main()

@@ -3,50 +3,64 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import json
+from typing import override
 
 from cmk.ccc.site import SiteId
 from cmk.gui import sites, user_sites
 from cmk.gui.config import Config
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
+from cmk.gui.pages import PageContext
 from cmk.gui.type_defs import RoleName
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.urls import makeuri_contextless
+from cmk.gui.utils.session import session
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.html import HTML
+from cmk.web.utils.urls import makeuri_contextless
 
 from ._base import PageHandlers, SidebarSnapin
+from ._cache import SnapinCache
 from ._helpers import begin_footnote_links, end_footnote_links, link, render_link
 
 
 class SiteStatus(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "sitestatus"
 
     @classmethod
+    @override
     def refresh_regularly(cls) -> bool:
         return True
 
     @classmethod
+    @override
+    def cache_rendered_content(cls) -> bool:
+        return True
+
+    @classmethod
+    @override
     def title(cls) -> str:
         return _("Site status")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _(
             "Connection state of each site and button for enabling "
             "and disabling the site connection"
         )
 
+    @override
     def show(self, config: Config) -> None:
         html.open_table(cellspacing="0", class_="sitestate")
 
         sites.update_site_states_from_dead_sites()
 
-        for sitename, _sitealias in user_sites.sorted_sites(config.sites):
+        for sitename, _sitealias in user_sites.sorted_sites(config.sites, user):
             site = config.sites[sitename]
 
             state = sites.states().get(sitename, sites.SiteStatus({})).get("state")
@@ -80,7 +94,7 @@ class SiteStatus(SidebarSnapin):
                     content=state,
                     status=state,
                     title=_("Enable this site") if state == "disabled" else _("Disable this site"),
-                    onclick="cmk.sidebar.switch_site(%s)" % (json.dumps(url)),
+                    click_action=ClickAction(action="switch_site", arguments={"url": url}),
                 )
             html.close_tr()
         html.close_table()
@@ -103,28 +117,30 @@ class SiteStatus(SidebarSnapin):
         begin_footnote_links()
         link(
             _("Enable all"),
-            "javascript:void(0)",
-            onclick="cmk.sidebar.switch_site(%s)" % json.dumps(enable_all_url),
+            "#",
+            click_action=ClickAction(action="switch_site", arguments={"url": enable_all_url}),
         )
         link(
             _("Disable all"),
-            "javascript:void(0)",
-            onclick="cmk.sidebar.switch_site(%s)" % json.dumps(disable_all_url),
+            "#",
+            click_action=ClickAction(action="switch_site", arguments={"url": disable_all_url}),
         )
         end_footnote_links()
 
     @classmethod
+    @override
     def allowed_roles(cls) -> list[RoleName]:
         return ["user", "admin"]
 
+    @override
     def page_handlers(self) -> PageHandlers:
         return {
             "switch_site": self._ajax_switch_site,
             "set_all_sites": self._ajax_set_all_sites,
         }
 
-    def _ajax_switch_site(self, config: Config) -> None:
-        check_csrf_token()
+    def _ajax_switch_site(self, ctx: PageContext) -> None:
+        check_csrf_token(session, request, i18n=_)
         response.set_content_type("application/json")
         # _site_switch=sitename1:on,sitename2:off,...
         if not user.may("sidesnap.sitestatus"):
@@ -135,7 +151,7 @@ class SiteStatus(SidebarSnapin):
             for info in switch_var.split(","):
                 sitename_str, onoff = info.split(":")
                 sitename = SiteId(sitename_str)
-                if sitename not in config.sites:
+                if sitename not in ctx.config.sites:
                     continue
 
                 if onoff == "on":
@@ -144,12 +160,13 @@ class SiteStatus(SidebarSnapin):
                     user.disable_site(sitename)
 
             user.save_site_config()
+            SnapinCache.for_logged_in_user(ctx.config).invalidate_user()
 
-    def _ajax_set_all_sites(self, config: Config) -> None:
+    def _ajax_set_all_sites(self, ctx: PageContext) -> None:
         sites.update_site_states_from_dead_sites()
         new_state = request.var("_new_state")
 
-        for sitename, _sitealias in user_sites.sorted_sites(config.sites):
+        for sitename, _sitealias in user_sites.sorted_sites(ctx.config.sites, user):
             current_state = sites.states().get(sitename, sites.SiteStatus({})).get("state")
 
             # Enable all disabled sites
@@ -160,3 +177,4 @@ class SiteStatus(SidebarSnapin):
                 user.disable_site(SiteId(sitename))
 
         user.save_site_config()
+        SnapinCache.for_logged_in_user(ctx.config).invalidate_user()

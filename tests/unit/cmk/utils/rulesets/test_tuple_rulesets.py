@@ -6,32 +6,34 @@
 Tests for legacy tuple rulesets.
 """
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from typing import Final
 
 import pytest
+from pytest import MonkeyPatch
 
 import cmk.ccc.version as cmk_version
 from cmk.ccc.hostaddress import HostName
-from cmk.utils.rulesets.ruleset_matcher import RuleSpec
-from cmk.utils.rulesets.tuple_rulesets import (
+from cmk.ruleset_matcher.matcher import RuleSpec
+from cmk.ruleset_matcher.tags import TagGroupID, TagID
+from cmk.ruleset_matcher.tuple_rulesets import (
     ALL_HOSTS,
     get_rule_options,
-    hosttags_match_taglist,
     in_extraconf_hostlist,
     in_extraconf_servicelist,
 )
-from cmk.utils.tags import TagGroupID, TagID
 from tests.testlib.unit.base_configuration_scenario import Scenario
 
 
-@pytest.fixture(autouse=True)
-def fake_version(monkeypatch):
-    monkeypatch.setattr(cmk_version, "omd_version", lambda *args, **kw: "1.4.0i1.cee")
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
+def fake_version(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(cmk_version, "omd_version", lambda *args, **kw: "1.4.0i1.cee")  # noqa: ARG005
 
 
 @pytest.fixture()
-def ts(monkeypatch):
+def ts(monkeypatch: MonkeyPatch) -> Scenario:
     ts = Scenario(site_id="site1")
     ts.add_host(
         HostName("host1"),
@@ -393,7 +395,7 @@ def test_get_host_merged_dict(ts: Scenario) -> None:
         ),
     ],
 )
-def test_get_service_bool_value(
+def test_get_service_bool_value(  # type: ignore[misc]
     ts: Scenario, parameters: tuple[Sequence[RuleSpec], bool, bool]
 ) -> None:
     ruleset, outcome_host1, outcome_host2 = parameters
@@ -417,32 +419,32 @@ def test_get_service_bool_value(
 def test_all_matching_hosts(ts: Scenario) -> None:
     ruleset_matcher = ts.config_cache.ruleset_matcher
     label_manager = ts.config_cache.label_manager
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("agent"): TagID("no-agent")}},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host1", "host2"}
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("criticality"): TagID("test")}},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host1"}
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("criticality"): {"$ne": TagID("test")}}},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host2"}
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("criticality"): {"$ne": TagID("test")}}},
         with_foreign_hosts=True,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host2", "host3"}
 
     assert (
-        ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+        ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
             {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": []},
             with_foreign_hosts=True,
             labels_of_host=label_manager.labels_of_host,
@@ -450,14 +452,14 @@ def test_all_matching_hosts(ts: Scenario) -> None:
         == set()
     )
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": ["host1"]},
         with_foreign_hosts=True,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host1"}
 
     assert (
-        ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+        ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
             {
                 "host_tags": {TagGroupID("agent"): {"$ne": TagID("no-agent")}},
                 "host_name": ["host1"],
@@ -468,26 +470,26 @@ def test_all_matching_hosts(ts: Scenario) -> None:
         == set()
     )
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": [{"$regex": "h"}]},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host1", "host2"}
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": [{"$regex": ".*2"}]},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host2"}
 
-    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+    assert ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
         {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": [{"$regex": ".*2$"}]},
         with_foreign_hosts=False,
         labels_of_host=label_manager.labels_of_host,
     ) == {"host2"}
 
     assert (
-        ruleset_matcher.ruleset_optimizer._all_matching_hosts(
+        ruleset_matcher.ruleset_optimizer._all_matching_hosts(  # noqa: SLF001
             {"host_tags": {TagGroupID("agent"): TagID("no-agent")}, "host_name": [{"$regex": "2"}]},
             with_foreign_hosts=False,
             labels_of_host=label_manager.labels_of_host,
@@ -497,24 +499,24 @@ def test_all_matching_hosts(ts: Scenario) -> None:
 
 
 def test_in_extraconf_hostlist() -> None:
-    assert in_extraconf_hostlist(ALL_HOSTS, "host1") is True
-    assert in_extraconf_hostlist([], "host1") is False
+    assert in_extraconf_hostlist(ALL_HOSTS, "host1", debug=True) is True
+    assert in_extraconf_hostlist([], "host1", debug=True) is False
 
-    assert in_extraconf_hostlist(["host2", "host1"], "host1") is True
-    assert in_extraconf_hostlist(["host1", "host2"], "host1") is True
+    assert in_extraconf_hostlist(["host2", "host1"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["host1", "host2"], "host1", debug=True) is True
 
-    assert in_extraconf_hostlist(["host1"], "host1") is True
-    assert in_extraconf_hostlist(["!host1", "host1", "!host1"], "host1") is False
-    assert in_extraconf_hostlist(["!host1"], "host1") is False
-    assert in_extraconf_hostlist(["!host2"], "host1") is False
-    assert in_extraconf_hostlist(["host1", "!host2"], "host1") is True
-    assert in_extraconf_hostlist(["!host2", "host1"], "host1") is True
-    assert in_extraconf_hostlist(["~h"], "host1") is True
-    assert in_extraconf_hostlist(["~h"], "host1") is True
-    assert in_extraconf_hostlist(["~h$"], "host1") is False
-    assert in_extraconf_hostlist(["~1"], "host1") is False
-    assert in_extraconf_hostlist(["~.*1"], "host1") is True
-    assert in_extraconf_hostlist(["~.*1$"], "host1") is True
+    assert in_extraconf_hostlist(["host1"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["!host1", "host1", "!host1"], "host1", debug=True) is False
+    assert in_extraconf_hostlist(["!host1"], "host1", debug=True) is False
+    assert in_extraconf_hostlist(["!host2"], "host1", debug=True) is False
+    assert in_extraconf_hostlist(["host1", "!host2"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["!host2", "host1"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["~h"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["~h"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["~h$"], "host1", debug=True) is False
+    assert in_extraconf_hostlist(["~1"], "host1", debug=True) is False
+    assert in_extraconf_hostlist(["~.*1"], "host1", debug=True) is True
+    assert in_extraconf_hostlist(["~.*1$"], "host1", debug=True) is True
 
 
 def test_get_rule_options_regular_rule() -> None:
@@ -532,31 +534,6 @@ def test_get_rule_options_empty_options() -> None:
 def test_get_rule_options_missing_options() -> None:
     entry: tuple[str, list[str], list[str]] = ("all", [], ALL_HOSTS)
     assert get_rule_options(entry) == (entry, {})
-
-
-def test_hosttags_match_taglist() -> None:
-    assert hosttags_match_taglist([TagID("no-agent")], [TagID("no-agent")])
-    assert hosttags_match_taglist([TagID("no-agent"), TagID("test")], [TagID("no-agent")])
-    assert hosttags_match_taglist(
-        [TagID("no-agent"), TagID("test")], [TagID("no-agent"), TagID("test")]
-    )
-
-
-def test_hosttags_match_taglist_not_matching() -> None:
-    assert not hosttags_match_taglist([TagID("no-agent")], [TagID("test")])
-    assert not hosttags_match_taglist(
-        [TagID("tag"), TagID("no-agent"), TagID("test2")], [TagID("test")]
-    )
-    assert not hosttags_match_taglist(
-        [TagID("no-agent"), TagID("test")], [TagID("test"), TagID("tag3")]
-    )
-
-
-def test_hosttags_match_taglist_negate() -> None:
-    assert not hosttags_match_taglist(
-        [TagID("no-agent"), TagID("test")], [TagID("no-agent"), TagID("!test")]
-    )
-    assert hosttags_match_taglist([TagID("no-agent")], [TagID("no-agent"), TagID("!test")])
 
 
 @pytest.mark.parametrize(

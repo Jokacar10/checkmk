@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
@@ -12,13 +14,12 @@ from cmk.agent_based.v2 import (
     AgentSection,
     CheckPlugin,
     CheckResult,
-    DiscoveryResult,
     render,
     Result,
-    Service,
     State,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 
 
 # todo(sk): Replace this ugly named tuple with dataclass
@@ -65,7 +66,7 @@ def parse_windows_updates(string_table: StringTable) -> Section | None:
         forced_reboot: float | None = time.mktime(
             time.strptime(" ".join(next(lines_iter)), "%Y-%m-%d %H:%M:%S")
         )
-    except (StopIteration, ValueError):
+    except StopIteration, ValueError:
         forced_reboot = None
 
     return Section(
@@ -81,11 +82,6 @@ agent_section_windows_updates = AgentSection(
     name="windows_updates",
     parse_function=parse_windows_updates,
 )
-
-
-# NOTE: section can't be renamed to _section due to creative logic
-def discover(section: Section) -> DiscoveryResult:
-    yield Service()
 
 
 def check_windows_updates(params: Mapping[str, Any], section: Section) -> CheckResult:
@@ -110,8 +106,23 @@ def check_windows_updates(params: Mapping[str, Any], section: Section) -> CheckR
         label="Optional",
     )
 
-    if section.reboot_required:
-        yield Result(state=State.WARN, summary="Reboot required to finish updates")
+    reboot_required_show_state: State | None = None
+    match params.get("reboot_required_show_state"):
+        case 0:
+            reboot_required_show_state = State.OK
+        case 1:
+            reboot_required_show_state = State.WARN
+        case 2:
+            reboot_required_show_state = State.CRIT
+        case 3:
+            reboot_required_show_state = State.UNKNOWN
+        case None:
+            reboot_required_show_state = None
+        case _:
+            reboot_required_show_state = State.UNKNOWN
+
+    if section.reboot_required and reboot_required_show_state is not None:
+        yield Result(state=reboot_required_show_state, summary="Reboot required to finish updates")
 
     if not section.forced_reboot or (delta := section.forced_reboot - time.time()) < 0:
         return
@@ -120,7 +131,7 @@ def check_windows_updates(params: Mapping[str, Any], section: Section) -> CheckR
         delta,
         levels_lower=params["levels_lower_forced_reboot"],
         render_func=render.timespan,
-        label="Time to enforced reboot to finish updates",
+        label="Windows Update notification time",
     )
 
 
@@ -128,11 +139,12 @@ check_plugin_windows_updates = CheckPlugin(
     name="windows_updates",
     service_name="System Updates",
     check_ruleset_name="windows_updates",
-    discovery_function=discover,
+    discovery_function=discover_one_service,
     check_function=check_windows_updates,
     check_default_parameters={
         "levels_important": (1, 1),
         "levels_optional": (1, 99),
         "levels_lower_forced_reboot": (604800, 172800),
+        "reboot_required_show_state": 1,
     },
 )

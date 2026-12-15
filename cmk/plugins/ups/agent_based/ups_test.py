@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -20,8 +21,8 @@ from cmk.agent_based.v2 import (
     State,
     StringTable,
 )
-from cmk.plugins.lib.ups import DETECT_UPS_GENERIC
 from cmk.plugins.lib.uptime import parse_snmp_uptime
+from cmk.plugins.ups.lib import DETECT_UPS_GENERIC
 
 # Description of OIDs used from RFC 1628
 # OID: 1.3.6.1.2.1.33.1.7.3
@@ -139,7 +140,7 @@ def check_ups_test(params: Mapping[str, Any], section: Sequence[StringTable]) ->
 
     elif (elapsed_time := uptime.uptime_sec - start_time.uptime_sec) < 0:
         yield Result(
-            state=State.UNKNOWN, summary="Could not determine time since start of last test"
+            state=State.UNKNOWN, summary="Time since start of last test is a negative time period"
         )
         return
     else:
@@ -181,6 +182,6 @@ check_plugin_ups_test = CheckPlugin(
     check_function=check_ups_test,
     check_ruleset_name="ups_test",
     check_default_parameters={
-        "levels_elapsed_time": None,
+        "levels_elapsed_time": ("no_levels", None),
     },
 )

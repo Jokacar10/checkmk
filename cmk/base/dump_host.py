@@ -3,10 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import socket
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Literal
@@ -14,35 +17,31 @@ from typing import Literal
 import cmk.utils.password_store
 import cmk.utils.paths
 import cmk.utils.render
-from cmk.base import sources
-from cmk.base.config import ConfigCache
+from cmk.base.config import ConfigCache, CoreObjectsConfig, get_relay_id
 from cmk.base.configlib.fetchers import make_parsed_snmp_fetch_intervals_config
-from cmk.base.configlib.loaded_config import LoadedConfigFragment
+from cmk.base.configlib.loaded_config import BaseConfig
 from cmk.base.configlib.servicename import PassiveServiceNameConfig
-from cmk.base.sources import Source
 from cmk.ccc import tty
 from cmk.ccc.exceptions import OnError
-from cmk.ccc.hostaddress import HostName
+from cmk.ccc.hostaddress import Cluster, HostName, MonitoredHost, RealHost
 from cmk.checkengine.checkerplugin import ConfiguredService
-from cmk.checkengine.parameters import TimespecificParameters
+from cmk.checkengine.fetcher_utils.secrets import StoredSecrets
+from cmk.checkengine.fetchers.ipmi import IPMIFetcher
+from cmk.checkengine.fetchers.piggyback import PiggybackFetcher
+from cmk.checkengine.fetchers.program import ProgramFetcher
+from cmk.checkengine.fetchers.snmp import NoSelectedSNMPSections, SNMPFetcher, SNMPFetcherConfig
+from cmk.checkengine.fetchers.tcp import TCPFetcher, TLSConfig
+from cmk.checkengine.filecache import FileCacheOptions, MaxAge
+from cmk.checkengine.helper_interface import SourceType
 from cmk.checkengine.plugins import AgentBasedPlugins, ServiceID
-from cmk.fetchers import (
-    IPMIFetcher,
-    NoSelectedSNMPSections,
-    PiggybackFetcher,
-    ProgramFetcher,
-    SNMPFetcher,
-    SNMPFetcherConfig,
-    TCPFetcher,
-    TLSConfig,
-)
-from cmk.fetchers.config import make_cached_snmp_sections_dir
-from cmk.fetchers.filecache import FileCacheOptions, MaxAge
-from cmk.helper_interface import SourceType
-from cmk.snmplib import SNMPBackendEnum, SNMPVersion
+from cmk.checkengine.snmplib import SNMPBackendEnum, SNMPVersion
+from cmk.checkengine.source_abc import Source
+from cmk.checkengine.source_builder import SourceBuilder
+from cmk.checkengine.specs.parameters import IsTimeperiodActiveCallback, TimespecificParameters
+from cmk.password_store.v1 import Secret
+from cmk.ruleset_matcher.tags import ComputedDataSources, HostTags
+from cmk.server_side_calls_backend import ExecutableFinder
 from cmk.utils.ip_lookup import IPLookup, IPLookupOptional, IPStackConfig
-from cmk.utils.tags import ComputedDataSources
-from cmk.utils.timeperiod import timeperiod_active
 
 
 def dump_source(source: Source) -> str:
@@ -119,32 +118,38 @@ def print_(txt: str) -> None:
 
 
 def dump_host(
-    loaded_config: LoadedConfigFragment,
+    loaded_config: BaseConfig,
+    host_tags: HostTags,
     config_cache: ConfigCache,
+    core_objects_config: CoreObjectsConfig,
     service_name_config: PassiveServiceNameConfig,
     enforced_services_table: Callable[
         [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
     ],
     plugins: AgentBasedPlugins,
-    hostname: HostName,
+    host: MonitoredHost,
     ip_stack_config: IPStackConfig,
     primary_family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
     *,
     ip_address_of: IPLookup,
     ip_address_of_mgmt: IPLookupOptional,
     simulation_mode: bool,
+    timeperiod_active: IsTimeperiodActiveCallback,
+    debug: bool,
 ) -> None:
     print_("\n")
+    hostname = host.name
     label_manager = config_cache.label_manager
-    hosts_config = config_cache.hosts_config
 
-    if hostname in hosts_config.clusters:
-        assert config_cache.nodes(hostname)
-        color = tty.bgmagenta
-        add_txt = " (cluster of " + (", ".join(config_cache.nodes(hostname))) + ")"
-    else:
-        color = tty.bgblue
-        add_txt = ""
+    color: str
+    add_txt: str
+    match host:
+        case RealHost():
+            color = tty.bgblue
+            add_txt = ""
+        case Cluster():
+            color = tty.bgmagenta
+            add_txt = " (cluster of " + (", ".join(host.nodes)) + ")"
     print_("%s%s%s%-78s %s\n" % (color, tty.bold, tty.white, hostname + add_txt, tty.normal))
 
     ipaddress = (
@@ -175,9 +180,7 @@ def dump_host(
     )
 
     tag_template = tty.bold + "[" + tty.normal + "%s" + tty.bold + "]" + tty.normal
-    tags = [
-        (tag_template % ":".join(t)) for t in sorted(config_cache.host_tags.tags(hostname).items())
-    ]
+    tags = [(tag_template % ":".join(t)) for t in sorted(host_tags.tags(hostname).items())]
     print_(tty.yellow + "Tags:                   " + tty.normal + ", ".join(tags) + "\n")
 
     labels = [
@@ -185,10 +188,12 @@ def dump_host(
     ]
     print_(tty.yellow + "Labels:                 " + tty.normal + ", ".join(labels) + "\n")
 
-    if hostname in hosts_config.clusters:
-        parents_list = config_cache.nodes(hostname)
-    else:
-        parents_list = config_cache.parents(hostname)
+    parents_list: Sequence[HostName]
+    match host:
+        case RealHost():
+            parents_list = config_cache.parents(hostname)
+        case Cluster():
+            parents_list = host.nodes
 
     if parents_list:
         print_(
@@ -198,88 +203,106 @@ def dump_host(
         tty.yellow
         + "Host groups:            "
         + tty.normal
-        + ", ".join(config_cache.hostgroups(hostname))
+        + ", ".join(core_objects_config.hostgroups(hostname))
         + "\n"
     )
     print_(
         tty.yellow
         + "Contact groups:         "
         + tty.normal
-        + ", ".join(config_cache.contactgroups(hostname))
+        + ", ".join(core_objects_config.contactgroups(hostname))
         + "\n"
     )
 
-    oid_cache_dir = cmk.utils.paths.snmp_scan_cache_dir
-    stored_walk_path = cmk.utils.paths.snmpwalks_dir
-    walk_cache_path = cmk.utils.paths.var_dir / "snmp_cache"
-    file_cache_path = cmk.utils.paths.data_source_cache_dir
-    tcp_cache_path = cmk.utils.paths.tcp_cache_dir
     tls_config = TLSConfig(
         cas_dir=Path(cmk.utils.paths.agent_cas_dir),
         ca_store=Path(cmk.utils.paths.agent_cert_store),
         site_crt=Path(cmk.utils.paths.site_cert_file),
     )
-    used_password_store = cmk.utils.password_store.pending_password_store_path()
-    passwords = cmk.utils.password_store.load(used_password_store)
-    agenttypes = (
-        []
-        if hostname in hosts_config.clusters
-        else [
-            dump_source(source)
-            for source in sources.make_sources(
-                plugins,
-                hostname,
-                primary_family,
-                ipaddress,
-                ip_stack_config,
-                fetcher_factory=config_cache.fetcher_factory(
-                    config_cache.make_service_configurer(
-                        plugins.check_plugins, service_name_config
-                    ),
-                    ip_address_of,
-                    service_name_config,
-                    enforced_services_table,
-                    SNMPFetcherConfig(
-                        on_error=OnError.RAISE,
-                        missing_sys_description=config_cache.missing_sys_description,
-                        oid_cache_dir=oid_cache_dir,
-                        selected_sections=NoSelectedSNMPSections(),
-                        backend_override=None,
-                        stored_walk_path=stored_walk_path,
-                        walk_cache_path=walk_cache_path,
-                        section_cache_path=make_cached_snmp_sections_dir(cmk.utils.paths.var_dir),
-                        caching_config=make_parsed_snmp_fetch_intervals_config(
-                            loaded_config=loaded_config,
-                            ruleset_matcher=config_cache.ruleset_matcher,
-                            labels_of_host=config_cache.label_manager.labels_of_host,
-                        ),
-                    ),
-                ),
-                file_cache_options=FileCacheOptions(),
-                simulation_mode=simulation_mode,
-                file_cache_max_age=MaxAge.zero(),
-                snmp_backend=config_cache.get_snmp_backend(hostname),
-                file_cache_path=file_cache_path,
-                tcp_cache_path=tcp_cache_path,
-                tls_config=tls_config,
-                computed_datasources=config_cache.computed_datasources(hostname),
-                datasource_programs=config_cache.datasource_programs(hostname),
-                tag_list=config_cache.host_tags.tag_list(hostname),
-                management_ip=ip_address_of_mgmt(hostname, primary_family),
-                management_protocol=config_cache.management_protocol(hostname),
-                special_agent_command_lines=config_cache.special_agent_command_lines(
+    # Which file will be used when the datasource is actually called
+    # depends on the context in which this is run (core, relay, automations helper, ...).
+    # We have to make up our mind here, which file we show to the user.
+    # We assume that the locally available *pending* (a.k.a. WATO) password
+    # store is of most help.
+    secrets_config = StoredSecrets(
+        path=cmk.utils.password_store.pending_secrets_path_site(),
+        # Don't show the real passwords here!
+        secrets=defaultdict[str, Secret[str]](lambda: Secret("****")),
+    )
+
+    agenttypes: list[str]
+    match host:
+        case RealHost():
+            relay_id = get_relay_id(label_manager.labels_of_host(hostname))
+            agenttypes = [
+                dump_source(source)
+                for source in SourceBuilder(
+                    plugins,
                     hostname,
                     primary_family,
                     ipaddress,
-                    password_store_file=used_password_store,
-                    passwords=passwords,
-                    ip_address_of=ip_address_of,
-                ),
-                agent_connection_mode=config_cache.agent_connection_mode(hostname),
-                check_mk_check_interval=config_cache.check_mk_check_interval(hostname),
-            )
-        ]
-    )
+                    ip_stack_config,
+                    source_config=config_cache.make_source_config(
+                        config_cache.make_service_configurer(
+                            plugins.check_plugins, service_name_config
+                        ),
+                        ip_address_of,
+                        service_name_config,
+                        enforced_services_table,
+                        SNMPFetcherConfig(
+                            on_error=OnError.RAISE,
+                            missing_sys_description=config_cache.missing_sys_description,
+                            selected_sections=NoSelectedSNMPSections(),
+                            backend_override=None,
+                            base_path=cmk.utils.paths.omd_root,
+                            relative_stored_walk_path=cmk.utils.paths.relative_snmpwalks_dir,
+                            relative_walk_cache_path=cmk.utils.paths.relative_walk_cache_dir,
+                            relative_section_cache_path=cmk.utils.paths.relative_snmp_section_cache_dir,
+                            caching_config=make_parsed_snmp_fetch_intervals_config(
+                                loaded_config=loaded_config,
+                                ruleset_matcher=config_cache.ruleset_matcher,
+                                labels_of_host=config_cache.label_manager.labels_of_host,
+                            ),
+                            debug=debug,
+                        ),
+                    ),
+                    file_cache_options=FileCacheOptions(),
+                    simulation_mode=simulation_mode,
+                    file_cache_max_age=MaxAge.zero(),
+                    snmp_backend=config_cache.get_snmp_backend(hostname),
+                    file_cache_path_base=cmk.utils.paths.omd_root,
+                    file_cache_path_relative=cmk.utils.paths.relative_data_source_cache_dir,
+                    tcp_cache_path_relative=cmk.utils.paths.relative_tcp_cache_dir,
+                    tls_config=tls_config,
+                    computed_datasources=config_cache.computed_datasources(hostname),
+                    datasource_programs=config_cache.datasource_programs(hostname),
+                    tag_list=host_tags.tag_list(hostname),
+                    management_ip=ip_address_of_mgmt(hostname, primary_family),
+                    management_protocol=config_cache.management_protocol(hostname),
+                    special_agent_command_lines=config_cache.special_agent_command_lines(
+                        hostname,
+                        primary_family,
+                        ipaddress,
+                        secrets_config,
+                        ip_address_of=ip_address_of,
+                        executable_finder=ExecutableFinder(
+                            # NOTE: we can't ignore these, they're an API promise.
+                            cmk.utils.paths.local_special_agents_dir,
+                            cmk.utils.paths.special_agents_dir,
+                            prefix_map=(
+                                () if relay_id is None else ((cmk.utils.paths.omd_root, Path()),)
+                            ),
+                        ),
+                        for_relay=relay_id is not None,
+                    ),
+                    is_pull_host=config_cache.is_pull_host(hostname),
+                    check_mk_check_interval=config_cache.check_mk_check_interval(hostname),
+                    metrics_association=config_cache.metrics_association(hostname),
+                    omd_root=cmk.utils.paths.omd_root,
+                ).sources
+            ]
+        case Cluster():
+            agenttypes = []
 
     if config_cache.is_ping_host(hostname):
         agenttypes.append("PING only")
@@ -314,10 +337,10 @@ def dump_host(
             [
                 str(service.check_plugin_name),
                 str(service.item),
-                _evaluate_params(service.parameters),
+                _evaluate_params(service.parameters, timeperiod_active, debug=debug),
                 service.description,
                 ",".join(
-                    config_cache.servicegroups_of_service(
+                    core_objects_config.servicegroups_of_service(
                         hostname, service.description, service.labels
                     )
                 ),
@@ -337,9 +360,11 @@ def _complementary_family(
             return socket.AddressFamily.AF_INET
 
 
-def _evaluate_params(params: TimespecificParameters) -> str:
+def _evaluate_params(
+    params: TimespecificParameters, timeperiod_active: IsTimeperiodActiveCallback, *, debug: bool
+) -> str:
     return (
-        repr(params.evaluate(timeperiod_active))
+        repr(params.evaluate(timeperiod_active, debug=debug))
         if params.is_constant()
-        else f"Timespecific parameters at {cmk.utils.render.date_and_time(time.time())}: {params.evaluate(timeperiod_active)!r}"
+        else f"Timespecific parameters at {cmk.utils.render.date_and_time(time.time())}: {params.evaluate(timeperiod_active, debug=debug)!r}"
     )

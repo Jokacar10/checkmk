@@ -4,24 +4,8 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from cmk.gui.form_specs.private import SingleChoiceElementExtended, SingleChoiceExtended
-from cmk.gui.watolib.password_store import passwordstore_choices_without_user
-from cmk.rulesets.v1 import Help, Label, Message, Title
-from cmk.rulesets.v1.form_specs import (
-    CascadingSingleChoice,
-    CascadingSingleChoiceElement,
-    DefaultValue,
-    DictElement,
-    Dictionary,
-    FieldSize,
-    FixedValue,
-    migrate_to_proxy,
-    MultilineText,
-    Proxy,
-    String,
-)
-from cmk.rulesets.v1.form_specs.validators import LengthInRange
-from cmk.utils.ms_teams_constants import (
+from cmk.gui.watolib.notification_parameter import migrate_webhook_url_to_password
+from cmk.notification_plugins.ms_teams_constants import (
     ms_teams_tmpl_host_details,
     ms_teams_tmpl_host_summary,
     ms_teams_tmpl_host_title,
@@ -29,9 +13,25 @@ from cmk.utils.ms_teams_constants import (
     ms_teams_tmpl_svc_summary,
     ms_teams_tmpl_svc_title,
 )
+from cmk.rulesets.internal.form_specs import (
+    InternalProxy,
+    migrate_to_internal_proxy,
+)
+from cmk.rulesets.v1 import Help, Label, Message, Title
+from cmk.rulesets.v1.form_specs import (
+    DefaultValue,
+    DictElement,
+    Dictionary,
+    FieldSize,
+    FixedValue,
+    MultilineText,
+    Password,
+    String,
+)
+from cmk.rulesets.v1.form_specs.validators import LengthInRange
 
 from ._helpers import (
-    _get_url_prefix_setting,
+    get_url_prefix_setting,
     notification_macro_help_fs,
 )
 
@@ -42,50 +42,28 @@ def form_spec() -> Dictionary:
         elements={
             "webhook_url": DictElement(
                 required=True,
-                parameter_form=CascadingSingleChoice(
+                parameter_form=Password(
                     title=Title("Webhook URL"),
-                    prefill=DefaultValue("webhook_url"),
                     help_text=Help(
                         "Create a workflow 'Post to a channel when a "
                         "webhook request is received' for a channel in MS "
-                        "Teams and use the generated webook URL.<br><br>"
-                        "This URL can also be collected from the Password "
-                        "Store from Checkmk."
+                        "Teams and use the generated webhook URL.<br><br>"
+                        "This URL can also be collected from the "
+                        "password store of Checkmk."
                     ),
-                    elements=[
-                        CascadingSingleChoiceElement(
-                            name="webhook_url",
-                            title=Title("Explicit"),
-                            parameter_form=String(
-                                custom_validate=[
-                                    LengthInRange(
-                                        min_value=1,
-                                        error_msg=Message("Please enter a valid Webhook URL"),
-                                    )
-                                ],
-                            ),
-                        ),
-                        CascadingSingleChoiceElement(
-                            name="store",
-                            title=Title("From password store"),
-                            parameter_form=SingleChoiceExtended(
-                                no_elements_text=Message(
-                                    "There are no passwords defined for this selection yet."
-                                ),
-                                elements=[
-                                    SingleChoiceElementExtended(
-                                        title=Title("%s") % title, name=ident
-                                    )
-                                    for ident, title in passwordstore_choices_without_user()
-                                    if ident is not None
-                                ],
-                            ),
-                        ),
+                    migrate=migrate_webhook_url_to_password,
+                    custom_validate=[
+                        LengthInRange(
+                            min_value=1,
+                            error_msg=Message("Please enter a valid Webhook URL"),
+                        )
                     ],
                 ),
             ),
-            "proxy_url": DictElement(parameter_form=Proxy(migrate=migrate_to_proxy)),
-            "url_prefix": _get_url_prefix_setting(),
+            "proxy_url": DictElement(
+                parameter_form=InternalProxy(migrate=migrate_to_internal_proxy)
+            ),
+            "url_prefix": get_url_prefix_setting(),
             "host_title": DictElement(
                 parameter_form=String(
                     title=Title("Title for host notifications"),

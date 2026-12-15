@@ -3,21 +3,24 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from unittest import mock
 
 import pytest
 import time_machine
-from smb.base import NotConnectedError, SharedFile  # type: ignore[import-untyped]
-from smb.smb_structs import OperationFailure  # type: ignore[import-untyped]
+from smb.base import NotConnectedError, SharedFile  # type: ignore[import-untyped,unused-ignore]
+from smb.smb_structs import OperationFailure  # type: ignore[import-untyped,unused-ignore]
 
+from cmk.password_store.v1 import Secret
 from cmk.plugins.smb.special_agent.agent_smb_share import (
     connect,
     File,
     get_all_shared_files,
     iter_shared_files,
-    main,
     parse_arguments,
     smb_share_agent,
     SMBShareAgentError,
@@ -48,7 +51,7 @@ class MockShare:
 class MockSMBConnection:
     def __init__(
         self,
-        *args: object,
+        *args: object,  # noqa: ARG002
         filesystem: Mapping[str, Mapping[str, list[SharedFile]]] | None = None,
         shares: Sequence[str] | None = None,
         is_direct_tcp: bool = False,
@@ -60,7 +63,7 @@ class MockSMBConnection:
         self.disallowed_paths = disallowed_paths if disallowed_paths else []
 
     @staticmethod
-    def connect(*args):
+    def connect(*args: object) -> bool:  # noqa: ARG004
         return True
 
     def listPath(self, shared_folder: str, path: str) -> list[SharedFile]:
@@ -81,20 +84,7 @@ class MockSMBConnection:
             return []
         return [MockShare(s) for s in self.shares]
 
-    def close(self):
-        pass
-
-
-class MockSectionWriter:
-    writer: list[str] = []
-
-    def __init__(self, _section_name: str, separator: str | None = None) -> None:
-        self.writer.clear()
-
-    def __enter__(self):
-        return self.writer
-
-    def __exit__(self, *args):
+    def close(self) -> None:
         pass
 
 
@@ -115,7 +105,7 @@ def test_parse_arguments() -> None:
     assert args.hostname == "hostname"
     assert args.ip_address == "127.0.0.1"
     assert args.username == "username"
-    assert args.password == "password"
+    assert args.password.reveal() == "password"
     assert args.patterns == [
         "\\\\HOSTNAME\\Share Folder 1\\*.log",
         "\\\\HOSTNAME\\Share Folder 2\\file.txt",
@@ -634,7 +624,7 @@ def test_parse_arguments() -> None:
         ),
     ],
 )
-def test_iter_shared_files(
+def test_iter_shared_files(  # type: ignore[misc]
     filesystem: dict,
     disallowed_paths: list[str],
     pattern: list[str],
@@ -700,8 +690,10 @@ def test_get_all_shared_files(
         "cmk.plugins.smb.special_agent.agent_smb_share.iter_shared_files", return_value=file_data
     ):
         conn = MockSMBConnection(shares=["SharedFolder1", "SharedFolder2"])
-        files_per_pattern = list(get_all_shared_files(conn, HOST_NAME, patterns, False))
-        assert files_per_pattern == expected_file_data
+        files_per_pattern = list(
+            get_all_shared_files(conn, HOST_NAME, patterns, False)  # type: ignore[arg-type,unused-ignore]
+        )
+        assert files_per_pattern == expected_file_data  # type: ignore[comparison-overlap,unused-ignore]
 
 
 @pytest.mark.parametrize(
@@ -723,7 +715,7 @@ def test_get_all_shared_files_errors(
 ) -> None:
     conn = MockSMBConnection()
     with pytest.raises(SMBShareAgentError, match=expected_error_message):
-        dict(get_all_shared_files(conn, HOST_NAME, patterns, False))
+        dict(get_all_shared_files(conn, HOST_NAME, patterns, False))  # type: ignore[arg-type,unused-ignore]
 
 
 @pytest.mark.parametrize(
@@ -760,21 +752,19 @@ def test_get_all_shared_files_errors(
                     [],
                 ),
             ],
-            [
-                1641020400,
-                "[[[header]]]",
-                "name|status|size|time",
-                "[[[content]]]",
-                "\\Share Folder 1\\error.log|ok|200|0",
-                "\\Share Folder 1\\smb_share.log|ok|100|0",
-                "\\Share Folder 2\\file.txt|missing",
-            ],
+            (
+                "<<<fileinfo:sep(124)>>>\n1641020400\n[[[header]]]\nname|status|size|time\n"
+                "[[[content]]]\n\\Share Folder 1\\error.log|ok|200|0\n"
+                "\\Share Folder 1\\smb_share.log|ok|100|0\n"
+                "\\Share Folder 2\\file.txt|missing\n"
+            ),
         )
     ],
 )
 @mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.SMBConnection", MockSMBConnection)
 @time_machine.travel(datetime(2022, 1, 1, 7, 0, 0, 0))
 def test_smb_share_agent(
+    capsys: pytest.CaptureFixture[str],
     arg_list: Sequence[str] | None,
     files: tuple[str, Sequence[File]],
     expected_result: Sequence[object],
@@ -783,12 +773,9 @@ def test_smb_share_agent(
     with mock.patch(
         "cmk.plugins.smb.special_agent.agent_smb_share.get_all_shared_files", return_value=files
     ):
-        with mock.patch(
-            "cmk.plugins.smb.special_agent.agent_smb_share.SectionWriter", MockSectionWriter
-        ):
-            smb_share_agent(args)
+        smb_share_agent(args)
 
-    assert MockSectionWriter.writer == expected_result
+    assert capsys.readouterr().out == expected_result
 
 
 def test_smb_share_agent_error(capsys: pytest.CaptureFixture) -> None:
@@ -810,8 +797,9 @@ def test_smb_share_agent_error(capsys: pytest.CaptureFixture) -> None:
 @mock.patch(
     "cmk.plugins.smb.special_agent.agent_smb_share.SMBConnection.connect", return_value=False
 )
-def test_smb_share_agent_unsuccessful_connect(
-    mock_connect: mock.Mock, capsys: pytest.CaptureFixture
+def test_smb_share_agent_unsuccessful_connect(  # type: ignore[misc]
+    mock_connect: mock.Mock,  # noqa: ARG001
+    capsys: pytest.CaptureFixture,
 ) -> None:
     args = parse_arguments(
         ["hostname", "127.0.0.1", "--username", "username", "--password", "password"],
@@ -826,9 +814,9 @@ def test_smb_share_agent_unsuccessful_connect(
 @mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.connect")
 @mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.get_all_shared_files")
 @mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.write_section")
-def test_smb_share_agent_operation_failure(
-    mock_connect: mock.Mock,
-    mock_get_files: mock.Mock,
+def test_smb_share_agent_operation_failure(  # type: ignore[misc]
+    mock_connect: mock.Mock,  # noqa: ARG001
+    mock_get_files: mock.Mock,  # noqa: ARG001
     mock_write_section: mock.Mock,
     capsys: pytest.CaptureFixture,
 ) -> None:
@@ -845,17 +833,14 @@ def test_smb_share_agent_operation_failure(
     "cmk.plugins.smb.special_agent.agent_smb_share.SMBConnection.connect", return_value=True
 )
 @mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.SMBConnection.close")
-def test_connect_error(mock_close: mock.Mock, mock_connect: mock.Mock) -> None:
-    with pytest.raises(Exception, match="Exception during usage of smb connection"):
-        with connect("username", "password", "hostname", "127.0.0.1"):
-            raise Exception("Exception during usage of smb connection")
+def test_connect_error(mock_close: mock.Mock, mock_connect: mock.Mock) -> None:  # type: ignore[misc]  # noqa: ARG001
+    with (
+        pytest.raises(Exception, match="Exception during usage of smb connection"),
+        connect("username", Secret("password"), "hostname", "127.0.0.1"),
+    ):
+        raise Exception("Exception during usage of smb connection")
 
     mock_close.assert_called_once()
-
-
-@mock.patch("cmk.plugins.smb.special_agent.agent_smb_share.special_agent_main", return_value=0)
-def test_main(mock_agent: mock.Mock) -> None:
-    assert main() == 0
 
 
 @pytest.mark.parametrize(

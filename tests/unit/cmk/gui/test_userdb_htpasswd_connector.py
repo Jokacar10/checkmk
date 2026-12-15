@@ -13,10 +13,14 @@ from cmk.crypto import password_hashing
 from cmk.crypto.password import Password
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.user_connection_config_types import HtpasswdUserConnectionConfig
-from cmk.gui.userdb import CheckCredentialsResult, htpasswd
+from cmk.gui.userdb import (
+    CheckCredentialsResult,
+    CredentialFailure,
+    htpasswd,
+)
 
 
-@pytest.fixture(name="htpasswd_file", autouse=True)
+@pytest.fixture(name="htpasswd_file")
 def htpasswd_file_fixture(tmp_path: Path, monkeypatch: MonkeyPatch) -> Path:
     htpasswd_file_path = tmp_path / "htpasswd"
     # HtpasswdUserConnector will use this path:
@@ -61,15 +65,28 @@ def test_truncation_error() -> None:
         (UserId("$cmk@dmin$"), Password("cmk"), UserId("$cmk@dmin$")),
         (UserId("bärnd"), Password("cmk"), UserId("bärnd")),
         # wrong password
-        (UserId("bärnd"), Password("foo"), False),
+        (
+            UserId("bärnd"),
+            Password("foo"),
+            CredentialFailure.INVALID_CREDENTIALS,
+        ),
         # unsupported hash
-        (UserId("legacy_hash"), Password("cmk"), False),
+        (
+            UserId("legacy_hash"),
+            Password("cmk"),
+            CredentialFailure.INVALID_CREDENTIALS,
+        ),
         # user not in htpasswd (potentially other connector)
         (UserId("unknown"), Password("cmk"), None),
         # check that PWs too long for bcrypt are handled gracefully and don't raise
-        (UserId("bärnd"), Password("A" * 100), False),
+        (
+            UserId("bärnd"),
+            Password("A" * 100),
+            CredentialFailure.INVALID_CREDENTIALS,
+        ),
     ],
 )
+@pytest.mark.usefixtures("htpasswd_file")
 def test_user_connector_verify_password(
     uid: UserId, password: Password, expect: CheckCredentialsResult
 ) -> None:
@@ -82,7 +99,13 @@ def test_user_connector_verify_password(
                     "disabled": False,
                 }
             )
-        ).check_credentials(uid, password, [], [cfg], default_user_profile={})
+        ).check_credentials(
+            uid,
+            password,
+            [],
+            [cfg],
+            default_user_profile={},
+        )
         == expect
     )
 
@@ -94,11 +117,12 @@ def test_user_connector_verify_password(
         (UserId("locked_legacy_hash"), Password("cmk")),
     ],
 )
+@pytest.mark.usefixtures("htpasswd_file")
 def test_user_connector_verify_password_locked_users(
     uid: UserId,
     password: Password,
 ) -> None:
-    with pytest.raises(MKUserError, match="User is locked"):
+    assert (
         htpasswd.HtpasswdUserConnector(
             cfg := HtpasswdUserConnectionConfig(
                 {
@@ -107,4 +131,52 @@ def test_user_connector_verify_password_locked_users(
                     "disabled": False,
                 }
             )
-        ).check_credentials(uid, password, [], [cfg], default_user_profile={})
+        ).check_credentials(
+            uid,
+            password,
+            [],
+            [cfg],
+            default_user_profile={},
+        )
+        == CredentialFailure.USER_LOCKED
+    )
+
+
+def test_save_users_drops_hash_of_user_owned_by_another_connector(
+    htpasswd_file: Path,
+) -> None:
+    """A user owned by an LDAP/SAML connection keeps no local password hash.
+
+    ``save_users`` rebuilds the htpasswd file from scratch and skips every user
+    whose ``connector`` is not ``htpasswd``, so an externally-owned user has no
+    local credential -- which is why deleting their connection locks them out
+    entirely instead of falling back to a local login (the resolution side of
+    that is pinned in
+    ``tests/unit/cmk/gui/userdb/test_identity_unification.py``).
+    """
+    connector = htpasswd.HtpasswdUserConnector(
+        HtpasswdUserConnectionConfig({"type": "htpasswd", "id": "htpasswd", "disabled": False})
+    )
+    local_hash = htpasswd.hash_password(Password("cmk"))
+
+    connector.save_users(
+        {
+            UserId("local_user"): {
+                "connector": "htpasswd",
+                "password": local_hash,
+                "locked": False,
+            },
+            UserId("ldap_user"): {
+                "connector": "ldap_corp",
+                "password": local_hash,
+                "locked": False,
+            },
+        }
+    )
+
+    written = htpasswd_file.read_text(encoding="utf-8")
+    assert "local_user:" in written
+    assert "ldap_user" not in written, (
+        "an LDAP-owned user must not keep a local password hash -- otherwise "
+        "connector ownership would not decide where the user authenticates"
+    )

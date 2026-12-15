@@ -3,8 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from cmk.gui import utils
 from cmk.gui.type_defs import Users, UserSpec
+from cmk.gui.utils.graph_refresh import GRAPH_REFRESH_INTERVALS_SECONDS
 
 from ._check_credentials import (
     check_credentials,
@@ -19,24 +19,33 @@ from ._connections import (
     clear_user_connection_cache,
     connection_choices,
     connections_by_type,
+    distributed_saml_supported,
+    effective_authentication_connections,
     get_active_saml_connections,
     get_connection,
     get_connection_uncached,
     get_ldap_connections,
     get_saml_connections,
+    get_saml_connections_for_current_site,
     load_connection_config,
+    login_connections_of_other_customer,
     register_config_file,
+    resolved_authentication_connections,
+    saml_connection_choices,
     save_snapshot_user_connection_config,
+    sites_with_dangling_login_reference,
     UserConnectionConfigFile,
 )
 from ._connector import (
     CheckCredentialsResult,
     ConnectorType,
+    CredentialFailure,
     user_connector_registry,
     UserConnector,
     UserConnectorRegistry,
 )
 from ._find_usage import find_timeperiod_usage_in_notification_rule
+from ._login_timeout import LoginTimeoutStore
 from ._need_to_change_pw import need_to_change_pw
 from ._on_failed_login import on_failed_login
 from ._roles import (
@@ -62,7 +71,12 @@ from ._user_attribute import (
 )
 from ._user_selection import UserSelection
 from ._user_spec import add_internal_attributes, new_user_template
-from ._user_sync_config import user_sync_config, user_sync_default_config
+from ._user_sync_config import (
+    effective_user_attribute_sync_connections,
+    user_sync_config,
+    user_sync_default_config,
+    UserSyncConfig,
+)
 from .session import is_valid_user_session, load_session_infos
 from .store import (
     contactgroups_of_user,
@@ -87,7 +101,10 @@ from .store import (
     save_users,
     write_contacts_and_users_file,
 )
-from .user_attributes import show_mode_choices, validate_start_url
+from .user_attributes import (
+    show_mode_choices,
+    validate_start_url,
+)
 from .userdata import UserData
 
 __all__ = [
@@ -96,18 +113,23 @@ __all__ = [
     "all_user_attributes",
     "builtin_connections",
     "check_credentials",
+    "CredentialFailure",
     "clear_user_connection_cache",
     "connection_choices",
     "connections_by_type",
     "contactgroups_of_user",
     "convert_idle_timeout",
     "create_cmk_automation_user",
+    "CredentialFailure",
     "custom_attr_path",
     "CheckCredentialsResult",
     "ConnectorType",
     "user_sync_config",
     "user_sync_default_config",
     "disable_two_factor_authentication",
+    "distributed_saml_supported",
+    "effective_authentication_connections",
+    "effective_user_attribute_sync_connections",
     "find_timeperiod_usage_in_notification_rule",
     "general_userdb_job",
     "get_active_saml_connections",
@@ -118,6 +140,7 @@ __all__ = [
     "get_ldap_connections",
     "get_online_user_ids",
     "get_saml_connections",
+    "get_saml_connections_for_current_site",
     "get_user_attributes",
     "get_user_attributes_by_topic",
     "is_customer_user_allowed_to_login",
@@ -125,6 +148,8 @@ __all__ = [
     "is_two_factor_login_enabled",
     "is_valid_user_session",
     "load_connection_config",
+    "LoginTimeoutStore",
+    "login_connections_of_other_customer",
     "load_contacts",
     "load_custom_attr",
     "load_multisite_users",
@@ -143,12 +168,16 @@ __all__ = [
     "register_userroles_config_file",
     "release_users_lock",
     "remove_custom_attr",
+    "resolved_authentication_connections",
     "rewrite_users",
+    "saml_connection_choices",
     "save_custom_attr",
     "save_snapshot_user_connection_config",
     "save_two_factor_credentials",
     "save_users",
+    "GRAPH_REFRESH_INTERVALS_SECONDS",
     "show_mode_choices",
+    "sites_with_dangling_login_reference",
     "user_attribute_registry",
     "user_connector_registry",
     "user_exists",
@@ -158,8 +187,8 @@ __all__ = [
     "user_sync_default_config",
     "UserAttribute",
     "UserAttributeRegistry",
-    "UserConnectionConfig",
     "UserData",
+    "UserSyncConfig",
     "UserRole",
     "UserRolesConfigFile",
     "UserConnector",
@@ -170,8 +199,3 @@ __all__ = [
     "validate_start_url",
     "write_contacts_and_users_file",
 ]
-
-
-def load_plugins() -> None:
-    """Plugin initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
-    utils.load_web_plugins("userdb", globals())

@@ -2,6 +2,9 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Service status
 
 The service status provides the service's "health" information.
@@ -21,6 +24,7 @@ For a detailed list of columns, have a look at the [services table](#section/Tab
 """
 
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any
 
 from cmk import fields
@@ -33,10 +37,10 @@ from cmk.gui.openapi.restful_objects import constructors, Endpoint, response_sch
 from cmk.gui.openapi.restful_objects.constructors import object_action_href
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.utils import problem, serve_json
-from cmk.gui.utils import permission_verification as permissions
-from cmk.utils.livestatus_helpers.expressions import And
-from cmk.utils.livestatus_helpers.queries import Query
-from cmk.utils.livestatus_helpers.tables import Services
+from cmk.livestatus_client.expressions import And
+from cmk.livestatus_client.queries import Query
+from cmk.livestatus_client.tables import Services
+from cmk.web.utils import permission_verification as permissions
 
 
 class _BaseParameters(BaseSchema):
@@ -46,7 +50,7 @@ class _BaseParameters(BaseSchema):
         gui_fields.SiteField(),
         description="Restrict the query to this particular site.",
         load_default=[],
-        example=["heute"],
+        example=["mysite"],
     )
     columns = gui_fields.column_field(
         Services,
@@ -76,6 +80,24 @@ class ServiceParametersWithHost(ServiceParameters):
     )
 
 
+class ServiceCollectionExtensions(BaseSchema):
+    unreachable_sites = fields.List(
+        fields.String(),
+        description=(
+            "The IDs of the sites that could not be reached. Their services are missing from the "
+            "collection."
+        ),
+        example=["remote_1"],
+    )
+
+
+class ServiceCollection(response_schemas.DomainObjectCollection):
+    extensions = fields.Nested(  # type: ignore[assignment]
+        ServiceCollectionExtensions,
+        description="Additional attributes alongside the collection.",
+    )
+
+
 PERMISSIONS = permissions.Undocumented(
     permissions.AnyPerm(
         [
@@ -87,27 +109,10 @@ PERMISSIONS = permissions.Undocumented(
     )
 )
 
-QUERY_FIELD = {
-    "query": gui_fields.query_field(
-        Services,
-        required=False,
-        example='{"op": "=", "left": "host_name", "right": "example.com"}',
-    ),
-}
-
 HOST_NAME = {
     "host_name": HostField(
         description="A host name.",
         should_exist=True,
-        permission_type="monitor",
-    )
-}
-
-OPTIONAL_HOST_NAME = {
-    "host_name": HostField(
-        description="A host name.",
-        should_exist=True,
-        required=False,
         permission_type="monitor",
     )
 }
@@ -158,7 +163,7 @@ def show_service(params: Mapping[str, Any]) -> Response:
         service = q.fetchone(live)
     except ValueError:
         return problem(
-            status=404,
+            status=HTTPStatus.NOT_FOUND,
             title="The requested service was not found",
             detail=f"The service name {service_description} did not match any service",
         )
@@ -175,26 +180,6 @@ def show_service(params: Mapping[str, Any]) -> Response:
     )
 
 
-# TODO: DEPRECATED(17512) - remove in 2.5, still used for the "REST API exports" in the UI
-@Endpoint(
-    constructors.domain_object_collection_href("host", "{host_name}", "services"),
-    ".../collection",
-    method="get",
-    path_params=[HOST_NAME],
-    query_params=[_BaseParameters, QUERY_FIELD],
-    tag_group="Monitoring",
-    blacklist_in=["swagger-ui"],
-    response_schema=response_schemas.DomainObjectCollection,
-    permissions_required=PERMISSIONS,
-    deprecated_urls={"/objects/host/{host_name}/collections/services": 17512},
-)
-def _list_host_services_deprecated(params: Mapping[str, Any]) -> Response:
-    """Show the monitored services of a host
-
-    This list is filterable by various parameters."""
-    return _list_services(params)
-
-
 @Endpoint(
     constructors.domain_object_collection_href("host", "{host_name}", "services"),
     "cmk/list",
@@ -202,7 +187,7 @@ def _list_host_services_deprecated(params: Mapping[str, Any]) -> Response:
     path_params=[HOST_NAME],
     tag_group="Monitoring",
     request_schema=ServiceParameters,
-    response_schema=response_schemas.DomainObjectCollection,
+    response_schema=ServiceCollection,
     permissions_required=PERMISSIONS,
     update_config_generation=False,
 )
@@ -215,32 +200,13 @@ def _list_host_services(params: Mapping[str, Any]) -> Response:
     return _list_services(params["body"])
 
 
-# TODO: DEPRECATED(17512) - remove in 2.5, still used for the "REST API exports" in the UI
-@Endpoint(
-    constructors.collection_href("service"),
-    ".../collection",
-    method="get",
-    query_params=[_BaseParameters, QUERY_FIELD, OPTIONAL_HOST_NAME],
-    tag_group="Monitoring",
-    blacklist_in=["swagger-ui"],
-    response_schema=response_schemas.DomainObjectCollection,
-    permissions_required=PERMISSIONS,
-    deprecated_urls={"/domain-types/service/collections/all": 17512},
-)
-def _list_all_services_deprecated(params: Mapping[str, Any]) -> Response:
-    """Show all monitored services
-
-    This list is filterable by various parameters."""
-    return _list_services(params)
-
-
 @Endpoint(
     constructors.collection_href("service"),
     "cmk/list",
     method="post",
     tag_group="Monitoring",
     request_schema=ServiceParametersWithHost,
-    response_schema=response_schemas.DomainObjectCollection,
+    response_schema=ServiceCollection,
     permissions_required=PERMISSIONS,
     update_config_generation=False,
 )
@@ -266,7 +232,11 @@ def _list_services(params: Mapping[str, Any]) -> Response:
     if query_expr:
         q = q.filter(query_expr)
 
-    result = q.iterate(live)
+    result = list(q.iterate(live))
+    # Read the dead sites only after the query ran: a site that fails during it is added then.
+    unreachable_sites = [
+        site_id for site_id in sorted(live.dead_sites()) if not only_sites or site_id in only_sites
+    ]
 
     return serve_json(
         constructors.collection_object(
@@ -293,13 +263,12 @@ def _list_services(params: Mapping[str, Any]) -> Response:
                 )
                 for entry in result
             ],
+            extensions={"unreachable_sites": unreachable_sites},
         )
     )
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(show_service, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(_list_host_services_deprecated, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(_list_host_services, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(_list_all_services_deprecated, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(_list_all_services, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(show_service)
+    endpoint_registry.register(_list_host_services)
+    endpoint_registry.register(_list_all_services)

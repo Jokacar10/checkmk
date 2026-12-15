@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import copy
 from collections.abc import Iterator
 from typing import NamedTuple, override
@@ -28,7 +31,7 @@ class ABCPostprocessComputeResult:
     def postprocess(
         self, bi_aggregation: BICompiledAggregation, node_result_bundle: NodeResultBundle
     ) -> NodeResultBundle:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIComputerPostprocessingRegistry(Registry[ABCPostprocessComputeResult]):
@@ -105,7 +108,7 @@ class BIComputer:
         required_elements = set()
         for _compiled_aggregation, branches in required_aggregations:
             for branch in branches:
-                required_elements.update(branch.required_elements())
+                required_elements.update(branch.required_elements)
         return required_elements
 
     def compute_results(
@@ -177,9 +180,13 @@ class BIComputer:
     def _use_aggregation_branch(
         self, compiled_branch: BICompiledRule, bi_aggregation_filter: BIAggregationFilter
     ) -> bool:
-        branch_elements = compiled_branch.required_elements()
-        branch_hosts = {x[1] for x in branch_elements}
-        branch_services = {(x[1], x[2]) for x in branch_elements if x[2] is not None}
+        branch_elements = compiled_branch.required_elements
+        branch_hosts = {branch_element[1] for branch_element in branch_elements}
+        branch_services = {
+            (branch_element[1], branch_element[2])
+            for branch_element in branch_elements
+            if branch_element[2] is not None
+        }
         if bi_aggregation_filter.hosts and not branch_hosts.intersection(
             bi_aggregation_filter.hosts
         ):
@@ -251,7 +258,7 @@ class BIComputer:
 
         compiled_aggr_group_names = set(
             compiled_aggregation.groups.names
-            + ["/".join(x) for x in compiled_aggregation.groups.paths]
+            + ["/".join(path) for path in compiled_aggregation.groups.paths]
         )
         if not filter_names and not filter_paths:
             return compiled_aggr_group_names

@@ -2,16 +2,19 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 import re
 from collections.abc import Collection, Hashable, Mapping
-from typing import Any, Protocol
+from typing import Any, override, Protocol
 
-from marshmallow import fields, ValidationError
+from marshmallow import class_registry, fields, Schema, ValidationError
 from marshmallow.types import StrSequenceOrSet
 
 
 class OpenAPIAttributes:
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[explicit-any]
         metadata = kwargs.setdefault("metadata", {})
         for key in [
             "deprecated",
@@ -121,6 +124,7 @@ The maximum length is 3.
         "minimum": "{value!r} is smaller than the minimum ({minimum}).",
     }
 
+    @override
     def _deserialize(
         self, value: object, attr: str | None, data: Mapping[str, object] | None, **kwargs: object
     ) -> object:
@@ -186,6 +190,7 @@ class Integer(OpenAPIAttributes, fields.Integer):
         "minimum": "{value!r} is smaller than the minimum ({minimum}).",
     }
 
+    @override
     def _deserialize(
         self, value: object, attr: str | None, data: Mapping[str, object] | None, **kwargs: object
     ) -> int | None:
@@ -206,7 +211,7 @@ class Integer(OpenAPIAttributes, fields.Integer):
         return value
 
 
-def _freeze(obj: Any, partial: tuple[str, ...] | None = None) -> Hashable:
+def _freeze(obj: object, partial: tuple[str, ...] | None = None) -> Hashable:
     """Freeze all the things, so we can put them in a set.
 
     Examples:
@@ -236,11 +241,12 @@ def _freeze(obj: Any, partial: tuple[str, ...] | None = None) -> Hashable:
     if isinstance(obj, list):
         return tuple(_freeze(entry) for entry in obj)
 
+    assert isinstance(obj, Hashable)
     return obj
 
 
 class HasMakeError(Protocol):
-    def make_error(self, key: str, **kwargs: Any) -> ValidationError: ...
+    def make_error(self, key: str, **kwargs: object) -> ValidationError: ...
 
 
 class UniqueFields:
@@ -301,40 +307,7 @@ class UniqueFields:
 class Nested(OpenAPIAttributes, fields.Nested, UniqueFields):
     """Allows you to nest a marshmallow Schema inside a field.
 
-    Honors the OpenAPI key `uniqueItems`.
-
-    Examples:
-
-        >>> from marshmallow import Schema
-        >>> from cmk.fields import String
-        >>> class Service(Schema):
-        ...      host = String(required=True)
-        ...      description = String(required=True)
-        ...      recur = String()
-
-        Setting the `many` param will turn this into a list:
-
-            >>> class Bulk(Schema):
-            ...      entries = Nested(Service,
-            ...                       many=True, uniqueItems=True,
-            ...                       required=False, load_default=lambda: [])
-
-            >>> entries = [
-            ...     {'host': 'example', 'description': 'CPU load', 'recur': 'week'},
-            ...     {'host': 'example', 'description': 'CPU load', 'recur': 'day'},
-            ...     {'host': 'host', 'description': 'CPU load'}
-            ... ]
-
-            >>> Bulk().load({'entries': entries})
-            Traceback (most recent call last):
-            ...
-            marshmallow.exceptions.ValidationError: {'entries': ["Duplicate entry found at entry #2: {'description': 'CPU load', 'host': 'example'} (optional fields {'recur': 'day'})"]}
-
-            >>> schema = Bulk()
-            >>> assert schema.fields['entries'].load_default is not fields.missing_
-            >>> schema.load({})
-            {'entries': []}
-
+    Honors the OpenAPI key ``uniqueItems``.
     """
 
     # NOTE:
@@ -353,6 +326,38 @@ class Nested(OpenAPIAttributes, fields.Nested, UniqueFields):
         super().__init__(*args, **kwargs)
         self.context = context or {}
 
+    @property
+    @override
+    def schema(self) -> Schema:
+        """The nested schema, handed the context of the parent schema
+
+        marshmallow 3 hands the parent's context to the constructor of a nested schema class and
+        warns about doing so. The nested schema is built without the context and gets it
+        afterwards, the way marshmallow treats a nested schema instance.
+        """
+        if self._schema is None:
+            nested = (
+                self.nested()
+                if callable(self.nested) and not isinstance(self.nested, type)
+                else self.nested
+            )
+            if isinstance(nested, str):
+                # A schema referenced by its class name, resolved the way marshmallow's
+                # Nested.schema does. Nested("self") needs no handling: marshmallow's
+                # constructor already rejects it with a RemovedInMarshmallow4Warning.
+                nested = class_registry.get_class(nested)
+            if isinstance(nested, type) and issubclass(nested, Schema):
+                self._schema = nested(
+                    many=self.many,
+                    only=self.only,
+                    exclude=self.exclude,
+                    load_only=self._nested_normalized_option("load_only"),
+                    dump_only=self._nested_normalized_option("dump_only"),
+                )
+                self._schema.context.update(getattr(self.parent, "context", {}))
+        return super().schema
+
+    @override
     def _deserialize(
         self,
         value: object,
@@ -376,63 +381,16 @@ class Nested(OpenAPIAttributes, fields.Nested, UniqueFields):
 
 
 class List(OpenAPIAttributes, fields.List, UniqueFields):
-    """A list field, composed with another `Field` class or instance.
+    """A list field, composed with another ``Field`` class or instance.
 
-    Honors the OpenAPI key `uniqueItems`.
-
-    Examples:
-
-        With scalar values:
-
-            >>> from marshmallow import Schema
-            >>> class Foo(Schema):
-            ...      id = String()
-            ...      lists = List(String(), uniqueItems=True)
-
-            >>> Foo().load({'lists': ['2', '2']})
-            Traceback (most recent call last):
-            ...
-            marshmallow.exceptions.ValidationError: {'lists': ["Duplicate entry found at entry #2: '2'"]}
-
-        With nested schemas:
-
-            >>> class Bar(Schema):
-            ...      entries = List(Nested(Foo), allow_none=False, required=True, uniqueItems=True)
-
-            >>> Bar().load({'entries': [{'id': '1'}, {'id': '2'}, {'id': '2'}]})
-            Traceback (most recent call last):
-            ...
-            marshmallow.exceptions.ValidationError: {'entries': ["Duplicate entry found at entry #3: {'id': '2'}"]}
-
-            >>> Bar().load({'entries': [{'lists': ['2']}, {'lists': ['2']}]})
-            Traceback (most recent call last):
-            ...
-            marshmallow.exceptions.ValidationError: {'entries': ["Duplicate entry found at entry #2: {'lists': ['2']}"]}
-
-        Some more examples:
-
-            >>> class Service(Schema):
-            ...      host = String(required=True)
-            ...      description = String(required=True)
-            ...      recur = String()
-
-            >>> class Bulk(Schema):
-            ...      entries = List(Nested(Service), uniqueItems=True)
-
-            >>> Bulk().load({"entries": [
-            ...     {'host': 'example', 'description': 'CPU load', 'recur': 'week'},
-            ...     {'host': 'example', 'description': 'CPU load', 'recur': 'day'},
-            ...     {'host': 'host', 'description': 'CPU load'}
-            ... ]})
-            Traceback (most recent call last):
-            ...
-            marshmallow.exceptions.ValidationError: {'entries': ["Duplicate entry found at entry #2: {'description': 'CPU load', 'host': 'example'} (optional fields {'recur': 'day'})"]}
+    Honors the OpenAPI key ``uniqueItems``.
     """
 
     default_error_messages = {
         "minLength": "At least one entry is required",
     }
 
+    @override
     def _deserialize(
         self, value: object, attr: str | None, data: Mapping[str, object] | None, **kwargs: object
     ) -> list:
@@ -442,8 +400,7 @@ class List(OpenAPIAttributes, fields.List, UniqueFields):
                 self._verify_unique_schema_entries(value, self.inner.schema.fields)
             else:
                 self._verify_unique_scalar_entries(value)
-        if (min_length := self.metadata.get("minLength")) is not None:
-            if len(value) < min_length:
-                raise self.make_error("minLength")
+        if (min_length := self.metadata.get("minLength")) is not None and len(value) < min_length:
+            raise self.make_error("minLength")
 
         return value

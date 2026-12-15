@@ -3,14 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from collections.abc import Mapping
 
-from livestatus import SiteConfiguration, SiteConfigurations
-
 import cmk.utils.paths
 from cmk.ccc.site import omd_site, SiteId
+from cmk.config.paths import BaseConfigurationMKFiles
+from cmk.livestatus_client import SiteConfiguration, SiteConfigurations
 
 
 # TODO: Cleanup: Make clear that this function is used by the status GUI (and not WATO)
@@ -35,8 +34,18 @@ def is_distributed_setup_remote_site(site_configs: SiteConfigurations) -> bool:
 
 
 def _has_distributed_wato_file() -> bool:
-    path = cmk.utils.paths.check_mk_config_dir / "distributed_wato.mk"
+    path = (
+        BaseConfigurationMKFiles.from_omd_root(cmk.utils.paths.omd_root).conf_d
+        / "distributed_wato.mk"
+    )
     return path.exists() and path.stat().st_size != 0
+
+
+def central_site_config(site_configs: SiteConfigurations) -> SiteConfiguration | None:
+    """The central site's own ``SiteConfiguration``, if it can be known here."""
+    if is_distributed_setup_remote_site(site_configs):
+        return None
+    return site_configs.get(omd_site())
 
 
 def get_login_sites(site_configs: SiteConfigurations) -> list[SiteId]:
@@ -59,9 +68,35 @@ def is_replication_enabled(site_config: SiteConfiguration) -> bool:
     return bool(site_config.get("replication"))
 
 
+def all_activation_sites(site_configs: SiteConfigurations) -> SiteConfigurations:
+    """All sites that are affected by Setup changes, regardless of user authorization
+
+    Use this in unattended contexts (CLI commands, background jobs) which act without a
+    GUI user. User facing code paths use `cmk.gui.user_sites.activation_sites` instead,
+    which additionally applies the user's site authorization."""
+    return SiteConfigurations(
+        {
+            site_id: site
+            for site_id, site in site_configs.items()
+            if site_is_local(site) or is_replication_enabled(site)
+        }
+    )
+
+
 def distributed_setup_remote_sites(site_configs: SiteConfigurations) -> SiteConfigurations:
     return SiteConfigurations(
         {site_id: s for site_id, s in site_configs.items() if is_replication_enabled(s)}
+    )
+
+
+def sites_ready_for_remote_automation(site_configs: SiteConfigurations) -> SiteConfigurations:
+    """Remote sites that have replication enabled and a login secret configured."""
+    return SiteConfigurations(
+        {
+            site_id: s
+            for site_id, s in distributed_setup_remote_sites(site_configs).items()
+            if "secret" in s
+        }
     )
 
 

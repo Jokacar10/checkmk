@@ -1,12 +1,14 @@
-load("@aspect_rules_py//py:defs.bzl", "py_library", "py_pytest_main", "py_test")
+load("@aspect_rules_py//py:defs.bzl", "py_library")
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@cmk_requirements//:requirements.bzl", "requirement")
 load("@rules_python//python:packaging.bzl", "py_wheel")
 load("//bazel/rules:doctest.bzl", "py_doc_test")
 load("//bazel/rules:package_wheel.bzl", "package_wheel")
+load("//bazel/rules:py_cmk_test.bzl", "py_cmk_test")
+load("//bazel/rules:py_requirements_test.bzl", "py_requirements_test")
 
 exports_files([
     "dev-requirements.in",
-    "pyproject.toml",
     "requirements.in",
 ])
 
@@ -28,10 +30,13 @@ py_library(
     ],
     data = [":py_typed"],
     imports = ["."],
-    visibility = ["//cmk:__pkg__"],
+    visibility = [
+        "//cmk:__subpackages__",
+        "//packages/cmk-ec:__pkg__",
+        "//tests:__subpackages__",
+    ],
     deps = [
         requirement("pydantic"),
-        requirement("toml"),
     ],
 )
 
@@ -39,25 +44,14 @@ py_doc_test(
     name = "doctest",
     size = "small",
     srcs = ["cmk-mkp-tool"],
-    tags = ["no-mypy"],
 )
 
-py_pytest_main(
-    name = "__test__",
-    deps = [
-        requirement("pytest"),
-    ],
-)
-
-py_test(
+py_cmk_test(
     name = "unit",
     size = "small",
-    srcs = glob(["tests/**/*.py"]) + [":__test__.py"],
-    main = "__test__.py",
+    srcs = glob(["cmk_mkp_tool_tests/**/*.py"]),
     deps = [
-        ":__test__",
         ":cmk-mkp-tool",
-        requirement("pytest"),
     ],
 )
 
@@ -65,12 +59,17 @@ py_wheel(
     name = "wheel",
     distribution = "cmk-mkp-tool",
     strip_path_prefixes = ["packages/cmk-mkp-tool"],
-    # TODO: Duplicated from pyproject.toml
     version = "3.0.0",
+    visibility = ["//visibility:public"],
     deps = [
         ":cmk-mkp-tool",
         ":py_typed",
     ],
+)
+
+build_test(
+    name = "build_test",
+    targets = ["wheel"],
 )
 
 filegroup(
@@ -86,9 +85,16 @@ package_wheel(
 
 py_wheel(
     name = "wheel_entrypoint_only",
-    console_scripts = {"mkp": "cmk.mkp_tool.cli:main"},
     distribution = "cmk-mkp-tool-entrypoint",
+    entry_points = {"console_scripts": ["mkp = cmk.mkp_tool.cli:main"]},
     version = "2.0.0",
     visibility = ["//visibility:public"],
-    deps = [],
+)
+
+py_requirements_test(
+    name = "requirements-test",
+    libs = [
+        ":cmk-mkp-tool",
+    ],
+    requirements_in = "requirements.in",
 )

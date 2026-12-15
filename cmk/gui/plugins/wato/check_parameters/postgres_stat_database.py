@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Filesize, Float, TextInput, Tuple
 
 
-def _parameter_valuespec_postgres_stat_database():
+def _parameter_valuespec_postgres_stat_database() -> Dictionary:
     return Dictionary(
         help=_("This check monitors the size of and the accesses to a PostgreSQL database."),
         elements=[

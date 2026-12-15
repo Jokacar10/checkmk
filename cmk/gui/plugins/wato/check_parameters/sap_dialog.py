@@ -12,20 +12,20 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Integer, TextInput, Tuple
 
 
-def _item_spec_sap_dialog():
+def _item_spec_sap_dialog() -> TextInput:
     return TextInput(
         title=_("System ID"),
         help=_("The SAP system ID."),
     )
 
 
-def _parameter_valuespec_sap_dialog():
+def _parameter_valuespec_sap_dialog() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "UsersLoggedIn",
                 Tuple(
-                    title=_("Number of Loggedin Users"),
+                    title=_("Number of logged-in users"),
                     elements=[
                         Integer(title=_("Warning at"), label=_("Users")),
                         Integer(title=_("Critical at"), label=_("Users")),

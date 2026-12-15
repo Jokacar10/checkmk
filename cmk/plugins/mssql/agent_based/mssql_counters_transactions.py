@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 import time
 from collections.abc import Mapping, MutableMapping
 from typing import Any
@@ -116,6 +119,6 @@ check_plugin_mssql_counters_transactions = CheckPlugin(
     service_name="MSSQL %s Transactions",
     discovery_function=discovery_mssql_counters_transactions,
     check_default_parameters={},
-    check_ruleset_name="mssql_counters_locks",
+    check_ruleset_name="mssql_counters_transactions",
     check_function=check_mssql_counters_transactions,
 )

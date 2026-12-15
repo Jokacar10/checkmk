@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice
 
 
-def _parameters_valuespec_prism_vms():
+def _parameters_valuespec_prism_vms() -> Dictionary:
     status_choice = [
         ("on", _("On")),
         ("unknown", _("Unknown")),

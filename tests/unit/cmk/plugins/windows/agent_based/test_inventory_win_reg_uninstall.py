@@ -9,7 +9,7 @@ import pytest
 
 from cmk.agent_based.v2 import InventoryResult, StringTable, TableRow
 from cmk.plugins.windows.agent_based.inventory_win_reg_uninstall import (
-    inventory_win_reg_uninstall,
+    inventorize_win_reg_uninstall,
     parse_win_reg_uninstall,
 )
 
@@ -41,6 +41,14 @@ _INSTALLED_DATE = 123
                     "",
                     "20160930",
                     "1031",
+                ],
+                ["Notepad++ (64-bit x64)", "Notepad++ Team", "", "Notepad++", "8.8.2"],
+                [
+                    "Mozilla Firefox ESR (x64 de)",
+                    "Mozilla",
+                    "C:\\Program Files\\Mozilla Firefox",
+                    "Mozilla Firefox 140.3.1 ESR (x64 de)",
+                    "140.3.1",
                 ],
             ],
             [
@@ -78,16 +86,47 @@ _INSTALLED_DATE = 123
                     },
                     status_columns={},
                 ),
+                TableRow(
+                    path=["software", "packages"],
+                    key_columns={"name": "Notepad++"},
+                    inventory_columns={
+                        "version": "8.8.2",
+                        "vendor": "Notepad++ Team",
+                        "summary": "Notepad++ (64-bit x64)",
+                        "install_date": None,
+                        "size": None,
+                        "path": "",
+                        "language": "",
+                        "package_type": "registry",
+                    },
+                    status_columns={},
+                ),
+                TableRow(
+                    path=["software", "packages"],
+                    key_columns={"name": "Mozilla Firefox 140.3.1 ESR (x64 de)"},
+                    inventory_columns={
+                        "version": "140.3.1",
+                        "vendor": "Mozilla",
+                        "summary": "Mozilla Firefox ESR (x64 de)",
+                        "install_date": None,
+                        "size": None,
+                        "path": "C:\\Program Files\\Mozilla Firefox",
+                        "language": "",
+                        "package_type": "registry",
+                    },
+                    status_columns={},
+                ),
             ],
         ),
     ],
 )
-def test_inventory_win_reg_uninstall(
+def test_inventorize_win_reg_uninstall(
     monkeypatch: pytest.MonkeyPatch,
     string_table: StringTable,
     expected_result: InventoryResult,
 ) -> None:
-    monkeypatch.setattr(time, "mktime", lambda s: _INSTALLED_DATE)
+    monkeypatch.setattr(time, "mktime", lambda s: _INSTALLED_DATE)  # noqa: ARG005
     assert (
-        list(inventory_win_reg_uninstall(parse_win_reg_uninstall(string_table))) == expected_result
+        list(inventorize_win_reg_uninstall(parse_win_reg_uninstall(string_table)))
+        == expected_result
     )

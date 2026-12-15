@@ -3,17 +3,26 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Any
 
 import pytest
 
 import cmk.gui.valuespec as vs
 from cmk.gui.exceptions import MKUserError
+from tests.unit.cmk.gui.compare_html import ts_function_call
 
-from .utils import expect_validate_failure, expect_validate_success, request_var
+from .utils import (
+    expect_validate_failure,
+    expect_validate_failure_untypeable,
+    expect_validate_success,
+    render_input,
+    request_var,
+)
 
 
-def get_cascading_dropdown(**arguments: Any) -> vs.CascadingDropdown:
+def get_cascading_dropdown(
+    no_preselect_title: str | None = None,
+    default_value: vs.ValueSpecDefault[vs.CascadingDropdownChoiceValue] = vs.DEF_VALUE,
+) -> vs.CascadingDropdown:
     return vs.CascadingDropdown(
         choices=[
             ("long", "long title", vs.TextInput()),
@@ -23,7 +32,8 @@ def get_cascading_dropdown(**arguments: Any) -> vs.CascadingDropdown:
             (None, "none ident title"),
             (False, "bool ident title"),
         ],
-        **arguments,
+        no_preselect_title=no_preselect_title,
+        default_value=default_value,
     )
 
 
@@ -49,7 +59,8 @@ class TestCascadingDropDown:
         # valuespec. this was not the case in the previous implementation.
         assert get_cascading_dropdown().mask((20, 2222)) == (20, "******")
 
-    def test_from_html_vars(self, request_context: None) -> None:
+    @pytest.mark.usefixtures("request_context")
+    def test_from_html_vars(self) -> None:
         with request_var(c_sel="0", c_0="smth"):
             assert get_cascading_dropdown().from_html_vars("c") == ("long", "smth")
         with request_var(c_sel="1"):
@@ -59,12 +70,12 @@ class TestCascadingDropDown:
 
     def test_validate(self) -> None:
         expect_validate_success(get_cascading_dropdown(), "none2")
-        expect_validate_failure(  # type: ignore[misc]
+        expect_validate_failure_untypeable(
             get_cascading_dropdown(),
             ("long", "2", None),
             match="If value is a tuple it has to have length of two.",
         )
-        expect_validate_failure(  # type: ignore[misc]
+        expect_validate_failure_untypeable(
             get_cascading_dropdown(),
             ("none1", "2", None),
             match="If value is a tuple it has to have length of two.",
@@ -126,3 +137,13 @@ class TestCascadingDropDown:
         assert get_cascading_dropdown().value_from_json(["long", "smth"]) == ("long", "smth")
         # see long comment on (long, 2222) test case in test_value_to_json
         assert get_cascading_dropdown().value_from_json(["long", 2222]) == ("long", 2222)
+
+
+@pytest.mark.usefixtures("request_context")
+def test_cascading_dropdown_shows_the_selected_choice_by_change_handler() -> None:
+    code = render_input(get_cascading_dropdown(), ("long", "text"))
+
+    assert ts_function_call(code, "select#vp_sel") == (
+        "valuespec_cascading_change",
+        {"varprefix": "vp", "count": 6},
+    )

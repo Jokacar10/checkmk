@@ -6,9 +6,9 @@
 /// avoid redundant code in the actual job definition files and to be able
 /// to provide a standard environment for all Checkmk jobs
 import java.text.SimpleDateFormat
-import org.jenkinsci.plugins.pipeline.modeldefinition.Utils
+import java.util.TimeZone
 
-def main(job_definition_file) {
+void main(job_definition_file) {
     /// brings raise, load_json, cmd_output
     load("${checkout_dir}/buildscripts/scripts/utils/common.groovy");
     load("${checkout_dir}/buildscripts/scripts/utils/docker_util.groovy");
@@ -19,32 +19,19 @@ def main(job_definition_file) {
     /// before midnight we keep a single date for the whole
     /// job
     // TODO: this should be passed through by trigger-jobs
-    build_date = (new SimpleDateFormat("yyyy.MM.dd")).format(new Date());
-
-    job_params_from_comments = arguments_from_comments();
-
-    /// map edition short forms to long forms if applicable
-    if ("editions" in job_params_from_comments) {
-        /// Might also be taken from editions.yml - there we also have 'saas' and 'raw' but
-        /// AFAIK there is no way to extract the editions we want to test generically, so we
-        /// hard-code these:
-        job_params_from_comments["editions"] = job_params_from_comments["editions"].collect {
-            [
-                "cee": "enterpise",
-                "cre": "raw",
-                "cme": "managed",
-                "cse": "saas",
-                "cce": "cloud",
-            ].get(it, it)
-        };
-    }
+    def sdf = new SimpleDateFormat("yyyy.MM.dd")
+    // don't use "CET" directly as it won't auto-adjust on the DST switch
+    sdf.timeZone = TimeZone.getTimeZone("Europe/Berlin")
+    build_date = sdf.format(new Date());
 
     def notify = load("${checkout_dir}/buildscripts/scripts/utils/notify.groovy");
     try {
-        withCredentialFileAtLocation(credentialsId:"remote.bazelrc", location:"${checkout_dir}/remote.bazelrc") {
+        withCredentialFileAtLocation(creds: [
+            [credentialsId:"remote.bazelrc", location:"${checkout_dir}/remote.bazelrc"],
+        ]) {
             load("${checkout_dir}/${job_definition_file}").main();
         }
-    } catch(Exception exc) {
+    } catch (Exception exc) {
         dir("${checkout_dir}") {
             notify.notify_error(exc);
         }

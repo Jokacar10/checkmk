@@ -8,7 +8,7 @@ from typing import Literal
 
 from cmk.ccc.user import UserId
 from cmk.gui.logged_in import user
-from cmk.gui.type_defs import AnnotatedUserId
+from cmk.gui.type_defs import AnnotatedUserId, InfoName
 from cmk.gui.utils.roles import UserPermissions
 
 from .breadcrumb import dashboard_topic_breadcrumb
@@ -35,6 +35,7 @@ class DashboardDisplay:
     topic: Topic
     hidden: bool
     sort_index: int
+    hide_in_drop_down_menus: bool
 
 
 @dataclass
@@ -46,23 +47,20 @@ class DashboardMetadataObject:
     is_built_in: bool
     is_editable: bool
     layout_type: DashboardLayoutType
+    restricted_to_single: list[InfoName]
     display: DashboardDisplay
 
     @classmethod
     def from_dashboard_config(
         cls, dashboard: DashboardConfig, user_permissions: UserPermissions
-    ) -> "DashboardMetadataObject":
+    ) -> DashboardMetadataObject:
         layout_type: DashboardLayoutType = (
             "relative_grid" if dashboard_uses_relative_grid(dashboard) else "responsive_grid"
         )
         is_built_in = dashboard["owner"] == UserId.builtin()
-        # Note: from legacy build page header code it seems that permission edit_foreign_dashboards
-        # are not taken into account to determine if the user is allowed to edit a dashboard.
-        # This could be changed in the future.
-        is_editable = (
-            not is_built_in
-            and user.may("general.edit_dashboards")
-            and dashboard["owner"] == user.id
+        is_editable = not is_built_in and (
+            (user.id == dashboard["owner"] and user.may("general.edit_dashboards"))
+            or user.may("general.edit_foreign_dashboards")
         )
         return cls(
             name=dashboard["name"],
@@ -70,6 +68,7 @@ class DashboardMetadataObject:
             is_built_in=is_built_in,
             is_editable=is_editable,
             layout_type=layout_type,
+            restricted_to_single=list(dashboard["single_infos"]),
             display=DashboardDisplay(
                 title=str(dashboard["title"]),
                 topic=Topic(
@@ -82,6 +81,7 @@ class DashboardMetadataObject:
                 ),
                 hidden=dashboard["hidden"],
                 sort_index=dashboard["sort_index"],
+                hide_in_drop_down_menus=dashboard.get("hidebutton", False),
             ),
         )
 

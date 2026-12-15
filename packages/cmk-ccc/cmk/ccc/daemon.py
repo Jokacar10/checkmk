@@ -5,12 +5,40 @@
 
 import os
 import sys
-from collections.abc import Generator
+from collections import deque
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import FrameType
+from typing import final
 
-from cmk.ccc import store
+from cmk.ccc import fileio
 from cmk.ccc.exceptions import MKGeneralException
+
+
+@final
+class SignalRecorder:
+    """Signal handler that only records the signals, for the main loop to act on them
+
+    Python runs a handler between two bytecodes of the main thread, which may hold a lock then,
+    e.g. the one of a threading.Event in its wait(). Setting the event, logging or writing a file
+    in the handler could deadlock, appending to a deque can't.
+    """
+
+    def __init__(self) -> None:
+        self._signals: deque[int] = deque()
+
+    def __call__(self, signum: int, frame: FrameType | None) -> None:  # noqa: ARG002
+        self._signals.append(signum)
+
+    def take(self) -> Iterator[int]:
+        """Yields the recorded signals, oldest first, each once, to a single consumer"""
+        while self._signals:
+            yield self._signals.popleft()
+
+    def recorded(self) -> tuple[int, ...]:
+        """The recorded signals not taken yet, oldest first, without taking them"""
+        return tuple(self._signals.copy())  # A copy in one go, as a signal could come meanwhile
 
 
 def daemonize() -> None:
@@ -71,38 +99,20 @@ def closefrom(lowfd: int) -> None:
     os.closerange(lowfd, highfd)
 
 
-def lock_with_pid_file(path: Path) -> None:
-    """
-    Use this after daemonizing or in foreground mode to ensure there is only
-    one process running.
-    """
-    if not store.try_acquire_lock(str(path)):
+@contextmanager
+def pid_file_lock(path: Path) -> Generator[None]:
+    """Context manager for PID file based locking"""
+    if not fileio.try_acquire_lock(path):
         raise MKGeneralException(
             "Failed to acquire PID file lock: Another process is already running"
         )
-
     # Now that we have the lock we are allowed to write our pid to the file.
     # The pid can then be used by the init script.
     with path.open("w", encoding="utf-8") as f:
         f.write(f"{os.getpid()}\n")
-
-
-def _cleanup_locked_pid_file(path: Path) -> None:
-    """Cleanup the lock + file acquired by the function above"""
-    if not store.have_lock(str(path)):
-        return
-
-    store.release_lock(str(path))
-
-    with suppress(OSError):
-        path.unlink()
-
-
-@contextmanager
-def pid_file_lock(path: Path) -> Generator[None, None, None]:
-    """Context manager for PID file based locking"""
-    lock_with_pid_file(path)
     try:
         yield
     finally:
-        _cleanup_locked_pid_file(path)
+        fileio.release_lock(path)
+        with suppress(OSError):
+            path.unlink()

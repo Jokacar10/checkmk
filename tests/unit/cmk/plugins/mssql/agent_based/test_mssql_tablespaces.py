@@ -2,8 +2,8 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 from collections.abc import Mapping
-from typing import Any
 
 import pytest
 
@@ -44,7 +44,9 @@ WORKING_STRING_TABLE = [
 ]
 
 ERROR_STRING_TABLE = [
-    ["MSSQL_Katze", "Kitty"] + ["-"] * 12 + "ERROR: Kitty ist auf die Nase gefallen!".split(" "),
+    ["MSSQL_Katze", "Kitty"]
+    + ["-"] * 12
+    + ["ERROR:", "Kitty", "ist", "auf", "die", "Nase", "gefallen!"],
 ]
 
 
@@ -181,6 +183,6 @@ def test_discover(string_table: StringTable, expected_services: DiscoveryResult)
     ],
 )
 def test_check(
-    item: str, params: Mapping[str, Any], string_table: StringTable, expected_result: CheckResult
+    item: str, params: Mapping[str, object], string_table: StringTable, expected_result: CheckResult
 ) -> None:
     assert list(check(item, params, parse(string_table))) == expected_result

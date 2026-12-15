@@ -3,44 +3,55 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
     rulespec_registry,
     RulespecGroupCheckParametersEnvironment,
 )
-from cmk.gui.valuespec import Dictionary, Float, Migrate, TextInput, Tuple
+from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _item_spec_evolt():
+def _item_spec_evolt() -> TextInput:
     return TextInput(
         title=_("Phase"), help=_("The identifier of the phase the power is related to.")
     )
 
 
-def _parameter_valuespec_evolt():
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "levels_lower",
-                    Tuple(
-                        help=_(
-                            "Voltage levels for devices like UPS or PDUs. "
-                            "Several phases may be addressed independently."
-                        ),
-                        elements=[
-                            Float(title=_("Warning at/below"), unit="V", default_value=210),
-                            Float(title=_("Critical at/below"), unit="V", default_value=180),
-                        ],
+def _parameter_valuespec_evolt() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "levels_lower",
+                Tuple(
+                    title=_("Lower voltage levels"),
+                    help=_(
+                        "Voltage levels for devices like UPS or PDUs. "
+                        "Several phases may be addressed independently."
                     ),
+                    elements=[
+                        Float(title=_("Warning at/below"), unit="V", default_value=215),
+                        Float(title=_("Critical at/below"), unit="V", default_value=210),
+                    ],
                 ),
-            ],
-            optional_keys=(),
-        ),
-        migrate=lambda p: (
-            p if isinstance(p, dict) else {"levels_lower": (float(p[0]), float(p[1]))}
-        ),
+            ),
+            (
+                "levels_upper",
+                Tuple(
+                    title=_("Upper voltage levels"),
+                    help=_(
+                        "Upper voltage levels for devices like UPS or PDUs. "
+                        "Leave unset on installations where over-voltage is not a concern."
+                    ),
+                    elements=[
+                        Float(title=_("Warning at/above"), unit="V", default_value=245),
+                        Float(title=_("Critical at/above"), unit="V", default_value=250),
+                    ],
+                ),
+            ),
+        ],
+        optional_keys=("levels_lower", "levels_upper"),
     )
 
 
@@ -50,6 +61,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersEnvironment,
         item_spec=_item_spec_evolt,
         parameter_valuespec=_parameter_valuespec_evolt,
-        title=lambda: _("Voltage levels (UPS / PDU / Other Devices)"),
+        title=lambda: _("Voltage levels (UPS / PDU / other devices)"),
     )
 )

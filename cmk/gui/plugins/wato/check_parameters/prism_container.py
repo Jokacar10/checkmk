@@ -11,14 +11,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Alternative, Dictionary, Filesize, Percentage, TextInput, Tuple
 
 
-def _item_spec_prism_container():
+def _item_spec_prism_container() -> TextInput:
     return TextInput(
-        title=_("Container Name"),
+        title=_("Container name"),
         help=_("Name of the container"),
     )
 
 
-def _parameter_valuespec_prism_container():
+def _parameter_valuespec_prism_container() -> Dictionary:
     return Dictionary(
         elements=[
             (

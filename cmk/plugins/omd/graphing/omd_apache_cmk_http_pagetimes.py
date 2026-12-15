@@ -9,37 +9,79 @@ UNIT_PER_SECOND = metrics.Unit(metrics.DecimalNotation("/s"))
 
 metric_secs_cmk_views = metrics.Metric(
     name="secs_cmk_views",
-    title=Title("Checkmk: Views: Secs"),
+    title=Title("Checkmk: views: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.LIGHT_RED,
 )
 metric_secs_cmk_wato = metrics.Metric(
     name="secs_cmk_wato",
-    title=Title("Checkmk: Setup: Secs"),
+    title=Title("Checkmk: Setup: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.DARK_CYAN,
 )
 metric_secs_cmk_bi = metrics.Metric(
     name="secs_cmk_bi",
-    title=Title("Checkmk: BI: Secs"),
+    title=Title("Checkmk: BI: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.BLUE,
 )
 metric_secs_cmk_snapins = metrics.Metric(
     name="secs_cmk_snapins",
-    title=Title("Checkmk: Sidebar elements: Secs"),
+    title=Title("Checkmk: sidebar elements: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.RED,
 )
 metric_secs_cmk_dashboards = metrics.Metric(
     name="secs_cmk_dashboards",
-    title=Title("Checkmk: Dashboards: Secs"),
+    title=Title("Checkmk: dashboards: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.DARK_BLUE,
 )
+metric_secs_cmk_api = metrics.Metric(
+    name="secs_cmk_api",
+    title=Title("Checkmk: API: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.ORANGE,
+)
+metric_secs_cmk_ajax = metrics.Metric(
+    name="secs_cmk_ajax",
+    title=Title("Checkmk: Ajax: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.LIGHT_YELLOW,
+)
+metric_secs_cmk_index = metrics.Metric(
+    name="secs_cmk_index",
+    title=Title("Checkmk: index: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.DARK_YELLOW,
+)
+metric_secs_cmk_login = metrics.Metric(
+    name="secs_cmk_login",
+    title=Title("Checkmk: login: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.DARK_RED,
+)
+metric_secs_cmk_search = metrics.Metric(
+    name="secs_cmk_search",
+    title=Title("Checkmk: search: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.LIGHT_BROWN,
+)
+metric_secs_cmk_sidebar = metrics.Metric(
+    name="secs_cmk_sidebar",
+    title=Title("Checkmk: sidebar: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.BROWN,
+)
+metric_secs_cmk_graphs = metrics.Metric(
+    name="secs_cmk_graphs",
+    title=Title("Checkmk: graphs: secs"),
+    unit=UNIT_PER_SECOND,
+    color=metrics.Color.DARK_BROWN,
+)
 metric_secs_cmk_other = metrics.Metric(
     name="secs_cmk_other",
-    title=Title("Checkmk: Other: Secs"),
+    title=Title("Checkmk: other: secs"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.LIGHT_BLUE,
 )
@@ -95,6 +137,13 @@ graph_cmk_http_pagetimes = graphs.Graph(
         "secs_cmk_bi",
         "secs_cmk_snapins",
         "secs_cmk_dashboards",
+        "secs_cmk_api",
+        "secs_cmk_ajax",
+        "secs_cmk_index",
+        "secs_cmk_login",
+        "secs_cmk_search",
+        "secs_cmk_sidebar",
+        "secs_cmk_graphs",
         "secs_cmk_other",
         "secs_nagvis_snapin",
         "secs_nagvis_ajax",

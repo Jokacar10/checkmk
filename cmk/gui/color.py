@@ -5,18 +5,15 @@
 
 import colorsys
 import random
-from collections import Counter
-from dataclasses import dataclass
-from typing import Literal
+from enum import Enum
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.graphing.v1 import metrics as metrics_api
 from cmk.gui.ctx_stack import g
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.i18n import _
 from cmk.gui.type_defs import RGBColor
-from cmk.gui.utils.html import HTML
-from cmk.inventory_ui import v1_alpha as inventory_ui_api
+from cmk.inventory_ui import v1 as inventory_ui_api
+from cmk.web.utils.html import HTML
 
 # Colors:
 #
@@ -38,23 +35,9 @@ from cmk.inventory_ui import v1_alpha as inventory_ui_api
 # 52  brown 1
 # 53  brown 2
 #
-# For a new metric_info you have to choose a color. No more hex-codes are needed!
-# Instead you can choose a number of the above color ring and a letter 'a' or 'b
-# where 'a' represents the basic color and 'b' is a nuance/shading of the basic color.
-# Both number and letter must be declared!
-#
-# Example:
-# "color" : "23/a" (basic color yellow)
-# "color" : "23/b" (nuance of color yellow)
-#
-# As an alternative you can call indexed_color with a color index and the maximum
-# number of colors you will need to generate a color. This function tries to return
-# high contrast colors for "close" indices, so the colors of idx 1 and idx 2 may
-# have stronger contrast than the colors at idx 3 and idx 10.
+# A color of this ring is its number plus 'a' for the basic color or 'b' for a
+# nuance of it, e.g. "23/a" is yellow and "23/b" a nuance of yellow.
 
-# retrieve an indexed color.
-# param idx: the color index
-# param total: the total number of colors needed in one graph.
 _COLOR_WHEEL_SIZE = 48
 
 
@@ -169,39 +152,16 @@ def _hex_color_to_rgb_color(color: str) -> tuple[int, int, int]:
     try:
         return int(full_color[1:3], 16), int(full_color[3:5], 16), int(full_color[5:7], 16)
     except Exception:
-        raise MKGeneralException(_("Invalid color specification '%s'") % color)
+        raise MKGeneralException(_("Invalid color specification '%(color)s'") % {"color": color})
 
 
-# These colors are also used in the CSS stylesheets, do not change one without changing the other.
-MONITORING_STATUS_COLORS = {
-    "critical/down": _rgb_color_to_hex_color(255, 50, 50),
-    "unknown/unreachable": _rgb_color_to_hex_color(255, 136, 0),
-    "warning": _rgb_color_to_hex_color(255, 208, 0),
-    "in_downtime": _rgb_color_to_hex_color(60, 194, 255),
-    "on_down_host": _rgb_color_to_hex_color(16, 99, 176),
-    "ok/up": _rgb_color_to_hex_color(19, 211, 137),
-}
-
-scalar_colors = {
-    "warn": MONITORING_STATUS_COLORS["warning"],
-    "crit": MONITORING_STATUS_COLORS["critical/down"],
-}
-
-
-def get_palette_color_by_index(
-    i: int,
-    shading: Literal["a", "b"] = "a",
-) -> str:
-    color_key = sorted(_cmk_color_palette.keys())[i % len(_cmk_color_palette)]
-    return f"{color_key}/{shading}"
+def get_default_metric_palette() -> list[str]:
+    return [parse_color_into_hexrgb(f"{key}/a") for key in sorted(_cmk_color_palette)]
 
 
 def get_next_random_palette_color() -> str:
     keys = list(_cmk_color_palette.keys())
-    if "random_color_index" in g:
-        last_index = g.random_color_index
-    else:
-        last_index = random.randint(0, len(keys))
+    last_index = g.random_color_index if "random_color_index" in g else random.randint(0, len(keys))
     index = (last_index + 1) % len(keys)
     g.random_color_index = index
     return parse_color_into_hexrgb("%s/a" % keys[index])
@@ -225,8 +185,7 @@ def _get_hue_by_weight_index(weight_index: float) -> float:
     for section_end, section_weight in _hsv_color_distribution:
         if weight_index < section_weight:
             section_size = section_end - section_begin
-            hue = section_begin + int((weight_index / section_weight) * section_size)
-            return hue
+            return section_begin + int((weight_index / section_weight) * section_size)
         weight_index -= section_weight
         section_begin = section_end
     return 0.0  # Hmmm...
@@ -249,8 +208,7 @@ def parse_color_into_hexrgb(color_string: str) -> str:
             factors = (1.0, 1.0, 0.8) if cmk_color_index[0] in ["2", "3"] else (1.0, 0.6, 1.0)
             hsv = _pointwise_multiplication(hsv, factors)
 
-        color_hexrgb = _hsv_to_hexrgb(hsv)
-        return color_hexrgb
+        return _hsv_to_hexrgb(hsv)
 
     return "#808080"
 
@@ -258,7 +216,7 @@ def parse_color_into_hexrgb(color_string: str) -> str:
 def _pointwise_multiplication(
     c1: tuple[float, float, float], c2: tuple[float, float, float]
 ) -> tuple[float, float, float]:
-    components = list(x * y for x, y in zip(c1, c2))
+    components = [x * y for x, y in zip(c1, c2)]
     return components[0], components[1], components[2]
 
 
@@ -327,230 +285,159 @@ def render_color_icon(color: str) -> HTML:
     )
 
 
-def get_gray_tone(color_counter: Counter[Literal["metric", "predictive"]]) -> str:
-    color_counter.update({"predictive": 1})
-    value = ((color_counter["predictive"] * 15) % 136) + 60
-    return _rgb_color_to_hex_color(value, value, value)
+class Color(Enum):
+    # light-red.30
+    LIGHT_RED = "#f37c7c"
+    # light-red.50
+    RED = "#ed3b3b"
+    # light-red.70
+    DARK_RED = "#a82a2a"
+    # orange.30
+    LIGHT_ORANGE = "#ffad54"
+    # orange.50
+    ORANGE = "#ff8400"
+    # orange.70
+    DARK_ORANGE = "#b55e00"
+    # yellow.30
+    LIGHT_YELLOW = "#ffe456"
+    # yellow.50
+    YELLOW = "#ffd703"
+    # yellow.70
+    DARK_YELLOW = "#ac7c02"
+    # corporate-green.30
+    LIGHT_GREEN = "#62e0bf"
+    # corporate-green.50
+    GREEN = "#15d1a0"
+    # corporate-green.70
+    DARK_GREEN = "#0f9472"
+    # light-blue.30
+    LIGHT_BLUE = "#6fc1f7"
+    # light-blue.50
+    BLUE = "#28a2f3"
+    # light-blue.70
+    DARK_BLUE = "#1c73ad"
+    # cyan.30
+    LIGHT_CYAN = "#68eeee"
+    # cyan.50
+    CYAN = "#1ee6e6"
+    # cyan.70
+    DARK_CYAN = "#17b5b5"
+    # purple.30
+    LIGHT_PURPLE = "#acaaff"
+    # purple.50
+    PURPLE = "#8380ff"
+    # purple.70
+    DARK_PURPLE = "#5d5bb5"
+    # pink.30
+    LIGHT_PINK = "#f9a8e2"
+    # pink.50
+    PINK = "#ec48b6"
+    # pink.70
+    DARK_PINK = "#be187a"
+    # brown.30
+    LIGHT_BROWN = "#d4ad84"
+    # brown.50
+    BROWN = "#bf8548"
+    # brown.70
+    DARK_BROWN = "#885e33"
+    # mist-grey.30
+    LIGHT_GRAY = "#acacac"
+    # mist-grey.50
+    GRAY = "#8c8c8c"
+    # mist-grey.70
+    DARK_GRAY = "#5d5d5d"
 
+    # conference-grey.100
+    BLACK = "#1e262e"
+    # white.100
+    WHITE = "#ffffff"
 
-@dataclass(frozen=True)
-class RGB:
-    red: int
-    green: int
-    blue: int
-
-
-def color_to_rgb(
-    color: metrics_api.Color | inventory_ui_api.BackgroundColor | inventory_ui_api.LabelColor,
-) -> RGB:
-    match color:
-        case (
-            metrics_api.Color.LIGHT_RED
-            | inventory_ui_api.BackgroundColor.LIGHT_RED
-            | inventory_ui_api.LabelColor.LIGHT_RED
-        ):
-            return RGB(255, 112, 112)
-        case (
-            metrics_api.Color.RED
-            | inventory_ui_api.BackgroundColor.RED
-            | inventory_ui_api.LabelColor.RED
-        ):
-            return RGB(255, 41, 41)
-        case (
-            metrics_api.Color.DARK_RED
-            | inventory_ui_api.BackgroundColor.DARK_RED
-            | inventory_ui_api.LabelColor.DARK_RED
-        ):
-            return RGB(230, 37, 37)
-
-        case (
-            metrics_api.Color.LIGHT_ORANGE
-            | inventory_ui_api.BackgroundColor.LIGHT_ORANGE
-            | inventory_ui_api.LabelColor.LIGHT_ORANGE
-        ):
-            return RGB(255, 150, 100)
-        case (
-            metrics_api.Color.ORANGE
-            | inventory_ui_api.BackgroundColor.ORANGE
-            | inventory_ui_api.LabelColor.ORANGE
-        ):
-            return RGB(255, 110, 33)
-        case (
-            metrics_api.Color.DARK_ORANGE
-            | inventory_ui_api.BackgroundColor.DARK_ORANGE
-            | inventory_ui_api.LabelColor.DARK_ORANGE
-        ):
-            return RGB(204, 88, 25)
-
-        case (
-            metrics_api.Color.LIGHT_YELLOW
-            | inventory_ui_api.BackgroundColor.LIGHT_YELLOW
-            | inventory_ui_api.LabelColor.LIGHT_YELLOW
-        ):
-            return RGB(255, 255, 120)
-        case (
-            metrics_api.Color.YELLOW
-            | inventory_ui_api.BackgroundColor.YELLOW
-            | inventory_ui_api.LabelColor.YELLOW
-        ):
-            return RGB(245, 245, 50)
-        case (
-            metrics_api.Color.DARK_YELLOW
-            | inventory_ui_api.BackgroundColor.DARK_YELLOW
-            | inventory_ui_api.LabelColor.DARK_YELLOW
-        ):
-            return RGB(170, 170, 0)
-
-        case (
-            metrics_api.Color.LIGHT_GREEN
-            | inventory_ui_api.BackgroundColor.LIGHT_GREEN
-            | inventory_ui_api.LabelColor.LIGHT_GREEN
-        ):
-            return RGB(165, 255, 85)
-        case (
-            metrics_api.Color.GREEN
-            | inventory_ui_api.BackgroundColor.GREEN
-            | inventory_ui_api.LabelColor.GREEN
-        ):
-            return RGB(55, 250, 55)
-        case (
-            metrics_api.Color.DARK_GREEN
-            | inventory_ui_api.BackgroundColor.DARK_GREEN
-            | inventory_ui_api.LabelColor.DARK_GREEN
-        ):
-            return RGB(40, 140, 15)
-
-        case (
-            metrics_api.Color.LIGHT_BLUE
-            | inventory_ui_api.BackgroundColor.LIGHT_BLUE
-            | inventory_ui_api.LabelColor.LIGHT_BLUE
-        ):
-            return RGB(135, 206, 250)
-        case (
-            metrics_api.Color.BLUE
-            | inventory_ui_api.BackgroundColor.BLUE
-            | inventory_ui_api.LabelColor.BLUE
-        ):
-            return RGB(30, 144, 255)
-        case (
-            metrics_api.Color.DARK_BLUE
-            | inventory_ui_api.BackgroundColor.DARK_BLUE
-            | inventory_ui_api.LabelColor.DARK_BLUE
-        ):
-            return RGB(24, 115, 204)
-
-        case (
-            metrics_api.Color.LIGHT_CYAN
-            | inventory_ui_api.BackgroundColor.LIGHT_CYAN
-            | inventory_ui_api.LabelColor.LIGHT_CYAN
-        ):
-            return RGB(150, 255, 255)
-        case (
-            metrics_api.Color.CYAN
-            | inventory_ui_api.BackgroundColor.CYAN
-            | inventory_ui_api.LabelColor.CYAN
-        ):
-            return RGB(30, 230, 230)
-        case (
-            metrics_api.Color.DARK_CYAN
-            | inventory_ui_api.BackgroundColor.DARK_CYAN
-            | inventory_ui_api.LabelColor.DARK_CYAN
-        ):
-            return RGB(20, 135, 140)
-
-        case (
-            metrics_api.Color.LIGHT_PURPLE
-            | inventory_ui_api.BackgroundColor.LIGHT_PURPLE
-            | inventory_ui_api.LabelColor.LIGHT_PURPLE
-        ):
-            return RGB(225, 179, 249)
-        case (
-            metrics_api.Color.PURPLE
-            | inventory_ui_api.BackgroundColor.PURPLE
-            | inventory_ui_api.LabelColor.PURPLE
-        ):
-            return RGB(210, 141, 246)
-        case (
-            metrics_api.Color.DARK_PURPLE
-            | inventory_ui_api.BackgroundColor.DARK_PURPLE
-            | inventory_ui_api.LabelColor.DARK_PURPLE
-        ):
-            return RGB(180, 65, 240)
-
-        case (
-            metrics_api.Color.LIGHT_PINK
-            | inventory_ui_api.BackgroundColor.LIGHT_PINK
-            | inventory_ui_api.LabelColor.LIGHT_PINK
-        ):
-            return RGB(255, 160, 240)
-        case (
-            metrics_api.Color.PINK
-            | inventory_ui_api.BackgroundColor.PINK
-            | inventory_ui_api.LabelColor.PINK
-        ):
-            return RGB(255, 100, 255)
-        case (
-            metrics_api.Color.DARK_PINK
-            | inventory_ui_api.BackgroundColor.DARK_PINK
-            | inventory_ui_api.LabelColor.DARK_PINK
-        ):
-            return RGB(210, 20, 190)
-
-        case (
-            metrics_api.Color.LIGHT_BROWN
-            | inventory_ui_api.BackgroundColor.LIGHT_BROWN
-            | inventory_ui_api.LabelColor.LIGHT_BROWN
-        ):
-            return RGB(230, 180, 140)
-        case (
-            metrics_api.Color.BROWN
-            | inventory_ui_api.BackgroundColor.BROWN
-            | inventory_ui_api.LabelColor.BROWN
-        ):
-            return RGB(191, 133, 72)
-        case (
-            metrics_api.Color.DARK_BROWN
-            | inventory_ui_api.BackgroundColor.DARK_BROWN
-            | inventory_ui_api.LabelColor.DARK_BROWN
-        ):
-            return RGB(153, 106, 58)
-
-        case (
-            metrics_api.Color.LIGHT_GRAY
-            | inventory_ui_api.BackgroundColor.LIGHT_GRAY
-            | inventory_ui_api.LabelColor.LIGHT_GRAY
-        ):
-            return RGB(200, 200, 200)
-        case (
-            metrics_api.Color.GRAY
-            | inventory_ui_api.BackgroundColor.GRAY
-            | inventory_ui_api.LabelColor.GRAY
-        ):
-            return RGB(164, 164, 164)
-        case (
-            metrics_api.Color.DARK_GRAY
-            | inventory_ui_api.BackgroundColor.DARK_GRAY
-            | inventory_ui_api.LabelColor.DARK_GRAY
-        ):
-            return RGB(121, 121, 121)
-
-        case (
-            metrics_api.Color.BLACK
-            | inventory_ui_api.BackgroundColor.BLACK
-            | inventory_ui_api.LabelColor.BLACK
-        ):
-            return RGB(0, 0, 0)
-        case (
-            metrics_api.Color.WHITE
-            | inventory_ui_api.BackgroundColor.WHITE
-            | inventory_ui_api.LabelColor.WHITE
-        ):
-            return RGB(255, 255, 255)
-    raise NotImplementedError(color)
+    WARN = "#ffd000"
+    CRIT = "#ff3232"
 
 
 def parse_color_from_api(
-    color: metrics_api.Color | inventory_ui_api.BackgroundColor | inventory_ui_api.LabelColor,
-) -> str:
-    rgb = color_to_rgb(color)
-    return f"#{rgb.red:02x}{rgb.green:02x}{rgb.blue:02x}"
+    color: inventory_ui_api.BackgroundColor | inventory_ui_api.LabelColor,
+) -> Color:
+    match color:
+        case inventory_ui_api.BackgroundColor.LIGHT_RED | inventory_ui_api.LabelColor.LIGHT_RED:
+            return Color.LIGHT_RED
+        case inventory_ui_api.BackgroundColor.RED | inventory_ui_api.LabelColor.RED:
+            return Color.RED
+        case inventory_ui_api.BackgroundColor.DARK_RED | inventory_ui_api.LabelColor.DARK_RED:
+            return Color.DARK_RED
+
+        case (
+            inventory_ui_api.BackgroundColor.LIGHT_ORANGE | inventory_ui_api.LabelColor.LIGHT_ORANGE
+        ):
+            return Color.LIGHT_ORANGE
+        case inventory_ui_api.BackgroundColor.ORANGE | inventory_ui_api.LabelColor.ORANGE:
+            return Color.ORANGE
+        case inventory_ui_api.BackgroundColor.DARK_ORANGE | inventory_ui_api.LabelColor.DARK_ORANGE:
+            return Color.DARK_ORANGE
+
+        case (
+            inventory_ui_api.BackgroundColor.LIGHT_YELLOW | inventory_ui_api.LabelColor.LIGHT_YELLOW
+        ):
+            return Color.LIGHT_YELLOW
+        case inventory_ui_api.BackgroundColor.YELLOW | inventory_ui_api.LabelColor.YELLOW:
+            return Color.YELLOW
+        case inventory_ui_api.BackgroundColor.DARK_YELLOW | inventory_ui_api.LabelColor.DARK_YELLOW:
+            return Color.DARK_YELLOW
+
+        case inventory_ui_api.BackgroundColor.LIGHT_GREEN | inventory_ui_api.LabelColor.LIGHT_GREEN:
+            return Color.LIGHT_GREEN
+        case inventory_ui_api.BackgroundColor.GREEN | inventory_ui_api.LabelColor.GREEN:
+            return Color.GREEN
+        case inventory_ui_api.BackgroundColor.DARK_GREEN | inventory_ui_api.LabelColor.DARK_GREEN:
+            return Color.DARK_GREEN
+
+        case inventory_ui_api.BackgroundColor.LIGHT_BLUE | inventory_ui_api.LabelColor.LIGHT_BLUE:
+            return Color.LIGHT_BLUE
+        case inventory_ui_api.BackgroundColor.BLUE | inventory_ui_api.LabelColor.BLUE:
+            return Color.BLUE
+        case inventory_ui_api.BackgroundColor.DARK_BLUE | inventory_ui_api.LabelColor.DARK_BLUE:
+            return Color.DARK_BLUE
+
+        case inventory_ui_api.BackgroundColor.LIGHT_CYAN | inventory_ui_api.LabelColor.LIGHT_CYAN:
+            return Color.LIGHT_CYAN
+        case inventory_ui_api.BackgroundColor.CYAN | inventory_ui_api.LabelColor.CYAN:
+            return Color.CYAN
+        case inventory_ui_api.BackgroundColor.DARK_CYAN | inventory_ui_api.LabelColor.DARK_CYAN:
+            return Color.DARK_CYAN
+
+        case (
+            inventory_ui_api.BackgroundColor.LIGHT_PURPLE | inventory_ui_api.LabelColor.LIGHT_PURPLE
+        ):
+            return Color.LIGHT_PURPLE
+        case inventory_ui_api.BackgroundColor.PURPLE | inventory_ui_api.LabelColor.PURPLE:
+            return Color.PURPLE
+        case inventory_ui_api.BackgroundColor.DARK_PURPLE | inventory_ui_api.LabelColor.DARK_PURPLE:
+            return Color.DARK_PURPLE
+
+        case inventory_ui_api.BackgroundColor.LIGHT_PINK | inventory_ui_api.LabelColor.LIGHT_PINK:
+            return Color.LIGHT_PINK
+        case inventory_ui_api.BackgroundColor.PINK | inventory_ui_api.LabelColor.PINK:
+            return Color.PINK
+        case inventory_ui_api.BackgroundColor.DARK_PINK | inventory_ui_api.LabelColor.DARK_PINK:
+            return Color.DARK_PINK
+
+        case inventory_ui_api.BackgroundColor.LIGHT_BROWN | inventory_ui_api.LabelColor.LIGHT_BROWN:
+            return Color.LIGHT_BROWN
+        case inventory_ui_api.BackgroundColor.BROWN | inventory_ui_api.LabelColor.BROWN:
+            return Color.BROWN
+        case inventory_ui_api.BackgroundColor.DARK_BROWN | inventory_ui_api.LabelColor.DARK_BROWN:
+            return Color.DARK_BROWN
+
+        case inventory_ui_api.BackgroundColor.LIGHT_GRAY | inventory_ui_api.LabelColor.LIGHT_GRAY:
+            return Color.LIGHT_GRAY
+        case inventory_ui_api.BackgroundColor.GRAY | inventory_ui_api.LabelColor.GRAY:
+            return Color.GRAY
+        case inventory_ui_api.BackgroundColor.DARK_GRAY | inventory_ui_api.LabelColor.DARK_GRAY:
+            return Color.DARK_GRAY
+
+        case inventory_ui_api.BackgroundColor.BLACK | inventory_ui_api.LabelColor.BLACK:
+            return Color.BLACK
+        case inventory_ui_api.BackgroundColor.WHITE | inventory_ui_api.LabelColor.WHITE:
+            return Color.WHITE
+    raise NotImplementedError(color)

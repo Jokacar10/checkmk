@@ -4,7 +4,12 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from cmk.gui.form_specs.private import ListOfStrings
+from cmk.rulesets.internal.form_specs import (
+    InternalProxy,
+    ListOfStrings,
+    ListOfStringsLayout,
+    migrate_to_internal_proxy,
+)
 from cmk.rulesets.v1 import Help, Label, Message, Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
@@ -13,18 +18,15 @@ from cmk.rulesets.v1.form_specs import (
     FieldSize,
     FixedValue,
     migrate_to_password,
-    migrate_to_proxy,
     MultilineText,
     MultipleChoice,
     MultipleChoiceElement,
     Password,
-    Proxy,
     SingleChoice,
     SingleChoiceElement,
     String,
 )
 from cmk.rulesets.v1.form_specs.validators import LengthInRange, MatchRegex
-from cmk.shared_typing.vue_formspec_components import ListOfStringsLayout
 
 from ._helpers import notification_macro_help_fs
 
@@ -37,7 +39,7 @@ def form_spec() -> Dictionary:
                 required=True,
                 parameter_form=Password(
                     title=Title(
-                        "API Key to use. Depending on your opsgenie "
+                        "API key to use. Depending on your opsgenie "
                         "subscription you can use global or team integration API "
                         "keys."
                     ),
@@ -48,7 +50,7 @@ def form_spec() -> Dictionary:
                 parameter_form=String(
                     title=Title("Domain (only used for European accounts)"),
                     help_text=Help(
-                        "If you have an european account, please set the "
+                        "If you have a European account, please set the "
                         "domain of your opsgenie. Specify an absolute URL like "
                         "https://api.eu.opsgenie.com."
                     ),
@@ -60,7 +62,9 @@ def form_spec() -> Dictionary:
                     ],
                 ),
             ),
-            "proxy_url": DictElement(parameter_form=Proxy(migrate=migrate_to_proxy)),
+            "proxy_url": DictElement(
+                parameter_form=InternalProxy(migrate=migrate_to_internal_proxy)
+            ),
             "ignore_ssl": DictElement(
                 parameter_form=FixedValue(
                     value=True,
@@ -203,7 +207,8 @@ $LONGSERVICEOUTPUT$
             "tags": DictElement(
                 parameter_form=ListOfStrings(
                     title=Title("Tags"),
-                    help_text=Help("Tags of the alert.<br><br>%s") % notification_macro_help_fs(),
+                    help_text=Help("Tags of the alert.<br><br>%(macro_help)s")
+                    % {"macro_help": notification_macro_help_fs()},
                     string_spec=String(),
                     custom_validate=[LengthInRange(min_value=1)],
                     layout=ListOfStringsLayout.horizontal,
@@ -233,10 +238,10 @@ $LONGSERVICEOUTPUT$
                             name="longoutput", title=Title("Additional plug-in output")
                         ),
                         MultipleChoiceElement(
-                            name="ack_author", title=Title("Acknowledgement author")
+                            name="ack_author", title=Title("Acknowledgment author")
                         ),
                         MultipleChoiceElement(
-                            name="ack_comment", title=Title("Acknowledgement comment")
+                            name="ack_comment", title=Title("Acknowledgment comment")
                         ),
                         MultipleChoiceElement(
                             name="notification_author", title=Title("Notification author")

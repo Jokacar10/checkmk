@@ -3,15 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import HostRulespec, rulespec_registry
 from cmk.gui.valuespec import Dictionary, Integer, NetworkPort, TextInput
-from cmk.gui.wato import RulespecGroupIntegrateOtherServices
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.rulespec_groups import RulespecGroupIntegrateOtherServices
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_active_checks_ssh():
+def _valuespec_active_checks_ssh() -> Dictionary:
     return Dictionary(
         title=_("Check SSH service"),
         help=_("This rulset allow you to configure a SSH check for a host"),
@@ -19,7 +18,7 @@ def _valuespec_active_checks_ssh():
             (
                 "description",
                 TextInput(
-                    title=_("Service description"),
+                    title=_("Service name"),
                 ),
             ),
             (

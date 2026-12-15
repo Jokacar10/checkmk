@@ -3,13 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.ccc.user import UserId
+from cmk.events.notify_types import EventRule
+from cmk.gui.config import Config
 from cmk.gui.groups import GroupName
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.type_defs import GlobalSettings
-from cmk.gui.utils.urls import makeuri_contextless
-from cmk.utils.notify_types import EventRule
+from cmk.web.utils.urls import makeuri_contextless
 
 from .store import load_users
 
@@ -34,7 +36,7 @@ def find_usages_of_contact_group_in_users(
     return used_in
 
 
-def find_timeperiod_usage_in_users(time_period_name: str) -> list[tuple[str, str]]:
+def find_timeperiod_usage_in_users(time_period_name: str, _config: Config) -> list[tuple[str, str]]:
     used_in: list[tuple[str, str]] = []
     for userid, user in load_users().items():
         tp = user.get("notification_period")
@@ -58,14 +60,14 @@ def find_timeperiod_usage_in_users(time_period_name: str) -> list[tuple[str, str
 def find_timeperiod_usage_in_notification_rule(
     time_period_name: str, index: int, rule: EventRule, user_id: UserId | None = None
 ) -> list[tuple[str, str]]:
-    def _used_in_tp_condition(rule, time_period_name):
+    def _used_in_tp_condition(rule: EventRule, time_period_name: str) -> bool:
         return rule.get("match_timeperiod") == time_period_name
 
-    def _used_in_bulking(rule, time_period_name):
+    def _used_in_bulking(rule: EventRule, time_period_name: str) -> bool:
         bulk = rule.get("bulk")
-        if isinstance(bulk, tuple):
+        if isinstance(bulk, tuple) and len(bulk) == 2:
             method, params = bulk
-            return method == "timeperiod" and params["timeperiod"] == time_period_name
+            return method == "timeperiod" and params.get("timeperiod") == time_period_name
         return False
 
     used_in: list[tuple[str, str]] = []
@@ -80,7 +82,7 @@ def find_timeperiod_usage_in_notification_rule(
             filename="wato.py",
         )
         if user_id:
-            title = _("Notification rule of user '%s'") % user_id
+            title = _("Notification rule of user '%(user_id)s'") % {"user_id": user_id}
         else:
             title = _("Notification rule")
 

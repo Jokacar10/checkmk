@@ -9,7 +9,6 @@ on ttys while being compatible when the command is not attached to a TTY"""
 import errno
 import fcntl
 import io
-import itertools
 import struct
 import sys
 import termios
@@ -140,18 +139,18 @@ def print_table(
     headers: TableRow, colors: TableColors, rows: Iterable[TableRow], indent: str = ""
 ) -> None:
     num_columns = len(headers)
+    if len(colors) < num_columns:
+        raise ValueError(f"{num_columns} columns need as many colors, got {len(colors)}")
+    # Pad short rows, cut long ones.
+    rows = [[*row[:num_columns], *[""] * (num_columns - len(row))] for row in rows]
     lengths = _column_lengths(headers, rows)
     dashes = ["-" * l for l in lengths]
     fmt = _row_template(lengths, colors, indent)
-    for row in itertools.chain([headers, dashes], rows):
-        sys.stdout.write(fmt % tuple(row[:num_columns]))
+    for row in (*it for it in ([headers, dashes], rows)):
+        sys.stdout.write(fmt % tuple(row))
 
 
 def _column_lengths(headers: TableRow, rows: Iterable[TableRow]) -> list[int]:
-    """
-    >>> _column_lengths(['h1', 'h2'], [['r11', 'r12__', 'r13'], ['r22_', 'r23']])
-    [4, 5]
-    """
     return [max(len(i) for i in e) for e in zip(headers, *rows)]
 
 

@@ -1,6 +1,8 @@
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mklink")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("//bazel/rules:xcomp/cc.bzl", "cc_library", "cc_test")
+load("//bazel/rules:patchelf.bzl", "set_runpath")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
+load("//bazel/rules:xcomp/cc.bzl", "cc_library", "cc_shared_library", "cc_test")
 
 cc_library(
     name = "livestatus_poller",
@@ -19,6 +21,7 @@ cc_library(
         "-O3",
         "-std=c++20",
     ],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     strip_include_prefix = "include/",
     visibility = ["//:__subpackages__"],
 )
@@ -27,6 +30,13 @@ cc_library(
     name = "livestatus_headers",
     hdrs = glob(["include/livestatus/*.h"]),
     copts = ["-std=c++20"],
+    # Our headers include Asio, so everybody including them must configure
+    # Asio the same way, otherwise we violate the one definition rule.
+    defines = [
+        "ASIO_DISABLE_CONCEPTS",
+        "ASIO_NO_DEPRECATED",
+    ],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     strip_include_prefix = "include/",
     visibility = ["//:__subpackages__"],
     deps = ["@asio"],
@@ -45,11 +55,8 @@ cc_library(
         "-O3",
         "-std=c++20",
     ],
-    local_defines = [
-        "HAVE_RE2",
-        "ASIO_DISABLE_CONCEPTS",
-        "ASIO_NO_DEPRECATED",
-    ],
+    local_defines = ["HAVE_RE2"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     visibility = [
         # Should rather be private
         "//packages/neb:__pkg__",
@@ -70,6 +77,7 @@ cc_shared_library(
         # symbols explicitly in the code.
         "@re2",
     ],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
     shared_lib_name = "liblivestatus.so",
     visibility = ["//visibility:public"],
     deps = [
@@ -77,11 +85,18 @@ cc_shared_library(
     ],
 )
 
+set_runpath(
+    name = "livestatus_shared_runpath",
+    srcs = [":livestatus_shared"],
+    rpaths = ["$ORIGIN"],
+    tags = ["manual"],
+)
+
 pkg_files(
     name = "livestatus_shared_files",
-    srcs = [":livestatus_shared"],
+    srcs = [":livestatus_shared_runpath"],
     prefix = "lib",
-    renames = {":livestatus_shared": "liblivestatus.so.0.1"},
+    renames = {":livestatus_shared_runpath": "liblivestatus.so.0.1"},
 )
 
 pkg_mklink(
@@ -103,20 +118,72 @@ pkg_tar(
         "liblivestatus.so.0",
         ":livestatus_shared_files",
     ],
+    stamp = 1,
     visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "temporary_directory",
+    testonly = 1,
+    hdrs = ["test/TemporaryDirectory.h"],
+    copts = ["-std=c++20"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
+    strip_include_prefix = "test/",
+    visibility = [
+        "//non-free/packages/cmc:__pkg__",
+        "//packages/neb:__pkg__",
+    ],
 )
 
 cc_test(
     name = "test",
     size = "small",
-    srcs = glob([
-        "test/*.cc",
-        "test/*.h",
-    ]),
+    srcs = glob(
+        [
+            "test/*.cc",
+            "test/*.h",
+        ],
+        exclude = [
+            "test/TemporaryDirectory.h",
+            "test/test_LogEntryAllocations.cc",
+        ],
+    ),
     copts = ["-std=c++20"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
+    tags = ["cpp"],
+    deps = [
+        ":livestatus_base",
+        ":temporary_directory",
+        "@gtest//:gtest_main",
+        "@re2",
+    ],
+)
+
+# A binary of its own, because it replaces the global operator new.
+cc_test(
+    name = "test_allocations",
+    size = "small",
+    srcs = ["test/test_LogEntryAllocations.cc"],
+    copts = ["-std=c++20"],
+    platform = "//bazel/platforms:x86_64-linux-gcc-hermetic",
+    tags = ["cpp"],
     deps = [
         ":livestatus_base",
         "@gtest//:gtest_main",
-        "@re2",
+    ],
+)
+
+build_test(
+    name = "build_test",
+    tags = ["cpp"],
+    targets = [":livestatus_shared"],
+)
+
+sh_library(
+    name = "helpers",
+    srcs = [
+        ".do-it",
+        "run",
+        "test/.do-it",
     ],
 )

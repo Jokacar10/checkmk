@@ -10,14 +10,14 @@ UNIT_INTEGER = metrics.Unit(metrics.DecimalNotation(""))
 
 metric_queue_length = metrics.Metric(
     name="cisco_sma_queue_length",
-    title=Title("Queue Length"),
+    title=Title("Message queue length"),
     unit=UNIT_INTEGER,
     color=metrics.Color.DARK_GREEN,
 )
 
 metric_queue_oldest_message_age = metrics.Metric(
     name="cisco_sma_queue_oldest_message_age",
-    title=Title("Oldest Message Age"),
+    title=Title("Oldest message age"),
     unit=UNIT_SECOND,
     color=metrics.Color.DARK_ORANGE,
 )

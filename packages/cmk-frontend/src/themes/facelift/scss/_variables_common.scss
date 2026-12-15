@@ -1,10 +1,13 @@
-@use "sass:color";
+@use 'sass:color';
 @charset "UTF-8";
 // Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
 // Common variables used across all themes
+
+@import '../zindices.scss';
+@import '../colors.scss';
 
 // -----------------------------------------------------------------------------
 // Colors
@@ -24,6 +27,7 @@ $danger-dimmed: color.adjust($danger, $lightness: -25%);
 //       in _login.scss. Rebranding and the 2.2.0 release made this temporary hack necessary.
 //       See https://jira.lan.tribe29.com/browse/CMK-13295
 $new-success: rgb(21, 209, 160);
+$new-success-dimmed: rgb(15, 148, 114);
 $success: rgb(19, 211, 137);
 $success-dimmed: color.adjust($success, $lightness: -5%);
 $success-dimmed-2: color.adjust($success, $lightness: -15%);
@@ -50,24 +54,26 @@ $downtime: rgb(0, 170, 255);
 $chaos: rgb(136, 68, 255);
 $site-state-unknown: rgb(169, 99, 148);
 $site-state-partial: rgb(189, 138, 63);
-$tag-color: rgb(0, 168, 181);
-$tag-explicit-color: rgb(119, 72, 152);
-$tag-discovered-color: rgba(243, 174, 75);
-$tag-ruleset-color: rgba(222, 67, 131);
-$tag-removed-color: rgba(79, 4, 71);
-$tag-removed-color-light: rgba(174, 25, 159);
-$tag-added-color: rgba(6, 61, 113);
-$tag-added-color-light: rgba(6, 103, 193);
-$tag-changed-color: rgba(191, 86, 26);
-$tag-changed-color-light: rgba(255, 132, 0);
+$tag-color: $color-cyan-80;
+$tag-explicit-color: $color-purple-70;
+$tag-discovered-color: $color-orange-30;
+$tag-ruleset-color: $color-pink-70;
+$tag-removed-color: $color-pink-80;
+$tag-removed-color-light: $color-pink-70;
+$tag-added-color: $color-dark-blue-80;
+$tag-added-color-light: $color-light-blue-70;
+$tag-changed-color: $color-orange-70;
+$tag-changed-color-light: $color-orange-50;
 
 // -----------------------------------------------------------------------------
 // Fonts
 // Theme specific font colors are in _variables.scss.
 // -----------------------------------------------------------------------------
-$font-family-default: "Inter", Verdana, Arial, Helvetica, sans-serif;
+// Keep in sync with --font-family-default in packages/cmk-ui-library/styles/variables.css
+$font-family-default: 'Inter', Verdana, Arial, Helvetica, sans-serif;
 $font-family-monospace: monospace, sans-serif;
 $font-family-courier: courier, monospace;
+$font-feature-settings-default: 'cv05' 1;
 
 $font-color-white: $white;
 $font-color-black: $black;
@@ -93,6 +99,8 @@ $bi-missing-element-bright: rgb(174, 25, 159);
 $bi-new-element-bright: rgb(6, 103, 193);
 $bi-missing-element-dim: rgb(79, 4, 71);
 $bi-new-element-dim: rgb(6, 61, 113);
+$bi-changed-element-bright: rgb(191, 116, 12);
+$bi-changed-element-dim: rgb(87, 52, 4);
 
 // -----------------------------------------------------------------------------
 // Spacings
@@ -103,7 +111,7 @@ $spacing-quarter: (0.25 * $spacing);
 $spacing-double: (2 * $spacing);
 $menu-item-spacing: (2.2 * $spacing);
 
-$theme-border-radius: 4px;
+$theme-border-radius: 2px;
 $border-radius-top: $theme-border-radius $theme-border-radius 0 0;
 $border-radius-left: $theme-border-radius 0 0 $theme-border-radius;
 $border-radius-right: 0 $theme-border-radius $theme-border-radius 0;
@@ -118,9 +126,8 @@ $toggle-switch-width: 15px;
 $toggle-switch-width-large: 18px;
 $tag-padding: 0.1em 0.3em;
 $page-header-height: 58px;
-$popup-filters-border-radius: 2px;
-$simplebar-scrollbar-width: 8px;
-$simplebar-track-width: $simplebar-scrollbar-width + 6px;
+$popup-filters-border-radius: $theme-border-radius;
+$scrollbar-width: 12px;
 $mainmenu-navbar-height: 60px;
 $mainmenu-spacing-bottom: 20px;
 $dashlet-anchor-size: 26px;
@@ -141,3 +148,12 @@ $trial-expiration-warn-color: rgb(255, 76, 0);
 $label-filters-label-max-width: 196px;
 $main-menu-entry-margin-left: 28px;
 $popup-border-width: 4px;
+$sidebar-width: 280px;
+$side-popup-width: 375px;
+$titlebar-spacing-horizontal: 8px; // --dimension-4
+$titlebar-spacing-vertical: 8px; // --dimension-4
+
+// -----------------------------------------------------------------------------
+// Z-Indexes
+// -----------------------------------------------------------------------------
+$sticky-table-header-z-index: 25;

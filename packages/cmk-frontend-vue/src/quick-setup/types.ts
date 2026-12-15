@@ -31,6 +31,9 @@ export interface QuickSetupAppProps {
 
   /** @property {string} object_id - Optional, if editing an existing object created by quick setup */
   object_id: string | null
+
+  /** @property {string} search - Optional, the search query to preserve when redirecting after save */
+  search?: string
 }
 
 /**
@@ -39,6 +42,7 @@ export interface QuickSetupAppProps {
 export interface QSStageStore {
   title: string
   sub_title?: string | null
+  is_applicable: boolean
   components?: ComponentSpec[]
   recap?: ComponentSpec[]
   user_input: Ref<StageData>

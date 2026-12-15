@@ -4,6 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Sequence
+from typing import override
 
 import cmk.utils.paths
 from cmk.ccc.user import UserId
@@ -16,6 +17,7 @@ from cmk.gui.user_connection_config_types import HtpasswdUserConnectionConfig, U
 from cmk.gui.userdb import (
     CheckCredentialsResult,
     ConnectorType,
+    CredentialFailure,
     UserAttribute,
     UserConnector,
 )
@@ -54,18 +56,22 @@ def hash_password(password: Password) -> password_hashing.PasswordHash:
 
 class HtpasswdUserConnector(UserConnector[HtpasswdUserConnectionConfig]):
     @classmethod
-    def type(cls) -> str:
+    @override
+    def type(cls) -> ConnectorType:
         return ConnectorType.HTPASSWD
 
     @property
+    @override
     def id(self) -> str:
         return "htpasswd"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Apache local password file (htpasswd)")
 
     @classmethod
+    @override
     def short_title(cls) -> str:
         return _("htpasswd")
 
@@ -77,9 +83,11 @@ class HtpasswdUserConnector(UserConnector[HtpasswdUserConnectionConfig]):
     # USERDB API METHODS
     #
 
+    @override
     def is_enabled(self) -> bool:
         return True
 
+    @override
     def check_credentials(
         self,
         user_id: UserId,
@@ -92,14 +100,15 @@ class HtpasswdUserConnector(UserConnector[HtpasswdUserConnectionConfig]):
             return None  # not user in htpasswd, skip so other connectors can try
 
         if pw_hash.startswith("!"):
-            raise MKUserError(None, _("User is locked"))
+            return CredentialFailure.USER_LOCKED
 
         try:
             password_hashing.verify(password, pw_hash)
-        except (password_hashing.PasswordInvalidError, ValueError):
-            return False
+        except password_hashing.PasswordInvalidError, ValueError:
+            return CredentialFailure.INVALID_CREDENTIALS
         return user_id
 
+    @override
     def save_users(self, users: dict[UserId, UserSpec]) -> None:
         # Apache htpasswd. We only store passwords here. During
         # loading we created entries for all admin users we know. Other

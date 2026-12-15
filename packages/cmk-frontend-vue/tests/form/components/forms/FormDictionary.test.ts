@@ -3,13 +3,15 @@
  * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
  * conditions defined in the file COPYING, which is part of this source code package.
  */
+import userEvent from '@testing-library/user-event'
 import { fireEvent, render, screen, waitFor } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
+import { nextTick } from 'vue'
 
-import FormEdit from '@/form/components/FormEdit.vue'
-import FormDictionary from '@/form/components/forms/FormDictionary/FormDictionary.vue'
+import FormEdit from '@/form/FormEdit.vue'
+import FormDictionary from '@/form/private/forms/FormDictionary/FormDictionary.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const stringValidators: FormSpec.Validator[] = [
   {
@@ -28,7 +30,7 @@ const stringFormSpec: FormSpec.String = {
   validators: stringValidators,
   input_hint: '',
   autocompleter: null,
-  field_size: 'SMALL'
+  field_size: 'small'
 }
 
 const dictElementGroupFormSpec: FormSpec.DictionaryGroup = {
@@ -58,8 +60,8 @@ const spec: FormSpec.Dictionary = {
   ]
 }
 
-test('FormDictionary empty on non-required elements results in empty form data', () => {
-  const { getCurrentData } = renderFormWithData({
+test('FormDictionary empty on non-required elements results in empty form data', async () => {
+  const { getCurrentData } = await renderForm({
     spec,
     data: {},
     backendValidation: []
@@ -72,7 +74,7 @@ test('FormDictionary empty on non-required elements results in empty form data',
 })
 
 test('FormDictionary displays dictelement data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: { bar: 'some_value' },
     backendValidation: []
@@ -132,23 +134,65 @@ test('FormDictionary render backend validation message of children', async () =>
     }
   })
 
-  await screen.findByDisplayValue('other_value')
+  await nextTick()
 
   screen.getByText('Backend error message')
+  await screen.findByDisplayValue('other_value')
 })
 
-test('FormDictionary renders its own backend validation message', async () => {
+test('FormDictionary drops the backend validation message of an edited element', async () => {
   render(FormEdit, {
     props: {
       spec,
       data: { bar: 'some_value' },
       backendValidation: [
-        { location: [], message: 'Backend error message', replacement_value: null }
+        { location: ['bar'], message: 'Backend error message', replacement_value: 'other_value' }
+      ]
+    }
+  })
+  await screen.findByText('Backend error message')
+
+  await userEvent.type(screen.getByRole('textbox', { name: 'barLabel' }), 'x')
+
+  expect(screen.queryByText('Backend error message')).toBeNull()
+})
+
+test('FormDictionary keeps the backend validation message of a checkbox list', async () => {
+  const statesFormSpec: FormSpec.CheckboxListChoice = {
+    type: 'checkbox_list_choice',
+    title: 'statesTitle',
+    help: '',
+    elements: [{ name: 'active', title: 'active' }],
+    validators: [],
+    i18n: { and_x_more: '' },
+    no_element_label: ''
+  }
+  const checkboxListSpec: FormSpec.Dictionary = {
+    ...spec,
+    elements: [
+      {
+        name: 'states',
+        render_only: false,
+        required: false,
+        default_value: [],
+        group: null,
+        parameter_form: statesFormSpec
+      }
+    ]
+  }
+  render(FormEdit, {
+    props: {
+      spec: checkboxListSpec,
+      data: { states: [] },
+      backendValidation: [
+        { location: ['states'], message: 'Backend error message', replacement_value: [] }
       ]
     }
   })
 
-  screen.getByText('Backend error message')
+  await nextTick()
+
+  expect(screen.getByRole('alert')).toHaveTextContent('Backend error message')
 })
 
 test('FormDictionary renders required only once depending on label presence', async () => {
@@ -160,7 +204,7 @@ test('FormDictionary renders required only once depending on label presence', as
     validators: stringValidators,
     input_hint: '',
     autocompleter: null,
-    field_size: 'SMALL'
+    field_size: 'small'
   }
 
   const optionalUnlabeledString: FormSpec.String = {
@@ -171,7 +215,7 @@ test('FormDictionary renders required only once depending on label presence', as
     validators: stringValidators,
     input_hint: '',
     autocompleter: null,
-    field_size: 'SMALL'
+    field_size: 'small'
   }
 
   const requiredString: FormSpec.String = {
@@ -182,7 +226,7 @@ test('FormDictionary renders required only once depending on label presence', as
     validators: stringValidators,
     input_hint: '',
     autocompleter: null,
-    field_size: 'SMALL'
+    field_size: 'small'
   }
 
   const requiredUnlabeledString: FormSpec.String = {
@@ -193,7 +237,7 @@ test('FormDictionary renders required only once depending on label presence', as
     validators: stringValidators,
     input_hint: '',
     autocompleter: null,
-    field_size: 'SMALL'
+    field_size: 'small'
   }
 
   const localSpec: FormSpec.Dictionary = {
@@ -251,6 +295,44 @@ test('FormDictionary renders required only once depending on label presence', as
   expect(screen.getAllByText('(required)')).toHaveLength(3)
 })
 
+test('FormDictionary marks a dropdown required at its title', () => {
+  const direction: FormSpec.SingleChoice = {
+    type: 'single_choice',
+    title: 'Direction',
+    help: '',
+    validators: [],
+    elements: [{ name: 'parent', title: 'is parent of' }],
+    no_elements_text: null,
+    label: null,
+    input_hint: 'Select direction',
+    frozen: false
+  }
+  const dictionary: FormSpec.Dictionary = {
+    ...spec,
+    elements: [
+      {
+        name: 'direction',
+        render_only: false,
+        required: true,
+        default_value: null,
+        parameter_form: direction,
+        group: dictElementGroupFormSpec
+      }
+    ]
+  }
+  render(FormEdit, {
+    props: {
+      spec: dictionary,
+      data: { direction: null },
+      backendValidation: []
+    }
+  })
+
+  expect(screen.getByText('(required)').closest('label')).toHaveTextContent(
+    /^Direction\s*\(required\)$/
+  )
+})
+
 test.skip('FormDictionary enable element, render backend validation message', async () => {
   render(FormDictionary, {
     props: {
@@ -269,7 +351,7 @@ test.skip('FormDictionary enable element, render backend validation message', as
 })
 
 test('FormDictionary appends default of required element if missing in data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec: {
       type: 'dictionary',
       title: 'fooTitle',
@@ -336,7 +418,7 @@ test('FormDictionary reads new defaultValue on updated spec', async () => {
     }
   }
 
-  const { getCurrentData, rerender } = renderFormWithData({
+  const { getCurrentData, rerender } = await renderForm({
     spec: getSpec('some_id'),
     data: {},
     backendValidation: []
@@ -364,7 +446,7 @@ test('FormDictionary is able to be rerenderd: static value', async () => {
     }
   }
 
-  const { getCurrentData, rerender } = renderFormWithData({
+  const { getCurrentData, rerender } = await renderForm({
     spec: getSpec({ some_key: 'some_value' }),
     data: {},
     backendValidation: []
@@ -429,7 +511,7 @@ test('Default values of dict elements dont influence each other', async () => {
     no_element_label: 'No element'
   }
 
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec: outerList,
     data: [],
     backendValidation: []
@@ -447,4 +529,20 @@ test('Default values of dict elements dont influence each other', async () => {
   await fireEvent.click(screen.getAllByText('Add inner element')[1]!)
 
   expect(getCurrentData()).toBe('[{"bar":["some value"]},{"bar":["default value"]}]')
+})
+
+test('FormDictionary renders inline help of inactive optional element', async () => {
+  render(FormEdit, {
+    props: {
+      spec,
+      data: {},
+      backendValidation: []
+    }
+  })
+
+  expect(screen.getAllByText('barHelp')).toHaveLength(1)
+
+  await fireEvent.click(screen.getByRole('checkbox', { name: 'barTitle' }))
+
+  expect(screen.getAllByText('barHelp')).toHaveLength(1)
 })

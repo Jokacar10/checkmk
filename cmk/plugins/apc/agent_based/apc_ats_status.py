@@ -2,6 +2,8 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 from collections.abc import Mapping
 
 from cmk.agent_based.v2 import (
@@ -23,7 +25,7 @@ from cmk.plugins.apc.lib.apc_ats import (
     Source,
     Status,
 )
-from cmk.plugins.lib.apc import DETECT_ATS
+from cmk.plugins.apc.lib_ats import DETECT_ATS
 
 
 def parse_apc_ats_status(info: StringTable) -> Status | None:
@@ -33,7 +35,7 @@ def parse_apc_ats_status(info: StringTable) -> Status | None:
 
 
 def discover_apc_ats_status(section: Status) -> DiscoveryResult:
-    if section and section.selected_source:
+    if section.selected_source:
         yield Service(parameters={"power_source": section.selected_source.value})
 
 
@@ -74,9 +76,9 @@ def check_apc_ats_status(params: Mapping[str, object], section: Status) -> Check
         yield Result(state=State.CRIT, summary="exceeded output current threshold")
 
     for powersource in section.powersources:
-        if powersource is None:
-            continue
         match powersource.status:
+            case PowerSupplyStatus.OK:
+                pass
             case PowerSupplyStatus.Failure:
                 yield Result(state=State.CRIT, summary=f"{powersource.name} power supply failed")
             case PowerSupplyStatus.NotAvailable:

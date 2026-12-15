@@ -9,7 +9,7 @@ If you want a plugin to be run asynchronously and also in
 a larger interval then the normal check interval, then you can copy it to
 a subdirectory named after a number of *seconds*, e.g.:
 
-/usr/lib/check_mk_agent/plugins/60/mk_zypper
+/usr/lib/check_mk_agent/plugins/3600/mk_zypper
 
 In that case the agent will:
 
@@ -31,7 +31,7 @@ The format in which the Bakery-Plugin writes and the Agent-Plugin reads the conf
 for new Plugins a `ConfigParser` solution would be preferable.
 
 You should also create an example configuration in ``agents/cfg_examples/`` so
-users of checkmk raw edition know how to configure the Agent-Plugin without
+users of Checkmk Community know how to configure the Agent-Plugin without
 being able to bake agents.
 
 Recent Examples:

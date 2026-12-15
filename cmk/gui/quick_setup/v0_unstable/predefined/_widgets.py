@@ -3,14 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import re
+# mypy: disable-error-code="type-arg"
 
-import cmk.utils.regex
 from cmk.gui.default_name import unique_default_name_suggestion
 from cmk.gui.fields.definitions import HOST_NAME_REGEXP
-from cmk.gui.form_specs.generators.folder import create_full_path_folder_choice
-from cmk.gui.form_specs.private.two_column_dictionary import TwoColumnDictionary
+from cmk.gui.form_specs.unstable import id_validators
+from cmk.gui.form_specs.unstable.two_column_dictionary import TwoColumnDictionary
 from cmk.gui.i18n import translate_to_current_language
+from cmk.gui.logged_in import LoggedInUser
 from cmk.gui.quick_setup.v0_unstable.definitions import (
     QSHostName,
     QSHostPath,
@@ -21,25 +21,25 @@ from cmk.gui.quick_setup.v0_unstable.definitions import (
 from cmk.gui.quick_setup.v0_unstable.widgets import FormSpecId, FormSpecWrapper
 from cmk.gui.user_sites import get_configured_site_choices, site_attribute_default_value
 from cmk.gui.watolib.configuration_bundle_store import ConfigBundleStore
-from cmk.gui.watolib.hosts_and_folders import folder_tree
+from cmk.gui.watolib.form_spec_generators import create_full_path_folder_choice
+from cmk.gui.watolib.hosts_and_folders import FolderTree
+from cmk.rulesets.internal.form_specs import SingleChoiceElementExtended, SingleChoiceExtended
 from cmk.rulesets.v1 import Help, Message, Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
     DictElement,
     FieldSize,
     InputHint,
-    SingleChoice,
-    SingleChoiceElement,
     String,
     validators,
 )
-
-ID_VALIDATION_REGEX = cmk.utils.regex.regex(cmk.utils.regex.REGEX_ID, re.ASCII)
 
 
 def unique_id_formspec_wrapper(
     title: Title,
     prefill_template: str = "unique_id",
+    *,
+    help_text: Help | None = None,
 ) -> FormSpecWrapper:
     return FormSpecWrapper(
         id=FormSpecId(UniqueFormSpecIDStr),
@@ -48,19 +48,11 @@ def unique_id_formspec_wrapper(
                 UniqueBundleIDStr: DictElement(
                     parameter_form=String(
                         title=title,
+                        help_text=help_text,
                         field_size=FieldSize.MEDIUM,
-                        custom_validate=(
-                            validators.LengthInRange(
-                                min_value=1,
-                                error_msg=Message("%s is required but not specified.")
-                                % title.localize(translate_to_current_language),
-                            ),
-                            validators.MatchRegex(
-                                regex=ID_VALIDATION_REGEX,
-                                error_msg=Message(
-                                    "An identifier must only consist of letters, digits, dash and underscore and it must start with a letter or underscore."
-                                ),
-                            ),
+                        custom_validate=id_validators(
+                            Message("%(title)s is required but not specified.")
+                            % {"title": title.localize(translate_to_current_language)}
                         ),
                         prefill=DefaultValue(
                             unique_default_name_suggestion(
@@ -77,6 +69,7 @@ def unique_id_formspec_wrapper(
 
 
 def _host_name_dict_element(
+    tree: FolderTree,
     title: Title = Title("Host name"),
     prefill_template: str = "qs_host",
 ) -> DictElement:
@@ -90,22 +83,22 @@ def _host_name_dict_element(
                     min_value=1,
                     max_value=240,
                     error_msg=Message(
-                        "The %s is required but not specified or too long. Please enter a name that is not yet in use and is no longer than 253 characters."
+                        "The %(title_str)s is required but not specified or too long. Please enter a name that is not yet in use and is no longer than 253 characters."
                     )
-                    % title_str,
+                    % {"title_str": title_str},
                 ),
                 validators.MatchRegex(
                     regex=HOST_NAME_REGEXP,
                     error_msg=Message(
-                        "Found invalid characters in the %s. Please ensure that only letters from the English alphabet, numbers and the special characters dot, hyphen and underscore are used."
+                        "Found invalid characters in the %(title_str)s. Please ensure that only letters from the English alphabet, numbers and the special characters dot, hyphen and underscore are used."
                     )
-                    % title_str,
+                    % {"title_str": title_str},
                 ),
             ),
             prefill=DefaultValue(
                 unique_default_name_suggestion(
                     template=prefill_template,
-                    used_names=set(folder_tree().root_folder().all_hosts_recursively()),
+                    used_names=set(tree.root_folder().all_hosts_recursively()),
                 )
             ),
             help_text=Help(
@@ -117,26 +110,31 @@ def _host_name_dict_element(
     )
 
 
-def _host_path_dict_element(title: Title = Title("Folder")) -> DictElement:
+def _host_path_dict_element(
+    tree: FolderTree, acting_user: LoggedInUser, title: Title = Title("Folder")
+) -> DictElement:
     return DictElement(
         parameter_form=create_full_path_folder_choice(
             title=title,
             help_text=Help("Specify the location where the host will be created."),
             allow_new_folder_creation=True,
+            folder_choices=lambda: tree.folder_choices_fulltitle(acting_user),
         ),
         required=True,
     )
 
 
 def host_name_and_host_path_formspec_wrapper(
+    tree: FolderTree,
+    acting_user: LoggedInUser,
     host_prefill_template: str = "qs_host",
 ) -> FormSpecWrapper:
     return FormSpecWrapper(
         id=FormSpecId("host_data"),
         form_spec=TwoColumnDictionary(
             elements={
-                QSHostName: _host_name_dict_element(prefill_template=host_prefill_template),
-                QSHostPath: _host_path_dict_element(),
+                QSHostName: _host_name_dict_element(tree, prefill_template=host_prefill_template),
+                QSHostPath: _host_path_dict_element(tree, acting_user),
             },
         ),
     )
@@ -149,11 +147,11 @@ def site_formspec_wrapper() -> FormSpecWrapper:
         form_spec=TwoColumnDictionary(
             elements={
                 QSSiteSelection: DictElement(
-                    parameter_form=SingleChoice(
+                    parameter_form=SingleChoiceExtended(
                         elements=[
-                            SingleChoiceElement(
+                            SingleChoiceElementExtended(
                                 name=site_id,
-                                title=Title(  # pylint: disable=localization-of-non-literal-string
+                                title=Title(  # astrein: disable=localization
                                     title
                                 ),
                             )

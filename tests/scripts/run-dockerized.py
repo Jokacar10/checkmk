@@ -19,39 +19,44 @@ import logging
 import os
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 # Make the tests.testlib available
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 
 from tests.testlib.common.repo import current_base_branch_name
-from tests.testlib.script_helpers.dockerized_execution import execute_tests_in_container
-from tests.testlib.version import (
+from tests.testlib.common.version import (
     CMKPackageInfo,
     edition_from_env,
     version_from_env,
 )
+from tests.testlib.system.script_helpers.dockerized_execution import execute_tests_in_container
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)-15s %(filename)s %(message)s")
 logger = logging.getLogger()
 
 
-def main(raw_args):
+def main(raw_args: Sequence[str]) -> int:
     """Run tests in docker"""
     args, command = _parse_arguments(raw_args)
 
-    distro_name = _os_environ_get("DISTRO", "ubuntu-22.04")
+    distro_name = _os_environ_get("DISTRO", "ubuntu-24.04")
     docker_tag = _os_environ_get("DOCKER_TAG", f"{current_base_branch_name()}-latest")
+    test_filter = _os_environ_get("TEST_FILTER", "")
+    faked_artifacts = _os_environ_get("FAKED_ARTIFACTS", "")
     version = version_from_env()
     edition = edition_from_env()
     package_info = CMKPackageInfo(version, edition)
 
     logger.info(
-        "Version: %s (%s), Edition: %s, Branch: %s",
+        "Version: %s (%s), Edition: %s, Branch: %s, Test filter: %s, Faked artifacts: %s",
         version.version,
         version.version_spec,
         edition.long,
         version.branch,
+        test_filter,
+        faked_artifacts,
     )
 
     result_path_str = _os_environ_get("RESULT_PATH", "")
@@ -67,7 +72,7 @@ def main(raw_args):
 
     logger.info("make_target: %s", args.make_target)
     if args.make_target != "debug" and not command:
-        command = ["make", "-C", "tests", args.make_target.removesuffix("-debug")]
+        command = ["tests/run_tests.sh", args.make_target.removesuffix("-debug")]
     logger.info("command: %s", command)
 
     return execute_tests_in_container(
@@ -77,6 +82,7 @@ def main(raw_args):
         package_info=package_info,
         result_path=result_path,
         interactive=args.make_target.rsplit("-", 1)[-1] == "debug",
+        systemd=args.systemd,
     )
 
 
@@ -89,12 +95,18 @@ def _os_environ_get(key: str, default: str) -> str:
     return result
 
 
-def _parse_arguments(args: list[str]) -> tuple[argparse.Namespace, list[str]]:
+def _parse_arguments(args: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "make_target",
         metavar="MAKE_TARGET",
         help="The make target to execute in the tests directory",
+    )
+    p.add_argument(
+        "--systemd",
+        action="store_true",
+        help="Boot systemd as PID 1 in the container instead of running the tests under a "
+        "plain shell. Required by test suites that exercise the agent's systemd units.",
     )
 
     return p.parse_known_args(args)

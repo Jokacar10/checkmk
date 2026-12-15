@@ -1,0 +1,114 @@
+/**
+ * Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+ * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+ * conditions defined in the file COPYING, which is part of this source code package.
+ */
+import userEvent from '@testing-library/user-event'
+import { fireEvent, render, screen } from '@testing-library/vue'
+import { untranslated } from 'cmk-ui-library/lib/i18n'
+import { describe, expect, test } from 'vitest'
+
+import DynamicPresets from '@/graphing/GlobalTimePicker/private/DynamicPresets.vue'
+import type { CustomPreset } from '@/graphing/GlobalTimePicker/private/useCustomPresets.ts'
+
+const PRESETS: CustomPreset[] = [
+  { id: 'p1', label: untranslated('Last 4 hours'), totalSeconds: 4 * 3600 },
+  { id: 'p2', label: untranslated('Last 25 hours'), totalSeconds: 25 * 3600 }
+]
+
+/** In render order. Role queries skip the `aria-hidden` measure row, and `aria-pressed` separates
+ * chips from the overflow trigger. */
+function chipNames(): string[] {
+  return screen
+    .queryAllByRole('button')
+    .filter((button) => button.hasAttribute('aria-pressed'))
+    .map((button) => button.textContent!.trim())
+}
+
+function renderPresets(
+  props: {
+    activePresetId?: string | null
+    variant?: 'extended' | 'condensed'
+  } = {}
+) {
+  const emitted: CustomPreset[] = []
+  const view = render(DynamicPresets, {
+    props: {
+      presets: PRESETS,
+      activePresetId: props.activePresetId ?? null,
+      ...(props.variant ? { variant: props.variant } : {}),
+      onApply: (preset: CustomPreset) => emitted.push(preset)
+    }
+  })
+  return { ...view, emitted }
+}
+
+describe('DynamicPresets custom entry', () => {
+  test('appends a trailing "Custom range" entry', () => {
+    renderPresets()
+    expect(chipNames()).toEqual(['Last 4 hours', 'Last 25 hours', 'Custom range'])
+  })
+
+  test('activePresetId null: the Custom chip shows pressed, the others do not', () => {
+    renderPresets({ activePresetId: null })
+    expect(screen.getByRole('button', { name: 'Custom range' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    expect(screen.getByRole('button', { name: 'Last 4 hours' })).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    )
+  })
+
+  test('a real preset active: the Custom chip shows unpressed', () => {
+    renderPresets({ activePresetId: 'p1' })
+    expect(screen.getByRole('button', { name: 'Custom range' })).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    )
+  })
+
+  test('clicking the Custom chip emits apply with id null', async () => {
+    const { emitted } = renderPresets()
+    await fireEvent.click(screen.getByRole('button', { name: 'Custom range' }))
+    expect(emitted).toEqual([{ id: null, label: untranslated('Custom range'), totalSeconds: 0 }])
+  })
+})
+
+describe('DynamicPresets variant', () => {
+  test('condensed: the dropdown offers every preset, including the Custom entry', async () => {
+    const user = userEvent.setup()
+    renderPresets({ variant: 'condensed' })
+    await user.click(screen.getByRole('combobox', { name: 'Time ranges' }))
+    await screen.findByRole('option', { name: 'Last 4 hours' })
+    await screen.findByRole('option', { name: 'Last 25 hours' })
+    await screen.findByRole('option', { name: 'Custom range' })
+  })
+
+  test('condensed: picking an option emits apply with that preset', async () => {
+    const user = userEvent.setup()
+    const { emitted } = renderPresets({ variant: 'condensed' })
+    await user.click(screen.getByRole('combobox', { name: 'Time ranges' }))
+    await user.click(await screen.findByRole('option', { name: 'Last 25 hours' }))
+    expect(emitted).toEqual([PRESETS[1]])
+  })
+})
+
+describe('DynamicPresets tooltips', () => {
+  test('a dropdown option tooltip does not reopen with the dropdown after a pick', async () => {
+    const user = userEvent.setup()
+    renderPresets({ variant: 'condensed' })
+    const combobox = screen.getByRole('combobox', { name: 'Time ranges' })
+    await user.click(combobox)
+    await user.hover(await screen.findByText('Last 4 hours'))
+    await screen.findByRole('tooltip', { hidden: true })
+    await user.keyboard('{Enter}')
+
+    await user.unhover(combobox)
+    await user.click(combobox)
+    await screen.findByRole('option', { name: 'Last 4 hours' })
+
+    expect(screen.queryByRole('tooltip', { hidden: true })).toBeNull()
+  })
+})

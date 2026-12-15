@@ -1,7 +1,14 @@
 # cmk-frontend
 
-Holds all theming, js and css source files.
+Holds the js sources and the theme styles.
+The theme images are in `packages/cmk-ui-library/themes`.
 The `dist` folder is the base for `~/share/check_mk/web/htdocs` in the site.
+
+## Page structure
+
+When the AI assistant is available, `div#ai-panel-container` wraps the page
+content inside `#content_area`. Don't use `#content_area > …` or
+`:has(> …)`; use descendant selectors.
 
 ## webpack-watch
 

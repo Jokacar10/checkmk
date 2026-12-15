@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_skype_edge():
+def _item_spec_skype_edge() -> TextInput:
     return TextInput(
         title=_("Interface"),
-        help=_("The name of the interface (Public/Private IPv4/IPv6 Network Interface)"),
+        help=_("The name of the interface (public/private IPv4/IPv6 network interface)"),
     )
 
 
-def _parameter_valuespec_skype_edge():
+def _parameter_valuespec_skype_edge() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -51,7 +51,7 @@ def _parameter_valuespec_skype_edge():
             (
                 "allocate_requests_exceeding",
                 Dictionary(
-                    title=_("Allocate Requests Exceeding Port Limit"),
+                    title=_("Allocate requests exceeding port limit"),
                     elements=[
                         (
                             "upper",

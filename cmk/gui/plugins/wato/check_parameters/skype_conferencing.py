@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Tuple
 
 
-def _parameter_valuespec_skype_conferencing():
+def _parameter_valuespec_skype_conferencing() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "incomplete_calls",
                 Dictionary(
-                    title=_("Incomplete Calls"),
+                    title=_("Incomplete calls"),
                     elements=[
                         (
                             "upper",
@@ -44,7 +44,7 @@ def _parameter_valuespec_skype_conferencing():
             (
                 "create_conference_latency",
                 Dictionary(
-                    title=_("Create Conference Latency"),
+                    title=_("Create conference latency"),
                     elements=[
                         (
                             "upper",
@@ -68,7 +68,7 @@ def _parameter_valuespec_skype_conferencing():
             (
                 "allocation_latency",
                 Dictionary(
-                    title=_("Conference Allocation Latency"),
+                    title=_("Conference allocation latency"),
                     elements=[
                         (
                             "upper",

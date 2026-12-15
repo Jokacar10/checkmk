@@ -3,12 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Any
 
-from cmk.base.legacy_checks.postgres_stat_database import (
-    inventory_postgres_stat_database,
-    inventory_postgres_stat_database_size,
+from cmk.agent_based.v2 import Service
+from cmk.plugins.postgres.agent_based.postgres_stat_database import (
+    discover_postgres_stat_database,
+    discover_postgres_stat_database_size,
     parse_postgres_stat_database,
+    Section,
 )
 
 # from SUP-12594
@@ -21,7 +22,7 @@ datid;datname;numbackends;xact_commit;xact_rollback;blks_read;blks_hit;tup_retur
 18054;postgres;1;36645;1;1054;13223743;20917633;7315546;21;1234;14;7779119"""
 
 
-def section() -> Any:
+def section() -> Section:
     return parse_postgres_stat_database([line.split(";") for line in SECTION_RAW.split("\n")])
 
 
@@ -101,19 +102,19 @@ def test_parse() -> None:
 
 
 def test_discover_database_size() -> None:
-    assert inventory_postgres_stat_database_size(section()) == [
-        ("MAIN/template0", {}),
-        ("MAIN/template1", {}),
-        ("MAIN/nnnnnn", {}),
-        ("MAIN/postgres", {}),
+    assert list(discover_postgres_stat_database_size(section())) == [
+        Service(item="MAIN/template0"),
+        Service(item="MAIN/template1"),
+        Service(item="MAIN/nnnnnn"),
+        Service(item="MAIN/postgres"),
     ]
 
 
 def test_discover_database() -> None:
-    assert list(inventory_postgres_stat_database(section())) == [
-        ("MAIN/access_to_shared_objects", {}),
-        ("MAIN/template0", {}),
-        ("MAIN/template1", {}),
-        ("MAIN/nnnnnn", {}),
-        ("MAIN/postgres", {}),
+    assert list(discover_postgres_stat_database(section())) == [
+        Service(item="MAIN/access_to_shared_objects"),
+        Service(item="MAIN/template0"),
+        Service(item="MAIN/template1"),
+        Service(item="MAIN/nnnnnn"),
+        Service(item="MAIN/postgres"),
     ]

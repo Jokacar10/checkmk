@@ -6,20 +6,28 @@
 # Make the site python know about the Checkmk specific python module paths
 
 import os
-import site
 import sys
+from collections.abc import Iterable
+from pathlib import Path
 
-# Set the Checkmk version specific python module directory. This is the
-# location for the extra python modules shipped with Checkmk.
-# NOTE: Modifying sys.path alone is not enough, site.addsitedir makes sure that
-# path configuration files (*.pth) are actually found!
-version_path = os.path.dirname(os.path.dirname(sys.executable))
-site.addsitedir(version_path + "/lib/python3")
+from cmk.ccc import import_filter
+from cmk.ccc.version import edition
+from cmk.flags import config as flags_config
+from cmk.licensing.basics.options import get_license_options
 
 
-# Set the site cloud python module directory.
-# This is the place for extension modules shipped with the CCE only.
-sys.path.insert(0, version_path + "/lib/python3/cloud")
+def files_to_block_in_site(omd_root: Path, search_paths: Iterable[str]) -> frozenset[str]:
+    """The files to hide in the site in ``omd_root``.
+
+    These are the files of the wheels that are not licensed for the site or are
+    hidden behind a disabled feature flag.
+    See packages/cmk-ccc/docs/arch-import-filter.rst for the rationale.
+    """
+    return import_filter.files_to_block(
+        search_paths,
+        disabled_license_options=get_license_options(omd_root, edition(omd_root)).disabled(),
+        disabled_flags=flags_config.read(flags_config.site_config_file(omd_root)).disabled(),
+    )
 
 
 # Regular use case: When "omd" is being executed as root, we don't know
@@ -30,3 +38,9 @@ if omd_root:
     # for extension modules of the user, for example installed manually
     # or via pip.
     sys.path.insert(0, omd_root + "/local/lib/python3")
+
+    # Block the import of modules that are not licensed for the current edition
+    # or are hidden behind a disabled feature flag.
+    sys.meta_path[:] = import_filter.install(
+        sys.meta_path, files_to_block_in_site(Path(omd_root), sys.path)
+    )

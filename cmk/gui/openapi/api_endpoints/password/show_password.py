@@ -2,12 +2,14 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+from http import HTTPStatus
 from typing import Annotated
 
 from pydantic import AfterValidator
 
 from cmk.gui.logged_in import user
 from cmk.gui.openapi.framework import (
+    ApiContext,
     APIVersion,
     EndpointBehavior,
     EndpointDoc,
@@ -28,6 +30,7 @@ from .utils import password_etag, PERMISSIONS, serialize_password
 
 
 def show_password_v1(
+    api_context: ApiContext,
     name: Annotated[
         str,
         AfterValidator(PasswordConverter.exists),
@@ -37,11 +40,18 @@ def show_password_v1(
         ),
     ],
 ) -> ApiResponse[PasswordObject]:
-    """Show password store entry"""
+    """Show the metadata of a password store entry
+
+    Returns the metadata of a stored password (comment, documentation URL,
+    owner, sharing, and customer assignment). The password value itself is
+    never returned by this endpoint.
+    """
     user.need_permission("wato.passwords")
-    password = load_password(name)
+    password_config = load_password(api_context.user, name)
     return ApiResponse(
-        body=serialize_password(name, load_password(name)), etag=password_etag(name, password)
+        status_code=HTTPStatus.OK,
+        body=serialize_password(name, password_config),
+        etag=password_etag(name, password_config),
     )
 
 

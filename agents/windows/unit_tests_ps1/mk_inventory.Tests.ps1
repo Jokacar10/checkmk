@@ -66,14 +66,14 @@ Context "mk_inventory.ps1 Tests" {
             Mock Test-Path { $false }
             Mock New-Item {}
             { CreateTimestamp } | Should -Not -Throw
-            Assert-MockCalled New-Item -Times 0
+            Should -Invoke New-Item -Times 0
         }
 
         It "creates a new timestamp file if it does not exist" {
             Mock Test-Path { $false }
             Mock New-Item {}
             CreateTimestamp
-            Assert-MockCalled New-Item -ParameterFilter { $Path -like "*mk_inventory._myhost*" } -Times 1
+            Should -Invoke New-Item -ParameterFilter { $Path -like "*mk_inventory._myhost*" } -Times 1
         }
 
         It "exits if timestamp is too young" {
@@ -91,6 +91,30 @@ Context "mk_inventory.ps1 Tests" {
             Mock New-Item { throw "fail" }
             $output = CreateTimestamp
             $output | Should -Contain "Failed to create timestamp: fail"
+        }
+    }
+
+    Describe "FormatMkDateTime" {
+        BeforeEach {
+            $script:savedCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [cultureinfo]"de-DE"
+        }
+
+        AfterEach {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $script:savedCulture
+        }
+
+        It "writes the separators of the format, not those of the host culture" {
+            FormatMkDateTime ([datetime]"2026-11-26T14:05:03") "M/d/yyyy HH:mm:ss" |
+                Should -Be "11/26/2026 14:05:03"
+        }
+
+        It "writes month and day without leading zeros" {
+            FormatMkDateTime ([datetime]"2024-06-01T12:00:00") "M/d/yyyy" | Should -Be "6/1/2024"
+        }
+
+        It "guards the test: without an explicit culture the separators change" {
+            Get-Date ([datetime]"2026-11-26T14:05:03") -Format "M/d/yyyy" | Should -Be "11.26.2026"
         }
     }
 
@@ -204,8 +228,57 @@ Context "mk_inventory.ps1 Tests" {
                     }
                 }
             }
+            Mock Get-NetRoute {
+                @(
+                    [PSCustomObject]@{
+                        DestinationPrefix = "::/0"
+                        NextHop           = "fe80::290:27ff:fee9:2486"
+                        InterfaceIndex    = 1
+                    },
+                    [PSCustomObject]@{
+                        DestinationPrefix = "fe80::/64"
+                        NextHop           = "::"
+                        InterfaceIndex    = 1
+                    },
+                    [PSCustomObject]@{
+                        DestinationPrefix = "ff00::/8"
+                        NextHop           = "::"
+                        InterfaceIndex    = 42
+                    }
+                )
+            }
             $result = GetRouteTable
             $result | Should -Contain "direct|0.0.0.0|0.0.0.0|192.168.1.1|Red Hat VirtIO Ethernet Adapter"
+            $result | Should -Contain "indirect|::|0|fe80::290:27ff:fee9:2486|Red Hat VirtIO Ethernet Adapter"
+            $result | Should -Contain "direct|fe80::|64|::|Red Hat VirtIO Ethernet Adapter"
+            $result.Count | Should -Be 3
+        }
+    }
+
+    Describe "GetIpParametersTable" {
+        It "outputs expected IP address info" {
+            Mock Get-NetIPAddress {
+                @(
+                    [PSCustomObject]@{
+                        IPAddress    = "192.168.1.100"
+                        PrefixOrigin = "Dhcp1"
+                        SuffixOrigin = "Dhcp2"
+                    },
+                    [PSCustomObject]@{
+                        IPAddress    = "::1"
+                        PrefixOrigin = "WellKnown1"
+                        SuffixOrigin = "WellKnown2"
+                    }
+                )
+            }
+            $result = GetIpParametersTable
+            $result | Should -Match "Parameters: 192.168.1.100 Dhcp1 Dhcp2,::1 WellKnown1 WellKnown2"
+        }
+
+        It "returns nothing when no addresses are available" {
+            Mock Get-NetIPAddress { @() }
+            $result = GetIpParametersTable
+            $result | Should -Match "Parameters:"
         }
     }
 
@@ -343,8 +416,8 @@ Context "mk_inventory.ps1 Tests" {
 
             $output = GetSoftwareFromRegistry
 
-            # The output should contain the fields joined by ASCII 31
-            $sep = [char]31
+            # The output should contain the fields joined by ASCII 0
+            $sep = [char]0
             $expected = "Git${sep}The Git Development Community${sep}C:\Program Files\Git${sep}Git_is1${sep}2.47.1.2${sep}20250206${sep}${sep}"
             $output | Should -Contain $expected
         }
@@ -401,9 +474,9 @@ Context "mk_inventory.ps1 Tests" {
             $output = & { RecurseFolderForExecs "C:\Test" }
 
             $output | Should -Not -Be $null
-        ($output | Where-Object { $_ -eq "C:\Test\app.exe|6/1/2024 12:00:00|123456||1.2.3.4|" }) | Should -Not -BeNullOrEmpty
-        ($output | Where-Object { $_ -eq "C:\Test\Sub\tool.exe|6/1/2024 13:00:00|654321||1.2.3.4|" }) | Should -Not -BeNullOrEmpty
-        ($output | Where-Object { $_ -eq "C:\Test\readme.txt|6/1/2024 11:00:00|100||1.2.3.4|" }) | Should -BeNullOrEmpty
+            ($output | Where-Object { $_ -eq "C:\Test\app.exe|6/1/2024 12:00:00|123456||1.2.3.4|" }) | Should -Not -BeNullOrEmpty
+            ($output | Where-Object { $_ -eq "C:\Test\Sub\tool.exe|6/1/2024 13:00:00|654321||1.2.3.4|" }) | Should -Not -BeNullOrEmpty
+            ($output | Where-Object { $_ -eq "C:\Test\readme.txt|6/1/2024 11:00:00|100||1.2.3.4|" }) | Should -BeNullOrEmpty
         }
     }
 
@@ -415,13 +488,13 @@ Context "mk_inventory.ps1 Tests" {
 
             $result = GetSoftwareFromFilesystem
 
-            Assert-MockCalled Test-Path -ParameterFilter { $Path -eq "C:\Path1" -and $PathType -eq "Container" } -Times 1
-            Assert-MockCalled Test-Path -ParameterFilter { $Path -eq "C:\Path2" -and $PathType -eq "Container" } -Times 1
-            Assert-MockCalled Test-Path -ParameterFilter { $Path -eq "C:\Path3" -and $PathType -eq "Container" } -Times 1
+            Should -Invoke Test-Path -ParameterFilter { $Path -eq "C:\Path1" -and $PathType -eq "Container" } -Times 1
+            Should -Invoke Test-Path -ParameterFilter { $Path -eq "C:\Path2" -and $PathType -eq "Container" } -Times 1
+            Should -Invoke Test-Path -ParameterFilter { $Path -eq "C:\Path3" -and $PathType -eq "Container" } -Times 1
 
-            Assert-MockCalled RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path1" } -Times 1
-            Assert-MockCalled RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path3" } -Times 1
-            Assert-MockCalled RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path2" } -Times 0
+            Should -Invoke RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path1" } -Times 1
+            Should -Invoke RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path3" } -Times 1
+            Should -Invoke RecurseFolderForExecs -ParameterFilter { $folderPath -eq "C:\Path2" } -Times 0
 
             $result | Should -Contain "output for C:\Path1"
             $result | Should -Contain "output for C:\Path3"

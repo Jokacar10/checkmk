@@ -54,6 +54,66 @@ fs::path TomlConfigFile() {
     return fs::path{cfg::GetUserDir()} / cfg::files::kAgentToml;
 }
 
+fs::path UpdateTomlConfigFile() {
+    return fs::path{cfg::GetUserDir()} / cfg::files::kAgentUpdateToml;
+}
+
+namespace {
+/// The value that `line` assigns to `key`, if it assigns one.
+///
+/// Covers the subset of TOML the bakery writes into the update configuration:
+/// comments, blank lines, and `key = value` with a bare value. A line that
+/// sets another key, or sets nothing, yields nothing. A `=` inside a value,
+/// such as the padding of a base64 signature key, cannot be mistaken for the
+/// separator of `key`, because the name before the first `=` then does not
+/// match.
+std::optional<std::string> TomlSetting(const std::string &line,
+                                       std::string_view key) {
+    std::string trimmed{line};
+    tools::AllTrim(trimmed);
+    if (trimmed.empty() || trimmed.starts_with('#')) {
+        return {};
+    }
+    const auto separator = trimmed.find('=');
+    if (separator == std::string::npos) {
+        return {};
+    }
+    std::string name{trimmed.substr(0, separator)};
+    tools::AllTrim(name);
+    if (name != key) {
+        return {};
+    }
+    std::string value{trimmed.substr(separator + 1)};
+    tools::AllTrim(value);
+    return value;
+}
+}  // namespace
+
+bool IsIntegratedUpdaterActivated(const fs::path &update_toml) {
+    std::error_code ec;
+    if (!fs::exists(update_toml, ec)) {
+        XLOG::d.i("No update configuration '{}', no integrated updater",
+                  update_toml);
+        return false;
+    }
+    std::ifstream ifs(update_toml);
+    if (!ifs.is_open()) {
+        XLOG::l("Failed to open the update configuration '{}'", update_toml);
+        return false;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (const auto value = TomlSetting(line, kUpdaterActivatedKey)) {
+            XLOG::d.i("The update configuration '{}' sets '{} = {}'",
+                      update_toml, kUpdaterActivatedKey, *value);
+            return *value == "true";
+        }
+    }
+    XLOG::d.i("The update configuration '{}' does not set '{}'", update_toml,
+              kUpdaterActivatedKey);
+    return false;
+}
+
 namespace {
 std::pair<fs::path, fs::path> ServiceName2TargetName() {
     return {fs::path{cfg::GetRootDir()} / cfg::files::kAgentCtl,
@@ -228,6 +288,21 @@ fs::path GetWorkController() {
     return fs::path{cfg::GetUserBinDir()} / cfg::files::kAgentCtl;
 }
 
+std::string GetUpdaterRegistration(const YAML::Node &controller_config) {
+    auto value =
+        cfg::GetVal(controller_config,
+                    cfg::vars::kControllerUpdaterRegistration, std::string{""});
+    if (!value.empty()) {
+        XLOG::l.i(
+            "updater_registration found in yml config, writing to cmk-agent-ctl.toml");
+        return fmt::format("{} = \"{}\"\n",
+                           cfg::vars::kControllerUpdaterRegistration, value);
+    }
+    XLOG::l.i(
+        "updater_registration not set in yml config, skipping in cmk-agent-ctl.toml");
+    return {};
+}
+
 bool CreateTomlConfig(const fs::path &toml_file) {
     constexpr std::string_view text{
         "# Controlled by Check_MK Agent Bakery.\n"
@@ -258,10 +333,18 @@ bool CreateTomlConfig(const fs::path &toml_file) {
         fmt::format("{} = {}\n", cfg::vars::kControllerValidApiCert,
                     cfg::GetVal(controller_config,
                                 cfg::vars::kControllerValidApiCert, false));
+
+    auto updater_registration_line = GetUpdaterRegistration(controller_config);
     try {
         std::ofstream ofs(toml_file);
-        ofs << text << pull_port << allowed_ip << detect_proxy
-            << valid_api_cert;
+        if (!ofs.is_open()) {
+            XLOG::l("Failed to open TOML config file '{}'", toml_file.string());
+            return false;
+        }
+        ofs.exceptions(std::ofstream::failbit | std::ofstream::badbit);
+        ofs << text << pull_port << allowed_ip << detect_proxy << valid_api_cert
+            << updater_registration_line;
+
     } catch (const std::exception &e) {
         XLOG::l("Failed to create TOML config with exception {}", e.what());
         return false;
@@ -453,10 +536,10 @@ bool IsControllerFlagFileExists() {
     return fs::exists(ControllerFlagFile(), ec);
 }
 
-void CreateArtifacts(const fs::path &marker, bool controller_exists) noexcept {
+void CreateArtifacts(const fs::path &marker, bool controller_enabled) noexcept {
     std::error_code ec;
     ON_OUT_OF_SCOPE(fs::remove(marker, ec));
-    if (!controller_exists) {
+    if (!controller_enabled) {
         return;
     }
     if (GetConfiguredForceLegacy()) {

@@ -23,6 +23,7 @@ from cmk.gui.valuespec import (
     TextInput,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 _brocade_fcport_adm_choices = [
     (1, "online(1)"),
@@ -56,7 +57,7 @@ _brocade_fcport_phy_choices = [
 ]
 
 
-def _valuespec_brocade_fcport_inventory():
+def _valuespec_brocade_fcport_inventory() -> Dictionary:
     return Dictionary(
         title=_("Brocade port discovery"),
         elements=[
@@ -81,7 +82,7 @@ def _valuespec_brocade_fcport_inventory():
                     default_value=True,
                     help=_(
                         'This option lets Checkmk add the string "ISL" to the service '
-                        "description for interswitch links."
+                        "name for interswitch links."
                     ),
                 ),
             ),
@@ -140,20 +141,20 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="brocade_fcport_inventory",
+        name=RuleGroup.DiscoveryParameters("brocade_fcport_inventory"),
         valuespec=_valuespec_brocade_fcport_inventory,
     )
 )
 
 
-def _item_spec_brocade_fcport():
+def _item_spec_brocade_fcport() -> TextInput:
     return TextInput(
         title=_("port name"),
         help=_("The name of the switch port"),
     )
 
 
-def _parameter_valuespec_brocade_fcport():
+def _parameter_valuespec_brocade_fcport() -> Dictionary:
     return Dictionary(
         elements=[
             (

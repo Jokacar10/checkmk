@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.filesystem_utils import size_trend_elements
 from cmk.gui.plugins.wato.utils import (
@@ -22,7 +21,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_cisco_mem():
+def _parameter_valuespec_cisco_mem() -> Dictionary:
     elements: list[DictionaryEntry] = [
         (
             "levels",
@@ -35,12 +34,14 @@ def _parameter_valuespec_cisco_mem():
                             Percentage(
                                 title=_("Warning at a usage of"),
                                 # xgettext: no-python-format
+                                # astrein: disable=localization-named-placeholder
                                 unit=_("% of RAM"),
                                 maxvalue=None,
                             ),
                             Percentage(
                                 title=_("Critical at a usage of"),
                                 # xgettext: no-python-format
+                                # astrein: disable=localization-named-placeholder
                                 unit=_("% of RAM"),
                                 maxvalue=None,
                             ),
@@ -64,7 +65,7 @@ rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="cisco_mem",
         group=RulespecGroupCheckParametersOperatingSystem,
-        item_spec=lambda: TextInput(title=_("Memory Pool Name"), allow_empty=False),
+        item_spec=lambda: TextInput(title=_("Memory pool name"), allow_empty=False),
         parameter_valuespec=_parameter_valuespec_cisco_mem,
         title=lambda: _("Cisco memory usage"),
     )

@@ -2,16 +2,19 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 from collections.abc import Sequence
+from typing import override
 
-from livestatus import LivestatusColumn, OnlySites, Query, QuerySpecification
-
+from cmk.checkengine.helper_interface import HelperMode
 from cmk.gui.i18n import _
 from cmk.gui.openapi.framework import VersionedEndpointRegistry
 from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamilyRegistry
-from cmk.gui.painter.v0 import Cell
+from cmk.gui.painter import Cell
 from cmk.gui.type_defs import ColumnName, Rows, SingleInfos, VisualContext
 from cmk.gui.visuals.filter import Filter
+from cmk.livestatus_client import LivestatusColumn, OnlySites, Query, QuerySpecification
 
 from ._openapi import register_endpoints
 from .base import ABCDataSource, RowTable
@@ -23,8 +26,6 @@ def register_data_sources(
     registry: DataSourceRegistry,
     endpoint_family_registry: EndpointFamilyRegistry,
     versioned_endpoint_registry: VersionedEndpointRegistry,
-    *,
-    ignore_duplicates: bool = False,
 ) -> None:
     registry.register(DataSourceHosts)
     registry.register(DataSourceHostsByGroup)
@@ -43,38 +44,43 @@ def register_data_sources(
     registry.register(DataSourceLogAlertStatistics)
     registry.register(DataSourceServiceDiscovery)
 
-    register_endpoints(
-        endpoint_family_registry, versioned_endpoint_registry, ignore_duplicates=ignore_duplicates
-    )
+    register_endpoints(endpoint_family_registry, versioned_endpoint_registry)
 
 
 class DataSourceHosts(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "hosts"
 
     @property
+    @override
     def title(self) -> str:
         return _("All hosts")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["host"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["host_name", "host_downtimes"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "host_name"]
 
     @property
-    def join(self):
+    @override
+    def join(self) -> tuple[str, str] | None:
         return ("services", "host_name")
 
     @property
-    def link_filters(self):
+    @override
+    def link_filters(self) -> dict[str, str]:
         # When the single info "hostgroup" is used, use the "opthostgroup" filter
         # to handle the data provided by the single_spec value of the "hostgroup"
         # info, which is in fact the name of the wanted host group
@@ -85,57 +91,70 @@ class DataSourceHosts(DataSourceLivestatus):
 
 class DataSourceHostsByGroup(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "hostsbygroup"
 
     @property
+    @override
     def title(self) -> str:
         return _("Hosts grouped by host groups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["host", "hostgroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["host_name", "host_downtimes"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "hostgroup_name", "host_name"]
 
     @property
-    def join(self):
+    @override
+    def join(self) -> tuple[str, str] | None:
         return ("services", "host_name")
 
 
 class DataSourceServices(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "services"
 
     @property
+    @override
     def title(self) -> str:
         return _("All services")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["service", "host"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["host_name", "service_description", "service_downtimes"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "host_name", "service_description"]
 
     @property
-    def join_key(self):
+    @override
+    def join_key(self) -> str | None:
         return "service_description"
 
     @property
-    def link_filters(self):
+    @override
+    def link_filters(self) -> dict[str, str]:
         # When the single info "hostgroup" is used, use the "opthostgroup" filter
         # to handle the data provided by the single_spec value of the "hostgroup"
         # info, which is in fact the name of the wanted host group
@@ -147,67 +166,82 @@ class DataSourceServices(DataSourceLivestatus):
 
 class DataSourceServicesByGroup(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "servicesbygroup"
 
     @property
+    @override
     def title(self) -> str:
         return _("Services grouped by service groups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["service", "host", "servicegroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["host_name", "service_description", "service_downtimes"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "servicegroup_name", "host_name", "service_description"]
 
 
 class DataSourceServicesByHostGroup(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "servicesbyhostgroup"
 
     @property
+    @override
     def title(self) -> str:
         return _("Services grouped by host groups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["service", "host", "hostgroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["host_name", "service_description", "service_downtimes"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "hostgroup_name", "host_name", "service_description"]
 
 
 class DataSourceHostGroups(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "hostgroups"
 
     @property
+    @override
     def title(self) -> str:
         return _("Host groups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["hostgroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["hostgroup_name"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "hostgroup_name"]
 
 
@@ -215,53 +249,65 @@ class DataSourceMergedHostGroups(DataSourceLivestatus):
     """Merged groups across sites"""
 
     @property
+    @override
     def ident(self) -> str:
         return "merged_hostgroups"
 
     @property
+    @override
     def title(self) -> str:
         return _("Host groups, merged")
 
     @property
-    def table(self):
+    @override
+    def table(self) -> RowTableLivestatus:
         return RowTableLivestatus("hostgroups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["hostgroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["hostgroup_name"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["hostgroup_name"]
 
     @property
-    def merge_by(self):
+    @override
+    def merge_by(self) -> str | None:
         return "hostgroup_name"
 
 
 class DataSourceServiceGroups(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "servicegroups"
 
     @property
+    @override
     def title(self) -> str:
         return _("Service groups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["servicegroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["servicegroup_name"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "servicegroup_name"]
 
 
@@ -269,161 +315,197 @@ class DataSourceMergedServiceGroups(ABCDataSource):
     """Merged groups across sites"""
 
     @property
+    @override
     def ident(self) -> str:
         return "merged_servicegroups"
 
     @property
+    @override
     def title(self) -> str:
         return _("Service groups, merged")
 
     @property
-    def table(self):
+    @override
+    def table(self) -> RowTableLivestatus:
         return RowTableLivestatus("servicegroups")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["servicegroup"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["servicegroup_name"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["servicegroup_name"]
 
     @property
-    def merge_by(self):
+    @override
+    def merge_by(self) -> str | None:
         return "servicegroup_name"
 
 
 class DataSourceComments(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "comments"
 
     @property
+    @override
     def title(self) -> str:
         return _("Host and service comments")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["comment", "host", "service"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["comment_id", "comment_type", "host_name", "service_description"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "comment_id"]
 
 
 class DataSourceDowntimes(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "downtimes"
 
     @property
+    @override
     def title(self) -> str:
         return _("Scheduled downtimes")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["downtime", "host", "service"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return ["downtime_id", "service_description"]
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["site", "downtime_id"]
 
 
 class LogDataSource(DataSourceLivestatus):
     @property
+    @override
     def ident(self) -> str:
         return "log"
 
     @property
-    def table(self):
+    @override
+    def table(self) -> RowTableLivestatus:
         return RowTableLivestatus("log")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["log", "host", "service", "contact", "command"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return []
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["log_lineno"]
 
     @property
-    def time_filters(self):
+    @override
+    def time_filters(self) -> list[str]:
         return ["logtime"]
 
 
 class DataSourceLog(LogDataSource):
     @property
+    @override
     def title(self) -> str:
-        return _("The Logfile")
+        return _("The log file")
 
 
 class DataSourceLogHostAndServiceEvents(LogDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "log_events"
 
     @property
+    @override
     def title(self) -> str:
         return _("Host and service events")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["log", "host", "service"]
 
     @property
-    def add_headers(self):
+    @override
+    def add_headers(self) -> str:
         return "Filter: class = 1\nFilter: class = 3\nFilter: class = 8\nOr: 3\n"
 
 
 class DataSourceLogHostEvents(LogDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "log_host_events"
 
     @property
+    @override
     def title(self) -> str:
         return _("Host events")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["log", "host"]
 
     @property
-    def add_headers(self):
+    @override
+    def add_headers(self) -> str:
         return "Filter: class = 1\nFilter: class = 3\nFilter: class = 8\nOr: 3\nFilter: service_description = \n"
 
 
 class DataSourceLogAlertStatistics(LogDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "alert_stats"
 
     @property
+    @override
     def title(self) -> str:
         return _("Alert statistics")
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["log", "host", "service", "contact", "command"]
 
     @property
-    def add_columns(self):
+    @override
+    def add_columns(self) -> list[ColumnName]:
         return [
             "log_alerts_ok",
             "log_alerts_warn",
@@ -433,45 +515,59 @@ class DataSourceLogAlertStatistics(LogDataSource):
         ]
 
     @property
-    def add_headers(self):
+    @override
+    def add_headers(self) -> str:
         return "Filter: class = 1\nStats: state = 0\nStats: state = 1\nStats: state = 2\nStats: state = 3\nStats: state != 0\n"
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["host_name", "service_description"]
 
     @property
-    def ignore_limit(self):
+    @override
+    def ignore_limit(self) -> bool:
         return True
+
+    @override
+    def post_process(self, rows: Rows) -> Rows:
+        return list(filter(lambda row: row["host_name"], rows))
 
 
 class DataSourceServiceDiscovery(ABCDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "service_discovery"
 
     @property
+    @override
     def title(self) -> str:
         return _("Service discovery")
 
     @property
-    def table(self):
+    @override
+    def table(self) -> ServiceDiscoveryRowTable:
         return ServiceDiscoveryRowTable()
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["host", "discovery"]
 
     @property
-    def keys(self):
+    @override
+    def keys(self) -> list[ColumnName]:
         return []
 
     @property
-    def id_keys(self):
+    @override
+    def id_keys(self) -> list[ColumnName]:
         return ["host_name"]
 
     @property
-    def add_columns(self):
+    @override
+    def add_columns(self) -> list[ColumnName]:
         return [
             "discovery_state",
             "discovery_check",
@@ -491,10 +587,11 @@ class ServiceDiscoveryRowTable(RowTable):
             QuerySpecification(
                 table="services",
                 columns=columns,
-                headers=headers + "Filter: check_command = check-mk-inventory\n",
+                headers=headers + f"Filter: check_command = {HelperMode.DISCOVERY.check_command}\n",
             )
         )
 
+    @override
     def query(
         self,
         datasource: ABCDataSource,

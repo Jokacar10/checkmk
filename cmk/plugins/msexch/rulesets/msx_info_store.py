@@ -5,7 +5,7 @@
 from cmk.rulesets.v1 import form_specs, Help, rule_specs, Title
 
 
-def _ms_to_s(values: object) -> dict:
+def _ms_to_s(values: object) -> dict[str, object]:
     if not isinstance(values, dict):
         raise TypeError(values)
 
@@ -21,12 +21,12 @@ def _ms_to_s(values: object) -> dict:
 
 def _item_spec() -> form_specs.String:
     return form_specs.String(
-        help_text=Help("Specify the name of a store (This is either a mailbox or public folder)."),
+        help_text=Help("Specify the name of a store (this is either a mailbox or public folder)."),
         custom_validate=[form_specs.validators.LengthInRange(min_value=1)],
     )
 
 
-def _parameter_formspec_msx_info_store():
+def _parameter_formspec_msx_info_store() -> form_specs.Dictionary:
     return form_specs.Dictionary(
         title=Title("Set levels"),
         migrate=_ms_to_s,

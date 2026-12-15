@@ -3,35 +3,30 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="no-any-return"
 
-from typing import Any, override
 
-from marshmallow_oneofschema import OneOfSchema
+from collections.abc import Mapping
+from typing import override
 
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
+
+from cmk.bi.fields import ReqConstant, ReqNested, ReqString
 from cmk.bi.lib import (
     ABCBIAction,
     ABCBICompiledNode,
     ABCBISearcher,
     ABCWithSchema,
-    ActionArgument,
-    ActionArguments,
-    ActionKind,
     bi_action_registry,
     BIHostSearchMatch,
     BIParams,
     BIParamsSchema,
     replace_macros,
-    ReqConstant,
-    ReqNested,
-    ReqString,
-    SearchResult,
-    SearchResults,
 )
 from cmk.bi.rule_interface import bi_rule_id_registry
 from cmk.bi.schema import Schema
 from cmk.bi.trees import BICompiledLeaf, BIRemainingResult
-from cmk.utils.macros import MacroMapping
+from cmk.bi.type_defs import ActionArgument, ActionKind, ActionSerialized, SearchResult
 
 #   .--CallARule-----------------------------------------------------------.
 #   |               ____      _ _    _    ____        _                    |
@@ -43,37 +38,45 @@ from cmk.utils.macros import MacroMapping
 #   +----------------------------------------------------------------------+
 
 
+class BICallARuleActionSerialized(ActionSerialized):
+    rule_id: str
+    params: dict[str, list[str]]
+
+
 @bi_action_registry.register
 class BICallARuleAction(ABCBIAction, ABCWithSchema):
     @override
     @classmethod
+    @override
     def kind(cls) -> ActionKind:
         return "call_a_rule"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BICallARuleActionSchema]:
         return BICallARuleActionSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BICallARuleActionSerialized:
         return {
             "type": self.kind(),
             "rule_id": self.rule_id,
             "params": self.params.serialize(),
         }
 
-    def __init__(self, action_config: dict[str, Any]) -> None:
+    def __init__(self, action_config: BICallARuleActionSerialized) -> None:
         super().__init__(action_config)
         self.rule_id = action_config["rule_id"]
         self.params = BIParams(action_config["params"])
 
     @override
     def _generate_action_arguments(
-        self, search_results: SearchResults, macros: MacroMapping
-    ) -> ActionArguments:
+        self, search_results: list[SearchResult], macros: Mapping[str, str]
+    ) -> list[ActionArgument]:
         return [
-            tuple(replace_macros(self.params.arguments, {**macros, **x})) for x in search_results
+            tuple(replace_macros(self.params.arguments, {**macros, **search_result}))
+            for search_result in search_results
         ]
 
     @override
@@ -86,7 +89,7 @@ class BICallARuleAction(ABCBIAction, ABCWithSchema):
         bi_rule = bi_rule_id_registry[self.rule_id]
         rule_arguments = replace_macros(self.params.arguments, search_result)
         mapped_rule_arguments = dict(
-            zip([f"${x}$" for x in bi_rule.params.arguments], rule_arguments)
+            zip([f"${rule}$" for rule in bi_rule.params.arguments], rule_arguments)
         )
         return replace_macros(bi_rule.properties.title, mapped_rule_arguments)
 
@@ -112,34 +115,43 @@ class BICallARuleActionSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class BIStateOfHostActionSerialized(ActionSerialized):
+    host_regex: str
+
+
 @bi_action_registry.register
 class BIStateOfHostAction(ABCBIAction, ABCWithSchema):
     @override
     @classmethod
+    @override
     def kind(cls) -> ActionKind:
         return "state_of_host"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIStateOfHostActionSchema]:
         return BIStateOfHostActionSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIStateOfHostActionSerialized:
         return {
             "type": self.kind(),
             "host_regex": self.host_regex,
         }
 
-    def __init__(self, action_config: dict[str, Any]) -> None:
+    def __init__(self, action_config: BIStateOfHostActionSerialized) -> None:
         super().__init__(action_config)
         self.host_regex = action_config["host_regex"]
 
     @override
     def _generate_action_arguments(
-        self, search_results: SearchResults, macros: MacroMapping
-    ) -> ActionArguments:
-        return [(replace_macros(self.host_regex, {**macros, **x}),) for x in search_results]
+        self, search_results: list[SearchResult], macros: Mapping[str, str]
+    ) -> list[ActionArgument]:
+        return [
+            (replace_macros(self.host_regex, {**macros, **search_result}),)
+            for search_result in search_results
+        ]
 
     @override
     def execute(
@@ -148,7 +160,10 @@ class BIStateOfHostAction(ABCBIAction, ABCWithSchema):
         host_matches, _match_groups = bi_searcher.get_host_name_matches(
             list(bi_searcher.hosts.values()), argument[0]
         )
-        return [BICompiledLeaf(host_name=x.name, site_id=x.site_id) for x in host_matches]
+        return [
+            BICompiledLeaf(host_name=host_match.name, site_id=host_match.site_id)
+            for host_match in host_matches
+        ]
 
 
 class BIStateOfHostActionSchema(Schema):
@@ -168,41 +183,48 @@ class BIStateOfHostActionSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class BIStateOfServiceActionSerialized(ActionSerialized):
+    host_regex: str
+    service_regex: str
+
+
 @bi_action_registry.register
 class BIStateOfServiceAction(ABCBIAction, ABCWithSchema):
     @override
     @classmethod
+    @override
     def kind(cls) -> ActionKind:
         return "state_of_service"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIStateOfServiceActionSchema]:
         return BIStateOfServiceActionSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIStateOfServiceActionSerialized:
         return {
             "type": self.kind(),
             "host_regex": self.host_regex,
             "service_regex": self.service_regex,
         }
 
-    def __init__(self, action_config: dict[str, Any]) -> None:
+    def __init__(self, action_config: BIStateOfServiceActionSerialized) -> None:
         super().__init__(action_config)
         self.host_regex = action_config["host_regex"]
         self.service_regex = action_config["service_regex"]
 
     @override
     def _generate_action_arguments(
-        self, search_results: SearchResults, macros: MacroMapping
-    ) -> ActionArguments:
+        self, search_results: list[SearchResult], macros: Mapping[str, str]
+    ) -> list[ActionArgument]:
         return [
             (
-                replace_macros(self.host_regex, {**macros, **x}),
-                replace_macros(self.service_regex, {**macros, **x}),
+                replace_macros(self.host_regex, {**macros, **search_result}),
+                replace_macros(self.service_regex, {**macros, **search_result}),
             )
-            for x in search_results
+            for search_result in search_results
         ]
 
     @override
@@ -213,17 +235,20 @@ class BIStateOfServiceAction(ABCBIAction, ABCWithSchema):
             list(bi_searcher.hosts.values()), argument[0]
         )
 
-        host_search_matches = [BIHostSearchMatch(x, match_groups[x.name]) for x in matched_hosts]
+        host_search_matches = [
+            BIHostSearchMatch(host=matched_host, match_groups=match_groups[matched_host.name])
+            for matched_host in matched_hosts
+        ]
         service_matches = bi_searcher.get_service_description_matches(
             host_search_matches, argument[1]
         )
         return [
             BICompiledLeaf(
-                site_id=x.host_match.host.site_id,
-                host_name=x.host_match.host.name,
-                service_description=x.service_description,
+                site_id=service_match.host_match.host.site_id,
+                host_name=service_match.host_match.host.name,
+                service_description=service_match.service_description,
             )
-            for x in service_matches
+            for service_match in service_matches
         ]
 
 
@@ -248,34 +273,43 @@ class BIStateOfServiceActionSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class BIStateOfRemainingServicesActionSerialized(ActionSerialized):
+    host_regex: str
+
+
 @bi_action_registry.register
 class BIStateOfRemainingServicesAction(ABCBIAction, ABCWithSchema):
     @override
     @classmethod
+    @override
     def kind(cls) -> ActionKind:
         return "state_of_remaining_services"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIStateOfRemainingServicesActionSchema]:
         return BIStateOfRemainingServicesActionSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIStateOfRemainingServicesActionSerialized:
         return {
             "type": self.kind(),
             "host_regex": self.host_regex,
         }
 
-    def __init__(self, action_config: dict[str, Any]) -> None:
+    def __init__(self, action_config: BIStateOfRemainingServicesActionSerialized) -> None:
         super().__init__(action_config)
         self.host_regex = action_config["host_regex"]
 
     @override
     def _generate_action_arguments(
-        self, search_results: SearchResults, macros: MacroMapping
-    ) -> ActionArguments:
-        return [(replace_macros(self.host_regex, {**macros, **x}),) for x in search_results]
+        self, search_results: list[SearchResult], macros: Mapping[str, str]
+    ) -> list[ActionArgument]:
+        return [
+            (replace_macros(self.host_regex, {**macros, **search_result}),)
+            for search_result in search_results
+        ]
 
     @override
     def execute(
@@ -284,7 +318,7 @@ class BIStateOfRemainingServicesAction(ABCBIAction, ABCWithSchema):
         host_matches, _match_groups = bi_searcher.get_host_name_matches(
             list(bi_searcher.hosts.values()), argument[0]
         )
-        return [BIRemainingResult([x.name for x in host_matches])]
+        return [BIRemainingResult([host_match.name for host_match in host_matches])]
 
 
 class BIStateOfRemainingServicesActionSchema(Schema):
@@ -308,7 +342,7 @@ class BIStateOfRemainingServicesActionSchema(Schema):
 class BIActionSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {k: v.schema() for k, v in bi_action_registry.items()}
+    type_schemas = {k: v.schema() for k, v in bi_action_registry.items()}  # type: ignore[mutable-override]
 
     # type_schemas = {
     #    "call_a_rule": BICallARuleActionSchema,
@@ -318,5 +352,5 @@ class BIActionSchema(OneOfSchema):
     # }
 
     @override
-    def get_obj_type(self, obj: ABCBIAction | dict) -> str:
+    def get_obj_type(self, obj: ABCBIAction | ActionSerialized) -> str:
         return obj["type"] if isinstance(obj, dict) else obj.kind()

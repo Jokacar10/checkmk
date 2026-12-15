@@ -6,15 +6,18 @@
 import { type RenderResult, render } from '@testing-library/vue'
 import type { FormSpec } from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import type { ValidationMessages } from '@/form/components/utils/validation'
+import { initializeComponentRegistry } from '@/form/private/FormEditDispatcher/dispatch'
+import type { ValidationMessages } from '@/form/private/validation'
 
 import FormDataVisualizer from './FormDataVisualizer.vue'
 
-export function renderFormWithData(props: {
+initializeComponentRegistry()
+
+export async function renderForm(props: {
   spec: FormSpec
   data: unknown
   backendValidation: ValidationMessages
-}): RenderResult & { getCurrentData: () => string | null | undefined } {
+}): Promise<RenderResult & { getCurrentData: () => string | null | undefined }> {
   const { container, ...renderResult } = render(FormDataVisualizer, { props: props })
 
   const getCurrentData = () => container.querySelector('[id=test-data]')?.textContent

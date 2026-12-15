@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import dataclasses
 from collections.abc import Mapping
 from typing import Literal
@@ -71,7 +72,7 @@ class Instance(BaseModel):
         mode="before",
     )
     @classmethod
-    def empty_string_to_none(cls, v):
+    def empty_string_to_none(cls, v: str | int | None) -> str | int | None:
         if v == "":
             # ... should accept an empty string as None:
             return None

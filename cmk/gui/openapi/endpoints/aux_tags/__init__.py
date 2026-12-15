@@ -2,6 +2,9 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Aux Tags
 
 Auxiliary tags solve the following problem: Imagine that you define a host tag group Operating
@@ -17,6 +20,7 @@ tag for resolving conditions.
 """
 
 from collections.abc import Mapping
+from http import HTTPStatus
 from typing import Any
 
 from cmk.ccc.exceptions import MKGeneralException
@@ -36,9 +40,10 @@ from cmk.gui.openapi.restful_objects import constructors, Endpoint
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.restful_objects.type_defs import DomainObject
 from cmk.gui.openapi.utils import problem, serve_json
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
 from cmk.gui.watolib.tags import load_all_tag_config_read_only, load_tag_config, update_tag_config
-from cmk.utils.tags import AuxTag, AuxTagInUseError, TagID
+from cmk.ruleset_matcher.tags import AuxTag, AuxTagInUseError, TagID
+from cmk.web.utils import permission_verification as permissions
 
 PERMISSIONS = permissions.Perm("wato.hosttags")
 
@@ -79,7 +84,7 @@ def show_aux_tag(params: Mapping[str, Any]) -> Response:
     update_config_generation=False,
     permissions_required=PERMISSIONS,
 )
-def show_aux_tags(params: Mapping[str, Any]) -> Response:
+def show_aux_tags(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show Auxiliary Tags"""
     user.need_permission("wato.hosttags")
 
@@ -118,12 +123,14 @@ def create_aux_tag(params: Mapping[str, Any]) -> Response:
 
     except MKGeneralException as e:
         return problem(
-            status=400,
+            status=HTTPStatus.BAD_REQUEST,
             title="Unable to create auxiliary tag",
             detail=str(e),
         )
 
-    update_tag_config(tag_config, pprint_value=active_config.wato_pprint_config)
+    update_tag_config(
+        make_folder_tree(active_config), tag_config, pprint_value=active_config.wato_pprint_config
+    )
     return serve_json(data=_serialize_aux_tag(aux_tag))
 
 
@@ -151,7 +158,9 @@ def put_aux_tag(params: Mapping[str, Any]) -> Response:
         help=params["body"].get("help", existing_tag.help),
     )
     tag_config.update_aux_tag(TagID(params["aux_tag_id"]), aux_tag)
-    update_tag_config(tag_config, pprint_value=active_config.wato_pprint_config)
+    update_tag_config(
+        make_folder_tree(active_config), tag_config, pprint_value=active_config.wato_pprint_config
+    )
     return serve_json(data=_serialize_aux_tag(aux_tag))
 
 
@@ -162,7 +171,7 @@ def put_aux_tag(params: Mapping[str, Any]) -> Response:
     path_params=[AuxTagID],
     output_empty=True,
     permissions_required=RW_PERMISSIONS,
-    additional_status_codes=[409],
+    additional_status_codes=[HTTPStatus.CONFLICT],
 )
 def delete_aux_tag(params: Mapping[str, Any]) -> Response:
     """Delete an Auxiliary Tag"""
@@ -174,13 +183,15 @@ def delete_aux_tag(params: Mapping[str, Any]) -> Response:
         tag_config.remove_aux_tag(TagID(params["aux_tag_id"]))
     except AuxTagInUseError as exc:
         return problem(
-            status=409,
+            status=HTTPStatus.CONFLICT,
             title="Aux tag in use",
             detail=str(exc),
         )
 
-    update_tag_config(tag_config, pprint_value=active_config.wato_pprint_config)
-    return Response(status=204)
+    update_tag_config(
+        make_folder_tree(active_config), tag_config, pprint_value=active_config.wato_pprint_config
+    )
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 def _serialize_aux_tag(aux_tag: AuxTag) -> DomainObject:
@@ -197,9 +208,9 @@ def _serialize_aux_tag(aux_tag: AuxTag) -> DomainObject:
     )
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(show_aux_tag, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(show_aux_tags, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(create_aux_tag, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(put_aux_tag, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_aux_tag, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(show_aux_tag)
+    endpoint_registry.register(show_aux_tags)
+    endpoint_registry.register(create_aux_tag)
+    endpoint_registry.register(put_aux_tag)
+    endpoint_registry.register(delete_aux_tag)

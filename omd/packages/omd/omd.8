@@ -24,24 +24,23 @@ omd \- admin interface for OMD, the Open Monitoring Distribution
 .RI ]
 .SH DESCRIPTION
 .B OMD - the Open Monitoring Distribution
-is something really new. OMD bundles existing open source software to
-ease the installation procedure of Nagios and many important addons
-like NagVis, PNP4Nagios, rrdtool, nagios-plugins, Check_MK,
-MK Livestatus, Dokuwiki, check_nrpe and others.
+bundles Checkmk together with the software it depends on into a
+single package.
 
 .B OMD
 supports:
 
 - multiple versions of OMD installed in parallel
 .br
-- multiple instances of Nagios running in parallel (so called "sites")
+- multiple monitoring sites running in parallel
 
 .PP
 .\" TeX users may be more comfortable with the \fB<whatever>\fP and
 .\" \fI<whatever>\fP escape sequences to invoke bold face and italics,
 .\" respectively.
 \fBomd\fP is the administration interface for creating and maintaining
-sites within OMD - the open monitoring distribution.
+sites. Use it to start, stop and check the status of each site's
+services.
 .SH COMMANDS
 .TP
 .B omd help
@@ -124,10 +123,14 @@ The following options can be used:
 \fB--apache-reload\fP Issue a reload of the apache process instead of the default restart
 
 .TP
-.B omd [-f, --force] rm [OPTIONS] SITE
+.B omd [-f, --force] rm [OPTIONS] [-s, --site SITE]... [SITE]
 Remove a site and all of its data. This includes deleting the
 directory \fB/omd/sites/\fPSITE and removing the system user
 and group of that site. This - of course - needs root permissions.
+
+\fB-s\fP or \fB--site\fP selects a site instead of SITE and can be
+repeated to select several sites, e.g. \fBomd rm --site a --site b\fP.
+A site that cannot be removed does not stop the removal of the others.
 
 The following options can be used:
 
@@ -168,9 +171,10 @@ needs root permissions.
 .B omd update-apache-config SITE
 The site Apache needs to be registered with the system Apache to enable access
 to the UI and REST API via HTTP. After modifying the config
-options \fBAPACHE_TCP_ADDR\fP, \fBAPACHE_TCP_PORT\fP or \fBAPACHE_MODE\fP,
-you will have to call this command to update the system apache configuration of
-your site to reflect the changes in the configuration of the system Apache.
+options \fBAPACHE_TCP_ADDR\fP, \fBAPACHE_TCP_PORT\fP, \fBAPACHE_MODE\fP or
+\fBAPACHE_FORWARDED_HEADERS\fP, you will have to call this command to update
+the system apache configuration of your site to reflect the changes in the
+configuration of the system Apache.
 
 When using the modes \fBcreate\fP, \fBrm\fP, \fBcp\fP, \fBmv\fP or \fBrestore\fP
 (as root), you don't need to call this command.
@@ -183,6 +187,15 @@ This command was introduced with Checkmk 2.1.0p4.
 .B omd mv [OPTIONS] SITE NEWNAME
 Rename a site. The site must be stopped. the NEWNAME must be a valid
 site name as described in "omd create". Root permissions are needed.
+
+The renamed site keeps the data stored in the \fBdata backend\fP
+unless the \fB--reuse\fP option is used.
+With \fB--reuse\fP, which reuses the existing site user of NEWNAME, the site is
+copied and SITE is removed afterwards.
+The copy does not include the data stored in the \fBdata backend\fP,
+so the renamed site starts without it, and the data is deleted together with SITE.
+If \fBvar/clickhouse-server\fP of SITE is a symbolic link, the copy gets the same
+link instead, so the renamed site keeps the data the link points to.
 
 The following options can be used:
 
@@ -203,6 +216,12 @@ maximum size of the tmpfs can be changed.
 Make a copy of a site. A new site with the name NEWSITE will be created
 as an exact copy of SITE. All occurrences of SITE will be replaced by
 NEWSITE in the sites configuration files.
+
+The new site starts without the data stored in the \fBdata backend\fP,
+while SITE keeps it.
+If \fBvar/clickhouse-server\fP of SITE is a symbolic link, the new site gets the
+same link instead, so both sites use the same data.
+Replace the link in the new site with an empty directory before you start it.
 
 The following options can be used:
 
@@ -250,32 +269,42 @@ The option \fB-f/--force\fP will skip asking whether the user is sure to
 update. If you have more than two versions of omd installed, you should
 also specify \fB-V\fP if you want to avoid user interaction.
 
-With \fB--conflict\fP (in addition to \fB-f\fP and \fB-V\fP) you can make
-the whole update process non-interactive. There are four possible arguments
-to \fB--conflict\fP:
+With \fB--skeleton\fP you can make the update process non-interactive (known as
+\fB--conflict\fP for other commands in omd). There are four possible arguments:
 
-.B --conflict=keepold
+.B --conflict=keepold or --skeleton=keepold
 Whenever your local changes cannot be merged with changes introduced by the
 target version in a file , i.e. when a merge conflict occurs, then keep the current contents
 and permissions of the file unchanged (this is the same as the option \fBr\fPestore
 in the merge dialog or \fBk\fPeep in the dialog for conflicts in permissions and file
 types).
 
-.B --conflict=install
+.B --conflict=install or --skeleton=install
 In case of a merge conflict install the default file of the target version and
 drop your changes.
 
-.B --conflict=abort
+.B --conflict=abort or --skeleton=abort
 In case of a merge conflict abort the update. Please note that currently there is
 no roll back (yet). Files already updated stay updated. The file that caused the
 conflict will contain merge indicators (>>>>>> and <<<<<<). The version will not
 be switched.
 
-.B --conflict=ask
+.B --conflict=ask or --skeleton=ask
+This is the default behaviour of interactive conflict resolution.
+
+Additionally, omd update provides the \fB--pre-flight\fP option, which affects the site verification done by `cmk-update-config`. This option supports these values:
+
+.B pre-flight=ignore
+If \fBcmk-update-config\fP detects a conflict, take the appropriate action and continue the update.
+
+.B --pre-flight=abort
+If \fBcmk-update-config\fP detects a conflict, abort the update.
+
+.B --pre-flight=ask
 This is the default behaviour of interactive conflict resolution.
 
 .TP
-.B omd [-f, --force] start [-p, --parallel]    [SITE] [SERVICE]
+.B omd [-f, --force] start [-p, --parallel] [-s, --site SITE]...    [SITE] [SERVICE]
 Start a site, i.e. start all activated daemons and services of a site.
 If you call this as root, you need to specify the site to
 be started. If you do not specify a site, then all sites with AUTOSTART=on
@@ -287,6 +316,11 @@ If you add the name of a service, e.g. \fBnagios\fP, then only that
 service is being started. If being called as root, a service can only
 be specified if also a site is specified.
 
+As root, \fB-s\fP or \fB--site\fP selects a site instead of SITE and
+can be repeated to select several sites. SERVICE applies to every
+selected site, e.g. \fBomd restart --site a --site b apache\fP.
+Selected sites are handled regardless of AUTOSTART.
+
 When you use the start operation with multiple sites, this is done sequentially
 for each site and service. You can execute the operations on the different
 sites in parallel by providing the option \fB-p\fP or \fB--parallel\fP. This
@@ -294,7 +328,7 @@ will slightly change the output of the command and invoke the start operation
 on each site at first and then collect the results from each site after that
 and block till the start operations for all sites have been completed.
 .TP
-.B omd stop [-p, --parallel]      [SITE] [SERVICE]
+.B omd stop [-p, --parallel] [-s, --site SITE]...      [SITE] [SERVICE]
 Stop a site. See \fBomd start\fP for details. This stops also sites where
 AUTOSTART=off.
 
@@ -307,15 +341,15 @@ It waits up to 5 seconds for them to stop. In case the processes did not
 finish in time, it terminates the OMD call with an exit code of 1.
 
 .TP
-.B omd [-f, --force] restart    [SITE] [SERVICE]
+.B omd [-f, --force] restart [-s, --site SITE]...    [SITE] [SERVICE]
 Restart site. See \fBcmd start\fP for details.
 .TP
-.B omd [-f, --force] reload     [SITE] [SERVICE]
+.B omd [-f, --force] reload [-s, --site SITE]...     [SITE] [SERVICE]
 Reload services of site(s). That is the same as calling all of the sites
 init scripts with the option \fBreload\fP. Refer to \fBomd start\fP for
 how to specify sites.
 .TP
-.B omd status     [SITE] [SERVICE] [-b,--bare] [--auto]
+.B omd status [-s, --site SITE]...     [SITE] [SERVICE] [-b,--bare] [--auto]
 Show status of site(s). Refer to \fBomd start\fP for
 how to specify sites.
 
@@ -332,7 +366,7 @@ be displayed, that are set to {AUTOSTART} = {on}.
 .B omd config [-f, --force] [SITE] [set|show|change] [VARIABLE] [VALUE]
 This command is used to view and change the configuration of a site. Each
 site has a list of configuration variables. Those variables configure
-how the addons of the site should work together. Optional addons can be
+how the add-ons of the site should work together. Optional add-ons can be
 switched on and off. TCP portnumbers for external access can be configured.
 
 \fBomd config\fP [SITE] \fBshow\fP outputs the current settings of
@@ -368,7 +402,8 @@ The site is restarted automatically once in case it's currently running.
 
 Please note: Since 2.1.0p4 you will have to call
 \fBomd update-apache-config SITE\fP after changing one of the options
-\fBAPACHE_TCP_ADDR\fP, \fBAPACHE_TCP_PORT\fP or \fBAPACHE_MODE\fP.
+\fBAPACHE_TCP_ADDR\fP, \fBAPACHE_TCP_PORT\fP, \fBAPACHE_MODE\fP or
+\fBAPACHE_FORWARDED_HEADERS\fP.
 
 .TP
 .B omd [-v] diff [RELBASE] [-b, --bare]
@@ -402,6 +437,10 @@ If you specify \fB--kill\fP, then omd will kill processes using the filesystem u
 Creates a gzipped backup tarball (.tar.gz) containing the whole site. When executing
 this command as root, you need to specify the name of the site, otherwise your current
 site will be used.
+
+This command does not backup data from the \fBdata backend\fP. Restoring the \fBdata backend\fP
+to an older state causes false alarms. The restore command will leave the data in
+\fBvar/clickhouse-server\fP unchanged.
 
 You need to provide either a path where the tarball will be created or specify \fB-\fP
 for streaming the tarball to stdout.
@@ -449,6 +488,23 @@ restored within the site directory.
 When executed as root, you can use the command to either create a new site while
 restoring the backup or use and existing site which is then replaced with the backed
 up files.
+
+A restore never restores the data stored in the \fBdata backend\fP,
+because backups do not contain it (see \fBomd backup\fP).
+A restore into a new site starts without that data.
+If \fBvar/clickhouse-server\fP of the backed up site was a symbolic link, the
+backup contains the link instead, and a restore into a new site uses the data
+the link points to.
+If the backed up site still uses that data, stop it before the restore, and
+replace the link in the new site with an empty directory before you start the
+new site.
+Only one site at a time can run its data backend on that data, and the restore
+may start the data backend of the new site.
+A restore into an existing site keeps the data the existing site stored in the
+\fBdata backend\fP.
+If \fBvar/clickhouse-server\fP is a symbolic link both in the backup and in the
+existing site, the restore replaces the link of the existing site with the one
+from the backup, and the site then uses the data that link points to.
 
 You need to provide either a path where the backup tarball is located or specify \fB-\fP
 for reading the tarball from stdin.

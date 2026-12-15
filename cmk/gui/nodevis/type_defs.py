@@ -2,11 +2,16 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
+import contextlib
 import glob
 import hashlib
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, override
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.gui.nodevis.filters import FilterTopologyMaxNodes, FilterTopologyMeshDepth
@@ -47,7 +52,7 @@ class TopologyFilterConfiguration:
     query: str = ""
 
     @classmethod
-    def parse(cls, serialized_config: dict[str, Any]) -> "TopologyFilterConfiguration":
+    def parse(cls, serialized_config: dict[str, Any]) -> TopologyFilterConfiguration:
         return cls(
             max_nodes=serialized_config.get(
                 "max_nodes", FilterTopologyMaxNodes().range_config.default
@@ -70,13 +75,11 @@ class TopologyDatasourceConfiguration:
     reference: str = "default"
     compare_to: str = "default"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.available_datasources:
             sorted_list = sorted(glob.glob("*", root_dir=topology_data_dir))
-            try:
+            with contextlib.suppress(ValueError):
                 sorted_list.remove("default")
-            except ValueError:
-                pass
             self.available_datasources = ["default"] + sorted_list
 
 
@@ -88,7 +91,7 @@ class ComputationOptions:
     enforce_hierarchy_update: bool = False
 
     @classmethod
-    def parse(cls, serialized_config: dict[str, Any]) -> "ComputationOptions":
+    def parse(cls, serialized_config: dict[str, Any]) -> ComputationOptions:
         show_services: Literal["none", "all", "only_problems"] = "all"
         show_services = serialized_config.get("show_services", show_services)
         hierarchy: Literal["flat", "full"] = "full"
@@ -109,7 +112,7 @@ class OverlaysConfig:
     computation_options: ComputationOptions = field(default_factory=ComputationOptions)
 
     @classmethod
-    def parse(cls, serialized_config: dict[str, Any]) -> "OverlaysConfig":
+    def parse(cls, serialized_config: dict[str, Any]) -> OverlaysConfig:
         return cls(
             available_layers=serialized_config.get("available_layers") or [],
             overlays=serialized_config.get("overlays", {}),
@@ -140,14 +143,14 @@ class FrontendConfiguration:
     )
     custom_node_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Used as faster lookup, not serialized
         self._growth_root_nodes_set = set(self.growth_root_nodes)
         self._growth_forbidden_nodes_set = set(self.growth_forbidden_nodes)
         self._growth_continue_nodes_set = set(self.growth_continue_nodes)
 
     @classmethod
-    def parse(cls, serialized_config: dict[str, Any]) -> "FrontendConfiguration":
+    def parse(cls, serialized_config: dict[str, Any]) -> FrontendConfiguration:
         return cls(
             overlays_config=OverlaysConfig.parse(serialized_config.get("overlays_config", {})),
             growth_root_nodes=serialized_config.get("growth_root_nodes", []),
@@ -197,6 +200,7 @@ class TopologyQueryIdentifier:
     def identifier(self) -> tuple[str, ...]:
         return self._identifier
 
+    @override
     def __hash__(self) -> int:
         hash_object = hashlib.sha256("#".join(self._identifier).encode("utf-8"))
         return int(hash_object.hexdigest(), 16)
@@ -213,7 +217,7 @@ class TopologyConfiguration:
     @classmethod
     def parse(
         cls, serialized_config: dict[str, Any], query_identifier: TopologyQueryIdentifier
-    ) -> "TopologyConfiguration":
+    ) -> TopologyConfiguration:
         if serialized_config.get("version") is None:
             serialized_config = cls._migrate_legacy_data(serialized_config, query_identifier)
 
@@ -288,10 +292,12 @@ class TopologyLink:
     target: str
     config: dict[str, Any] = field(default_factory=dict)
 
+    @override
     def __hash__(self) -> int:
         tokens = tuple(sorted([self.source, self.target]))
         return ("%s_%s" % tokens).__hash__()
 
+    @override
     def __eq__(self, other: object) -> bool:
         return hash(self) == hash(other)
 
@@ -301,7 +307,7 @@ class HierarchyNode:
     id: str
     name: str
     node_type: str
-    children: list["HierarchyNode"]
+    children: list[HierarchyNode]
     growth_settings: GrowthSettings = field(default_factory=GrowthSettings)
     type_specific: dict[str, Any] = field(default_factory=dict)
 

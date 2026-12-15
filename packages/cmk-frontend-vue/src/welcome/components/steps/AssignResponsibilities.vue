@@ -5,33 +5,37 @@ conditions defined in the file COPYING, which is part of this source code packag
 -->
 
 <script setup lang="ts">
-import type { WelcomeUrls } from 'cmk-shared-typing/typescript/welcome'
+import type { WelcomeCards } from 'cmk-shared-typing/typescript/welcome'
+import CmkAccordionStepPanelItem from 'cmk-ui-library/components/CmkAccordionStepPanel/CmkAccordionStepPanelItem.vue'
+import CmkAlertBoxDeprecated from 'cmk-ui-library/components/CmkAlertBoxDeprecated.vue'
+import CmkLinkCard from 'cmk-ui-library/components/CmkLinkCard'
+import CmkWizard, { CmkWizardButton, CmkWizardStep } from 'cmk-ui-library/components/CmkWizard'
+import CmkHeading from 'cmk-ui-library/components/typography/CmkHeading.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import usePersistentRef from 'cmk-ui-library/lib/usePersistentRef.ts'
 import type { Ref } from 'vue'
-
-import usei18n from '@/lib/i18n.ts'
-import usePersistentRef from '@/lib/usePersistentRef.ts'
-
-import CmkAccordionStepPanelItem from '@/components/CmkAccordionStepPanel/CmkAccordionStepPanelItem.vue'
-import CmkLinkCard from '@/components/CmkLinkCard.vue'
-import CmkWizard from '@/components/CmkWizard/CmkWizard.vue'
-import CmkWizardButton from '@/components/CmkWizard/CmkWizardButton.vue'
-import CmkWizardStep from '@/components/CmkWizard/CmkWizardStep.vue'
-import CmkHeading from '@/components/typography/CmkHeading.vue'
 
 import StepCardsRow from '@/welcome/components/steps/components/StepCardsRow.vue'
 import StepParagraph from '@/welcome/components/steps/components/StepParagraph.vue'
-import { type StepId, markStepAsComplete } from '@/welcome/components/steps/utils.ts'
+import { type StepId } from '@/welcome/components/steps/utils.ts'
 
 const { _t } = usei18n()
 
 const props = defineProps<{
   step: number
   stepId: StepId
-  urls: WelcomeUrls
+  cards: WelcomeCards
   accomplished: boolean
 }>()
 
-const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-currentStep`, 0, 'local')
+const emit = defineEmits(['step-completed'])
+
+const currentStep: Ref<number> = usePersistentRef<number>(
+  `${props.stepId}-currentStep`,
+  0,
+  (v) => v as number,
+  'local'
+)
 </script>
 
 <template>
@@ -39,8 +43,8 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
     :step="step"
     :disabled="false"
     :accomplished="accomplished"
-    :title="_t('Assign responsibilities')"
-    :info="_t('5-7 min')"
+    :title="_t('Assign responsibilities with contact groups')"
+    :info="_t('3 Steps | Takes 5-7 min')"
   >
     <StepParagraph>
       {{
@@ -52,12 +56,24 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
       }}
     </StepParagraph>
 
+    <CmkAlertBoxDeprecated :heading="_t('Before adding more users and assigning responsibilities')">
+      {{
+        _t(
+          `Make sure your monitoring setup is stable and already useful. Only once hosts, services,
+          and structures are in place does it make sense to add more users and assign responsibilities —
+          otherwise you risk unnecessary complexity and confusion. Learn more about working with multiple
+          users in the`
+        )
+      }}
+      <a :href="cards.intro_users" target="_blank">{{ _t('documentation.') }}</a>
+    </CmkAlertBoxDeprecated>
+
     <CmkWizard v-model="currentStep" mode="guided">
-      <CmkWizardStep :index="0" :is-completed="() => currentStep >= 0">
+      <CmkWizardStep :index="0" :is-completed="() => currentStep > 0 || accomplished">
         <template #header>
           <CmkHeading type="h3">{{ _t('Create a contact group') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 0" #content>
+        <template #content>
           <StepParagraph>
             {{ _t('By default, there is one contact group available, called "Everything".') }}
             <br />
@@ -67,21 +83,21 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
             <CmkLinkCard
               icon-name="contactgroups"
               :title="_t('Contact groups')"
-              :url="urls.create_contactgroups"
+              :url="cards.create_contactgroups"
               :open-in-new-tab="false"
             />
           </StepCardsRow>
         </template>
         <template #actions>
-          <CmkWizardButton type="next" />
+          <CmkWizardButton type="next" :override-label="_t('Continue')" />
         </template>
       </CmkWizardStep>
 
-      <CmkWizardStep :index="1" :is-completed="() => currentStep >= 1">
+      <CmkWizardStep :index="1" :is-completed="() => currentStep > 1 || accomplished">
         <template #header>
           <CmkHeading type="h3">{{ _t('Assign users to a contact group') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 1" #content>
+        <template #content>
           <StepParagraph>
             {{
               _t(
@@ -93,22 +109,22 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
             <CmkLinkCard
               icon-name="users"
               :title="_t('Users')"
-              :url="urls.users"
+              :url="cards.users"
               :open-in-new-tab="false"
             />
           </StepCardsRow>
         </template>
         <template #actions>
-          <CmkWizardButton type="next" />
+          <CmkWizardButton type="next" :override-label="_t('Continue')" />
           <CmkWizardButton type="previous" />
         </template>
       </CmkWizardStep>
 
-      <CmkWizardStep :index="2" :is-completed="() => currentStep >= 2">
+      <CmkWizardStep :index="2" :is-completed="() => currentStep > 2 || accomplished">
         <template #header>
-          <CmkHeading type="h3">{{ _t('Assign the contact group to hosts') }}</CmkHeading>
+          <CmkHeading type="h3">{{ _t('Assign hosts to a contact group') }}</CmkHeading>
         </template>
-        <template v-if="currentStep === 2" #content>
+        <template #content>
           <StepParagraph>
             {{
               _t(
@@ -126,37 +142,7 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
             <CmkLinkCard
               icon-name="assign"
               :title="_t('Assignment of hosts to contact groups')"
-              :url="urls.assign_host_to_contactgroups"
-              :open-in-new-tab="false"
-            />
-          </StepCardsRow>
-        </template>
-        <template #actions>
-          <CmkWizardButton type="next" />
-          <CmkWizardButton type="previous" />
-        </template>
-      </CmkWizardStep>
-
-      <CmkWizardStep :index="3" :is-completed="() => currentStep >= 3">
-        <template #header>
-          <CmkHeading type="h3">{{ _t('Activate changes') }}</CmkHeading>
-        </template>
-        <template v-if="currentStep === 3" #content>
-          <StepParagraph>
-            {{
-              _t(
-                `Changes are saved in a temporary environment first,
-                letting you review and adjust them safely.`
-              )
-            }}
-            <br />
-            {{ _t('Activate changes to apply them to live monitoring.') }}
-          </StepParagraph>
-          <StepCardsRow>
-            <CmkLinkCard
-              icon-name="main_changes"
-              :title="_t('Activate changes')"
-              :url="urls.activate_changes"
+              :url="cards.assign_host_to_contactgroups"
               :open-in-new-tab="false"
             />
           </StepCardsRow>
@@ -165,8 +151,8 @@ const currentStep: Ref<number> = usePersistentRef<number>(`${props.stepId}-curre
           <CmkWizardButton
             v-if="!accomplished && stepId"
             type="finish"
-            :override-label="_t('Mark as complete')"
-            @click="markStepAsComplete(urls.mark_step_completed, stepId)"
+            :override-label="_t('Mark as done')"
+            @click="emit('step-completed', stepId)"
           />
           <CmkWizardButton type="previous" />
         </template>

@@ -3,10 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="no-untyped-call"
+
 import os
 import re
 from collections.abc import Sequence
-from typing import Any, AnyStr, Final
+from typing import Any, Final
 
 import pytest
 
@@ -72,8 +76,8 @@ EXPECTED_COMPUTER_SYSTEM_DATA: Final[dict[str, str]] = {
     "use_wmi": (
         r"\d+,\d+,\d+,\d+,\d*,\d*,\d+,[^,]*,[^,]+,[\w-]+,\d+,[^,]*,\w+,\d+,\d+,"
         r"[^,]+,[\w-]+,[^,]+,\d+,\d+,\d+,\d+,\d+,,,\d+,,[^,]+(, [^,]+)?,[^,]+,"
-        r"[\w-]+,,\d+,\d+,\d+,,[^,]*,\d+,\-?\d+,\d+,\d+,,,\d+,\d+,\d+,,[^,]+,"
-        r"\d+,\d+,\d+,[^,]+,\w+,,[^,]*,[^,]*,,,,[^,]+,\d+,\d+,[^,]*,\d+,\w*,\b(?:OK|Timeout)\b"
+        r"[\w-]+,,\d+,\d+,\d+,,[^,]*,\d+,\-?\d+,\d*,\d*,,,\d+,\d+,\d+,,[^,]*,"
+        r"\d+,\d+,\d+,[^,]+,\w+,,[^,]*,[^,]*,,,,[^,]+,\d+,\d+,[^,]*,\d*,\w*,\b(?:OK|Timeout)\b"
     ).replace(",", "\\|"),
     "use_perf": r"[^,]*,\d+,\d+,OK".replace(",", "\\|"),
 }
@@ -94,7 +98,7 @@ def change_config_cpuload_method(  # type: ignore[no-untyped-def]
 
 @pytest.fixture(name="testconfig", params=["alone", "with_systemtime"])
 def fixture_testconfig(  # type: ignore[no-untyped-def]
-    request, config_with_cpuload_method
+    request, config_with_cpuload_method: dict[str, Any]
 ) -> dict[str, Any]:
     Globals.alone = request.param == "alone"
     config_with_cpuload_method["global"]["sections"] = (
@@ -105,7 +109,7 @@ def fixture_testconfig(  # type: ignore[no-untyped-def]
 
 
 @pytest.fixture(name="expected")
-def expected_output_engine(testconfig) -> Sequence[str]:  # type: ignore[no-untyped-def]
+def expected_output_engine(testconfig: dict[str, Any]) -> Sequence[str]:
     method = testconfig["global"]["cpuload_method"]
     expected = [
         re.escape(f"<<<{Globals.section}:sep(124)>>>"),
@@ -121,9 +125,9 @@ def expected_output_engine(testconfig) -> Sequence[str]:  # type: ignore[no-unty
     return expected
 
 
-def test_section_wmi_cpuload(  # type: ignore[no-untyped-def]
+def test_section_wmi_cpuload[AnyStr: (bytes, str)](
     expected: Sequence[str], actual_output: Sequence[str], testfile: AnyStr
-):
+) -> None:
     required_lines = 7
     name = "cpu_load"
 

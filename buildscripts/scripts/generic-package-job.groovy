@@ -2,46 +2,64 @@
 
 /// file: generic-package-job.groovy
 
-def secret_list(secret_vars) {
+static ArrayList secret_list(String secret_vars) {
     return secret_vars ? secret_vars.split(' ') : [];
 }
 
-def validate_parameters() {
-    if (COMMAND_LINE == "") {
+void validate_parameters() {
+    if (params.COMMAND_LINE == "") {
         error("COMMAND_LINE parameter is empty - you need to specify a command to run.");
     }
 }
 
-def main() {
+void main() {
     check_job_parameters([
+        "COMMAND_LINE",
+        "CIPARAM_OVERRIDE_DOCKER_TAG_BUILD",
+        "DISTRO",
         "PACKAGE_PATH",
         "SECRET_VARS",
-        "COMMAND_LINE",
     ]);
 
     validate_parameters();
 
-    def helper = load("${checkout_dir}/buildscripts/scripts/utils/test_helper.groovy");
-    currentBuild.description = "Running ${PACKAGE_PATH}<br>${currentBuild.description}";
+    def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
 
+    def safe_branch_name = versioning.safe_branch_name();
+    def output_file = params.PACKAGE_PATH.split("/")[-1] + ".txt";
 
-    def output_file = PACKAGE_PATH.split("/")[-1] + ".log"
+    currentBuild.description = "Running ${params.PACKAGE_PATH}<br>${currentBuild.description}";
+
     dir(checkout_dir) {
-        inside_container(init: true, privileged: true, set_docker_group_id: true) {
-            withCredentials(secret_list(SECRET_VARS).collect { string(credentialsId: it, variable: it) }) {
-                helper.execute_test([
-                    name       : PACKAGE_PATH,
-                    cmd        : "cd ${PACKAGE_PATH}; ${COMMAND_LINE}",
-                    output_file: output_file,
-                ]);
-            }
-            sh("mv ${PACKAGE_PATH}/${output_file} ${checkout_dir}");
-        }
+        this_call_site(safe_branch_name, output_file);
+
+        // Can be removed once ci-artifacts doesn't fail anymore on empty files
+        def is_empty = sh(script:"[[ -s ${output_file} ]]", returnStatus:true);
+        def artifacts = "${params.FILE_ARCHIVING_PATTERN}" + (is_empty ? "" : ", ${output_file}");
+
         archiveArtifacts(
-            artifacts: "${output_file}",
+            artifacts: artifacts,
             fingerprint: true,
         );
     }
+}
+
+void this_call_site(String safe_branch_name, String output_file) {
+    def helper = load("${checkout_dir}/buildscripts/scripts/utils/test_helper.groovy");
+
+    // fancy fancy hack, see buildscripts/scripts/utils/docker_image_aliases_helper.groovy why
+    def container_name = "testing-ubuntu-2404-checkmk-${safe_branch_name.replace('.', '-')}";
+    withCredentials(secret_list(params.SECRET_VARS).collect {
+        string(credentialsId: it, variable: it)
+    }) {
+        helper.execute_test([
+            name       : params.PACKAGE_PATH,
+            cmd        : "cd ${params.PACKAGE_PATH}; ${params.COMMAND_LINE}",
+            output_file: output_file,
+            container_name: container_name,
+        ]);
+    }
+    sh("mv ${params.PACKAGE_PATH}/${output_file} ${checkout_dir}");
 }
 
 return this;

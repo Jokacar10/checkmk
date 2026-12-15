@@ -8,25 +8,22 @@
 import errno
 import os
 import re
-import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
 import time
 from pathlib import Path
 
+from omdlib.config_api import Config, Hook
 from omdlib.console import ok
-from omdlib.contexts import SiteContext
-from omdlib.site_paths import SitePaths
-from omdlib.utils import (
-    chown_tree,
-    create_skeleton_files,
-    delete_directory_contents,
-    is_containerized,
-)
-from omdlib.version_info import VersionInfo
+from omdlib.init_scripts import check_status
+from omdlib.skel_permissions import Permissions
+from omdlib.type_defs import Replacements
+from omdlib.users_and_groups import run_as_site_user
+from omdlib.utils import create_skeleton_files, delete_directory_contents, is_containerized
 
-from cmk.ccc import tty
+from cmk.ccc import tar_archive, tty
 
 
 def tmpfs_mounted(sitename: str) -> bool:
@@ -45,7 +42,7 @@ def tmpfs_mounted(sitename: str) -> bool:
     return False
 
 
-def prepare_tmpfs(version_info: VersionInfo, site_name: str, tmp_dir: str, tmpfs_hook: str) -> None:
+def prepare_tmpfs(site_name: str, tmp_dir: str, tmpfs_hook: str) -> None:
     if tmpfs_mounted(site_name):
         return  # Fine: Mounted
 
@@ -58,7 +55,7 @@ def prepare_tmpfs(version_info: VersionInfo, site_name: str, tmp_dir: str, tmpfs
 
         try:
             os.mkdir(tmp_dir)
-            os.chmod(tmp_dir, 0o751)  # nosec B103 # BNS:7e6b08
+            os.chmod(tmp_dir, 0o751)  # noqa: S103
         except OSError as e:
             if e.errno != errno.EEXIST:  # File exists
                 raise
@@ -68,11 +65,10 @@ def prepare_tmpfs(version_info: VersionInfo, site_name: str, tmp_dir: str, tmpfs
     sys.stdout.flush()
     if not os.path.exists(tmp_dir):
         os.mkdir(tmp_dir)
-        os.chmod(tmp_dir, 0o751)  # nosec B103 # BNS:7e6b08
+        os.chmod(tmp_dir, 0o751)  # noqa: S103
 
-    mount_options = shlex.split(version_info.MOUNT_OPTIONS)
     completed_process = subprocess.run(
-        ["mount"] + mount_options + [tmp_dir],
+        ["mount", tmp_dir],
         shell=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -99,17 +95,27 @@ def prepare_tmpfs(version_info: VersionInfo, site_name: str, tmp_dir: str, tmpfs
     )
 
 
-def mark_tmpfs_initialized(site: SiteContext) -> None:
+def mark_tmpfs_initialized(site_tmp_dir: str) -> None:
     """Write a simple file marking the time of the tmpfs structure initialization
 
     The st_ctime of the file will be used by Checkmk to know when the tmpfs file
     structure was initialized."""
-    with Path(site.tmp_dir, "initialized").open("w", encoding="utf-8") as f:
+    with Path(site_tmp_dir, "initialized").open("w", encoding="utf-8") as f:
         f.write("")
 
 
-def unmount_tmpfs(site: SiteContext, output: bool = True, kill: bool = False) -> bool:
-    site_home = SitePaths.from_site_name(site.name).home
+def unmount_tmpfs_as_root(site_name: str, kill: bool, capture_output: bool) -> int:
+    args = ["--kill"] if kill else []
+    return run_as_site_user(
+        site_name,
+        ["omd", "umount"] + args,
+        capture_output=capture_output,
+    ).returncode
+
+
+def unmount_tmpfs(
+    site_name: str, site_home: str, site_tmp_dir: str, output: bool = True, kill: bool = False
+) -> bool:
     # During omd update TMPFS hook might not be set so assume
     # that the hook is enabled by default.
     # If kill is True, then we do an fuser -k on the tmp
@@ -117,13 +123,22 @@ def unmount_tmpfs(site: SiteContext, output: bool = True, kill: bool = False) ->
 
     # For some files in tmpfs we want the IO performance of the tmpfs and
     # want to keep the files between unmount / mount operations (if possible).
-    if tmpfs_mounted(site.name):
+    if tmpfs_mounted(site_name):
         if output:
             sys.stdout.write("Saving temporary filesystem contents...")
-        save_tmpfs_dump(site_home, site.tmp_dir)
+        save_tmpfs_dump(site_home, site_tmp_dir)
         if output:
             ok()
-    return unmount_tmpfs_without_save(site.name, site.tmp_dir, output, kill)
+    return unmount_tmpfs_without_save(site_name, site_tmp_dir, output, kill)
+
+
+def deactivate_tmpfs(site_name: str, site_home: Path, config: Config) -> None:
+    if config["TMPFS"] != "off":
+        return
+    if check_status(str(site_home), verbose=False, display=False) != 1:
+        raise RuntimeError(f"Cannot unmount tmpfs of site {site_name} while it is running")
+    if not unmount_tmpfs(site_name, str(site_home), str(site_home / "tmp"), output=False):
+        raise RuntimeError(f"Could not unmount tmpfs of site {site_name}")
 
 
 def unmount_tmpfs_without_save(
@@ -147,7 +162,7 @@ def unmount_tmpfs_without_save(
     if output:
         sys.stdout.write("Unmounting temporary filesystem...")
 
-    for _t in range(0, 10):
+    for _t in range(10):
         if not tmpfs_mounted(site_name):
             if output:
                 ok()
@@ -224,19 +239,21 @@ def add_to_fstab(
         )
 
 
-def remove_from_fstab(site: SiteContext, fstab_path: Path = Path("/etc/fstab")) -> None:
+def remove_from_fstab(
+    site_name: str, site_tmp_dir: str, fstab_path: Path = Path("/etc/fstab")
+) -> None:
     if not fstab_path.exists():
         return  # Don't do anything in case there is no fstab
 
-    mountpoint = site.tmp_dir
-    sys.stdout.write(f"Removing {mountpoint} from {fstab_path}...")
+    sys.stdout.write(f"Removing {site_tmp_dir} from {fstab_path}...")
 
     with (
         (path_new_fstab := Path(str(fstab_path) + ".new")).open(mode="w") as newtab,
         fstab_path.open() as current_fstab,
     ):
+        shutil.copymode(fstab_path, path_new_fstab)
         for line in current_fstab:
-            if "uid=%s," % site.name in line and mountpoint in line:
+            if "uid=%s," % site_name in line and site_tmp_dir in line:
                 continue
             newtab.write(line)
     path_new_fstab.rename(fstab_path)
@@ -269,33 +286,38 @@ def save_tmpfs_dump(site_dir: str, site_tmp_dir: str) -> None:
 def _restore_tmpfs_dump(site_dir: str, site_tmp_dir: str) -> None:
     """Populate the tmpfs from the previously created tmpfs dump
     Silently skipping over in case there is no dump available."""
-    if not Path(site_dir, "var/omd/tmpfs-dump.tar").exists():
-        return
     tmpfs_dump = Path(site_dir, "var/omd/tmpfs-dump.tar")
-    with tarfile.TarFile(tmpfs_dump) as tar:
-        tar.extractall(site_tmp_dir, filter="data")  # nosec B202 # BNS:a7d6b8
+    if not tmpfs_dump.exists():
+        return
+
+    with tar_archive.open_path_streaming(tmpfs_dump, compression="*") as archive:
+        archive.extractall(dest=site_tmp_dir)  # noqa: S202
     tmpfs_dump.unlink()
 
 
-def prepare_and_populate_tmpfs(version_info: VersionInfo, site: SiteContext, skelroot: str) -> None:
-    site_home = SitePaths.from_site_name(site.name).home
-    prepare_tmpfs(version_info, site.name, site.tmp_dir, site.conf["TMPFS"])
+def prepare_and_populate_tmpfs(
+    config: Config,
+    site_name: str,
+    site_home: str,
+    site_tmp_dir: str,
+    replacements: Replacements,
+    skel_permissions: Permissions,
+    skelroot: str,
+) -> None:
+    prepare_tmpfs(site_name, site_tmp_dir, config["TMPFS"])
 
-    if not os.listdir(site.tmp_dir):
-        create_skeleton_files(
-            site_home, site.replacements(), skelroot, site.skel_permissions, "tmp"
-        )
-        chown_tree(site.tmp_dir, site.name)
-        mark_tmpfs_initialized(site)
-        _restore_tmpfs_dump(site_home, site.tmp_dir)
+    if not os.listdir(site_tmp_dir):
+        create_skeleton_files(site_home, replacements, skelroot, skel_permissions, "tmp")
+        mark_tmpfs_initialized(site_tmp_dir)
+        _restore_tmpfs_dump(site_home, site_tmp_dir)
 
-    _create_livestatus_tcp_socket_link(site)
+    _create_livestatus_tcp_socket_link(config["LIVESTATUS_TCP_TLS"], site_tmp_dir)
 
 
-def _create_livestatus_tcp_socket_link(site: SiteContext) -> None:
+def _create_livestatus_tcp_socket_link(live_status_tcp_tls: str, site_tmp_dir: str) -> None:
     """Point the xinetd to the livestatus socket inteded by LIVESTATUS_TCP_TLS"""
-    link_path = site.tmp_dir + "/run/live-tcp"
-    target = "live-tls" if site.conf["LIVESTATUS_TCP_TLS"] == "on" else "live"
+    link_path = site_tmp_dir + "/run/live-tcp"
+    target = "live-tls" if live_status_tcp_tls == "on" else "live"
 
     if os.path.lexists(link_path):
         os.unlink(link_path)
@@ -319,3 +341,14 @@ def fstab_verify(site_name: str, mountpoint: str) -> bool:
             if "uid=%s," % site_name in line and mountpoint in line:
                 return True
     sys.exit(tty.error + ": fstab entry for %s does not exist" % mountpoint)
+
+
+TMPFS = Hook(
+    name="TMPFS",
+    choices=lambda _edition: [
+        ("on", "Use a ramdisk for temporary files"),
+        ("off", "Do not use a ramdisk within this site"),
+    ],
+    default=lambda _edition: "on",
+    activation=deactivate_tmpfs,
+)

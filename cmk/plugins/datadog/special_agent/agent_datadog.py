@@ -2,39 +2,52 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""
-Special agent for monitoring "Monitors" and "Events" of a datadog instance with Checkmk. The data
-is fetched from the Datadog API, https://docs.datadoghq.com/api/. Endpoints:
-* Monitors: monitor (v1)
-* Events: events (v1)
-* Logs: logs (v2)
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+
+"""agent_datadog
+
+Checkmk special agent for monitoring Datadog monitors, events, and logs.
+The data is fetched from the Datadog API, https://docs.datadoghq.com/api/.
+Endpoints: Monitors (v1), Events (v1), Logs (v2).
 """
 
+import argparse
 import datetime
 import json
 import logging
 import re
+import sys
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Final, Generic, Protocol, TypeVar
+from typing import Any, Final, Protocol
 
 import pydantic
 import requests
 from dateutil import parser as dateutil_parser
 
-import cmk.ec.export as ec
 from cmk.ccc.store import load_text_from_file, save_text_to_file
-from cmk.special_agents.v0_unstable.agent_common import SectionWriter, special_agent_main
-from cmk.special_agents.v0_unstable.argument_parsing import Args, create_default_argument_parser
+from cmk.ec.syslog import forward_to_unix_socket, SyslogMessage
+from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option
+from cmk.server_side_programs.v1 import report_agent_crashes, vcrtrace
 from cmk.utils.http_proxy_config import deserialize_http_proxy_config
 from cmk.utils.paths import omd_root, tmp_dir
 
 Tags = Sequence[str]
 
-LOGGER = logging.getLogger("agent_datadog")
+__version__ = "3.0.0-beta.1"
+
+AGENT = "datadog"
+
+LOGGER = logging.getLogger(f"agent_{AGENT}")
+
+
+APIKEY_OPTION = "apikey"
+APPKEY_OPTION = "appkey"
 
 
 @dataclass(frozen=True)
@@ -43,13 +56,33 @@ class LogMessageElement:
     key: str
 
     @classmethod
-    def from_arg(cls, arg: str) -> "LogMessageElement":
+    def from_arg(cls, arg: str) -> LogMessageElement:
         name, key = arg.split(":", maxsplit=1)
         return cls(name, key)
 
 
-def parse_arguments(argv: Sequence[str] | None) -> Args:
-    parser = create_default_argument_parser(description=__doc__)
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = argparse.ArgumentParser(
+        prog=prog, description=description, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        "--debug",
+        "-d",
+        action="store_true",
+        help="Enable debug mode (keep some exceptions unhandled)",
+    )
+    parser.add_argument("--verbose", "-v", action="count", default=0)
+    parser.add_argument(
+        "--vcrtrace",
+        "--tracefile",
+        default=False,
+        action=vcrtrace(
+            # This is the result of a refactoring.
+            # I did not check if it makes sense for this special agent.
+            filter_headers=[("authorization", "****")],
+        ),
+    )
     parser.add_argument(
         "hostname",
         type=str,
@@ -59,17 +92,11 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
             "the timestamp of the last event)"
         ),
     )
-    parser.add_argument(
-        "api_key",
-        type=str,
-        metavar="KEY",
-        help="Datatog API key",
+    parser_add_secret_option(
+        parser, long=f"--{APIKEY_OPTION}", help="Datadog API key", required=True
     )
-    parser.add_argument(
-        "app_key",
-        type=str,
-        metavar="KEY",
-        help="Datadog application key",
+    parser_add_secret_option(
+        parser, long=f"--{APPKEY_OPTION}", help="Datadog application key", required=True
     )
     parser.add_argument(
         "api_host",
@@ -88,27 +115,30 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
         ),
     )
     parser.add_argument(
-        "--sections",
+        "--section",
         type=str,
-        nargs="*",
-        metavar="SECTION1 SECTION2 ...",
+        action="append",
+        dest="sections",
+        metavar="SECTION",
         help="Sections to be produced",
         choices=["monitors", "events", "logs"],
         default=[],
     )
     parser.add_argument(
-        "--monitor_tags",
+        "--monitor_tag",
         type=str,
-        nargs="*",
-        metavar="TAG1 TAG2 ...",
+        action="append",
+        dest="monitor_tags",
+        metavar="TAG",
         help="Restrict fetched monitors to tags",
         default=[],
     )
     parser.add_argument(
-        "--monitor_monitor_tags",
+        "--monitor_monitor_tag",
         type=str,
-        nargs="*",
-        metavar="TAG1 TAG2 ...",
+        action="append",
+        dest="monitor_monitor_tags",
+        metavar="TAG",
         help="Restrict fetched monitors to monitor tags",
         default=[],
     )
@@ -120,18 +150,20 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
         default=600,
     )
     parser.add_argument(
-        "--event_tags",
+        "--event_tag",
         type=str,
-        nargs="*",
-        metavar="TAG1 TAG2 ...",
+        action="append",
+        dest="event_tags",
+        metavar="TAG",
         help="Restrict fetched events to tags",
         default=[],
     )
     parser.add_argument(
-        "--event_tags_show",
+        "--event_tag_show",
         type=str,
-        nargs="*",
-        metavar="REGEX1 REGEX2 ...",
+        action="append",
+        dest="event_tags_show",
+        metavar="REGEX",
         help=(
             "Any tag of a fetched event matching one of these regular expressions will be shown "
             "in the EC"
@@ -173,20 +205,22 @@ def parse_arguments(argv: Sequence[str] | None) -> Args:
     )
     parser.add_argument("--log_query", type=str, help="filter logs by this query.", default="")
     parser.add_argument(
-        "--log_indexes",
+        "--log_index",
         type=str,
-        nargs="*",
-        metavar="IDX1 IDX2 ...",
+        action="append",
+        dest="log_indexes",
+        metavar="IDX",
         help="Indexes to search",
-        default="*",
+        default=[],
     )
     parser.add_argument(
-        "--log_text",
+        "--log_text_element",
         type=LogMessageElement.from_arg,
-        nargs="*",
-        metavar="name:key other:nested.key ...",
+        action="append",
+        dest="log_text",
+        metavar="name:key",
         help="Value from message to use for event text",
-        default="message:message",
+        default=[],
     )
     parser.add_argument(
         "--log_syslog_facility",
@@ -272,20 +306,17 @@ class ImplDatadogAPI:
         )
 
 
-_TID = TypeVar("_TID", str, int)
-
-
-class IDStore(Generic[_TID]):
+class IDStore[TID: (str, int)]:
     def __init__(self, path: Path):
         self.path: Final = path
 
-    def write(self, ids: Iterable[_TID]) -> None:
+    def write(self, ids: Iterable[TID]) -> None:
         save_text_to_file(
             self.path,
             json.dumps(list(ids)),
         )
 
-    def read(self) -> frozenset[_TID]:
+    def read(self) -> frozenset[TID]:
         return frozenset(
             json.loads(
                 load_text_from_file(
@@ -293,6 +324,13 @@ class IDStore(Generic[_TID]):
                     default="[]",
                 )
             )
+        )
+
+
+def _check_for_server_error(response: requests.Response) -> None:
+    if 500 <= response.status_code <= 599:
+        sys.exit(
+            f"Datadog server responded with an error: {response.status_code!r} {response.reason!r}"
         )
 
 
@@ -352,7 +390,9 @@ class MonitorsQuerier:
             "monitor",
             params,
         )
+        _check_for_server_error(resp)
         resp.raise_for_status()
+
         return resp.json()
 
 
@@ -441,7 +481,9 @@ class EventsQuerier:
             "events",
             params,
         )
+        _check_for_server_error(resp)
         resp.raise_for_status()
+
         return resp.json()["events"]
 
 
@@ -456,14 +498,14 @@ def _event_to_syslog_message(
     severity: int,
     service_level: int,
     add_text: bool,
-) -> ec.SyslogMessage:
+) -> SyslogMessage:
     LOGGER.debug(event)
     matching_tags = ", ".join(
         tag for tag in event.tags if any(re.match(tag_regex, tag) for tag_regex in tag_regexes)
     )
     tags_text = f", Tags: {matching_tags}" if matching_tags else ""
     details_text = f", Text: {event.text}" if add_text else ""
-    return ec.SyslogMessage(
+    return SyslogMessage(
         facility=facility,
         severity=severity,
         timestamp=event.date_happened,
@@ -482,7 +524,7 @@ def _forward_events_to_ec(
     service_level: int,
     add_text: bool,
 ) -> None:
-    ec.forward_to_unix_socket(
+    forward_to_unix_socket(
         (
             _event_to_syslog_message(
                 event,
@@ -494,7 +536,7 @@ def _forward_events_to_ec(
             )
             for event in events
         ),
-        omd_root=omd_root,
+        path=omd_root / "tmp/run/mkeventd/eventsocket",
     )
 
 
@@ -596,13 +638,18 @@ class LogsQuerier:
         resp = self.datadog_api.post_request("logs/events/search", body, version="v2")
         while HTTPStatus(resp.status_code) is HTTPStatus.TOO_MANY_REQUESTS:
             LOGGER.debug(
-                "Encountered %s, sleeping %s seconds",
-                int(HTTPStatus.TOO_MANY_REQUESTS),
-                self.cooldown_too_many_requests,
+                "Encountered %(status)s, sleeping %(cooldown)s seconds",
+                {
+                    "status": int(HTTPStatus.TOO_MANY_REQUESTS),
+                    "cooldown": self.cooldown_too_many_requests,
+                },
             )
             time.sleep(self.cooldown_too_many_requests)
             resp = self.datadog_api.post_request("logs/events/search", body, version="v2")
+
+        _check_for_server_error(resp)
         resp.raise_for_status()
+
         return resp.json()
 
     @staticmethod
@@ -641,14 +688,14 @@ def _log_to_syslog_message(
     facility: int,
     service_level: int,
     translator: Sequence[LogMessageElement],
-) -> ec.SyslogMessage:
+) -> SyslogMessage:
     LOGGER.debug(log)
     attributes = dict(log.attributes)
     text_elements = {el.name: _get_nested(attributes, el.key) for el in translator}
     for name, value in text_elements.items():
         if value is None:
-            LOGGER.debug("Did not find value for message element: %s", name)
-    return ec.SyslogMessage(
+            LOGGER.debug("Did not find value for message element: %(name)s", {"name": name})
+    return SyslogMessage(
         facility=facility,
         service_level=service_level,
         severity=_SEVERITY_MAPPER[log.attributes.status],
@@ -671,7 +718,7 @@ def _forward_logs_to_ec(
     service_level: int,
     translator: Sequence[LogMessageElement],
 ) -> None:
-    ec.forward_to_unix_socket(
+    forward_to_unix_socket(
         (
             _log_to_syslog_message(
                 log,
@@ -681,24 +728,24 @@ def _forward_logs_to_ec(
             )
             for log in logs
         ),
-        omd_root=omd_root,
+        path=omd_root / "tmp/run/mkeventd/eventsocket",
     )
 
 
 def _monitors_section(
     datadog_api: DatadogAPI,
-    args: Args,
+    args: argparse.Namespace,
 ) -> None:
     LOGGER.debug("Querying monitors")
-    with SectionWriter("datadog_monitors") as writer:
-        for monitor in MonitorsQuerier(datadog_api).query_monitors(
-            args.monitor_tags,
-            args.monitor_monitor_tags,
-        ):
-            writer.append_json(monitor)
+    monitors = MonitorsQuerier(datadog_api).query_monitors(
+        args.monitor_tags, args.monitor_monitor_tags
+    )
+    sys.stdout.write("<<<datadog_monitors:sep(0)>>>\n")
+    for monitor in monitors:
+        sys.stdout.write(f"{json.dumps(monitor)}\n")
 
 
-def _events_section(datadog_api: DatadogAPI, args: Args) -> None:
+def _events_section(datadog_api: DatadogAPI, args: argparse.Namespace) -> None:
     LOGGER.debug("Querying events")
     events = list(
         EventsQuerier(
@@ -715,11 +762,10 @@ def _events_section(datadog_api: DatadogAPI, args: Args) -> None:
         args.event_service_level,
         args.event_add_text,
     )
-    with SectionWriter("datadog_events") as writer:
-        writer.append(len(events))
+    sys.stdout.write(f"<<<datadog_events>>>\n{len(events)}\n")
 
 
-def _logs_section(datadog_api: DatadogAPI, args: Args) -> None:
+def _logs_section(datadog_api: DatadogAPI, args: argparse.Namespace) -> None:
     LOGGER.debug("Querying logs")
     logs = list(
         LogsQuerier(
@@ -736,15 +782,14 @@ def _logs_section(datadog_api: DatadogAPI, args: Args) -> None:
         service_level=args.log_service_level,
         translator=args.log_text,
     )
-    with SectionWriter("datadog_logs") as writer:
-        writer.append(len(logs))
+    sys.stdout.write(f"<<<datadog_logs>>>\n{len(logs)}\n")
 
 
-def agent_datadog_main(args: Args) -> int:
+def agent_datadog_main(args: argparse.Namespace) -> int:
     datadog_api = ImplDatadogAPI(
         args.api_host,
-        args.api_key,
-        args.app_key,
+        resolve_secret_option(args, APIKEY_OPTION).reveal(),
+        resolve_secret_option(args, APPKEY_OPTION).reveal(),
         proxy=args.proxy,
     )
     for section in args.sections:
@@ -755,6 +800,11 @@ def agent_datadog_main(args: Args) -> int:
     return 0
 
 
+@report_agent_crashes(AGENT, __version__)
 def main() -> int:
     """Main entry point to be used"""
-    return special_agent_main(parse_arguments, agent_datadog_main)
+    return agent_datadog_main(parse_arguments(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

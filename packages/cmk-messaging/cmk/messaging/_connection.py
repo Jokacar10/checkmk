@@ -11,17 +11,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Generic, NoReturn, Protocol, Self, TypeVar
+from typing import Final, NoReturn, Protocol, Self, TypeVar
 
 import pika
-import pika.adapters.blocking_connection
 import pika.channel
 import pika.spec
 from pika.exceptions import AMQPConnectionError, StreamLostError
 from pydantic import BaseModel
 
 from ._config import get_local_port, make_connection_params
-from ._constants import APP_PREFIX, INTERSITE_EXCHANGE, LOCAL_EXCHANGE
+from ._constants import APP_PREFIX, DEFAULT_VHOST_NAME, INTERSITE_EXCHANGE, LOCAL_EXCHANGE
 
 
 @dataclass(frozen=True)
@@ -73,9 +72,6 @@ class BindingKey:
 
 class CMKConnectionError(RuntimeError):
     pass
-
-
-_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 class ConnectionOK:
@@ -140,7 +136,7 @@ _ChannelT = TypeVar("_ChannelT", bound=ChannelP)
 class DeliveryTag(int): ...
 
 
-class Channel(Generic[_ModelT]):
+class Channel[ModelT: BaseModel]:
     """Wrapper for pika channel.
 
     Most of the methods are just wrappers around the corresponding pika methods.
@@ -158,14 +154,14 @@ class Channel(Generic[_ModelT]):
         self,
         app_name: AppName,
         pchannel: _ChannelT,
-        message_model: type[_ModelT],
+        message_model: type[ModelT],
     ) -> None:
         super().__init__()
         self.app_name: Final = app_name
         self._pchannel: Final = pchannel
         self._model = message_model
 
-    def _make_queue_name(self, suffix: QueueName) -> str:
+    def make_queue_name(self, suffix: QueueName) -> str:
         return f"{APP_PREFIX}.{self.app_name.value}.{suffix.value}"
 
     def _make_binding_key(self, suffix: BindingKey) -> str:
@@ -191,7 +187,7 @@ class Channel(Generic[_ModelT]):
         You _must_ bind in order to consume messages.
         """
         bindings = bindings or [BindingKey(queue.value)]
-        full_queue_name = self._make_queue_name(queue)
+        full_queue_name = self.make_queue_name(queue)
         try:
             self._pchannel.queue_declare(
                 queue=full_queue_name,
@@ -209,7 +205,7 @@ class Channel(Generic[_ModelT]):
 
     def publish_locally(
         self,
-        message: _ModelT,
+        message: ModelT,
         routing: RoutingKey,
         properties: pika.BasicProperties | None = None,
     ) -> None:
@@ -223,7 +219,7 @@ class Channel(Generic[_ModelT]):
     def publish_for_site(
         self,
         site: str,
-        message: _ModelT,
+        message: ModelT,
         routing: RoutingKey,
         properties: pika.BasicProperties = pika.BasicProperties(),
     ) -> None:
@@ -241,7 +237,7 @@ class Channel(Generic[_ModelT]):
     def consume(
         self,
         queue: QueueName,
-        callback: Callable[[Self, DeliveryTag, _ModelT], object],
+        callback: Callable[[Self, DeliveryTag, ModelT], object],
         *,
         auto_ack: bool = False,
     ) -> NoReturn:
@@ -257,6 +253,7 @@ class Channel(Generic[_ModelT]):
             _properties: pika.spec.BasicProperties,
             body: bytes,
         ) -> None:
+            assert method.delivery_tag is not None
             callback(
                 self,
                 DeliveryTag(method.delivery_tag),
@@ -264,7 +261,7 @@ class Channel(Generic[_ModelT]):
             )
 
         self._pchannel.basic_consume(
-            queue=self._make_queue_name(queue),
+            queue=self.make_queue_name(queue),
             on_message_callback=_on_message,
             auto_ack=auto_ack,
         )
@@ -322,7 +319,12 @@ class Connection:
     """
 
     def __init__(
-        self, app: AppName, omd_root: Path, omd_site: str, connection_name: str | None = None
+        self,
+        app: AppName,
+        omd_root: Path,
+        omd_site: str,
+        connection_name: str | None = None,
+        vhost: str = DEFAULT_VHOST_NAME,
     ) -> None:
         """Create a connection for a specific app"""
         self.app: Final = app
@@ -335,14 +337,17 @@ class Connection:
                     get_local_port(),
                     omd_site,
                     connection_name if connection_name else app.value,
+                    vhost,
                 )
             )
-        except AMQPConnectionError as e:
+        except (AMQPConnectionError, ssl.SSLCertVerificationError) as e:
             # pika handles exceptions weirdly. We need repr, in order to see something.
             raise CMKConnectionError(repr(e)) from e
 
-    def channel(self, model: type[_ModelT]) -> Channel[_ModelT]:
-        return Channel(self.app, self._pconnection.channel(), model)
+    def channel[ModelT: BaseModel](self, model: type[ModelT]) -> Channel[ModelT]:
+        # FIXME: Something weird is going on here regarding typing, suppressed for now:
+        # Value of type variable "_ChannelT" of "Channel" cannot be "BlockingChannel"
+        return Channel(self.app, self._pconnection.channel(), model)  # type: ignore[type-var]
 
     def __enter__(self) -> Self:
         self._pconnection.__enter__()

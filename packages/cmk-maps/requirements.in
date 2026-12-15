@@ -1,0 +1,6 @@
+fastapi
+httpx2
+opentelemetry-instrumentation-fastapi
+pydantic
+starlette
+uvicorn

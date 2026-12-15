@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+
 """This module handles the manual pages of Checkmk checks
 
 These man pages are meant to document the individual checks of Checkmk and are
@@ -15,14 +18,13 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Final
+from typing import Final, override
 
-import cmk.ccc.debug
 from cmk.ccc import tty
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.i18n import _
@@ -43,11 +45,11 @@ class ManPage:
     cluster: str | None
 
     @classmethod
-    def fallback(cls, path: Path, name: str, msg: str, content: str) -> "ManPage":
+    def fallback(cls, path: Path, name: str, msg: str, content: str) -> ManPage:
         return cls(
             name=name,
             path=path,
-            title=_("%s: Cannot parse man page: %s") % (name, msg),
+            title=_("%(name)s: Cannot parse manual page: %(msg)s") % {"name": name, "msg": msg},
             agents=[],
             catalog=["generic"],
             license="unknown",
@@ -89,8 +91,9 @@ CATALOG_TITLES: Final = {
     "avtech": "AVTECH",
     "aws": "Amazon Web Services",
     "aws_status": "Amazon Web Service (AWS) Status",
-    "azure": "Microsoft Azure",
-    "azure_status": "Microsoft Azure Status",
+    "azure": "Azure",
+    "azure_v2": "Azure",
+    "azure_status": "Azure Status",
     "bachmann": "Bachmann",
     "barracuda": "Barracuda",
     "bazel_cache": "Bazel Remote Cache",
@@ -237,7 +240,7 @@ CATALOG_TITLES: Final = {
     "postfix": "Postfix",
     "postgresql": "PostgreSQL",
     "power": "Power supplies and PDUs",
-    "primekey": "Primekey",
+    "primekey": "PrimeKey",
     "printer": "Printers",
     "prometheus": "Prometheus",
     "proxmox": "Proxmox",
@@ -308,7 +311,6 @@ CATALOG_TITLES: Final = {
 # TODO: Do we need a more generic place for this?
 CHECK_MK_AGENTS: Final = {
     "aix": "AIX",
-    "emcvnx": "EMC VNX",
     "linux": "Linux",
     "mobileiron": "Ivanti Neurons for MDM (formerly MobileIron Cloud)",
     "nutanix": "Nutanix",
@@ -324,12 +326,14 @@ CHECK_MK_AGENTS: Final = {
 
 
 def _is_valid_basename(name: str) -> bool:
-    return not name.startswith(".") and not name.endswith("~")
+    return not name.startswith(".") and not name.endswith("~") and name != "OWNERS"
 
 
 def make_man_page_path_map(
     plugin_families: Mapping[str, Sequence[str]],
     group_subdir: str,
+    *,
+    blocked_paths: Container[str] = frozenset(),
 ) -> Mapping[str, Path]:
     families_man_paths = [
         os.path.join(p, group_subdir) for _family, paths in plugin_families.items() for p in paths
@@ -337,9 +341,9 @@ def make_man_page_path_map(
     return {
         name: Path(dir, name)
         for source in reversed(families_man_paths)
-        for dir, _subdirs, files in os.walk(source)
+        for dir, _subdirs, files in os.walk(source)  # noqa: A001
         for name in files
-        if _is_valid_basename(name)
+        if _is_valid_basename(name) and os.path.realpath(Path(dir, name)) not in blocked_paths
     }
 
 
@@ -359,16 +363,24 @@ def get_title_from_man_page(path: Path) -> str:
         for line in fp:
             if line.startswith("title:"):
                 return line.split(":", 1)[1].strip()
-    raise MKGeneralException(_("Invalid man page: Failed to get the title"))
+    raise MKGeneralException(_("Invalid manual page: Failed to get the title"))
 
 
 def load_man_page_catalog(
-    plugin_families: Mapping[str, Sequence[str]], group_subdir: str
+    plugin_families: Mapping[str, Sequence[str]],
+    group_subdir: str,
+    *,
+    blocked_paths: Container[str] = frozenset(),
+    debug: bool,
 ) -> ManPageCatalog:
-    man_page_path_map = make_man_page_path_map(plugin_families, group_subdir)
+    man_page_path_map = make_man_page_path_map(
+        plugin_families,
+        group_subdir,
+        blocked_paths=blocked_paths,
+    )
     catalog: dict[ManPageCatalogPath, list[ManPage]] = defaultdict(list)
     for name, path in man_page_path_map.items():
-        parsed = parse_man_page(name, path)
+        parsed = parse_man_page(name, path, debug=debug)
         for entry in _make_catalog_entries(parsed.catalog, parsed.agents):
             catalog[entry].append(parsed)
 
@@ -384,7 +396,7 @@ def _make_catalog_entries(
     # See SUP-20129, e.g. custom mkps can have definitions in wrong format
     # use 'generic' in this case
     if len(pages_catalog) == 1 and "generic" not in pages_catalog:
-        return [tuple(["generic"])]
+        return [("generic",)]
 
     return [tuple(pages_catalog)]
 
@@ -413,7 +425,7 @@ def _manpage_catalog_subtree_names(
 ) -> list[str]:
     subtrees = {
         this_category[len(category)]
-        for this_category in catalog.keys()
+        for this_category in catalog
         if this_category[: len(category)] == category and len(this_category) > len(category)
     }
     return list(subtrees)
@@ -507,7 +519,7 @@ def _run_dialog(args: Sequence[str]) -> tuple[bool, bytes]:
     return completed_process.returncode == 0, completed_process.stderr
 
 
-def parse_man_page(name: str, path: Path) -> ManPage:
+def parse_man_page(name: str, path: Path, *, debug: bool) -> ManPage:
     with path.open(encoding="utf-8") as fp:
         content = fp.read()
 
@@ -527,7 +539,7 @@ def parse_man_page(name: str, path: Path) -> ManPage:
             cluster=parsed.get("cluster"),
         )
     except (KeyError, MKGeneralException) as msg:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
         return ManPage.fallback(
             name=name,
@@ -604,22 +616,22 @@ class ManPageRenderer:
         return self._get_value()
 
     def _get_value(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_header(self) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_manpage_title(self, title: str) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_info_line(self, left: str, right: str) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_subheader(self, line: str) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_line(self, line: str, *, color: str | None = None, no_markup: bool = False) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_begin_splitlines(self) -> None:
         pass
@@ -628,18 +640,18 @@ class ManPageRenderer:
         pass
 
     def _print_empty_line(self) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _print_textbody(self, text: str) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 def _format_distribution(distr: str) -> str:
     match distr:
         case "check_mk":
             return "Official part of Checkmk"
-        case "check_mk_cloud":
-            return "Official part of Checkmk Cloud Edition"
+        case "check_mk_ultimate":
+            return "Official part of Checkmk Ultimate"
         case _:
             return distr
 
@@ -659,6 +671,7 @@ class ConsoleManPageRenderer(ManPageRenderer):
         self._header_color_left = tty.colorset(0, 2)
         self._header_color_right = tty.colorset(7, 2, 1)
 
+    @override
     def _get_value(self) -> str:
         return "".join(self._buffer)
 
@@ -674,17 +687,21 @@ class ConsoleManPageRenderer(ManPageRenderer):
         """
         return re.sub("(?<!{){", self._tty_color, re.sub("(?<!})}", tty.normal + color, line))
 
+    @override
     def _print_header(self) -> None:
         pass
 
+    @override
     def _print_manpage_title(self, title: str) -> None:
         self._print_splitline(
             self._title_color_left, "%-25s" % self.name, self._title_color_right, title
         )
 
+    @override
     def _print_info_line(self, left: str, right: str) -> None:
         self._print_splitline(self._header_color_left, left, self._header_color_right, right)
 
+    @override
     def _print_subheader(self, line: str) -> None:
         self._print_empty_line()
         self._buffer.append(
@@ -698,6 +715,7 @@ class ConsoleManPageRenderer(ManPageRenderer):
             + "\n"
         )
 
+    @override
     def _print_line(self, line: str, *, color: str | None = None, no_markup: bool = False) -> None:
         if color is None:
             color = self._normal_color
@@ -721,6 +739,7 @@ class ConsoleManPageRenderer(ManPageRenderer):
         self._buffer.append(" " * (self.__width - 1 - len(left) - self._print_len(right)))
         self._buffer.append(tty.normal + "\n")
 
+    @override
     def _print_empty_line(self) -> None:
         self._print_line("", color=tty.colorset(7, 4))
 
@@ -781,6 +800,7 @@ class ConsoleManPageRenderer(ManPageRenderer):
             line += " " * (width - printlen)
         return line
 
+    @override
     def _print_textbody(self, text: str) -> None:
         wrapped = self._wrap_text(text, self.__width - 2)
         color = tty.colorset(7, 4)
@@ -793,9 +813,11 @@ class NowikiManPageRenderer(ManPageRenderer):
         super().__init__(man_page)
         self.__output = StringIO()
 
+    @override
     def _get_value(self) -> str:
         return self.__output.getvalue()
 
+    @override
     def _print_header(self) -> None:
         self.__output.write("TI:Check manual page of %s\n" % self.name)
         # It does not make much sense to print the date of the HTML generation
@@ -804,28 +826,36 @@ class NowikiManPageRenderer(ManPageRenderer):
         # self.__output.write("DT:%s\n" % (time.strftime("%Y-%m-%d")))
         self.__output.write("SA:check_plugins_catalog,check_plugins_list\n")
 
+    @override
     def _print_manpage_title(self, title: str) -> None:
         self.__output.write(f"<b>{title}</b>\n")
 
+    @override
     def _print_info_line(self, left: str, right: str) -> None:
         self.__output.write(f"<tr><td>{left}</td><td>{right}</td></tr>\n")
 
+    @override
     def _print_subheader(self, line: str) -> None:
         self.__output.write(f"H2:{line}\n")
 
+    @override
     def _print_line(self, line: str, *, color: str | None = None, no_markup: bool = False) -> None:
         content = line if no_markup else _apply_markup(line)
         self.__output.write(f"{content}\n")
 
+    @override
     def _print_begin_splitlines(self) -> None:
         self.__output.write("<table>\n")
 
+    @override
     def _print_end_splitlines(self) -> None:
         self.__output.write("</table>\n")
 
+    @override
     def _print_empty_line(self) -> None:
         self.__output.write("\n")
 
+    @override
     def _print_textbody(self, text: str) -> None:
         self.__output.write(f"{_apply_markup(text)}\n")
 
@@ -857,7 +887,7 @@ def man_pages_for_website_export(
     The result should be json serializable.
     """
     return {
-        name: _extend_categorization_info(parse_man_page(name, path))
+        name: _extend_categorization_info(parse_man_page(name, path, debug=False))
         for name, path in make_man_page_path_map(plugin_families, group_subdir).items()
     }
 

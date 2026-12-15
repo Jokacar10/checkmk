@@ -4,7 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import assert_never, NamedTuple, Self
+from typing import NamedTuple, Self, TypedDict
 
 from cmk.agent_based.v2 import (
     CheckPlugin,
@@ -17,7 +17,7 @@ from cmk.agent_based.v2 import (
     State,
     StringTable,
 )
-from cmk.plugins.lib.hp_proliant import DETECT
+from cmk.plugins.hp_proliant.lib import DETECT
 
 type ConditionNumber = str
 type ControllerID = str
@@ -31,71 +31,27 @@ class SNMPCondition(StrEnum):
     DEGRADED = "degraded"
     FAILED = "failed"
 
-    def to_state(self) -> State:
-        match self:
-            case SNMPCondition.OK:
-                return State.OK
-            case SNMPCondition.OTHER | SNMPCondition.DEGRADED:
-                return State.WARN
-            case SNMPCondition.FAILED:
-                return State.CRIT
-            case _:
-                assert_never("Unsupported Enum value")
-
 
 class SNMPState(StrEnum):
     OTHER = "other"
     OK = "ok"
-    GENERAL_FAILURE = "general failure"
-    CABLE_PROBLEM = "cable problem"
-    POWERED_OFF = "powered off"
-    CACHE_MODULE_MISSING = "cache module missing"
+    GENERAL_FAILURE = "general_failure"
+    CABLE_PROBLEM = "cable_problem"
+    POWERED_OFF = "powered_off"
+    CACHE_MODULE_MISSING = "cache_module_missing"
     DEGRADED = "degraded"
     ENABLED = "enabled"
     DISABLED = "disabled"
-    STANDBY_OFFLINE = "standby (offline)"
-    STANDBY_SPARE = "standby (spare)"
-    IN_TEST = "in test"
+    STANDBY_OFFLINE = "standby_offline"
+    STANDBY_SPARE = "standby_spare"
+    IN_TEST = "in_test"
     STARTING = "starting"
     ABSENT = "absent"
-    UNAVAILABLE = "unavailable (offline)"
+    UNAVAILABLE = "unavailable_offline"
     DEFERRING = "deferring"
-    QUISCED = "quisced"
+    QUIESCED = "quiesced"
     UPDATING = "updating"
     QUALIFIED = "qualified"
-
-    def to_state(self) -> State:
-        match self:
-            case (
-                SNMPState.OK
-                | SNMPState.ENABLED
-                | SNMPState.DISABLED
-                | SNMPState.STANDBY_SPARE
-                | SNMPState.STARTING
-                | SNMPState.DEFERRING
-                | SNMPState.QUISCED
-                | SNMPState.QUALIFIED
-            ):
-                return State.OK
-            case (
-                SNMPState.OTHER
-                | SNMPState.CACHE_MODULE_MISSING
-                | SNMPState.STANDBY_OFFLINE
-                | SNMPState.IN_TEST
-                | SNMPState.UPDATING
-            ):
-                return State.WARN
-            case (
-                SNMPState.GENERAL_FAILURE
-                | SNMPState.CABLE_PROBLEM
-                | SNMPState.POWERED_OFF
-                | SNMPState.DEGRADED
-                | SNMPState.ABSENT
-                | SNMPState.UNAVAILABLE
-            ):
-                return State.CRIT
-            case _:
-                assert_never("Unsupported Enum value")
 
 
 class Role(StrEnum):
@@ -170,9 +126,53 @@ PARSER_STATE_MAP: Mapping[StateNumber, SNMPState] = {
     "14": SNMPState.ABSENT,
     "16": SNMPState.UNAVAILABLE,
     "17": SNMPState.DEFERRING,
-    "18": SNMPState.QUISCED,
+    "18": SNMPState.QUIESCED,
     "19": SNMPState.UPDATING,
     "20": SNMPState.QUALIFIED,
+}
+
+
+_CONDITION_STATES: Mapping[SNMPCondition, State] = {
+    SNMPCondition.OTHER: State.WARN,
+    SNMPCondition.OK: State.OK,
+    SNMPCondition.DEGRADED: State.WARN,
+    SNMPCondition.FAILED: State.CRIT,
+}
+
+
+_BOARD_STATUS_STATES: Mapping[SNMPState, State] = {
+    SNMPState.OTHER: State.WARN,
+    SNMPState.OK: State.OK,
+    SNMPState.GENERAL_FAILURE: State.CRIT,
+    SNMPState.CABLE_PROBLEM: State.CRIT,
+    SNMPState.POWERED_OFF: State.CRIT,
+    SNMPState.CACHE_MODULE_MISSING: State.WARN,
+    SNMPState.DEGRADED: State.CRIT,
+    SNMPState.ENABLED: State.OK,
+    SNMPState.DISABLED: State.OK,
+    SNMPState.STANDBY_OFFLINE: State.WARN,
+    SNMPState.STANDBY_SPARE: State.OK,
+    SNMPState.IN_TEST: State.WARN,
+    SNMPState.STARTING: State.OK,
+    SNMPState.ABSENT: State.CRIT,
+    SNMPState.UNAVAILABLE: State.CRIT,
+    SNMPState.DEFERRING: State.OK,
+    SNMPState.QUIESCED: State.OK,
+    SNMPState.UPDATING: State.WARN,
+    SNMPState.QUALIFIED: State.OK,
+}
+
+
+class Params(TypedDict):
+    condition: Mapping[str, int]
+    board_condition: Mapping[str, int]
+    board_status: Mapping[str, int]
+
+
+DEFAULT_PARAMETERS: Params = {
+    "condition": {value.value: state.value for value, state in _CONDITION_STATES.items()},
+    "board_condition": {value.value: state.value for value, state in _CONDITION_STATES.items()},
+    "board_status": {value.value: state.value for value, state in _BOARD_STATUS_STATES.items()},
 }
 
 
@@ -191,28 +191,44 @@ def discovery_hp_proliant_da_cntlr(section: ParsedSection) -> DiscoveryResult:
         yield from (Service(item=item) for item in section)
 
 
-def check_hp_proliant_da_cntlr(item: ControllerID, section: ParsedSection) -> CheckResult:
-    if not (subsection := section.get(item)):
+def check_hp_proliant_da_cntlr(
+    item: ControllerID, params: Params, section: ParsedSection
+) -> CheckResult:
+    if not (controller := section.get(item)):
         yield Result(state=State.UNKNOWN, summary="Controller not found in SNMP data")
         return
 
-    states: Mapping[str, SNMPCondition | SNMPState] = {
-        "Condition": subsection.cond,
-        "Board-Condition": subsection.b_cond,
-        "Board-Status": subsection.b_status,
+    # Rule merging is only applied to the top-level elements.
+    condition_states = {**DEFAULT_PARAMETERS["condition"], **params["condition"]}
+    board_condition_states = {
+        **DEFAULT_PARAMETERS["board_condition"],
+        **params["board_condition"],
     }
+    board_status_states = {**DEFAULT_PARAMETERS["board_status"], **params["board_status"]}
 
     yield Result(
-        state=State.worst(*(state.to_state() for state in states.values())),
-        summary=(
-            f"{', '.join(f'{label}: {state}' for label, state in states.items())} "
-            f"(Role: {subsection.role}, Model: {subsection.model}, Slot: {subsection.slot}, "
-            f"Serial: {subsection.serial})"
-        ),
-        details=OTHER_STATE_DESCRIPTION
-        if SNMPCondition.OTHER in states.values() or SNMPState.OTHER in states.values()
-        else None,
+        state=State(condition_states[controller.cond]),
+        summary=f"Condition: {controller.cond}",
     )
+    yield Result(
+        state=State(board_condition_states[controller.b_cond]),
+        summary=f"Board-Condition: {controller.b_cond}",
+    )
+    yield Result(
+        state=State(board_status_states[controller.b_status]),
+        summary=f"Board-Status: {controller.b_status.replace('_', ' ')}",
+    )
+
+    yield Result(
+        state=State.OK,
+        summary=(
+            f"Role: {controller.role}, Model: {controller.model}, "
+            f"Slot: {controller.slot}, Serial: {controller.serial}"
+        ),
+    )
+
+    if "other" in (controller.cond, controller.b_cond, controller.b_status):
+        yield Result(state=State.OK, notice=OTHER_STATE_DESCRIPTION)
 
 
 snmp_section_hp_proliant_da_cntlr = SimpleSNMPSection(
@@ -231,4 +247,6 @@ check_plugin_hp_proliant_da_cntlr = CheckPlugin(
     service_name="HW Controller %s",
     discovery_function=discovery_hp_proliant_da_cntlr,
     check_function=check_hp_proliant_da_cntlr,
+    check_default_parameters=DEFAULT_PARAMETERS,
+    check_ruleset_name="hp_proliant_da_cntlr",
 )

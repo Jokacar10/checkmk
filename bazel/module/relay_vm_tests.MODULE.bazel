@@ -1,0 +1,131 @@
+# The relay VM tests' runner (non-free/packages/cmk-relay-engine/cmk_relay_engine_tests/vm_tests):
+# the Ansible controller that drives the QEMU guests, and pycdlib for their
+# cloud-init seeds. A hub of its own, so the repo lock does not carry Ansible.
+# Its requirements live outside non-free/: the pip extension reads every hub's
+# file, also in the community tree, which has no non-free/.
+pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip.parse(
+    hub_name = "relay_vm_tests_requirements",
+    python_version = "3.15",
+    requirements_by_platform = {
+        "@//bazel/module/relay_vm_tests:requirements.txt": "linux_x86_64",
+    },
+)
+use_repo(pip, "relay_vm_tests_requirements")
+
+# The guest and site VM image of the Linux scenarios: Ubuntu 24.04's cloud
+# image, from a dated release directory (the "current" one changes daily).
+# TODO: mirror it on Nexus (UPSTREAM_MIRROR_URL) like the Windows test image.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "relay_vm_ubuntu_2404_cloud_image",
+    downloaded_file_path = "ubuntu-24.04-server-cloudimg-amd64.qcow2",
+    sha256 = "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
+    urls = ["https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img"],
+)
+
+# The AlmaLinux guests (SELinux enforcing): GenericCloud images from dated
+# builds. TODO: mirror them on Nexus too.
+http_file(
+    name = "relay_vm_almalinux_8_cloud_image",
+    downloaded_file_path = "almalinux-8-genericcloud.qcow2",
+    sha256 = "5c3f62b9649fd5649faaaa204c763d0ce671ba7a3012168f73a20df7a219d9c2",
+    urls = ["https://repo.almalinux.org/almalinux/8/cloud/x86_64/images/AlmaLinux-8-GenericCloud-8.10-20261123.x86_64.qcow2"],
+)
+
+http_file(
+    name = "relay_vm_almalinux_9_cloud_image",
+    downloaded_file_path = "almalinux-9-genericcloud.qcow2",
+    sha256 = "50e428e36083531995df84302268b95f0bf30db1d5e6b931f73dc40642dd77bb",
+    urls = ["https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-9.9-20261116.x86_64.qcow2"],
+)
+
+http_file(
+    name = "relay_vm_almalinux_10_cloud_image",
+    downloaded_file_path = "almalinux-10-genericcloud.qcow2",
+    sha256 = "845d3a4e41fde973bdbf9763b62a88538c1a1fadc2332a89f6ea01e2c17c78ee",
+    urls = ["https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-10.3-20261116.0.x86_64.qcow2"],
+)
+
+# ---- Windows scenarios -------------------------------------------------------
+# The Windows guest: a public Vagrant box
+# (gusztavvargadr/windows-server-2022-standard, Desktop Experience, Eval
+# licence, libvirt provider). Its box_0.img is a qcow2 that boots with EFI.
+# The runner sets up WSL2 and Pester 5 at test time (runner/windows_guest.py,
+# setup_wsl). TODO: mirror on Nexus; a prepared, cached image.
+#
+# Licensing (both boxes): they are Windows Server *evaluation* editions,
+# installed by the box author (github.com/gusztavvargadr/packer, Unlicense
+# for the Packer scripts only) from Microsoft's evaluation ISOs and
+# sysprep-generalized, so every test boot starts a fresh 180-day period.
+# Microsoft's terms (Windows Server 2025 license terms, 3.l.ii) allow
+# "evaluation (or test or demonstration) use" outside "a production
+# environment" and within the evaluation period, which our throwaway VMs
+# meet. Known risk: we did not get the evaluation copy from Microsoft but
+# a pre-installed one from a third party, and the terms forbid copying and
+# distributing instances. TODO: build the boxes ourselves with Packer from
+# evaluation ISOs we download from the Microsoft Evaluation Center, and let
+# Legal confirm that recurring CI tests count as evaluation use. A Nexus
+# mirror of the current boxes would add internal copies of that risk.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "relay_vm_windows_2022_box",
+    build_file_content = 'exports_files(["box_0.img"])\n',
+    sha256 = "68f3fb4c944779ab45fc14d1c3a1a366c190a01e5e73f571015cde1d94af05f2",
+    type = "tar.gz",
+    urls = ["https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/libvirt/amd64/vagrant.box"],
+)
+
+# Windows Server 2025: Server Core, the same kind of box.
+http_archive(
+    name = "relay_vm_windows_2025_box",
+    build_file_content = 'exports_files(["box_0.img"])\n',
+    sha256 = "62221cc290d74aaaf7a1a69190c631e84f34daf7a800215e8184f05885284b6e",
+    type = "tar.gz",
+    urls = ["https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2025-standard-core/versions/2607.0.0/providers/libvirt/amd64/vagrant.box"],
+)
+
+# EFI firmware for the Windows guest (the static QEMU ships SeaBIOS only):
+# Ubuntu's OVMF package, unpacked by vm_tests:ovmf. The archive's pool keeps
+# only the current version; Launchpad's librarian keeps superseded ones.
+http_file(
+    name = "relay_vm_ovmf_deb",
+    downloaded_file_path = "ovmf.deb",
+    sha256 = "78a6a3a4ffa666f1cb25e9069e4ec9270b5ceac7987b6eefc2674bd3f58a1473",
+    urls = [
+        "http://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ovmf_2024.02-2ubuntu0.10_all.deb",
+        "https://launchpad.net/ubuntu/+archive/primary/+files/ovmf_2024.02-2ubuntu0.10_all.deb",
+    ],
+)
+
+# Installed into the Windows guest by the runner (runner/windows_guest.py):
+# WSL 2.1.0 and Pester 5.6.1 (the MSI unit tests).
+http_file(
+    name = "relay_vm_wsl_msi",
+    downloaded_file_path = "wsl.2.1.0.0.x64.msi",
+    sha256 = "98ce1a184c2ad9dde7222385beeda112aae85c0fa79242b81d5b1a58e637f8af",
+    urls = ["https://github.com/microsoft/WSL/releases/download/2.1.0/wsl.2.1.0.0.x64.msi"],
+)
+
+http_file(
+    name = "relay_vm_pester_nupkg",
+    downloaded_file_path = "pester.5.6.1.nupkg",
+    sha256 = "37b3749f69accead67c366d81508977f62afc7cbb9c4db88c3a255a1f0b20da5",
+    urls = ["https://www.powershellgallery.com/api/v2/package/Pester/5.6.1"],
+)
+
+# The ansible.windows collection for Ansible's Windows modules, laid out as
+# ANSIBLE_COLLECTIONS_PATH expects.
+http_archive(
+    name = "relay_vm_ansible_windows",
+    add_prefix = "ansible_collections/ansible/windows",
+    build_file_content = """
+filegroup(name = "collection", srcs = glob(["**"]), visibility = ["//visibility:public"])
+exports_files(["ansible_collections/ansible/windows/MANIFEST.json"])
+""",
+    sha256 = "a9ccc618cde6865066d4ef0a25e2d1eb7b47a27ba5405e4e40263a9deacfd983",
+    type = "tar.gz",
+    urls = ["https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/ansible-windows-3.5.0.tar.gz"],
+)

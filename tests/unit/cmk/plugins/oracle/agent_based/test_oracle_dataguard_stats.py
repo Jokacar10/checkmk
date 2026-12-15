@@ -17,9 +17,10 @@ from cmk.agent_based.v2 import (
     StringTable,
     TableRow,
 )
-from cmk.checkengine.plugins import AgentBasedPlugins, CheckPluginName
+from cmk.plugins.oracle.agent_based.liboracle import Error
 from cmk.plugins.oracle.agent_based.oracle_dataguard_stats import (
-    inventory_oracle_dataguard_stats,
+    check_plugin_oracle_dataguard_stats,
+    inventorize_oracle_dataguard_stats,
     parse_oracle_dataguard_stats,
 )
 
@@ -64,13 +65,13 @@ _AGENT_OUTPUT = [
     ],
 )
 def test_discover_oracle_dataguard_stats(
-    agent_based_plugins: AgentBasedPlugins,
     string_table: StringTable,
     expected_result: DiscoveryResult,
 ) -> None:
-    check_plugin = agent_based_plugins.check_plugins[CheckPluginName("oracle_dataguard_stats")]
     section = parse_oracle_dataguard_stats(string_table)
-    assert sorted(check_plugin.discovery_function(section)) == expected_result
+    assert (
+        sorted(check_plugin_oracle_dataguard_stats.discovery_function(section)) == expected_result
+    )
 
 
 @pytest.mark.parametrize(
@@ -93,7 +94,7 @@ def test_discover_oracle_dataguard_stats(
                 Result(state=State.OK, summary="Apply finish time: 17 seconds"),
                 Metric("apply_finish_time", 17.0),
                 Result(state=State.OK, summary="Apply lag: 28 minutes 57 seconds"),
-                Metric("apply_lag", 1737.0),
+                Metric("database_apply_lag", 1737.0),
                 Result(state=State.OK, summary="Transport lag: 0 seconds"),
                 Metric("transport_lag", 0.0),
             ],
@@ -114,16 +115,14 @@ def test_discover_oracle_dataguard_stats(
     ],
 )
 def test_check_oracle_dataguard_stats(
-    agent_based_plugins: AgentBasedPlugins,
     string_table: StringTable,
     item: str,
     expected_result: CheckResult,
 ) -> None:
-    check_plugin = agent_based_plugins.check_plugins[CheckPluginName("oracle_dataguard_stats")]
     section = parse_oracle_dataguard_stats(string_table)
     assert (
         list(
-            check_plugin.check_function(
+            check_plugin_oracle_dataguard_stats.check_function(
                 item=item, params={"missing_apply_lag_state": 2}, section=section
             )
         )
@@ -178,10 +177,30 @@ def test_check_oracle_dataguard_stats(
         ),
     ],
 )
-def test_inventory_oracle_dataguard_stats(
+def test_inventorize_oracle_dataguard_stats(
     string_table: StringTable, expected_result: InventoryResult
 ) -> None:
     assert (
-        list(inventory_oracle_dataguard_stats(parse_oracle_dataguard_stats(string_table)))
+        list(inventorize_oracle_dataguard_stats(parse_oracle_dataguard_stats(string_table)))
         == expected_result
     )
+
+
+_FAILURE = [["TESTDB", "FAILURE", "ORA-00942: table or view does not exist"]]
+
+
+def test_failure_row_is_kept_under_the_instance_name() -> None:
+    assert parse_oracle_dataguard_stats(_FAILURE) == {
+        "TESTDB": Error("ORA-00942: table or view does not exist")
+    }
+
+
+def test_discover_skips_failure_row() -> None:
+    section = parse_oracle_dataguard_stats(_AGENT_OUTPUT + _FAILURE)
+    assert "TESTDB" not in {
+        s.item for s in check_plugin_oracle_dataguard_stats.discovery_function(section)
+    }
+
+
+def test_inventory_skips_failure_row() -> None:
+    assert not list(inventorize_oracle_dataguard_stats(parse_oracle_dataguard_stats(_FAILURE)))

@@ -531,8 +531,8 @@ private:
 
 /// Converts string to UTF-8 with error code
 /// Returns empty string on error.
-inline std::string ToUtf8(const std::wstring_view src,
-                          unsigned long &error_code) noexcept;
+std::string ToUtf8(const std::wstring_view src,
+                   unsigned long &error_code) noexcept;
 
 /// Converts to UTF-8 drops error code
 /// This default API used. In most cases we could treat malformed UTF-8 as empty
@@ -540,6 +540,24 @@ inline std::string ToUtf8(const std::wstring_view src,
 inline std::string ToUtf8(const std::wstring_view src) noexcept {
     unsigned long _ = 0;
     return ToUtf8(src, _);
+}
+
+/// Converts  CP to UTF-8
+inline std::string oemToUtf8(
+    std::string_view oem, std::optional<UINT> cp_opt = std::nullopt) noexcept {
+    UINT cp = cp_opt.has_value() ? *cp_opt : GetConsoleCP();
+
+    auto wlen = MultiByteToWideChar(cp, 0, oem.data(), -1, nullptr, 0);
+    if (wlen == 0) {
+        return {};
+    }
+
+    auto wide = std::make_unique<wchar_t[]>(wlen);
+    if (MultiByteToWideChar(cp, 0, oem.data(), -1, wide.get(), wlen) > 0) {
+        return ToUtf8(wide.get());
+    }
+
+    return {};
 }
 
 inline std::string ToUtf8(std::string_view src) noexcept {
@@ -1015,7 +1033,33 @@ InternalUser CreateCmaUserInGroup(const std::wstring &group_name) noexcept;
 InternalUser CreateCmaUserInGroup(const std::wstring &group_name,
                                   std::wstring_view prefix) noexcept;
 bool RemoveCmaUser(const std::wstring &user_name) noexcept;
-std::wstring GenerateRandomString(size_t max_length) noexcept;
+/// Build a random password that satisfies the complexity requirement
+///
+/// The password holds at least one upper case letter, one lower case letter,
+/// one digit and one special character.
+///
+/// Parameters:
+///     length: the number of characters. A length below four yields the four
+///         characters of the categories and nothing more.
+std::wstring GeneratePassword(size_t length) noexcept;
+
+/// Return the password length to use for an account policy minimum
+///
+/// Parameters:
+///     policy_min: the minimum the account policy reports, 0 when the policy
+///         could not be read.
+///
+/// Returns:
+///     The minimum plus a margin, raised to a floor of 20 characters and
+///     capped at the 256 characters 'NetUserAdd' accepts.
+uint32_t CmaPasswordLength(uint32_t policy_min) noexcept;
+
+/// Build the password of the temporary user of "Run As Local Group"
+///
+/// Parameters:
+///     policy_min: the minimum the account policy reports, as
+///         'uc::LdapControl::minPasswordLength' returns it.
+std::wstring GenerateCmaUserPassword(uint32_t policy_min) noexcept;
 std::wstring GenerateCmaUserNameInGroup(std::wstring_view group) noexcept;
 std::wstring GenerateCmaUserNameInGroup(std::wstring_view group,
                                         std::wstring_view prefix) noexcept;
@@ -1128,12 +1172,23 @@ AdapterInfoStore GetAdapterInfoStore();
 /// https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.performancecounter.instancename?view=dotnet-plat-ext-8.0
 std::wstring MangleNameForPerfCounter(std::wstring_view name) noexcept;
 
+////
+//// Helper functions for service providers
+////
+
+std::string ReplaceBlankLineWithSeparator(std::string const &raw,
+                                          std::string_view separator);
+
 struct OsInfo {
     std::wstring name;
     std::wstring version;
 };
 
 std::optional<OsInfo> GetOsInfo();
+
+std::optional<std::tm> GetTimeAsTm(
+    std::chrono::system_clock::time_point time_point);
+std::optional<std::wstring> FindUserName(const PSID sid);
 }  // namespace wtools
 
 #endif  // WTOOLS_H

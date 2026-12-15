@@ -3,44 +3,57 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import json
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, NamedTuple, TypeVar
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, NamedTuple
 
 import cmk.ccc.version as cmk_version
 from cmk.automations import results
+from cmk.automations.internal import AutomationID, AutomationResult
 from cmk.automations.results import SetAutochecksInput
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.checkengine.discovery import DiscoverySettings
 from cmk.checkengine.plugins import CheckPluginName
+from cmk.diagnostics.automation_types import CreateDiagnosticsDumpV2Result
+from cmk.events.notification_result import NotificationContext
 from cmk.gui.hooks import request_memoize
 from cmk.gui.i18n import _
-from cmk.gui.watolib.activate_changes import sync_changes_before_remote_automation
+from cmk.gui.watolib.activate_changes import (
+    sync_changes_from_active_config_before_remote_automation,
+)
 from cmk.gui.watolib.automations import (
     check_mk_local_automation_serialized,
     check_mk_remote_automation_serialized,
     get_local_automation_failure_message,
-    LocalAutomationConfig,
     MKAutomationException,
-    RemoteAutomationConfig,
 )
-from cmk.gui.watolib.hosts_and_folders import collect_all_hosts
-from cmk.utils.diagnostics import DiagnosticsCLParameters
-from cmk.utils.labels import HostLabel, Labels
-from cmk.utils.notify import NotificationContext
-from cmk.utils.rulesets.ruleset_matcher import RuleSpec
+from cmk.gui.watolib.host_attributes import CollectedHostAttributes
+from cmk.gui.watolib.hosts_and_folders import collect_all_hosts, FolderTree
+from cmk.ruleset_matcher.conditions import ServiceID
+from cmk.ruleset_matcher.labels import HostLabel, Labels
+from cmk.ruleset_matcher.matcher import RulesetName, RuleSpec
+from cmk.utils.automation_config import LocalAutomationConfig, RemoteAutomationConfig
 from cmk.utils.servicename import Item, ServiceName
 
 
 class AutomationResponse(NamedTuple):
-    command: str
-    serialized_result: results.SerializedResult
+    command: AutomationID
+    serialized_result: str
     local: bool
     cmdline: Iterable[str]
 
 
+def _hosts_collected_only_for_restart_and_reload() -> Mapping[HostName, CollectedHostAttributes]:
+    # The hooks handed the hosts are only called on a restart or a reload of the core.
+    raise MKGeneralException("Only the restart and the reload automation collect the hosts")
+
+
 def _automation_serialized(
-    command: str,
+    command: AutomationID,
     *,
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
     args: Sequence[str] | None = None,
@@ -51,6 +64,9 @@ def _automation_serialized(
     non_blocking_http: bool = False,
     force_cli_interface: bool = False,
     debug: bool,
+    collect_hosts: Callable[
+        [], Mapping[HostName, CollectedHostAttributes]
+    ] = _hosts_collected_only_for_restart_and_reload,
 ) -> AutomationResponse:
     if args is None:
         args = []
@@ -63,8 +79,9 @@ def _automation_serialized(
             stdin_data=stdin_data,
             timeout=timeout,
             force_cli_interface=force_cli_interface,
+            for_cmk_version=cmk_version.__version__,
             debug=debug,
-            collect_all_hosts=collect_all_hosts,
+            collect_all_hosts=collect_hosts,
         )
         return AutomationResponse(
             command=command,
@@ -82,7 +99,13 @@ def _automation_serialized(
             indata=indata,
             stdin_data=stdin_data,
             timeout=timeout,
-            sync=sync_changes_before_remote_automation if sync else lambda site_id, debug: None,
+            # Syncing starts an activation, which needs a tree; the automation
+            # wrappers are handed none, so the sync builds its own.
+            sync=(
+                sync_changes_from_active_config_before_remote_automation
+                if sync
+                else lambda site_id, debug: None  # noqa: ARG005
+            ),
             non_blocking_http=non_blocking_http,
             debug=debug,
         ),
@@ -114,15 +137,12 @@ def _automation_failure(
     )
 
 
-_ResultType = TypeVar("_ResultType", bound=results.ABCAutomationResult)
-
-
-def _deserialize(
+def _deserialize[ResultType: AutomationResult](
     response: AutomationResponse,
-    result_type: type[_ResultType],
+    result_type: type[ResultType],
     *,
     debug: bool,
-) -> _ResultType:
+) -> ResultType:
     try:
         return result_type.deserialize(response.serialized_result)
     except SyntaxError as excpt:
@@ -168,7 +188,7 @@ def discovery(
 ) -> results.ServiceDiscoveryResult:
     return _deserialize(
         _automation_serialized(
-            "service-discovery",
+            AutomationID("service-discovery"),
             automation_config=automation_config,
             args=[
                 *(("@scan",) if scan else ()),
@@ -193,7 +213,7 @@ def special_agent_discovery_preview(
 ) -> results.SpecialAgentDiscoveryPreviewResult:
     return _deserialize(
         _automation_serialized(
-            "special-agent-discovery-preview",
+            AutomationID("special-agent-discovery-preview"),
             automation_config=automation_config,
             args=None,
             stdin_data=special_agent_preview_input.serialize(
@@ -219,7 +239,7 @@ def local_discovery_preview(
 ) -> results.ServiceDiscoveryPreviewResult:
     return _deserialize(
         _automation_serialized(
-            "service-discovery-preview",
+            AutomationID("service-discovery-preview"),
             automation_config=LocalAutomationConfig(),
             args=[
                 *(("@nofetch",) if prevent_fetching else ()),
@@ -236,7 +256,7 @@ def local_discovery_preview(
 def autodiscovery(*, debug: bool) -> results.AutodiscoveryResult:
     return _deserialize(
         _automation_serialized(
-            "autodiscovery",
+            AutomationID("autodiscovery"),
             automation_config=LocalAutomationConfig(),
             debug=debug,
         ),
@@ -253,7 +273,7 @@ def set_autochecks_v2(
 ) -> results.SetAutochecksV2Result:
     return _deserialize(
         _automation_serialized(
-            "set-autochecks-v2",
+            AutomationID("set-autochecks-v2"),
             automation_config=automation_config,
             args=None,
             stdin_data=checks.serialize(),
@@ -273,7 +293,7 @@ def update_host_labels(
 ) -> results.UpdateHostLabelsResult:
     return _deserialize(
         _automation_serialized(
-            "update-host-labels",
+            AutomationID("update-host-labels"),
             automation_config=automation_config,
             args=[host_name],
             indata={label.name: label.to_dict() for label in host_labels},
@@ -292,7 +312,7 @@ def rename_hosts(
 ) -> results.RenameHostsResult:
     return _deserialize(
         _automation_serialized(
-            "rename-hosts",
+            AutomationID("rename-hosts"),
             automation_config=automation_config,
             indata=name_pairs,
             non_blocking_http=True,
@@ -312,7 +332,7 @@ def get_services_labels(
 ) -> results.GetServicesLabelsResult:
     return _deserialize(
         _automation_serialized(
-            "get-services-labels",
+            AutomationID("get-services-labels"),
             automation_config=automation_config,
             args=[host_name, *service_names],
             debug=debug,
@@ -327,7 +347,7 @@ def get_service_name(
 ) -> results.GetServiceNameResult:
     return _deserialize(
         _automation_serialized(
-            "get-service-name",
+            AutomationID("get-service-name"),
             automation_config=LocalAutomationConfig(),
             args=[host_name, str(check_plugin_name), repr(item)],
             debug=debug,
@@ -346,7 +366,7 @@ def analyse_service(
 ) -> results.AnalyseServiceResult:
     return _deserialize(
         _automation_serialized(
-            "analyse-service",
+            AutomationID("analyse-service"),
             automation_config=automation_config,
             args=[host_name, service_name],
             debug=debug,
@@ -364,7 +384,7 @@ def analyse_host(
 ) -> results.AnalyseHostResult:
     return _deserialize(
         _automation_serialized(
-            "analyse-host",
+            AutomationID("analyse-host"),
             automation_config=automation_config,
             args=[host_name],
             debug=debug,
@@ -374,21 +394,22 @@ def analyse_host(
     )
 
 
-def analyze_host_rule_matches(
+def analyze_host_rulesets(
     host_name: HostName,
-    rules: Sequence[Sequence[RuleSpec]],
+    rulesets: Mapping[RulesetName, Sequence[RuleSpec]],
     *,
     debug: bool,
-) -> results.AnalyzeHostRuleMatchesResult:
+) -> results.AnalyzeHostRulesetsResult:
+    """Which rules of each ruleset match the host, with one automation call for all of them"""
     return _deserialize(
         _automation_serialized(
-            "analyze-host-rule-matches",
+            AutomationID("analyze-host-rulesets"),
             automation_config=LocalAutomationConfig(),
             args=[host_name],
-            indata=rules,
+            indata=rulesets,
             debug=debug,
         ),
-        results.AnalyzeHostRuleMatchesResult,
+        results.AnalyzeHostRulesetsResult,
         debug=debug,
     )
 
@@ -399,14 +420,20 @@ def analyze_service_rule_matches(
     service_labels: Labels,
     rules: Sequence[Sequence[RuleSpec]],
     *,
+    service_id: ServiceID | None,
     debug: bool,
 ) -> results.AnalyzeServiceRuleMatchesResult:
+    """Ask which of these rules match a service
+
+    Services that have an identity pass it as `service_id`, so that a rule naming
+    identities is matched the way the monitoring matches it.
+    """
     return _deserialize(
         _automation_serialized(
-            "analyze-service-rule-matches",
+            AutomationID("analyze-service-rule-matches"),
             automation_config=LocalAutomationConfig(),
             args=[host_name, service_or_item],
-            indata=(rules, service_labels),
+            indata=(rules, service_labels, service_id),
             debug=debug,
         ),
         results.AnalyzeServiceRuleMatchesResult,
@@ -419,13 +446,52 @@ def analyze_host_rule_effectiveness(
 ) -> results.AnalyzeHostRuleEffectivenessResult:
     return _deserialize(
         _automation_serialized(
-            "analyze-host-rule-effectiveness",
+            AutomationID("analyze-host-rule-effectiveness"),
             automation_config=LocalAutomationConfig(),
             args=[],
             indata=rules,
             debug=debug,
         ),
         results.AnalyzeHostRuleEffectivenessResult,
+        debug=debug,
+    )
+
+
+def analyze_host_rule_matching_hosts(
+    rules: Sequence[RuleSpec], host_names: Sequence[HostName], *, debug: bool
+) -> results.AnalyzeHostRuleMatchingHostsResult:
+    return _deserialize(
+        _automation_serialized(
+            AutomationID("analyze-host-rule-matching-hosts"),
+            automation_config=LocalAutomationConfig(),
+            args=[],
+            indata=(rules, host_names),
+            debug=debug,
+        ),
+        results.AnalyzeHostRuleMatchingHostsResult,
+        debug=debug,
+    )
+
+
+def analyze_host_rulesets_ineffective_rules(
+    rulesets: Mapping[RulesetName, Sequence[RuleSpec]],
+    *,
+    host_names: Sequence[HostName] | None = None,
+    debug: bool,
+) -> results.AnalyzeHostRulesetsIneffectiveRulesResult:
+    """The rules of each ruleset matching no host, with one automation call for all of them
+
+    Only the given hosts take part in the matching, all configured hosts without them.
+    """
+    return _deserialize(
+        _automation_serialized(
+            AutomationID("analyze-host-rulesets-ineffective-rules"),
+            automation_config=LocalAutomationConfig(),
+            args=[],
+            indata=(host_names, rulesets),
+            debug=debug,
+        ),
+        results.AnalyzeHostRulesetsIneffectiveRulesResult,
         debug=debug,
     )
 
@@ -437,7 +503,7 @@ def delete_hosts(
 ) -> results.DeleteHostsResult:
     return _deserialize(
         _automation_serialized(
-            "delete-hosts",
+            AutomationID("delete-hosts"),
             automation_config=automation_config,
             args=host_names,
             debug=debug,
@@ -447,26 +513,42 @@ def delete_hosts(
     )
 
 
-def restart(hosts_to_update: Sequence[HostName] | None, *, debug: bool) -> results.RestartResult:
+def restart(
+    hosts_to_update: Sequence[HostName] | None,
+    *,
+    tree: FolderTree,
+    timeout: int | None,
+    debug: bool,
+) -> results.RestartResult:
     return _deserialize(
         _automation_serialized(
-            "restart",
+            AutomationID("restart"),
             automation_config=LocalAutomationConfig(),
             args=hosts_to_update,
+            timeout=timeout,
             debug=debug,
+            collect_hosts=lambda: collect_all_hosts(tree),
         ),
         results.RestartResult,
         debug=debug,
     )
 
 
-def reload(hosts_to_update: Sequence[HostName] | None, *, debug: bool) -> results.ReloadResult:
+def reload(
+    hosts_to_update: Sequence[HostName] | None,
+    *,
+    tree: FolderTree,
+    timeout: int | None,
+    debug: bool,
+) -> results.ReloadResult:
     return _deserialize(
         _automation_serialized(
-            "reload",
+            AutomationID("reload"),
             automation_config=LocalAutomationConfig(),
             args=hosts_to_update,
+            timeout=timeout,
             debug=debug,
+            collect_hosts=lambda: collect_all_hosts(tree),
         ),
         results.ReloadResult,
         debug=debug,
@@ -480,11 +562,11 @@ def get_configuration(
 ) -> results.GetConfigurationResult:
     return _deserialize(
         _automation_serialized(
-            "get-configuration",
+            AutomationID("get-configuration"),
             automation_config=LocalAutomationConfig(),
             indata=config_var_names,
-            # We must not call this through the automation helper,
-            # see automation call execution.
+            # Don't depend on the automation helper: a fresh GUI process may need
+            # this while the helper is (re)starting, e.g. during `omd reload`.
             force_cli_interface=True,
             debug=debug,
         ),
@@ -496,7 +578,7 @@ def get_configuration(
 def update_merged_password_file(*, debug: bool) -> results.UpdatePasswordsMergedFileResult:
     return _deserialize(
         _automation_serialized(
-            "update-passwords-merged-file",
+            AutomationID("update-passwords-merged-file"),
             automation_config=LocalAutomationConfig(),
             debug=debug,
         ),
@@ -508,7 +590,7 @@ def update_merged_password_file(*, debug: bool) -> results.UpdatePasswordsMerged
 def get_check_information(*, debug: bool) -> results.GetCheckInformationResult:
     return _deserialize(
         _automation_serialized(
-            "get-check-information",
+            AutomationID("get-check-information"),
             automation_config=LocalAutomationConfig(),
             debug=debug,
         ),
@@ -518,7 +600,7 @@ def get_check_information(*, debug: bool) -> results.GetCheckInformationResult:
 
 
 @request_memoize()
-def get_check_information_cached(*, debug: bool) -> Mapping[CheckPluginName, Mapping[str, str]]:
+def get_check_information_cached(*, debug: bool) -> Mapping[CheckPluginName, Mapping[str, object]]:
     raw_check_dict = get_check_information(debug=debug).plugin_infos
     return {CheckPluginName(name): info for name, info in sorted(raw_check_dict.items())}
 
@@ -526,7 +608,7 @@ def get_check_information_cached(*, debug: bool) -> Mapping[CheckPluginName, Map
 def _get_section_information(*, debug: bool) -> results.GetSectionInformationResult:
     return _deserialize(
         _automation_serialized(
-            "get-section-information",
+            AutomationID("get-section-information"),
             automation_config=LocalAutomationConfig(),
             debug=debug,
         ),
@@ -552,7 +634,7 @@ def scan_parents(
 ) -> results.ScanParentsResult:
     return _deserialize(
         _automation_serialized(
-            "scan-parents",
+            AutomationID("scan-parents"),
             automation_config=automation_config,
             args=[
                 str(timeout),
@@ -576,7 +658,7 @@ def diag_special_agent(
 ) -> results.DiagSpecialAgentResult:
     return _deserialize(
         _automation_serialized(
-            "diag-special-agent",
+            AutomationID("diag-special-agent"),
             automation_config=automation_config,
             args=None,
             stdin_data=diag_special_agent_input.serialize(
@@ -597,7 +679,7 @@ def ping_host(
 ) -> results.PingHostResult:
     return _deserialize(
         _automation_serialized(
-            "ping-host",
+            AutomationID("ping-host"),
             automation_config=automation_config,
             args=None,
             stdin_data=ping_host_input.serialize(
@@ -619,7 +701,7 @@ def diag_host(
 ) -> results.DiagHostResult:
     return _deserialize(
         _automation_serialized(
-            "diag-host",
+            AutomationID("diag-host"),
             automation_config=automation_config,
             args=[host_name, test, *args],
             debug=debug,
@@ -637,7 +719,7 @@ def diag_cmk_agent(
 ) -> results.DiagCmkAgentResult:
     return _deserialize(
         _automation_serialized(
-            "diag-cmk-agent",
+            AutomationID("diag-cmk-agent"),
             automation_config=automation_config,
             args=None,
             stdin_data=diag_cmk_agent_input.serialize(
@@ -646,6 +728,27 @@ def diag_cmk_agent(
             debug=debug,
         ),
         results.DiagCmkAgentResult,
+        debug=debug,
+    )
+
+
+def diag_snmp(
+    automation_config: LocalAutomationConfig | RemoteAutomationConfig,
+    diag_snmp_input: results.DiagSnmpInput,
+    *,
+    debug: bool,
+) -> results.DiagSnmpResult:
+    return _deserialize(
+        _automation_serialized(
+            AutomationID("diag-snmp"),
+            automation_config=automation_config,
+            args=None,
+            stdin_data=diag_snmp_input.serialize(
+                cmk_version.Version.from_str(cmk_version.__version__)
+            ),
+            debug=debug,
+        ),
+        results.DiagSnmpResult,
         debug=debug,
     )
 
@@ -660,7 +763,7 @@ def active_check(
 ) -> results.ActiveCheckResult:
     return _deserialize(
         _automation_serialized(
-            "active-check",
+            AutomationID("active-check"),
             automation_config=automation_config,
             args=[host_name, check_type, item],
             sync=False,
@@ -678,7 +781,7 @@ def update_dns_cache(
 ) -> results.UpdateDNSCacheResult:
     return _deserialize(
         _automation_serialized(
-            "update-dns-cache",
+            AutomationID("update-dns-cache"),
             automation_config=automation_config,
             debug=debug,
         ),
@@ -693,13 +796,15 @@ def get_agent_output(
     agent_type: str,
     timeout: int | None,
     *,
+    cached: bool,
     debug: bool,
 ) -> results.GetAgentOutputResult:
     return _deserialize(
         _automation_serialized(
-            "get-agent-output",
+            AutomationID("get-agent-output"),
             automation_config=automation_config,
-            args=[host_name, agent_type],
+            # Keep the directive trailing: older versions ignore extra arguments.
+            args=[host_name, agent_type, *(("@cached",) if cached else ())],
             timeout=timeout,
             debug=debug,
         ),
@@ -713,7 +818,7 @@ def notification_replay(
 ) -> results.NotificationReplayResult:
     return _deserialize(
         _automation_serialized(
-            "notification-replay",
+            AutomationID("notification-replay"),
             automation_config=LocalAutomationConfig(),
             args=[str(notification_number)],
             debug=debug,
@@ -728,7 +833,7 @@ def notification_analyse(
 ) -> results.NotificationAnalyseResult:
     return _deserialize(
         _automation_serialized(
-            "notification-analyse",
+            AutomationID("notification-analyse"),
             automation_config=LocalAutomationConfig(),
             args=[str(notification_number)],
             debug=debug,
@@ -746,7 +851,7 @@ def notification_test(
 ) -> results.NotificationTestResult:
     return _deserialize(
         _automation_serialized(
-            "notification-test",
+            AutomationID("notification-test"),
             automation_config=LocalAutomationConfig(),
             args=[json.dumps(raw_context), dispatch],
             debug=debug,
@@ -759,7 +864,7 @@ def notification_test(
 def notification_get_bulks(*, only_ripe: bool, debug: bool) -> results.NotificationGetBulksResult:
     return _deserialize(
         _automation_serialized(
-            "notification-get-bulks",
+            AutomationID("notification-get-bulks"),
             automation_config=LocalAutomationConfig(),
             args=[str(int(only_ripe))],
             debug=debug,
@@ -769,23 +874,23 @@ def notification_get_bulks(*, only_ripe: bool, debug: bool) -> results.Notificat
     )
 
 
-def create_diagnostics_dump(
+def create_diagnostics_dump_v2(
     automation_config: LocalAutomationConfig | RemoteAutomationConfig,
-    serialized_params: DiagnosticsCLParameters,
+    serialized_selection: str,
     timeout: int,
     *,
     debug: bool,
-) -> results.CreateDiagnosticsDumpResult:
+) -> CreateDiagnosticsDumpV2Result:
     return _deserialize(
         _automation_serialized(
-            "create-diagnostics-dump",
+            AutomationID("create-diagnostics-dump-v2"),
             automation_config=automation_config,
-            args=serialized_params,
+            args=[serialized_selection],
             timeout=timeout,
             non_blocking_http=True,
             debug=debug,
         ),
-        results.CreateDiagnosticsDumpResult,
+        CreateDiagnosticsDumpV2Result,
         debug=debug,
     )
 
@@ -798,7 +903,7 @@ def bake_agents(
 ) -> results.BakeAgentsResult:
     return _deserialize(
         _automation_serialized(
-            "bake-agents",
+            AutomationID("bake-agents"),
             automation_config=LocalAutomationConfig(),
             indata="" if indata is None else indata,
             force_cli_interface=force_automation_cli_interface,
@@ -809,12 +914,24 @@ def bake_agents(
     )
 
 
+def bakery_changed_targets(*, debug: bool) -> results.BakeryChangedTargetsResult:
+    return _deserialize(
+        _automation_serialized(
+            AutomationID("bakery-changed-targets"),
+            automation_config=LocalAutomationConfig(),
+            debug=debug,
+        ),
+        results.BakeryChangedTargetsResult,
+        debug=debug,
+    )
+
+
 def find_unknown_check_parameter_rule_sets(
     *, debug: bool
 ) -> results.UnknownCheckParameterRuleSetsResult:
     return _deserialize(
         _automation_serialized(
-            "find-unknown-check-parameter-rule-sets",
+            AutomationID("find-unknown-check-parameter-rule-sets"),
             automation_config=LocalAutomationConfig(),
             debug=debug,
         ),

@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_db2_sortoverflow():
+def _item_spec_db2_sortoverflow() -> TextInput:
     return TextInput(
         title=_("Instance"), help=_("DB2 instance followed by database name, e.g db2taddm:CMDBS1")
     )
 
 
-def _parameter_valuespec_db2_sortoverflow():
+def _parameter_valuespec_db2_sortoverflow() -> Dictionary:
     return Dictionary(
         help=_("This rule allows you to set percentual limits for sort overflows."),
         elements=[
@@ -43,6 +43,6 @@ rulespec_registry.register(
         item_spec=_item_spec_db2_sortoverflow,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_db2_sortoverflow,
-        title=lambda: _("DB2 Sort Overflow"),
+        title=lambda: _("DB2 sort overflow"),
     )
 )

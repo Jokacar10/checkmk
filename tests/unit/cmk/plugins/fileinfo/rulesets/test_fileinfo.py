@@ -6,7 +6,7 @@
 import pytest
 
 from cmk.ccc.version import Edition
-from cmk.gui.utils.rule_specs.legacy_converter import convert_to_legacy_rulespec
+from cmk.gui.rule_specs.legacy_converter import convert_to_legacy_rulespec
 from cmk.plugins.fileinfo.rulesets.fileinfo import rule_spec_fileinfo
 
 
@@ -43,6 +43,8 @@ from cmk.plugins.fileinfo.rulesets.fileinfo import rule_spec_fileinfo
     ],
 )
 def test_rule_spec_fileinfo_migration_validation(rule: dict[str, object]) -> None:
-    validating_rule_spec = convert_to_legacy_rulespec(rule_spec_fileinfo, Edition.CRE, lambda x: x)
+    validating_rule_spec = convert_to_legacy_rulespec(
+        rule_spec_fileinfo, Edition.COMMUNITY, lambda x: x
+    )
     validating_rule_spec.valuespec.validate_datatype(rule, "")
     validating_rule_spec.valuespec.validate_value(rule, "")

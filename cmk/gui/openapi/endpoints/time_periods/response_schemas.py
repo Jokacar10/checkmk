@@ -112,11 +112,11 @@ class TimePeriodResponse(Linkable):
 
 
 class TimePeriodResponseCollection(DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "time_period",
         description="The domain type of the objects in the collection.",
     )
-    value = fields.List(
+    value = fields.List(  # type: ignore[mutable-override]
         fields.Nested(TimePeriodResponse),
         description="A list of time period objects.",
         example=[

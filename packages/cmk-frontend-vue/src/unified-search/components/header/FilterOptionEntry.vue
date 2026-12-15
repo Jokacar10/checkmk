@@ -4,12 +4,10 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkTag from 'cmk-ui-library/components/CmkTag.vue'
+import { untranslated } from 'cmk-ui-library/lib/i18n'
+import { immediateWatch } from 'cmk-ui-library/lib/watch'
 import { useTemplateRef } from 'vue'
-
-import { untranslated } from '@/lib/i18n'
-import { immediateWatch } from '@/lib/watch'
-
-import CmkChip from '@/components/CmkChip.vue'
 
 import type { FilterOption } from '@/unified-search/providers/search-utils.types'
 
@@ -37,11 +35,11 @@ immediateWatch(
   <li role="option">
     <button ref="filter-focus" :class="{ active }">
       <span>
-        <CmkChip
+        <CmkTag
           :color="option.type === 'provider' ? 'success' : 'default'"
           :content="untranslated(option.value)"
           size="small"
-        ></CmkChip
+        ></CmkTag
       ></span>
       <span>{{ option.title }}</span>
     </button>
@@ -69,6 +67,7 @@ li {
 
     /* stylelint-disable-next-line checkmk/vue-bem-naming-convention */
     &:hover,
+    /* stylelint-disable-next-line checkmk/vue-bem-naming-convention */
     &.active {
       color: var(--success);
     }

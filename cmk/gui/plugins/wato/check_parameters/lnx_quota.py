@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Checkbox, Dictionary, TextInput
 
 
-def _item_spec_lnx_quota():
+def _item_spec_lnx_quota() -> TextInput:
     return TextInput(
-        title=_("filesystem"),
-        help=_("Name of filesystem with quotas enabled"),
+        title=_("file system"),
+        help=_("Name of file system with quotas enabled"),
     )
 
 
-def _parameter_valuespec_lnx_quota():
+def _parameter_valuespec_lnx_quota() -> Dictionary:
     return Dictionary(
         optional_keys=False,
         elements=[

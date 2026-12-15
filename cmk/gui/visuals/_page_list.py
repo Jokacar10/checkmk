@@ -8,8 +8,9 @@
 from collections.abc import Callable, Iterable
 
 from cmk.ccc.user import UserId
+from cmk.gui.config import Config
 from cmk.gui.exceptions import MKAuthException, MKUserError
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html
 from cmk.gui.htmllib.tag_rendering import HTMLContent
 from cmk.gui.http import request
@@ -25,22 +26,17 @@ from cmk.gui.page_menu import (
 )
 from cmk.gui.pagetypes import customize_page_menu
 from cmk.gui.table import Table, table_element
-from cmk.gui.type_defs import HTTPVariables, Icon, VisualName, VisualTypeName
-from cmk.gui.user_async_replication import user_profile_async_replication_page
-from cmk.gui.utils.flashed_messages import flash, get_flashed_messages
+from cmk.gui.type_defs import VisualName, VisualPublic, VisualTypeName
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    make_confirm_link,
-    makeactionuri,
-    makeuri,
-    makeuri_contextless,
-    urlencode,
-)
 from cmk.gui.visuals.type import visual_type_registry
+from cmk.gui.watolib.profile_replication import start_profile_replication_job
 from cmk.mkp_tool import PackageName
+from cmk.web.utils.confirm_links import make_confirm_delete_link, make_confirm_link
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash, get_flashed_messages
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import HTTPVariable, makeactionuri, makeuri, makeuri_contextless, urlencode
 
 from ._breadcrumb import visual_page_breadcrumb
 from ._store import (
@@ -61,6 +57,7 @@ def page_list(
     title: str,
     visuals: dict[tuple[UserId, VisualName], TVisual],
     user_permissions: UserPermissions,
+    config: Config,
     custom_columns: Iterable[tuple[HTMLContent, Callable[[TVisual], HTMLContent]]] | None = None,
     render_custom_buttons: Callable[[VisualName, TVisual], None] | None = None,
     render_custom_columns: Callable[[Table, VisualName, TVisual], None] | None = None,
@@ -80,21 +77,36 @@ def page_list(
 
     visual_type = visual_type_registry[what]()
     visual_plural_title = visual_type.plural_title.title()
+    topic_entries = []
+
+    if what == "dashboards":
+        topic_entries.append(
+            PageMenuEntry(
+                title=_("Add dashboard"),
+                icon_name=StaticIcon(IconNames.new),
+                item=make_simple_link("dashboard.py?mode=create"),
+                is_shortcut=True,
+                is_suggested=True,
+            )
+        )
+    else:
+        topic_entries.append(
+            PageMenuEntry(
+                title=_("Add %(title)s") % {"title": visual_type.title},
+                icon_name=StaticIcon(IconNames.new),
+                item=make_simple_link("create_%s.py" % what_s),
+                is_shortcut=True,
+                is_suggested=True,
+            )
+        )
+
     current_type_dropdown = PageMenuDropdown(
         name=what,
         title=visual_plural_title,
         topics=[
             PageMenuTopic(
                 title=visual_plural_title,
-                entries=[
-                    PageMenuEntry(
-                        title=_("Add %s") % visual_type.title,
-                        icon_name="new",
-                        item=make_simple_link("create_%s.py" % what_s),
-                        is_shortcut=True,
-                        is_suggested=True,
-                    ),
-                ]
+                entries=topic_entries
                 + (list(custom_page_menu_entries()) if custom_page_menu_entries else []),
             ),
         ],
@@ -108,14 +120,28 @@ def page_list(
 
     _add_doc_references(page_menu, what, visual_plural_title)
 
-    make_header(html, title, breadcrumb, page_menu)
+    make_header(
+        html,
+        title=title,
+        breadcrumb=breadcrumb,
+        page_menu=page_menu,
+        debug=config.debug,
+        lang=user.language,
+        inject_js_profiling_code=config.inject_js_profiling_code,
+        load_frontend_vue=config.load_frontend_vue,
+        custom_style_sheet=config.custom_style_sheet,
+        screenshotmode=config.screenshotmode,
+        inline_help_as_text=user.inline_help_as_text,
+        hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+        user_role_ids=user.role_ids,
+    )
 
     for message in get_flashed_messages():
         html.show_message(message.msg)
 
     # Deletion of visuals
     delname = request.var("_delete")
-    if delname and transactions.check_transaction():
+    if delname and transactions.check_transaction(request):
         if user.may("general.delete_foreign_%s" % what):
             user_id: UserId | None = request.get_validated_type_input_mandatory(
                 UserId, "_user_id", user.id
@@ -129,11 +155,14 @@ def page_list(
 
             del visuals[(user_id, delname)]
             save(what, visuals, user_id)
-            user_profile_async_replication_page(
-                back_url=request.get_url_input("back", visual_type.show_url)
+            start_profile_replication_job(
+                back_url=request.get_url_input("back", visual_type.show_url),
+                config=config,
             )
-            flash(_("Your %s has been deleted.") % visual_type.title)
-            html.reload_whole_page()
+            flash(_("Your %(title)s has been deleted.") % {"title": visual_type.title})
+            html.call_ts_function(
+                function_name="navigate_to_page", arguments={"url": html.request.path}
+            )
         except MKUserError as e:
             html.user_error(e)
 
@@ -144,7 +173,7 @@ def page_list(
             continue
 
         html.h3(title1, class_="table")
-        with table_element(css="data", limit=None) as table:
+        with table_element(css="data", limit=0) as table:
             for owner, visual_name, visual in visual_group:
                 table.row(css=["data"])
 
@@ -159,19 +188,32 @@ def page_list(
                     owner == user.id
                     or (owner != UserId.builtin() and user.may("general.edit_foreign_%s" % what))
                 ) and not is_packaged:
-                    edit_vars: HTTPVariables = [
-                        ("mode", "edit"),
-                        ("load_name", visual_name),
-                        ("back", backurl),
-                    ]
+                    edit_vars: list[HTTPVariable]
+                    if what == "dashboards":
+                        edit_vars = [
+                            ("mode", "edit_settings"),
+                            ("name", visual_name),
+                            ("back", backurl),
+                        ]
+                        filename = "dashboard.py"
+
+                    else:
+                        edit_vars = [
+                            ("mode", "edit"),
+                            ("load_name", visual_name),
+                            ("back", backurl),
+                        ]
+                        filename = "edit_%s.py" % what_s
+
                     if owner != user.id:
                         edit_vars.append(("owner", owner))
+
                     edit_url = makeuri_contextless(
                         request,
                         edit_vars,
-                        filename="edit_%s.py" % what_s,
+                        filename=filename,
                     )
-                    html.icon_button(edit_url, _("Edit"), "edit")
+                    html.icon_button(edit_url, _("Edit"), StaticIcon(IconNames.edit))
 
                 # Custom buttons - visual specific
                 if not is_packaged and render_custom_buttons:
@@ -179,17 +221,30 @@ def page_list(
 
                 # Clone / Customize
                 buttontext = _("Create a private copy of this")
-                clone_url = makeuri_contextless(
-                    request,
-                    [
-                        ("mode", "clone"),
-                        ("owner", owner),
-                        ("load_name", visual_name),
-                        ("back", backurl),
-                    ],
-                    filename="edit_%s.py" % what_s,
-                )
-                html.icon_button(clone_url, buttontext, "clone")
+
+                if what == "dashboards":
+                    clone_url = makeuri_contextless(
+                        request,
+                        [
+                            ("mode", "clone"),
+                            ("owner", owner),
+                            ("name", visual_name),
+                            ("back", backurl),
+                        ],
+                        filename="dashboard.py",
+                    )
+                else:
+                    clone_url = makeuri_contextless(
+                        request,
+                        [
+                            ("mode", "clone"),
+                            ("owner", owner),
+                            ("load_name", visual_name),
+                            ("back", backurl),
+                        ],
+                        filename="edit_%s.py" % what_s,
+                    )
+                html.icon_button(clone_url, buttontext, StaticIcon(IconNames.clone))
 
                 # Packaged visuals have built-in user as owner, so we have to
                 # make sure to not show packaged related icons for built-in
@@ -212,20 +267,21 @@ def page_list(
                     and (owner == user.id or user.may("general.delete_foreign_%s" % what))
                     and not is_packaged
                 ):
-                    add_vars: HTTPVariables = [("_delete", visual_name)]
-                    confirm_message = _("ID: %s") % visual_name
+                    add_vars: list[HTTPVariable] = [("_delete", visual_name)]
+                    confirm_message = _("ID: %(visual_name)s") % {"visual_name": visual_name}
                     if owner != user.id:
                         add_vars.append(("_user_id", owner))
-                        confirm_message += "<br>" + _("Owner: %s") % owner
+                        confirm_message += "<br>" + _("Owner: %(owner)s") % {"owner": owner}
                     html.icon_button(
                         make_confirm_delete_link(
-                            url=makeactionuri(request, transactions, add_vars),
-                            title=_("Delete %s") % visual_type.title,
+                            i18n=_,
+                            url=makeactionuri(request, transactions.get(), add_vars),
+                            title=_("Delete %(title)s") % {"title": visual_type.title},
                             suffix=str(visual["title"]),
                             message=confirm_message,
                         ),
                         _("Delete"),
-                        "delete",
+                        StaticIcon(IconNames.delete),
                     )
 
                 # visual Name
@@ -254,18 +310,33 @@ def page_list(
                     table.cell(title3, renderer(visual))
 
                 # Owner
-                if owner == UserId.builtin():
-                    ownertxt = "<i>" + _("builtin") + "</i>"
-                else:
-                    ownertxt = owner
+                ownertxt = "<i>" + _("built-in") + "</i>" if owner == UserId.builtin() else owner
                 table.cell(_("Owner"), ownertxt)
-                table.cell(_("Public"), published_to_user(visual) and _("yes") or _("no"))
-                table.cell(_("Hidden"), visual["hidden"] and _("yes") or _("no"))
+
+                if what == "dashboards":
+                    table.cell(_("Menu placement"), _("Hidden") if visual["hidden"] else _("Shown"))
+                    table.cell(_("Internal access"), _internal_access_state_text(visual["public"]))
+                else:
+                    table.cell(_("Public"), published_to_user(visual) and _("yes") or _("no"))
+                    table.cell(_("Hidden"), visual["hidden"] and _("yes") or _("no"))
 
                 if render_custom_columns:
                     render_custom_columns(table, visual_name, visual)
 
     html.footer()
+
+
+def _internal_access_state_text(visual_public: VisualPublic) -> str:
+    result: str = _("Owner")
+    if isinstance(visual_public, tuple):
+        if visual_public[0] == "contact_groups":
+            result = _("Contact groups")
+        elif visual_public[0] == "sites":
+            result = _("Site users")
+    elif visual_public is True:
+        result = _("All users")
+
+    return result
 
 
 def _render_extension_package_icons(
@@ -281,6 +352,7 @@ def _render_extension_package_icons(
     """Render icons needed for extension package handling of visuals"""
     if not is_packaged:
         export_url = make_confirm_link(
+            i18n=_,
             url=makeuri_contextless(
                 request,
                 [
@@ -291,32 +363,35 @@ def _render_extension_package_icons(
                 ],
                 filename="edit_%s.py" % what_s,
             ),
-            title=_("Clone %s for packaging") % what_s,
-            message=_("ID: %s") % visual_name,
+            title=_("Clone %(what_s)s for packaging") % {"what_s": what_s},
+            message=_("ID: %(visual_name)s") % {"visual_name": visual_name},
             confirm_button=_("Clone"),
             cancel_button=_("Cancel"),
         )
 
-        clone_icon: Icon = {
-            "icon": "mkps",
-            "emblem": "add",
-        }
+        clone_icon: StaticIcon = StaticIcon(
+            IconNames.mkps,
+            emblem="add",
+        )
         if local_file_exists(what, visual_name):
-            html.icon(
-                title=_("This %s is already available for packaging as extension package") % what_s,
-                icon=clone_icon,
-                cssclass="service_button disabled tooltip",
+            html.static_icon(
+                clone_icon,
+                title=_("This %(what_s)s is already available for packaging as extension package")
+                % {"what_s": what_s},
+                css_classes=["service_button", "disabled", "tooltip"],
             )
         else:
             html.icon_button(
                 url=export_url,
-                title=_("Clone this %s for packaging as extension package") % what_s,
+                title=_("Clone this %(what_s)s for packaging as extension package")
+                % {"what_s": what_s},
                 icon=clone_icon,
             )
         return
 
     if not (mkp_name := installed_packages.get(visual_name)):
         delete_url = make_confirm_delete_link(
+            i18n=_,
             url=makeuri_contextless(
                 request,
                 [
@@ -327,36 +402,39 @@ def _render_extension_package_icons(
                 ],
                 filename="edit_%s.py" % what_s,
             ),
-            title=_("Remove %s from extensions") % what_s,
-            message=_("ID: %s") % visual_name,
+            title=_("Remove %(what_s)s from extensions") % {"what_s": what_s},
+            message=_("ID: %(visual_name)s") % {"visual_name": visual_name},
             confirm_button=_("Remove"),
             cancel_button=_("Cancel"),
         )
         html.icon_button(
             url=delete_url,
-            title=_("Remove this %s from the extension packages module") % what_s,
-            icon="delete",
+            title=_("Remove this %(what_s)s from the extension packages module")
+            % {"what_s": what_s},
+            icon=StaticIcon(IconNames.delete),
         )
 
     html.icon_button(
         "wato.py?mode=mkps",
         _("Go to extension packages"),
-        {
-            "icon": "mkps",
-            "emblem": "more",
-        },
+        StaticIcon(
+            IconNames.mkps,
+            emblem="more",
+        ),
     )
 
     table.cell(_("State"), css=["buttons"])
     if mkp_name:
-        html.icon(
-            "mkps",
-            _("This %s is provided via the MKP '%s'") % (what_s, mkp_name),
+        html.static_icon(
+            StaticIcon(IconNames.mkps),
+            title=_("This %(what_s)s is provided via the MKP '%(mkp_name)s'")
+            % {"what_s": what_s, "mkp_name": mkp_name},
         )
     else:
-        html.icon(
-            "mkps",
-            _("This %s can be packaged with the extension packages module") % what_s,
+        html.static_icon(
+            StaticIcon(IconNames.mkps),
+            title=_("This %(what_s)s can be packaged with the extension packages module")
+            % {"what_s": what_s},
         )
 
 

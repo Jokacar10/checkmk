@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "title": "mode_create_otel_conf",
+  "properties": {
+    "no_auth_allowed": { "type": "boolean" },
+    "endpoint_config_allowed": { "type": "boolean" },
+    "encryption_allowed": { "type": "boolean" },
+    "event_console_allowed": { "type": "boolean" },
+    "collector_activation_allowed": { "type": "boolean" },
+    "data_backend_allowed": { "type": "boolean" },
+    "may_create_password": { "type": "boolean" },
+    "activate_changes_url": { "type": "string" },
+    "grpc_default_port": {
+      "description": "The port the collector's gRPC receiver listens on unless configured otherwise.",
+      "type": "integer"
+    },
+    "http_default_port": {
+      "description": "The port the collector's HTTP receiver listens on unless configured otherwise.",
+      "type": "integer"
+    },
+    "grpc_receiver_endpoint_override": { "type": ["string", "null"] },
+    "http_receiver_endpoint_override": { "type": ["string", "null"] },
+    "telemetry_services_ruleset": {
+      "description": "The name of the rule set 'Enable/disable sections (Telemetry)'.",
+      "type": "string"
+    },
+    "telemetry_service_names": {
+      "description": "The names the rule set 'Enable/disable sections (Telemetry)' stores for each kind of telemetry service.",
+      "type": "object",
+      "properties": {
+        "generic": { "type": "string" },
+        "red": { "type": "string" },
+        "azure": { "type": "string" }
+      },
+      "required": ["generic", "red", "azure"],
+      "additionalProperties": false
+    },
+    "dcd_connection_label": {
+      "description": "The host label naming the DCD connection that created a host.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "no_auth_allowed",
+    "endpoint_config_allowed",
+    "encryption_allowed",
+    "event_console_allowed",
+    "collector_activation_allowed",
+    "data_backend_allowed",
+    "may_create_password",
+    "activate_changes_url",
+    "grpc_default_port",
+    "http_default_port",
+    "telemetry_services_ruleset",
+    "telemetry_service_names",
+    "dcd_connection_label"
+  ]
+}

@@ -2,77 +2,48 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Helper functions for dealing with host tags"""
 
 import abc
+import contextlib
+import dataclasses
 from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Any, override, TypeVar
+from typing import Any, override
 
-import cmk.utils.paths
-import cmk.utils.tags
-from cmk.ccc import store
+import cmk.ruleset_matcher.tags
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.i18n import _
-from cmk.gui import hooks
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKAuthException
 from cmk.gui.hooks import request_memoize
 from cmk.gui.logged_in import user
-from cmk.gui.watolib.hosts_and_folders import Folder, folder_tree, Host
+from cmk.gui.watolib.hosts_and_folders import Folder, FolderTree, Host
+from cmk.gui.watolib.pending_changes import PendingChanges
 from cmk.gui.watolib.rulesets import AllRulesets, Rule, RuleConditions, Ruleset
-from cmk.gui.watolib.simple_config_file import ConfigFileRegistry, WatoSingleConfigFile
-from cmk.gui.watolib.utils import multisite_dir, wato_root_dir
-from cmk.utils.rulesets.ruleset_matcher import TagCondition
-from cmk.utils.tags import BuiltinTagConfig, TagConfig, TagConfigSpec, TagGroup, TagGroupID, TagID
-
-
-class TagConfigFile(WatoSingleConfigFile[TagConfigSpec]):
-    """Handles loading the tag definitions from GUI tags.mk
-
-    When saving the configuration it also writes out the tags.mk for the cmk.base world.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(
-            config_file_path=multisite_dir() / "tags.mk",
-            config_variable="wato_tags",
-            spec_class=TagConfigSpec,
-        )
-
-    @override
-    def _load_file(self, *, lock: bool) -> TagConfigSpec:
-        # NOTE: Typing chaos...
-        default: TagConfigSpec = {}  # type: ignore[typeddict-item]
-        cfg = store.load_from_mk_file(
-            self._config_file_path,
-            key=self._config_variable,
-            default=default,
-            lock=lock,
-        )
-        if not cfg:
-            cfg = {"tag_groups": [], "aux_tags": []}
-
-        return cfg
-
-    @override
-    def save(self, cfg: TagConfigSpec, pprint_value: bool) -> None:
-        self._save_gui_config(cfg, pprint_value)
-        self._save_base_config(cfg, pprint_value)
-        hooks.call("tags-saved", cfg)
-
-    def _save_gui_config(self, cfg: TagConfigSpec, pprint_value: bool) -> None:
-        super().save(cfg, pprint_value)
-
-    def _save_base_config(self, cfg: TagConfigSpec, pprint_value: bool) -> None:
-        self._config_file_path.parent.mkdir(mode=0o770, exist_ok=True, parents=True)
-        store.save_to_mk_file(
-            wato_root_dir() / "tags.mk", key="tag_config", value=cfg, pprint_value=pprint_value
-        )
-
-
-def register(config_file_registry: ConfigFileRegistry) -> None:
-    config_file_registry.register(TagConfigFile())
+from cmk.gui.watolib.tag_config_file import (
+    load_all_tag_config_read_only as load_all_tag_config_read_only,
+)
+from cmk.gui.watolib.tag_config_file import (
+    load_tag_config_read_only as load_tag_config_read_only,
+)
+from cmk.gui.watolib.tag_config_file import (
+    register as register,
+)
+from cmk.gui.watolib.tag_config_file import (
+    TagConfigFile as TagConfigFile,
+)
+from cmk.ruleset_matcher.matcher import (
+    is_tag_condition_ne,
+    is_tag_condition_nor,
+    is_tag_condition_or,
+    is_tag_condition_tag_id,
+    TagCondition,
+)
+from cmk.ruleset_matcher.tags import BuiltinTagConfig, TagConfig, TagGroup, TagGroupID, TagID
 
 
 def load_tag_config() -> TagConfig:
@@ -80,30 +51,21 @@ def load_tag_config() -> TagConfig:
     return TagConfig.from_config(TagConfigFile().load_for_modification())
 
 
-def load_tag_config_read_only() -> TagConfig:
-    return TagConfig.from_config(TagConfigFile().load_for_reading())
-
-
-def load_all_tag_config_read_only() -> TagConfig:
-    """Load the tag config + the built in tag config.  Read Only"""
-    tag_config = load_tag_config_read_only()
-    tag_config += BuiltinTagConfig()
-    return tag_config
-
-
-def update_tag_config(tag_config: TagConfig, pprint_value: bool) -> None:
+def update_tag_config(tree: FolderTree, tag_config: TagConfig, pprint_value: bool) -> None:
     """Persist the tag config saving the information to the mk file
     and update the current environment
 
     Args:
+        tree:
+            The folder tree whose hosts are rewritten with the new tag config
+
         tag_config:
             The tag config object to persist
 
     """
     user.need_permission("wato.hosttags")
     TagConfigFile().save(tag_config.get_dict_format(), pprint_value)
-    _update_tag_dependencies(tag_config, pprint_value=pprint_value)
-    hooks.call("tags-changed")
+    _update_tag_dependencies(tree, tag_config, pprint_value=pprint_value)
 
 
 def load_tag_group(ident: TagGroupID) -> TagGroup | None:
@@ -119,10 +81,13 @@ def load_tag_group(ident: TagGroupID) -> TagGroup | None:
     return tag_config.get_tag_group(ident)
 
 
-def save_tag_group(tag_group: TagGroup, pprint_value: bool) -> None:
+def save_tag_group(tree: FolderTree, tag_group: TagGroup, pprint_value: bool) -> None:
     """Save a new tag group
 
     Args:
+        tree:
+            The folder tree whose hosts are rewritten with the new tag config
+
         tag_group:
             the tag group object
 
@@ -130,7 +95,7 @@ def save_tag_group(tag_group: TagGroup, pprint_value: bool) -> None:
     tag_config = load_tag_config()
     tag_config.insert_tag_group(tag_group)
     tag_config.validate_config()
-    update_tag_config(tag_config, pprint_value)
+    update_tag_config(tree, tag_config, pprint_value)
 
 
 def is_builtin(ident: TagGroupID) -> bool:
@@ -147,14 +112,20 @@ def tag_group_exists(ident: TagGroupID, builtin_included: bool = False) -> bool:
     return tag_config.tag_group_exists(ident)
 
 
-def _update_tag_dependencies(tag_config: TagConfig, *, pprint_value: bool) -> None:
-    # Patch the current requests config with the changed config
-    active_config.wato_tags = tag_config.get_dict_format()
-    active_config.tags = cmk.utils.tags.get_effective_tag_config(tag_config.get_dict_format())
+def _update_tag_dependencies(
+    tree: FolderTree, tag_config: TagConfig, *, pprint_value: bool
+) -> None:
+    effective_tags = cmk.ruleset_matcher.tags.get_effective_tag_config(tag_config.get_dict_format())
 
-    tree = folder_tree()
+    # Patch the current request's config with the changed tags. The tree holds a
+    # config snapshot from its construction time, so it needs the update explicitly
+    # for the save below to serialize the hosts with the new tag definitions.
+    active_config.wato_tags = tag_config.get_dict_format()
+    active_config.tags = effective_tags
+    tree.config = dataclasses.replace(tree.config, tags=effective_tags)
+
     tree.invalidate_caches()
-    tree.root_folder().recursively_save_hosts(pprint_value=pprint_value)
+    tree.root_folder().recursively_save_hosts(pprint_value=pprint_value, acting_user=user)
 
 
 class RepairError(MKGeneralException):
@@ -162,17 +133,21 @@ class RepairError(MKGeneralException):
 
 
 def edit_tag_group(
+    tree: FolderTree,
     ident: TagGroupID,
     edited_group: TagGroup,
     *,
     allow_repair: bool,
     pprint_value: bool,
     debug: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     """Update attributes of a tag group & update the relevant positions which used the relevant tag group
 
     Args:
+        tree:
+            the folder tree whose hosts, folders and rulesets are updated
+
         ident:
             the identifier of the tag group to be updated
 
@@ -192,19 +167,25 @@ def edit_tag_group(
     tag_config.validate_config()
     operation = OperationReplaceGroupedTags(ident, tag_ids_to_remove, tag_ids_to_replace)
     affected = change_host_tags(
-        operation, TagCleanupMode.CHECK, pprint_value=pprint_value, debug=debug, use_git=use_git
+        tree,
+        operation,
+        TagCleanupMode.CHECK,
+        pprint_value=pprint_value,
+        debug=debug,
+        pending_changes=pending_changes,
     )
     if any(affected):
         if not allow_repair:
             raise RepairError("Permission missing")
         _ = change_host_tags(
+            tree,
             operation,
             TagCleanupMode("repair"),
             pprint_value=pprint_value,
             debug=debug,
-            use_git=use_git,
+            pending_changes=pending_changes,
         )
-    update_tag_config(tag_config, pprint_value)
+    update_tag_config(tree, tag_config, pprint_value)
 
 
 def identify_modified_tags(
@@ -272,7 +253,7 @@ class ABCOperation(abc.ABC):
 
     @abc.abstractmethod
     def confirm_title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class ABCTagGroupOperation(ABCOperation, abc.ABC):
@@ -282,11 +263,13 @@ class ABCTagGroupOperation(ABCOperation, abc.ABC):
 
 
 class OperationRemoveTagGroup(ABCTagGroupOperation):
+    @override
     def confirm_title(self) -> str:
         return _("Confirm tag group deletion")
 
 
 class OperationRemoveAuxTag(ABCTagGroupOperation):
+    @override
     def confirm_title(self) -> str:
         return _("Confirm aux tag deletion")
 
@@ -303,51 +286,57 @@ class OperationReplaceGroupedTags(ABCOperation):
         self.remove_tag_ids = remove_tag_ids
         self.replace_tag_ids = replace_tag_ids
 
+    @override
     def confirm_title(self) -> str:
         return _("Confirm tag modifications")
 
 
 def change_host_tags(
+    tree: FolderTree,
     operation: ABCTagGroupOperation | OperationReplaceGroupedTags,
     mode: TagCleanupMode,
     *,
     pprint_value: bool,
     debug: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> tuple[list[Folder], list[Host], list[Ruleset]]:
     affected_folder, affected_hosts = _change_host_tags_in_folders(
-        operation, mode, folder_tree().root_folder(), pprint_value=pprint_value
+        operation, mode, tree.root_folder(), pprint_value=pprint_value
     )
 
     affected_rulesets = _change_host_tags_in_rulesets(
+        tree,
         operation,
         mode,
         pprint_value=pprint_value,
         debug=debug,
-        use_git=use_git,
+        pending_changes=pending_changes,
     )
     return affected_folder, affected_hosts, affected_rulesets
 
 
 @request_memoize()
-def _get_all_rulesets() -> AllRulesets:
-    return cmk.gui.watolib.rulesets.AllRulesets.load_all_rulesets()
+def _get_all_rulesets(tree: FolderTree) -> AllRulesets:
+    return AllRulesets.load_all_rulesets(tree)
 
 
 def _change_host_tags_in_rulesets(
+    tree: FolderTree,
     operation: ABCTagGroupOperation | OperationReplaceGroupedTags,
     mode: TagCleanupMode,
     *,
     pprint_value: bool,
     debug: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> list[Ruleset]:
     affected_rulesets = set()
-    all_rulesets = _get_all_rulesets()
+    all_rulesets = _get_all_rulesets(tree)
     for ruleset in all_rulesets.get_rulesets().values():
         for _folder, _rulenr, rule in ruleset.get_rules():
             affected_rulesets.update(
-                _change_host_tags_in_rule(operation, mode, ruleset, rule, use_git=use_git)
+                _change_host_tags_in_rule(
+                    operation, mode, ruleset, rule, pending_changes=pending_changes
+                )
             )
 
     if mode != TagCleanupMode.CHECK:
@@ -359,7 +348,7 @@ def _change_host_tags_in_rulesets(
 def _change_host_tags_in_folders(
     operation: ABCTagGroupOperation | OperationReplaceGroupedTags,
     mode: TagCleanupMode,
-    folder: Any,
+    folder: Folder,
     *,
     pprint_value: bool,
 ) -> tuple[list[Folder], list[Host]]:
@@ -375,11 +364,9 @@ def _change_host_tags_in_folders(
         affected_folders += aff_folders
 
         if aff_folders and mode != TagCleanupMode.CHECK:
-            try:
-                folder.save()
-            except MKAuthException:
-                # Ignore MKAuthExceptions of locked host.mk files
-                pass
+            # Ignore MKAuthExceptions of locked host.mk files
+            with contextlib.suppress(MKAuthException):
+                folder.save(pprint_value=pprint_value, acting_user=user)
 
         for subfolder in folder.subfolders():
             aff_folders, aff_hosts = _change_host_tags_in_folders(
@@ -408,18 +395,13 @@ def _change_host_tags_in_hosts(
         affected_hosts += aff_hosts
 
     if affected_hosts and mode != TagCleanupMode.CHECK:
-        try:
-            folder.save_hosts(pprint_value=pprint_value)
-        except MKAuthException:
-            # Ignore MKAuthExceptions of locked host.mk files
-            pass
+        # Ignore MKAuthExceptions of locked host.mk files
+        with contextlib.suppress(MKAuthException):
+            folder.save_hosts(pprint_value=pprint_value, acting_user=user)
     return affected_hosts
 
 
-T = TypeVar("T", Folder, Host)
-
-
-def _change_host_tags_in_host_or_folder(
+def _change_host_tags_in_host_or_folder[T: (Folder, Host)](
     operation: ABCTagGroupOperation | OperationReplaceGroupedTags,
     mode: TagCleanupMode,
     host_or_folder: T,
@@ -441,7 +423,7 @@ def _change_host_tags_in_host_or_folder(
         return affected
 
     if not isinstance(operation, OperationReplaceGroupedTags):
-        raise NotImplementedError()
+        raise NotImplementedError
 
     # Deletion or replacement of a tag choice
     # Mypy can not help here with the dynamic key access
@@ -457,7 +439,7 @@ def _change_host_tags_in_host_or_folder(
                 # Mypy can not help here with the dynamic key access
                 attributes[attrname] = new_tag  # type: ignore[literal-required]
             else:
-                raise NotImplementedError()
+                raise NotImplementedError
 
     return affected
 
@@ -468,7 +450,7 @@ def _change_host_tags_in_rule(
     ruleset: Ruleset,
     rule: Rule,
     *,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> set[Ruleset]:
     affected_rulesets: set[Ruleset] = set()
     if operation.tag_group_id not in rule.conditions.host_tags:
@@ -488,19 +470,19 @@ def _change_host_tags_in_rule(
             ) is not None and list(condition)[0] in ["$ne", "$nor"]:
                 _remove_tag_group_condition(rule, operation.tag_group_id)
             else:
-                ruleset.delete_rule(rule, create_change=True, use_git=use_git)
+                ruleset.delete_rule(rule, create_change=True, pending_changes=pending_changes)
         elif mode == TagCleanupMode.REMOVE:
             _remove_tag_group_condition(rule, operation.tag_group_id)
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
         return affected_rulesets
 
     if not isinstance(operation, OperationReplaceGroupedTags):
-        raise NotImplementedError()
+        raise NotImplementedError
 
-    tag_map: list[tuple[str | None, Any]] = list(operation.replace_tag_ids.items())
+    tag_map: list[tuple[TagID | None, Any]] = list(operation.replace_tag_ids.items())
     tag_map += [(tag_id, False) for tag_id in operation.remove_tag_ids]
 
     # Removal or renaming of single tag choices
@@ -515,7 +497,7 @@ def _change_host_tags_in_rule(
         if current_value is None:
             continue
 
-        if current_value not in (old_tag, {"$ne": old_tag}):
+        if old_tag not in _tag_ids_in_condition(current_value):
             continue  # old_tag id is not configured
 
         affected_rulesets.add(ruleset)
@@ -523,13 +505,12 @@ def _change_host_tags_in_rule(
         if mode == TagCleanupMode.CHECK:
             continue  # Skip modification
 
+        new_value = _replaced_tag_condition(current_value, old_tag, new_tag or None)
+
         # First remove current setting
         _remove_tag_group_condition(rule, operation.tag_group_id)
 
-        # In case it needs to be replaced with a new value, do it now
-        if new_tag:
-            was_negated = isinstance(current_value, dict) and "$ne" in current_value
-            new_value: TagCondition = {"$ne": new_tag} if was_negated else new_tag
+        if new_value is not None:
             rule.update_conditions(
                 RuleConditions(
                     host_folder=rule.conditions.host_folder,
@@ -537,16 +518,48 @@ def _change_host_tags_in_rule(
                     host_label_groups=rule.conditions.host_label_groups,
                     host_name=rule.conditions.host_name,
                     service_description=rule.conditions.service_description,
+                    service_id=rule.conditions.service_id,
                     service_label_groups=rule.conditions.service_label_groups,
                 )
             )
-        # Example for current_value: {'$ne': 'my_tag'} / my_tag
-        elif mode == TagCleanupMode.DELETE and (
-            not isinstance(current_value, dict) and list(current_value)[0] not in ["$ne", "$nor"]
+        # Nothing left to match on: a positive condition can never match again
+        elif mode == TagCleanupMode.DELETE and not (
+            is_tag_condition_ne(current_value) or is_tag_condition_nor(current_value)
         ):
-            ruleset.delete_rule(rule, create_change=True, use_git=use_git)
+            ruleset.delete_rule(rule, create_change=True, pending_changes=pending_changes)
 
     return affected_rulesets
+
+
+def _tag_ids_in_condition(condition: TagCondition) -> Sequence[TagID | None]:
+    return (
+        condition["$or"]
+        if is_tag_condition_or(condition)
+        else condition["$nor"]
+        if is_tag_condition_nor(condition)
+        else [condition["$ne"]]
+        if is_tag_condition_ne(condition)
+        else [condition]
+        if is_tag_condition_tag_id(condition)
+        else []
+    )
+
+
+def _replaced_tag_condition(
+    condition: TagCondition, old_tag: TagID, new_tag: TagID | None
+) -> TagCondition | None:
+    """old_tag renamed to new_tag or dropped if new_tag is None, None if nothing is left"""
+
+    def replaced(tag_ids: Sequence[TagID | None]) -> list[TagID | None]:
+        return [new_tag if t == old_tag else t for t in tag_ids if new_tag or t != old_tag]
+
+    if is_tag_condition_or(condition):
+        return {"$or": remaining} if (remaining := replaced(condition["$or"])) else None
+    if is_tag_condition_nor(condition):
+        return {"$nor": remaining} if (remaining := replaced(condition["$nor"])) else None
+    if is_tag_condition_ne(condition):
+        return {"$ne": new_tag} if new_tag else None
+    return new_tag
 
 
 def _remove_tag_group_condition(rule: Rule, tag_group_id: TagGroupID) -> None:
@@ -557,6 +570,7 @@ def _remove_tag_group_condition(rule: Rule, tag_group_id: TagGroupID) -> None:
             host_label_groups=rule.conditions.host_label_groups,
             host_name=rule.conditions.host_name,
             service_description=rule.conditions.service_description,
+            service_id=rule.conditions.service_id,
             service_label_groups=rule.conditions.service_label_groups,
         )
     )

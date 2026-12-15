@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, ListOfStrings, Tuple
 
 
-def _parameter_valuespec_win_license():
+def _parameter_valuespec_win_license() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "status",
                 ListOfStrings(
                     title=_("Allowed license states"),
-                    help=_("Here you can specify the allowed license states for Windows."),
+                    help=_("Here, you can specify the allowed license states for Windows."),
                     default_value=["Licensed", "Initial grace period"],
                 ),
             ),

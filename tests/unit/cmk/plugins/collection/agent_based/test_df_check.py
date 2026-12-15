@@ -3,13 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Mapping, Sequence
 
 import pytest
 
 from cmk.agent_based.v2 import CheckResult, Metric, Result, Service, State, StringTable
-from cmk.plugins.collection.agent_based import df
-from cmk.plugins.collection.agent_based.df_section import parse_df
+from cmk.plugins.df.agent_based import df
+from cmk.plugins.df.agent_based.df_section import parse_df
 
 #   .--Test info sections--------------------------------------------------.
 #   |                _____         _     _        __                       |
@@ -425,7 +426,7 @@ def test_df_discovery_with_parse(
     )
 
 
-def make_test_df_params():
+def make_test_df_params() -> dict[str, object]:
     return {
         "trend_range": 24,
         "show_levels": "onmagic",
@@ -714,7 +715,8 @@ def test_df_check_with_parse(
             f"{counter}.delta": (
                 0,
                 _extract_value_to_mock_for_zero_growth(expected_result),
-            )
+            ),
+            f"{counter}.trend": (0, 86400, 0.0),
         },
     )
     assert list(df.check_df(item, params, parse_df(info))) == expected_result
@@ -1285,7 +1287,10 @@ def test_df_check_groups_with_parse(
     monkeypatch.setattr(
         df,
         "get_value_store",
-        lambda: {"my-group.delta": (0, _extract_value_to_mock_for_zero_growth(expected_result))},
+        lambda: {
+            "my-group.delta": (0, _extract_value_to_mock_for_zero_growth(expected_result)),
+            "my-group.trend": (0, 86400, 0.0),
+        },
     )
     assert (
         list(

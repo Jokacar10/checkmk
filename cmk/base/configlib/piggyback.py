@@ -6,54 +6,57 @@
 
 from collections.abc import Callable, Iterable
 
-from cmk.ccc.hostaddress import HostName
+from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.piggyback.backend import (
     get_current_piggyback_sources_of_host,
     parse_flattened_piggyback_time_settings,
     PiggybackTimeSettings,
 )
-from cmk.utils.labels import Labels
+from cmk.ruleset_matcher.labels import Labels
+from cmk.ruleset_matcher.matcher import RulesetMatcher
 from cmk.utils.paths import omd_root
-from cmk.utils.rulesets.ruleset_matcher import RulesetMatcher
 
-from .loaded_config import LoadedConfigFragment
+from .loaded_config import BaseConfig
 
 
 def guess_piggybacked_hosts_time_settings(
-    loaded_config: LoadedConfigFragment,
+    loaded_config: BaseConfig,
     matcher: RulesetMatcher,
     labels_of_host: Callable[[HostName], Labels],
     piggybacked_hostname: HostName,
+    ip_address: HostAddress | None,
 ) -> PiggybackTimeSettings:
     # NOTE: piggyback time settings are configured in rules matching on the source hosts,
     # but applied when dealing with the destination hosts (aka piggybacked hosts) in the
     # parser and the summarizer.
     # This *guesses* which rulesets are relevant, by matching on the hosts that *currently*
     # provide piggyback data for the given piggybacked host.
+    identifiers: set[HostName] = {piggybacked_hostname}
+    if ip_address is not None:
+        identifiers.add(HostName(ip_address))
     return make_piggyback_time_settings(
         loaded_config,
         matcher,
         labels_of_host,
         source_host_names=sorted(
-            get_current_piggyback_sources_of_host(omd_root, piggybacked_hostname)
+            {*get_current_piggyback_sources_of_host(omd_root, address) for address in identifiers}
         ),
     )
 
 
 def make_piggyback_time_settings(
-    loaded_config: LoadedConfigFragment,
+    loaded_config: BaseConfig,
     matcher: RulesetMatcher,
     labels_of_host: Callable[[HostName], Labels],
     source_host_names: Iterable[HostName],
 ) -> PiggybackTimeSettings:
     return [
         *(
-            setting
+            *parse_flattened_piggyback_time_settings(source_host_name, rule)
             for source_host_name in source_host_names
             for rule in matcher.get_host_values_all(
                 source_host_name, loaded_config.piggybacked_host_files, labels_of_host
             )[:1]  # first match rule
-            for setting in parse_flattened_piggyback_time_settings(source_host_name, rule)
         ),
         (None, "max_cache_age", loaded_config.piggyback_max_cachefile_age),
     ]

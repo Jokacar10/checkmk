@@ -3,31 +3,28 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 import traceback
+from typing import override
 
-import livestatus
-
+import cmk.livestatus_client as livestatus
 from cmk.ccc.exceptions import MKException, MKGeneralException
-from cmk.gui.config import active_config, Config
+from cmk.gui.config import Config
 from cmk.gui.exceptions import HTTPRedirect
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
-from cmk.gui.search import (
+from cmk.gui.pages import PageContext
+from cmk.gui.search.quicksearch import (
     ABCQuicksearchConductor,
+    get_url_builder,
     IncorrectLabelInputError,
-    QuicksearchManager,
-    TooManyRowsError,
 )
-from cmk.gui.type_defs import (
-    SearchQuery,
-    SearchResultsByTopic,
-)
+from cmk.gui.type_defs import SearchQuery, SearchResultsByTopic
+from cmk.web.utils.icons import IconNames, StaticIcon
 
 from ._base import PageHandlers, SidebarSnapin
+from ._quicksearch_manager import SnapinQuicksearchManager, TooManyRowsError
 
 
 def _maybe_strip(param: str | None) -> str | None:
@@ -38,59 +35,68 @@ def _maybe_strip(param: str | None) -> str | None:
 
 class QuicksearchSnapin(SidebarSnapin):
     def __init__(self) -> None:
-        self._quicksearch_manager = QuicksearchManager()
         super().__init__()
 
     @classmethod
+    @override
     def type_name(cls) -> str:
         return "search"
 
     @classmethod
+    @override
     def title(cls) -> str:
-        return _("Quicksearch")
+        return _("Quick search")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _(
             "Interactive search field for direct access to monitoring instances (hosts, services, "
             "host and service groups).<br>You can use the following filters: <i>h:</i> Host,<br> "
             "<i>s:</i> Service, <i>hg:</i> Host group, <i>sg:</i> Service group,<br><i>ad:</i> "
-            "Address, <i>al:</i> Alias, <i>tg:</i> Host tag, <i>hl:</i> Host label, <i>sl:</i> "
-            "Service label"
+            "Address, <i>al:</i> Alias, <i>tg:</i> Host tag, <i>hf:</i> Host folder, <i>sf:</i> "
+            "Service folder, <i>hl:</i> Host label, <i>sl:</i> Service label"
         )
 
+    @override
     def show(self, config: Config) -> None:
         id_ = "mk_side_search_field"
-        html.open_div(id_="mk_side_search", onclick="cmk.quicksearch.close_popup();")
+        html.open_div(
+            id_="mk_side_search", **ClickAction(action="quicksearch_close_popup").data_attributes()
+        )
         html.input(id_=id_, type_="text", name="search", autocomplete="off")
         html.icon_button(
             "#",
             _("Search"),
-            "quicksearch",
-            onclick="cmk.quicksearch.on_search_click();",
+            StaticIcon(IconNames.quicksearch),
+            click_action=ClickAction(action="quicksearch_search"),
         )
         html.close_div()
         html.div("", id_="mk_side_clear")
-        html.javascript(f"cmk.quicksearch.register_search_field('{id_}');")
+        html.call_ts_function(function_name="register_search_field", arguments={"field": id_})
 
+    @override
     def page_handlers(self) -> PageHandlers:
         return {
             "ajax_search": self._ajax_search,
             "search_open": self._page_search_open,
         }
 
-    def _ajax_search(self, config: Config) -> None:
+    def _ajax_search(self, ctx: PageContext) -> None:
         """Generate the search result list"""
-        query = _maybe_strip(request.get_str_input("q"))
+        query = _maybe_strip(ctx.request.get_str_input("q"))
         if not query:
             return
 
+        quicksearch_manager = _build_quicksearch_manager_from_context(ctx)
+
         search_objects: list[ABCQuicksearchConductor] = []
         try:
-            search_objects = self._quicksearch_manager._determine_search_objects(
-                livestatus.lqencode(query)
+            search_objects = quicksearch_manager.determine_search_objects(
+                livestatus.lqencode(query),
+                ctx.user_permissions,
             )
-            self._quicksearch_manager._conduct_search(search_objects)
+            quicksearch_manager.conduct_search(search_objects)
 
         except TooManyRowsError as e:
             html.show_warning(str(e))
@@ -104,45 +110,51 @@ class QuicksearchSnapin(SidebarSnapin):
 
         except Exception:
             logger.exception("error generating quicksearch results")
-            if active_config.debug:
+            if ctx.config.debug:
                 raise
             html.show_error(traceback.format_exc())
 
         if not search_objects:
             return
 
-        QuicksearchResultRenderer().show(
-            self._quicksearch_manager._evaluate_results(search_objects), query
-        )
+        results = quicksearch_manager.evaluate_results(search_objects)
 
-    def _page_search_open(self, config: Config) -> None:
+        _render_quicksearch_results(results, query)
+
+    def _page_search_open(self, ctx: PageContext) -> None:
         """Generate the URL to the view that is opened when confirming the search field"""
-        query = _maybe_strip(request.var("q"))
+        query = _maybe_strip(ctx.request.var("q"))
         if not query:
             return
 
-        raise HTTPRedirect(self._quicksearch_manager.generate_search_url(query))
+        quicksearch_manager = _build_quicksearch_manager_from_context(ctx)
+
+        search_url = quicksearch_manager.generate_search_url(query, ctx.user_permissions)
+
+        raise HTTPRedirect(search_url)
 
 
-class QuicksearchResultRenderer:
-    """HTML rendering the matched results"""
+def _build_quicksearch_manager_from_context(ctx: PageContext) -> SnapinQuicksearchManager:
+    return SnapinQuicksearchManager(
+        row_limit=ctx.config.quicksearch_dropdown_limit,
+        search_order=ctx.config.quicksearch_search_order,
+        build_url=get_url_builder(ctx.request),
+    )
 
-    def show(self, results_by_topic: SearchResultsByTopic, query: SearchQuery) -> None:
-        """Renders the elements
 
-        Show search topic if at least two search objects provide elements
-        """
-        sorted_results = sorted(results_by_topic, key=lambda x: x[0])
-        show_match_topics = len(sorted_results) > 1
+def _render_quicksearch_results(results_by_topic: SearchResultsByTopic, query: SearchQuery) -> None:
+    sorted_results = sorted(results_by_topic, key=lambda x: x[0])
+    # Show search topic if at least two search objects provide elements
+    show_match_topics = len(sorted_results) > 1
 
-        for match_topic, results in sorted_results:
-            if show_match_topics:
-                html.div(match_topic, class_="topic")
+    for match_topic, results in sorted_results:
+        if show_match_topics:
+            html.div(match_topic, class_="topic")
 
-            for result in sorted(results, key=lambda x: x.title):
-                html.open_a(id_="result_%s" % query, href=result.url, target="main")
-                html.write_text_permissive(
-                    result.title
-                    + (" %s" % HTMLWriter.render_b(result.context) if result.context else "")
-                )
-                html.close_a()
+        for result in sorted(results, key=lambda x: x.title):
+            html.open_a(id_="result_%s" % query, href=result.url)
+            html.write_text_permissive(
+                result.title
+                + (" %s" % HTMLWriter.render_b(result.context) if result.context else "")
+            )
+            html.close_a()

@@ -121,7 +121,7 @@ def test_discover_raritan_px2_residual_operating_current() -> None:
         ),
     ],
 )
-def test_check_raritan_px2_residual_operating_current(
+def test_check_raritan_px2_residual_operating_current(  # type: ignore[misc]
     string_table: Sequence[StringByteTable],
     item: str,
     params: Params,

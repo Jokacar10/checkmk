@@ -3,14 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import auto, Enum
+from typing import override
 
 import pytest
 
-from cmk.agent_based.v1.type_defs import StringTable
-from cmk.agent_based.v2 import TableRow
+from cmk.agent_based.v2 import StringTable, TableRow
 from cmk.ccc.version import parse_check_mk_version
 from cmk.plugins.checkmk.agent_based import checkmk_agent_plugins as cap
 from cmk.plugins.checkmk.agent_based import lib as checkmk
@@ -25,7 +26,8 @@ class _FileKind(Enum):
     plugin = "plugins"
     local = "local_checks"
 
-    def __str__(self):
+    @override
+    def __str__(self) -> str:
         return str(self.value)
 
 
@@ -75,9 +77,6 @@ def _file_list(os_type: _OsType) -> list[File]:
             return _win_file_list()
         case _OsType.lnx:
             return _lin_file_list()
-
-    # the only way to satisfy pylint, which is not smart enough to support match correctly
-    return []
 
 
 def _main_dir(os_type: _OsType) -> str:
@@ -166,5 +165,7 @@ def test_parse_ok(os_type: _OsType) -> None:
 @pytest.mark.parametrize("os_type", [_OsType.lnx, _OsType.win])
 def test_inventory(os_type: _OsType) -> None:
     expected_inventory = [f.as_table_row() for f in _file_list(os_type)]
-    obtained_inventory = list(cap.inventory_checkmk_agent_plugins(_produce_plugin_section(os_type)))
+    obtained_inventory = list(
+        cap.inventorize_checkmk_agent_plugins(_produce_plugin_section(os_type))
+    )
     assert obtained_inventory == expected_inventory

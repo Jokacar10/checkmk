@@ -16,7 +16,7 @@ from cmk.plugins.mssql.agent_based.mssql_databases import (
 
 
 @pytest.fixture(scope="module", name="section")
-def _get_section():
+def _get_section() -> SectionDatabases:
     return parse_mssql_databases(
         [
             ["MSSQL_MSSQL46", "CorreLog_Report_T", "ONLINE", "FULL", "0", "0"],

@@ -4,15 +4,18 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 import re
-from collections.abc import Iterable
+import warnings
+from collections.abc import Iterable, Sequence
+from typing import override
 
+from cmk.ccc.regex import RegexFutureWarning
 from cmk.gui import query_filters
+from cmk.gui.config import RequestCacheConfig
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _, _l
 from cmk.gui.type_defs import FilterHeader, FilterHTTPVariables, Row, Rows, VisualContext
-from cmk.gui.utils.speaklater import LazyString
 from cmk.gui.utils.user_errors import user_errors
-from cmk.gui.visuals.filter import Filter, FilterOption, FilterRegistry
+from cmk.gui.visuals.filter import drilldowns, Filter, FilterOption, FilterRegistry
 from cmk.gui.visuals.filter.components import (
     Checkbox,
     Dropdown,
@@ -21,6 +24,8 @@ from cmk.gui.visuals.filter.components import (
     HorizontalGroup,
     TextInput,
 )
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.speaklater import LazyString
 
 from ._compiler import is_part_of_aggregation
 from ._packs import aggregation_group_choices, get_aggregation_group_trees
@@ -48,6 +53,7 @@ def register(filter_registry: FilterRegistry) -> None:
             sort_index=120,
             what="name",
             how="exact",
+            drilldown=drilldowns.text("aggr_name", "aggr_name"),
         )
     )
 
@@ -74,7 +80,7 @@ def register(filter_registry: FilterRegistry) -> None:
     filter_registry.register(
         BIStatusFilter(
             ident="aggr_effective_state",
-            title=_l("Effective  State"),
+            title=_l("Effective state"),
             sort_index=151,
             what="effective_",
         )
@@ -83,7 +89,7 @@ def register(filter_registry: FilterRegistry) -> None:
     filter_registry.register(
         BIStatusFilter(
             ident="aggr_assumed_state",
-            title=_l("Assumed  State"),
+            title=_l("Assumed state"),
             sort_index=152,
             what="assumed_",
         )
@@ -96,7 +102,7 @@ def register(filter_registry: FilterRegistry) -> None:
             info="service",
             query_filter=query_filters.TristateQuery(
                 ident="aggr_service_used",
-                filter_code=lambda x: "",
+                filter_code=lambda x: "",  # noqa: ARG005
                 filter_row=bi_aggr_service_used,
             ),
             is_show_more=True,
@@ -119,12 +125,18 @@ class _FilterAggrGroup(Filter):
             info=self.column,
             htmlvars=[self.column],
             link_columns=[self.column],
+            # Not the group tree filter, which matches paths only: a row's group may be a name.
+            drilldown=drilldowns.text(self.column, self.column),
         )
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {self.htmlvars[0]: row[self.column]}
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         choices = {
             "": "",
         }
@@ -135,13 +147,17 @@ class _FilterAggrGroup(Filter):
             choices=choices,
         )
 
+    @override
     def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
         value = context.get(self.ident, {})
         if group := value.get(self.htmlvars[0], ""):
             return [row for row in rows if row[self.column] == group]
         return rows
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return value.get(self.htmlvars[0])
 
 
@@ -157,16 +173,23 @@ class _FilterAggrGroupTree(Filter):
             link_columns=[self.column],
         )
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {self.htmlvars[0]: row[self.column]}
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield Dropdown(
             id=self.htmlvars[0],
             choices=self._options(),
         )
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return value.get(self.htmlvars[0])
 
     @staticmethod
@@ -179,10 +202,11 @@ class _FilterAggrGroupTree(Filter):
                 group_path = group.split("/")
                 for idx, group_name in enumerate(group_path):
                     key = "/".join(group_path[: idx + 1])
-                    if idx == 0:
-                        title = group_name
-                    else:
-                        title = ("\u00a0" * 6 * idx) + "\u2514\u2500 " + group_name
+                    title = (
+                        group_name
+                        if idx == 0
+                        else ("\u00a0" * 6 * idx) + "\u2514\u2500 " + group_name
+                    )
 
                     yield key, title
 
@@ -190,7 +214,7 @@ class _FilterAggrGroupTree(Filter):
 
 
 class _BIFrozenAggregations(Filter):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(
             ident="aggregation_types",
             title=_("Aggregation types"),
@@ -200,21 +224,30 @@ class _BIFrozenAggregations(Filter):
             link_columns=[],
         )
 
+    @override
     def filter(self, value: FilterHTTPVariables) -> FilterHeader:
         return ""
 
-    def components(self) -> Iterable[FilterComponent]:
-        yield Checkbox(
-            id=self.htmlvars[0],
-            label=_("Show frozen"),
-            default_value=True,
-        )
-        yield Checkbox(
-            id=self.htmlvars[1],
-            label=_("Show dynamic"),
-            default_value=True,
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
+        yield HorizontalGroup(
+            components=[
+                Checkbox(
+                    id=self.htmlvars[0],
+                    label=_("Show frozen"),
+                    default_value=True,
+                ),
+                Checkbox(
+                    id=self.htmlvars[1],
+                    label=_("Show dynamic"),
+                    default_value=True,
+                ),
+            ]
         )
 
+    @override
     def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
         if self.ident not in context:
             return rows
@@ -250,6 +283,7 @@ class BITextFilter(Filter):
         what: str,
         how: str = "regex",
         suffix: str = "",
+        drilldown: drilldowns.Drilldown | None = None,
     ) -> None:
         self.how = how
         self.column = "aggr_" + what
@@ -260,17 +294,26 @@ class BITextFilter(Filter):
             info="aggr",
             htmlvars=[self.column + suffix],
             link_columns=[self.column],
+            drilldown=drilldown,
         )
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {self.htmlvars[0]: row[self.column]}
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield TextInput(id=self.htmlvars[0])
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return value.get(self.htmlvars[0])
 
+    @override
     def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
         values = context.get(self.ident, {})
         val = values.get(self.htmlvars[0])
@@ -279,10 +322,16 @@ class BITextFilter(Filter):
             return rows
         if self.how == "regex":
             try:
+                with warnings.catch_warnings(action="error", category=FutureWarning):
+                    reg = re.compile(val.lower())
+
+            except FutureWarning as e:
+                warnings.warn(f"{e} in {val.lower()}", RegexFutureWarning)
                 reg = re.compile(val.lower())
+
             except re.error as e:
                 user_errors.add(
-                    MKUserError(self.htmlvars[0], _("Invalid regular expression: %s") % e)
+                    MKUserError(self.htmlvars[0], _("Invalid regular expression: %(e)s") % {"e": e})
                 )
                 return rows
 
@@ -305,21 +354,29 @@ class _FilterAggrHosts(Filter):
             ),
         )
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield TextInput(id=self.htmlvars[1])
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return value.get(self.htmlvars[1])
 
-    def find_host(self, host, hostlist):
+    def find_host(self, host: str, hostlist: Sequence[tuple[str, str]]) -> bool:
         return any((h == host for _s, h in hostlist))
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {
             "aggr_host_host": row["host_name"],
             "aggr_host_site": row["site"],
         }
 
+    @override
     def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
         values = context.get(self.ident, {})
         if val := values.get(self.htmlvars[1]):
@@ -344,19 +401,42 @@ class _FilterAggrService(Filter):
             ),
         )
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield TextInput(id=self.htmlvars[1], label=_("Host") + ": ")
         yield TextInput(id=self.htmlvars[2], label=_("Service") + ": ")
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return value.get(self.htmlvars[1], "") + " / " + value.get(self.htmlvars[2], "")
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {
             "site": row["site"],
             "host": row["host_name"],
             "service": row["service_description"],
         }
+
+
+def _bi_state(prefix: str, column: str) -> drilldowns.Drilldown:
+    def variables(row: drilldowns.RowValues, _keys: Sequence[str]) -> FilterHTTPVariables | None:
+        if column not in row:
+            return None
+        match row[column]:
+            case {"state": int(state)}:
+                return {f"{prefix}_filled": "1", f"{prefix}{state}": "on"}
+            # Only the assumed-state filter has an option for an unset state.
+            case None if prefix == "bias":
+                return {f"{prefix}_filled": "1", f"{prefix}n": "on"}
+            case _:
+                return None
+
+    return drilldowns.Drilldown(columns=[column], variables=variables)
 
 
 class BIStatusFilter(Filter):
@@ -378,15 +458,20 @@ class BIStatusFilter(Filter):
             info="aggr",
             htmlvars=vars_,
             link_columns=[],
+            drilldown=_bi_state(self.prefix, self.column),
         )
 
+    @override
     def filter(self, value: FilterHTTPVariables) -> FilterHeader:
         return ""
 
     def _filter_used(self, value: FilterHTTPVariables) -> FilterHeader:
         return value.get(self.prefix + "_filled", "")
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield Hidden(id=self.prefix + "_filled", value="1")
         yield HorizontalGroup(
             components=[
@@ -408,6 +493,7 @@ class BIStatusFilter(Filter):
                 default_value=True,
             )
 
+    @override
     def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
         value = context.get(self.ident, {})
         if not self._filter_used(value):
@@ -416,17 +502,11 @@ class BIStatusFilter(Filter):
         allowed_states = []
         for i in ["0", "1", "2", "3", "-1", "n"]:
             if value.get(self.prefix + i):
-                if i == "n":
-                    s = None
-                else:
-                    s = int(i)
+                s = None if i == "n" else int(i)
                 allowed_states.append(s)
         newrows = []
         for row in rows:
-            if row[self.column] is not None:
-                s = row[self.column]["state"]
-            else:
-                s = None
+            s = row[self.column]["state"] if row[self.column] is not None else None
             if s in allowed_states:
                 newrows.append(row)
         return newrows

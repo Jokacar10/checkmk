@@ -21,7 +21,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_drbd():
+def _parameter_valuespec_drbd() -> Dictionary:
     return Dictionary(
         ignored_keys=[
             "roles_inventory",

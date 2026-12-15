@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Checkbox, Dictionary
 
 
-def _parameter_valuespec_prism_alerts():
+def _parameter_valuespec_prism_alerts() -> Dictionary:
     return Dictionary(
         elements=[
             (

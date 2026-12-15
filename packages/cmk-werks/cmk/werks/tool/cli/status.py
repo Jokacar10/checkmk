@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import json
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import asdict, dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from rich.box import SIMPLE_HEAD
+from rich.console import Console
+from rich.table import Table
+
+from .id_pool import Paths, read_stash, ServerStatus
+from .werk import WerkId
+
+SERVER_NOT_CHECKED = "not_checked"
+
+# Bump whenever the JSON document changes shape, so consumers can branch on it.
+SCHEMA_VERSION = 4
+
+
+class Item(StrEnum):
+    SERVER = "server"
+    SECRET = "secret"
+    RESERVED_IDS = "reserved_ids"
+    LOG = "log"
+
+
+@dataclass(frozen=True, kw_only=True)
+class ServerInfo:
+    url: str
+    status: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileInfo:
+    path: Path
+    exists: bool
+    mode: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class StashInfo:
+    path: Path
+    exists: bool
+    mode: str | None
+    count: int
+    next_id: int | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Problem:
+    item: Item
+    problem: str
+    fix: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Status:
+    server: ServerInfo
+    secret: FileInfo
+    reserved_ids: StashInfo
+    log: FileInfo
+    problems: Sequence[Problem]
+
+
+def _mode(path: Path) -> str | None:
+    try:
+        return f"{path.stat().st_mode & 0o777:04o}"
+    except OSError:
+        return None
+
+
+def _is_readable_by_others(mode: str | None) -> bool:
+    return mode is not None and bool(int(mode, 8) & 0o077)
+
+
+def _replace_home(home: Path, path: Path) -> Path:
+    # The output is meant to be pasted into tickets and chats, so the name of the home
+    # directory is replaced on the way out. Rich styles the parts of a path separately, so
+    # this has to happen before rendering, not on the rendered output.
+    try:
+        return Path("$HOME") / path.relative_to(home)
+    except ValueError:
+        return path
+
+
+def _file_info(path: Path) -> FileInfo:
+    return FileInfo(path=path, exists=path.exists(), mode=_mode(path))
+
+
+def _sorted_ids(raw_ids: Iterable[int]) -> Sequence[WerkId]:
+    return [WerkId(raw_id) for raw_id in sorted(raw_ids)]
+
+
+def _stash_ids(paths: Paths) -> Sequence[WerkId]:
+    return _sorted_ids(read_stash(paths).ids)
+
+
+def _stash_info(path: Path, reserved: Sequence[WerkId]) -> StashInfo:
+    return StashInfo(
+        path=path,
+        exists=path.exists(),
+        mode=_mode(path),
+        count=len(reserved),
+        next_id=reserved[0].id if reserved else None,
+    )
+
+
+def _secret_problems(home: Path, paths: Paths) -> Iterator[Problem]:
+    if not paths.secret_file.exists():
+        yield Problem(
+            item=Item.SECRET,
+            problem="missing, so no werk IDs can be reserved or used",
+            fix="werk init",
+        )
+        return
+    if _is_readable_by_others(mode := _mode(paths.secret_file)):
+        yield Problem(
+            item=Item.SECRET,
+            problem=f"readable by others ({mode})",
+            fix=f"chmod 600 {_replace_home(home, paths.secret_file)}",
+        )
+
+
+def _server_problems(server_url: str, server_status: ServerStatus | None) -> Iterator[Problem]:
+    match server_status:
+        case ServerStatus.UNAUTHORIZED:
+            yield Problem(
+                item=Item.SERVER,
+                problem="rejected your secret",
+                fix="werk init",
+            )
+        case ServerStatus.ERROR:
+            yield Problem(
+                item=Item.SERVER,
+                problem="answered with an error",
+                fix=f"check {server_url}",
+            )
+        case _:
+            pass
+
+
+def _reserved_id_problems(
+    reserved: Sequence[WerkId],
+    server_status: ServerStatus | None,
+    werk_exists: Callable[[WerkId], bool],
+) -> Iterator[Problem]:
+    if not reserved and server_status is not ServerStatus.OK:
+        yield Problem(
+            item=Item.RESERVED_IDS,
+            problem="none reserved and the server is unavailable",
+            fix="reconnect to the VPN, then 'werk new'",
+        )
+
+    for werk_id in reserved:
+        if werk_exists(werk_id):
+            yield Problem(
+                item=Item.RESERVED_IDS,
+                problem=f"werk {werk_id} already exists on disk",
+                fix=f"remove {werk_id} from the stash",
+            )
+
+
+def collect_status(
+    *,
+    home: Path,
+    paths: Paths,
+    server_url: str,
+    server_status: ServerStatus | None,
+    werk_exists: Callable[[WerkId], bool],
+) -> Status:
+    stash_ids = _stash_ids(paths)
+    return Status(
+        server=ServerInfo(
+            url=server_url,
+            status=SERVER_NOT_CHECKED if server_status is None else server_status.value,
+        ),
+        secret=_file_info(paths.secret_file),
+        reserved_ids=_stash_info(paths.stash_file, stash_ids),
+        log=_file_info(paths.log_file),
+        problems=[
+            *_secret_problems(home, paths),
+            *_server_problems(server_url, server_status),
+            # Without a secret the reserved IDs are not used, and the secret problem
+            # already says why.
+            *(
+                _reserved_id_problems(stash_ids, server_status, werk_exists)
+                if paths.secret_file.exists()
+                else ()
+            ),
+        ],
+    )
+
+
+def render_json(home: Path, status: Status) -> str:
+    # Only the paths need `default`: the enums are strings already.
+    return json.dumps(
+        {"schema_version": SCHEMA_VERSION} | asdict(status),
+        indent=2,
+        default=lambda path: str(_replace_home(home, path)),
+    )
+
+
+_SERVER_NOTES = {
+    SERVER_NOT_CHECKED: "not checked, no secret",
+    ServerStatus.OK.value: "reachable, secret accepted",
+    ServerStatus.UNAUTHORIZED.value: "reachable, secret rejected",
+    ServerStatus.UNREACHABLE.value: "unreachable",
+    ServerStatus.ERROR.value: "reachable, but answered with an error",
+}
+
+_ITEM_LABELS = {
+    Item.SERVER: "server",
+    Item.SECRET: "secret",
+    Item.RESERVED_IDS: "reserved ids",
+    Item.LOG: "log",
+}
+
+_ERROR_MARKER = "[red]✗[/]"
+
+_OK_MARKER = "[green]✓[/]"
+
+# A file that is not there and is not a problem either: nothing to report, but a ✓ would
+# read as "it is there".
+_ABSENT_MARKER = "[dim]-[/]"
+
+
+def _item_marker(status: Status, item: Item, *, exists: bool = True) -> str:
+    if any(problem.item == item for problem in status.problems):
+        return _ERROR_MARKER
+    return _OK_MARKER if exists else _ABSENT_MARKER
+
+
+def _reserved_summary(stash: StashInfo) -> str:
+    if stash.next_id is None:
+        return "no IDs reserved"
+    return f"{stash.count} reserved, next {WerkId(stash.next_id)}"
+
+
+def _table(title: str, *columns: str) -> Table:
+    table = Table(box=SIMPLE_HEAD, title=title, title_justify="left", title_style="bold")
+    table.add_column("")
+    for column in columns:
+        table.add_column(column, overflow="fold")
+    return table
+
+
+def _werk_ids_table(home: Path, status: Status) -> Table:
+    table = _table("WERK IDS", "ITEM", "DETAIL", "LOCATION", "MODE")
+    table.add_row(
+        _item_marker(status, Item.SERVER),
+        _ITEM_LABELS[Item.SERVER],
+        _SERVER_NOTES[status.server.status],
+        status.server.url,
+        "",
+    )
+    table.add_row(
+        _item_marker(status, Item.SECRET, exists=status.secret.exists),
+        _ITEM_LABELS[Item.SECRET],
+        "",
+        str(_replace_home(home, status.secret.path)),
+        status.secret.mode or "",
+    )
+    table.add_row(
+        _item_marker(status, Item.RESERVED_IDS, exists=status.reserved_ids.exists),
+        _ITEM_LABELS[Item.RESERVED_IDS],
+        _reserved_summary(status.reserved_ids),
+        str(_replace_home(home, status.reserved_ids.path)),
+        status.reserved_ids.mode or "",
+    )
+    # Every werk ID that was reserved, consumed, freed or picked ends up here. Only the
+    # location: reading the log is not this command's job.
+    table.add_row(
+        _item_marker(status, Item.LOG, exists=status.log.exists),
+        _ITEM_LABELS[Item.LOG],
+        "",
+        str(_replace_home(home, status.log.path)),
+        status.log.mode or "",
+    )
+    return table
+
+
+def _problems_table(status: Status) -> Table:
+    table = _table("PROBLEMS", "ITEM", "PROBLEM", "FIX")
+    for problem in status.problems:
+        table.add_row(
+            _ERROR_MARKER,
+            _ITEM_LABELS[problem.item],
+            problem.problem,
+            problem.fix,
+        )
+    return table
+
+
+def render_status(home: Path, status: Status, console: Console) -> None:
+    console.print(_werk_ids_table(home, status))
+    if status.problems:
+        console.print(_problems_table(status))
+        return
+    console.print("[bold]PROBLEMS[/]")
+    console.print("[green]✓[/] none found")

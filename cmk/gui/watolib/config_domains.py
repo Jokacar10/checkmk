@@ -3,31 +3,31 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
+import contextlib
 import logging
 import os
 import shutil
 import signal
 import subprocess
 import traceback
-import warnings as warnings_module
-from collections.abc import Iterable, Mapping, Sequence
-from copy import deepcopy
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, NewType, override
+from typing import Any, Literal, NewType, override
 
 from pydantic import BaseModel
 
-import cmk.ccc.version as cmk_version
 import cmk.utils.paths
 from cmk.ccc import store
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import omd_site, SiteId
-from cmk.crypto.certificate import Certificate, CertificatePEM
+from cmk.crypto.certificate import Certificate, CertificatePEM, NegativeSerialException
 from cmk.crypto.hash import HashAlgorithm
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     BackgroundJob,
     BackgroundProcessInterface,
     InitialStatusArgs,
@@ -40,37 +40,45 @@ from cmk.gui.log import logger
 from cmk.gui.logged_in import user
 from cmk.gui.site_config import is_distributed_setup_remote_site
 from cmk.gui.type_defs import GlobalSettings, TrustedCertificateAuthorities
-from cmk.gui.utils.html import HTML
-from cmk.gui.watolib import config_domain_name
-from cmk.gui.watolib.audit_log import log_audit
+from cmk.gui.watolib import bakery, config_domain_name
+from cmk.gui.watolib.check_mk_automations import get_configuration, reload, restart
 from cmk.gui.watolib.config_domain_name import (
     ABCConfigDomain,
+    ACTIVATION_CORE_RESTART_TIMEOUT,
+    ActivationContext,
     ConfigDomainName,
     DomainRequest,
+    finalize_specifically_set_settings,
     generate_hosts_to_update_settings,
     SerializedSettings,
 )
+from cmk.gui.watolib.hosts_and_folders import ACTIVATION_FOLDER_TREE
 from cmk.gui.watolib.piggyback_hub import validate_piggyback_hub_config
 from cmk.gui.watolib.utils import multisite_dir, wato_root_dir
-from cmk.utils.certs import CertManagementEvent, CN_TEMPLATE, RemoteSiteCertsStore
+from cmk.livestatus_client import SiteConfigurations
+from cmk.utils.certs import (
+    cert_dir,
+    CertManagementEvent,
+    CN_TEMPLATE,
+    RemoteSiteCertsStore,
+    SiteCA,
+)
 from cmk.utils.config_warnings import ConfigurationWarnings
 from cmk.utils.encryption import raw_certificates_from_file
-from cmk.utils.log.security_event import log_security_event
+from cmk.utils.security_event import log_security_event
+from cmk.web.utils.html import HTML
 
 ProcessId = NewType("ProcessId", int)
 
 
-class _NegativeSerialException(Exception):
-    def __init__(self, message: str, subject: str, fingerprint: str) -> None:
-        super().__init__(message)
-        self.subject = subject
-        self.fingerprint = fingerprint
-
-    def should_be_ignored(self) -> bool:
-        # We ignore CAs with negative serials and we warn about them, except these, see CMK-16410
-        return self.fingerprint in (
-            "88497f01602f3154246ae28c4d5aef10f1d87ebb76626f4ae0b7f95ba7968799",  # EC-ACC
+def should_be_negative_serial_exception_be_ignored(exception: NegativeSerialException) -> bool:
+    # We ignore CAs with negative serials and we warn about them, except these, see CMK-16410
+    return (
+        exception.fingerprint
+        in (
+            "88:49:7F:01:60:2F:31:54:24:6A:E2:8C:4D:5A:EF:10:F1:D8:7E:BB:76:62:6F:4A:E0:B7:F9:5B:A7:96:87:99",  # EC-ACC
         )
+    )
 
 
 @dataclass
@@ -90,15 +98,25 @@ class ConfigDomainCoreSettings:
 def _core_config_default_globals(
     config_var_names: Sequence[str], *, debug: bool
 ) -> Mapping[str, object]:
-    # Import cycle
-    from cmk.gui.watolib.check_mk_automations import get_configuration
-
     return get_configuration(config_var_names, debug=debug).result
 
 
+def _hang_up(pid_file: Path) -> None:
+    if pid := pid_from_file(pid_file):
+        os.kill(pid, signal.SIGHUP)
+
+
+def reload_stunnel() -> None:
+    _hang_up(cmk.utils.paths.omd_root / "tmp" / "run" / "stunnel-server.pid")
+
+
+def reload_agent_receiver() -> None:
+    _hang_up(cmk.utils.paths.omd_root / "tmp" / "run" / "agent-receiver.pid")
+
+
 class ConfigDomainCore(ABCConfigDomain):
-    @override
     @classmethod
+    @override
     def ident(cls) -> ConfigDomainName:
         return config_domain_name.CORE
 
@@ -107,12 +125,27 @@ class ConfigDomainCore(ABCConfigDomain):
         return wato_root_dir()
 
     @override
-    def activate(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
-        # Import cycle
-        from cmk.gui.watolib.check_mk_automations import reload, restart
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+        # see if we can / should move something from activate() here
+        return []
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
+        # Agents have to be baked from the new configuration, but before the core picks
+        # it up, matching the point at which cmk/base used to do this.
+        bakery.try_bake_agents_on_activation(
+            call_site="Activate Changes",
+            use_git=active_config.wato_use_git,
+            debug=active_config.debug,
+        )
 
         return {"restart": restart, "reload": reload}[active_config.wato_activation_method](
-            self._parse_settings(settings).hosts_to_update, debug=active_config.debug
+            self._parse_settings(settings).hosts_to_update,
+            tree=ctx.get(ACTIVATION_FOLDER_TREE),
+            timeout=ctx.get_or_none(ACTIVATION_CORE_RESTART_TIMEOUT),
+            debug=active_config.debug,
         ).config_warnings
 
     def _parse_settings(
@@ -132,6 +165,7 @@ class ConfigDomainCore(ABCConfigDomain):
         )
 
     @classmethod
+    @override
     def get_domain_request(cls, settings: list[SerializedSettings]) -> DomainRequest:
         # The incremental activate only works, if all changes use the hosts_to_update option
         hosts_to_update: set[HostName] = set()
@@ -147,8 +181,8 @@ class ConfigDomainGUI(ABCConfigDomain):
     needs_sync = True
     needs_activation = False
 
-    @override
     @classmethod
+    @override
     def ident(cls) -> ConfigDomainName:
         return config_domain_name.GUI
 
@@ -157,7 +191,14 @@ class ConfigDomainGUI(ABCConfigDomain):
         return multisite_dir()
 
     @override
-    def activate(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+        # see if we can / should move something from activate() here
+        return []
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
         warnings: ConfigurationWarnings = []
 
         if active_config.wato_use_git and shutil.which("git") is None:
@@ -165,7 +206,7 @@ class ConfigDomainGUI(ABCConfigDomain):
                 "",
                 _(
                     "'git' command was not found on this system, but it is required for versioning the configuration. "
-                    "Please either install 'git' or disable git configuration tracking in setup."
+                    "Please either install 'git' or disable git configuration tracking in Setup."
                 ),
             )
 
@@ -190,110 +231,12 @@ class ConfigDomainGUI(ABCConfigDomain):
         return get_default_config()
 
     @classmethod
+    @override
     def get_domain_request(cls, settings: list[SerializedSettings]) -> DomainRequest:
         setting = SerializedSettings()
         for s in settings:
             setting.update(s)
         return DomainRequest(cls.ident(), setting)
-
-
-# TODO: This has been moved directly into watolib because it was not easily possible
-# to extract SiteManagement() to a separate module (depends on Folder, add_change, ...).
-# As soon as we have untied this we should re-establish a watolib plug-in hierarchy and
-# move this to a CEE/CME specific watolib plug-in
-class ConfigDomainLiveproxy(ABCConfigDomain):
-    needs_sync = False
-    needs_activation = False
-    in_global_settings = True
-
-    @override
-    @classmethod
-    def ident(cls) -> ConfigDomainName:
-        return config_domain_name.LIVEPROXY
-
-    @override
-    @classmethod
-    def enabled(cls) -> bool:
-        return (
-            cmk_version.edition(cmk.utils.paths.omd_root) is not cmk_version.Edition.CRE
-            and active_config.liveproxyd_enabled
-        )
-
-    @override
-    def config_dir(self) -> Path:
-        return cmk.utils.paths.default_config_dir / "liveproxyd.d/wato"
-
-    @override
-    def save(
-        self,
-        settings: GlobalSettings,
-        site_specific: bool = False,
-        custom_site_path: str | None = None,
-    ) -> None:
-        super().save(settings, site_specific=site_specific, custom_site_path=custom_site_path)
-        self.activate()
-
-    @override
-    def activate(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
-        log_audit(
-            action="liveproxyd-activate",
-            message="Activating changes of Livestatus Proxy configuration",
-            user_id=user.id,
-            use_git=active_config.wato_use_git,
-        )
-
-        try:
-            pidfile = cmk.utils.paths.livestatus_unix_socket.with_name("liveproxyd.pid")
-            try:
-                with pidfile.open(encoding="utf-8") as f:
-                    pid = int(f.read().strip())
-
-                os.kill(pid, signal.SIGHUP)
-            except ProcessLookupError:
-                # ESRCH: PID in pidfiles does not exist: No reload needed.
-                logger.warning("Did not reload liveproxyd (PID not found)")
-            except FileNotFoundError:
-                # ENOENT: No liveproxyd running: No reload needed.
-                logger.warning("Did not reload liveproxyd (Missing PID file)")
-            except ValueError:
-                # ignore empty pid file (may happen during locking in
-                # cmk.ccc.daemon.lock_with_pid_file().  We are in the
-                # situation where the livstatus proxy is in early phase of the
-                # startup. The configuration is loaded later -> no reload needed
-                logger.warning("Did not reload liveproxyd (Empty PID file)")
-
-        except Exception as e:
-            logger.exception("error reloading liveproxyd")
-            raise MKGeneralException(
-                _(
-                    "Could not reload Livestatus proxy: %s. See web.log and liveproxyd.log "
-                    "for further information."
-                )
-                % e
-            )
-        return []
-
-    # TODO: Move default values to common module to share
-    # the defaults between the GUI code an liveproxyd.
-    @override
-    def default_globals(self) -> GlobalSettings:
-        return {
-            "liveproxyd_log_levels": {
-                "cmk.liveproxyd": logging.INFO,
-            },
-            "liveproxyd_default_connection_params": ConfigDomainLiveproxy.connection_params_defaults(),
-        }
-
-    @staticmethod
-    def connection_params_defaults() -> GlobalSettings:
-        return {
-            "channels": 5,
-            "heartbeat": (5, 2.0),
-            "channel_timeout": 3.0,
-            "query_timeout": 120.0,
-            "connect_retry": 4.0,
-            "cache": True,
-        }
 
 
 class ConfigDomainCACertificates(ABCConfigDomain):
@@ -312,8 +255,8 @@ class ConfigDomainCACertificates(ABCConfigDomain):
         "/etc/pki/tls/certs",  # CentOS/RedHat
     ]
 
-    @override
     @classmethod
+    @override
     def ident(cls) -> ConfigDomainName:
         return config_domain_name.CA_CERTIFICATES
 
@@ -321,55 +264,66 @@ class ConfigDomainCACertificates(ABCConfigDomain):
     def config_dir(self) -> Path:
         return multisite_dir()
 
-    @staticmethod
-    def log_changes(
-        config_before: TrustedCertificateAuthorities | None,
-        config_after: TrustedCertificateAuthorities,
-    ) -> None:
-        if config_before is None:
-            current_certs = {}
-        else:
-            current_certs = {
-                (cert := ConfigDomainCACertificates._load_cert(value)).fingerprint(
-                    HashAlgorithm.Sha256
-                ): cert
-                for value in config_before["trusted_cas"] or []
-            }
+    @override
+    @contextlib.contextmanager
+    def settings_change(
+        self,
+        sites: SiteConfigurations,
+        before: Mapping[SiteId, GlobalSettings],
+        after: Mapping[SiteId, GlobalSettings],
+    ) -> Iterator[None]:
+        yield
+        local = omd_site()
+        if local in after:
+            cas_after = after[local]["trusted_certificate_authorities"]
+            cas_before = before[local]["trusted_certificate_authorities"]
+            if cas_after != cas_before:
+                # We need to activate this immediately to make syncs to distributed
+                # setup remote sites possible right after changing the option
+                self.update_trust_stores(cas_after)
+        self._log_trust_changes(before, after)
 
-        new_certs = {
-            (cert := ConfigDomainCACertificates._load_cert(value)).fingerprint(
-                HashAlgorithm.Sha256
-            ): cert
-            for value in config_after["trusted_cas"]
+    def _log_trust_changes(
+        self,
+        before: Mapping[SiteId, GlobalSettings],
+        after: Mapping[SiteId, GlobalSettings],
+    ) -> None:
+        added: dict[bytes, Certificate] = {}
+        removed: dict[bytes, Certificate] = {}
+        for site_id, settings in after.items():
+            cas_before = before[site_id]["trusted_certificate_authorities"]["trusted_cas"]
+            cas_after = settings["trusted_certificate_authorities"]["trusted_cas"]
+            if cas_before == cas_after:
+                continue
+            certs_before = self._certs_by_fingerprint(cas_before)
+            certs_after = self._certs_by_fingerprint(cas_after)
+            added |= {f: certs_after[f] for f in certs_after.keys() - certs_before.keys()}
+            removed |= {f: certs_before[f] for f in certs_before.keys() - certs_after.keys()}
+
+        for cert in added.values():
+            self._log_trust_change("certificate added", cert)
+        for cert in removed.values():
+            self._log_trust_change("certificate removed", cert)
+
+    @classmethod
+    def _certs_by_fingerprint(cls, trusted_cas: Sequence[str]) -> Mapping[bytes, Certificate]:
+        return {
+            cert.fingerprint(HashAlgorithm.Sha256): cert for cert in cls._load_certs(trusted_cas)
         }
 
-        added_certs = [
-            new_certs[fingerprint] for fingerprint in new_certs if fingerprint not in current_certs
-        ]
-        removed_certs = [
-            current_certs[fingerprint]
-            for fingerprint in current_certs
-            if fingerprint not in new_certs
-        ]
-
-        for cert in added_certs:
-            log_security_event(
-                CertManagementEvent(
-                    event="certificate added",
-                    component="trusted certificate authorities",
-                    actor=user.id,
-                    cert=cert,
-                )
+    @staticmethod
+    def _log_trust_change(
+        event: Literal["certificate added", "certificate removed"],
+        cert: Certificate,
+    ) -> None:
+        log_security_event(
+            CertManagementEvent(
+                event=event,
+                component="trusted certificate authorities",
+                actor=user.id,
+                cert=cert,
             )
-        for cert in removed_certs:
-            log_security_event(
-                CertManagementEvent(
-                    event="certificate removed",
-                    component="trusted certificate authorities",
-                    actor=user.id,
-                    cert=cert,
-                )
-            )
+        )
 
     @override
     def config_file(self, site_specific: bool) -> Path:
@@ -377,48 +331,30 @@ class ConfigDomainCACertificates(ABCConfigDomain):
             "ca-certificates_sitespecific.mk" if site_specific else "ca-certificates.mk"
         )
 
-    @override
-    def save(
-        self,
-        settings: GlobalSettings,
-        site_specific: bool = False,
-        custom_site_path: str | None = None,
-    ) -> None:
-        super().save(settings, site_specific=site_specific, custom_site_path=custom_site_path)
-
-        current_config = settings.get(
-            "trusted_certificate_authorities",
-            {
-                "use_system_wide_cas": True,
-                "trusted_cas": [],
-            },
-        )
-
-        # We need to activate this immediately to make syncs to distributed
-        # setup remote sites possible right after changing the option
-        #
+    def update_trust_stores(self, current_config: TrustedCertificateAuthorities) -> None:
         # Since this can be called from any Setup page it is not possible to report
         # errors to the user here. The self._update_trusted_cas() method logs the
         # errors - this must be enough for the moment.
-        if not site_specific and custom_site_path is None:
-            self._update_trusted_cas(current_config)
-            self.update_remote_sites_cas(current_config["trusted_cas"])
+        self._update_trusted_cas(current_config)
+        self.update_remote_sites_cas(current_config["trusted_cas"])
 
     @override
-    def activate(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
         try:
             warnings = self._update_trusted_cas(active_config.trusted_certificate_authorities)
-            stunnel_pid = pid_from_file(
-                cmk.utils.paths.omd_root / "tmp" / "run" / "stunnel-server.pid"
-            )
-            if stunnel_pid:
-                os.kill(stunnel_pid, signal.SIGHUP)
-            return warnings
+            reload_stunnel()
         except Exception:
             logger.exception("error updating trusted CAs")
             return [
                 f"Failed to create trusted CA file '{self.trusted_cas_file}': {traceback.format_exc()}"
             ]
+        return warnings
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
+        return []
 
     def _update_trusted_cas(
         self, current_config: TrustedCertificateAuthorities
@@ -448,34 +384,15 @@ class ConfigDomainCACertificates(ABCConfigDomain):
             remote_cas_store.save(site, cert)
 
     @staticmethod
-    def _load_cert(cert_str: str) -> Certificate:
-        """load a cert and return it except it has a negative serial number
-
-        Cryptography started to warn about negative serial numbers, these warnings are "blindly" written
-        to stderr so it might confuse users.
-        Here we catch these warnings and raise an exception if the serial number is negative.
-        """
-        with warnings_module.catch_warnings(record=True, category=UserWarning):
-            cert = Certificate.load_pem(CertificatePEM(cert_str))
-
-            if cert.serial_number < 0:
-                raise _NegativeSerialException(
-                    f"Certificate with a negative serial number {cert.serial_number!r}",
-                    cert.subject.rfc4514_string(),
-                    cert.fingerprint(HashAlgorithm.Sha256).hex(),
-                )
-        return cert
-
-    @staticmethod
     def _load_certs(trusted_cas: Sequence[str]) -> Iterable[Certificate]:
         for cert_str in trusted_cas:
             try:
-                yield ConfigDomainCACertificates._load_cert(cert_str)
-            except _NegativeSerialException as e:
-                if not e.should_be_ignored():
+                yield Certificate.load_pem(CertificatePEM(cert_str))
+            except NegativeSerialException as e:
+                if not should_be_negative_serial_exception_be_ignored(e):
                     logger.warning(
-                        "There is a certificate %r with a negative serial number in the trusted certificate authorities! Ignoring that...",
-                        e.subject,
+                        "There is a certificate %(subject)r with a negative serial number in the trusted certificate authorities! Ignoring that...",
+                        {"subject": e.subject},
                     )
 
     @staticmethod
@@ -497,7 +414,7 @@ class ConfigDomainCACertificates(ABCConfigDomain):
     @staticmethod
     def is_valid_cert(raw_cert: str) -> bool:
         try:
-            ConfigDomainCACertificates._load_cert(raw_cert)
+            Certificate.load_pem(CertificatePEM(raw_cert))
             return True
         except ValueError:
             return False
@@ -520,9 +437,8 @@ class ConfigDomainCACertificates(ABCConfigDomain):
                     raw_certs = raw_certificates_from_file(cert_file_path)
                 except OSError as e:
                     logger.error(
-                        "Failed to add certificate '%s' to trusted CA certificates with error '%s'.",
-                        cert_file_path,
-                        e,
+                        "Failed to add certificate '%(cert_file_path)s' to trusted CA certificates with error '%(error)s'.",
+                        {"cert_file_path": cert_file_path, "error": e},
                     )
                     continue
 
@@ -531,11 +447,14 @@ class ConfigDomainCACertificates(ABCConfigDomain):
                         if self.is_valid_cert(raw_cert):
                             trusted_cas.add(raw_cert)
                             continue
-                    except _NegativeSerialException as e:
-                        if e.should_be_ignored():
+                    except NegativeSerialException as e:
+                        if should_be_negative_serial_exception_be_ignored(e):
                             continue
 
-                    logger.exception("Skipping invalid certificates in file %s", cert_file_path)
+                    logger.exception(
+                        "Skipping invalid certificates in file %(cert_file_path)s",
+                        {"cert_file_path": cert_file_path},
+                    )
                     errors.append(
                         f"Failed to add invalid certificate in '{cert_file_path}' to trusted CA certificates. "
                         "See web.log for details."
@@ -555,41 +474,102 @@ class ConfigDomainCACertificates(ABCConfigDomain):
         }
 
 
+class ConfigDomainSiteCertificate(ABCConfigDomain):
+    @classmethod
+    @override
+    def ident(cls) -> ConfigDomainName:
+        return config_domain_name.SITE_CERTIFICATE
+
+    @override
+    def config_dir(self) -> Path:
+        return multisite_dir() / "site_certificate"
+
+    @override
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+        SiteCA.load(cert_dir(cmk.utils.paths.omd_root)).create_site_certificate(
+            omd_site(),
+            additional_sans=active_config.site_subject_alternative_names,
+        )
+        return []
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
+        reload_stunnel()
+        reload_agent_receiver()
+
+        return []
+
+    @override
+    def default_globals(self) -> GlobalSettings:
+        return {"site_subject_alternative_names": []}
+
+
 def pid_from_file(pid_file: Path) -> ProcessId | None:
     """Read a process id from a given pid file"""
     try:
-        return ProcessId(int(store.load_object_from_file(pid_file, default=None)))
+        return ProcessId(int(store.load_object_from_file(pid_file, default=None, debug=False)))
     except Exception:
         return None
 
 
-def finalize_specifically_set_settings(
-    global_settings: GlobalSettings, site_specific_settings: GlobalSettings
-) -> GlobalSettings:
-    return {**global_settings, **site_specific_settings}
+def _all_sites(omd_path: Path) -> Iterable[str]:
+    basedir = omd_path / "sites"
+    return sorted([p.name for p in basedir.iterdir() if p.is_dir()])
 
 
-def finalize_all_settings(
-    default_globals: GlobalSettings,
-    global_settings: GlobalSettings,
-    site_specific_settings: GlobalSettings,
-) -> GlobalSettings:
-    return {
-        **default_globals,
-        **finalize_specifically_set_settings(global_settings, site_specific_settings),
-    }
+def _read_site_config(config_path: Path) -> Mapping[str, str]:
+    config: dict[str, str] = {}
+    with config_path.open() as conf_file:
+        for line in conf_file:
+            line = line.strip()
+            if line == "" or line[0] == "#":
+                continue
+            var, value = line.split("=", 1)
+            if var.startswith("CONFIG_"):
+                config[var[7:].strip()] = value.strip().strip("'")
+    return config
 
 
-def finalize_all_settings_per_site(
-    default_globals: GlobalSettings,
-    global_settings: GlobalSettings,
-    site_specific_settings_per_site: Mapping[SiteId, GlobalSettings],
-) -> Mapping[SiteId, GlobalSettings]:
-    final_settings_per_site = {
-        site_id: finalize_all_settings(default_globals, global_settings, site_conf)
-        for site_id, site_conf in site_specific_settings_per_site.items()
-    }
-    return final_settings_per_site
+def _build_site_configs(omd_path: Path = Path("/omd")) -> dict[str, Mapping[str, str]]:
+    site_configs: dict[str, Mapping[str, str]] = {}
+    for sitename in _all_sites(omd_path):
+        # Some sites will not have a configuration file: For example, sites created with
+        # `omd create --no-init`. These sites will choose a new ports, once they are
+        # initialized, so treating them as if they don't exist is the correct thing to do.
+        # There is a secondary error, if the configuration is not word-readable. That error is
+        # logged by `omd config change`, so we don't log it here again.
+        with contextlib.suppress(Exception):
+            site_configs[sitename] = _read_site_config(
+                omd_path / f"sites/{sitename}/etc/omd/site.conf"
+            )
+    return site_configs
+
+
+def _port_in_use_by(
+    value: int, this_site: str, site_configs: Mapping[str, Mapping[str, str]]
+) -> tuple[str, str] | None:
+    for sitename, config in site_configs.items():
+        if sitename == this_site:
+            for k, v in config.items():
+                if k != "LIVESTATUS_TCP_PORT" and v == str(value):
+                    return k, sitename
+        else:
+            for k, v in config.items():
+                if v == str(value):
+                    return k, sitename
+    return None
+
+
+def validate_port_not_in_use(value: int, omd_path: Path = Path("/omd")) -> None:
+    if conflict := _port_in_use_by(value, omd_site(), _build_site_configs(omd_path)):
+        key, site = conflict
+        raise MKUserError(
+            "",
+            _("Port %(value)d is already in use by site '%(site)s' (key: %(key)s).")
+            % {"value": value, "site": site, "key": key},
+        )
 
 
 class ConfigDomainOMD(ABCConfigDomain):
@@ -601,12 +581,13 @@ class ConfigDomainOMD(ABCConfigDomain):
         super().__init__()
         self._logger: logging.Logger = logger.getChild("config.omd")
 
-    @override
     @classmethod
+    @override
     def ident(cls) -> ConfigDomainName:
         return config_domain_name.OMD
 
     @classmethod
+    @override
     def hint(cls) -> HTML:
         return HTML.without_escaping(
             _(
@@ -620,48 +601,47 @@ class ConfigDomainOMD(ABCConfigDomain):
 
     @override
     def default_globals(self) -> GlobalSettings:
-        return self._from_omd_config(self._load_site_config())
-
-    def save(
-        self,
-        settings: GlobalSettings,
-        site_specific: bool = False,
-        custom_site_path: str | None = None,
-    ) -> None:
-        piggyback_hub_config_var_ident = "site_piggyback_hub"
-        # custom_site_path is used for snapshot creation for activate changes, we don't reliably
-        # know for which site the settings are being stored here, but they should already be
-        # validated at this point
-        if piggyback_hub_config_var_ident in settings and not custom_site_path:
-            site_specific_settings = {
-                site_id: deepcopy(site_conf.get("globals", {}))
-                for site_id, site_conf in active_config.sites.items()
-            }
-            if site_specific:
-                global_settings = self.load()
-                site_specific_settings[omd_site()] = dict(settings)
-            else:
-                global_settings = settings
-
-            validate_piggyback_hub_config(
-                active_config.sites,
-                finalize_all_settings_per_site(
-                    self.get_all_default_globals(), global_settings, site_specific_settings
-                ),
-            )
-
-        super().save(settings, site_specific=site_specific, custom_site_path=custom_site_path)
+        settings = self._from_omd_config(self._load_site_config())
+        # site.conf holds the *current* omd config, not the factory default (it gets
+        # fully rewritten on every "omd config change"). This is a known bug coming from
+        # omd owning the active settings that can be changed via its CLI without
+        # exposing their defaults. This will be fixed in CMK-38451.
+        # MCP-related settings set here manually for a minimal and backportable fix.
+        settings["site_mcp_server"] = False
+        settings["site_mcp_trace_forward"] = False
+        return settings
 
     @override
-    def activate(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+    @contextlib.contextmanager
+    def settings_change(
+        self,
+        sites: SiteConfigurations,
+        before: Mapping[SiteId, GlobalSettings],
+        after: Mapping[SiteId, GlobalSettings],
+    ) -> Iterator[None]:
+        validate_piggyback_hub_config(sites, after)
+        yield
+
+    @override
+    def create_artifacts(self, settings: SerializedSettings | None = None) -> ConfigurationWarnings:
+        # see if we can / should move something from activate() here
+        return []
+
+    @override
+    def activate(
+        self, settings: SerializedSettings | None = None, *, ctx: ActivationContext
+    ) -> ConfigurationWarnings:
         current_settings = self._load_site_config()
 
         omd_settings = finalize_specifically_set_settings(
             self._to_omd_config(self.load()), self._to_omd_config(self.load_site_globals())
         )
 
+        if "LIVESTATUS_TCP_PORT" in omd_settings:
+            validate_port_not_in_use(int(omd_settings["LIVESTATUS_TCP_PORT"]))
+
         config_change_commands: list[str] = []
-        self._logger.debug("Set omd config: %r" % omd_settings)
+        self._logger.debug("Set omd config: %(omd_settings)r", {"omd_settings": omd_settings})
 
         for key, val in omd_settings.items():
             if key not in current_settings:
@@ -677,7 +657,7 @@ class ConfigDomainOMD(ABCConfigDomain):
             return []
 
         self._logger.debug('Executing "omd config change"')
-        self._logger.debug("  Commands: %r" % config_change_commands)
+        self._logger.debug("  Commands: %(commands)r", {"commands": config_change_commands})
 
         # We need a background job on remote sites to wait for the restart, so
         # that the central site can gather the result of the activation.
@@ -734,7 +714,10 @@ class ConfigDomainOMD(ABCConfigDomain):
 
                     settings[key] = val
         except Exception as e:
-            raise MKGeneralException(_("Cannot read configuration file %s: %s") % (file_path, e))
+            raise MKGeneralException(
+                _("Cannot read configuration file %(file_path)s: %(e)s")
+                % {"file_path": file_path, "e": e}
+            )
 
         return settings
 
@@ -773,6 +756,8 @@ class ConfigDomainOMD(ABCConfigDomain):
                     ].split()
 
                 del settings["LIVESTATUS_TCP_ONLY_FROM"]
+                del settings["LIVESTATUS_TCP_INSTANCES"]
+                del settings["LIVESTATUS_TCP_PER_SOURCE"]
             else:
                 settings["LIVESTATUS_TCP"] = None
 
@@ -819,9 +804,7 @@ class ConfigDomainOMD(ABCConfigDomain):
                 settings["TRACE_SEND"] = "no_tracing"
 
         # Convert from OMD key (to lower, add "site_" prefix)
-        settings = {"site_%s" % key.lower(): val for key, val in settings.items()}
-
-        return settings
+        return {"site_%s" % key.lower(): val for key, val in settings.items()}
 
     # Bring the Setup internal representation int OMD configuration settings.
     # Counterpart of the _from_omd_config() method.
@@ -841,6 +824,8 @@ class ConfigDomainOMD(ABCConfigDomain):
                 else:
                     settings["LIVESTATUS_TCP_ONLY_FROM"] = "0.0.0.0"
 
+                settings["LIVESTATUS_TCP_INSTANCES"] = settings["LIVESTATUS_TCP"]["instances"]
+                settings["LIVESTATUS_TCP_PER_SOURCE"] = settings["LIVESTATUS_TCP"]["per_source"]
                 settings["LIVESTATUS_TCP"] = "on"
             else:
                 settings["LIVESTATUS_TCP"] = "off"
@@ -909,6 +894,7 @@ class OMDConfigChangeBackgroundJob(BackgroundJob):
     job_prefix = "omd-config-change"
 
     @classmethod
+    @override
     def gui_title(cls) -> str:
         return _("Apply OMD config changes")
 
@@ -933,17 +919,17 @@ def _do_config_change(config_change_commands: Sequence[str], omd_logger: logging
         check=False,
     )
 
-    omd_logger.debug("  Exit code: %d" % completed_process.returncode)
-    omd_logger.debug("  Output: %r" % completed_process.stdout)
+    omd_logger.debug("  Exit code: %(exit_code)d", {"exit_code": completed_process.returncode})
+    omd_logger.debug("  Output: %(output)r", {"output": completed_process.stdout})
     if completed_process.returncode:
         raise MKGeneralException(
             _(
                 "Failed to activate changed site "
-                "configuration.\nExit code: %d\nConfig: %s\nOutput: %s"
+                "configuration.\nExit code: %(exit_code)d\nConfig: %(config)s\nOutput: %(output)s"
             )
-            % (
-                completed_process.returncode,
-                config_change_commands,
-                completed_process.stdout,
-            )
+            % {
+                "exit_code": completed_process.returncode,
+                "config": config_change_commands,
+                "output": completed_process.stdout,
+            }
         )

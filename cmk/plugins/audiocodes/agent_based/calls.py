@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -10,15 +12,14 @@ from cmk.agent_based.v2 import (
     check_levels,
     CheckPlugin,
     CheckResult,
-    DiscoveryResult,
     FixedLevelsT,
     NoLevelsT,
     render,
-    Service,
     SNMPSection,
     SNMPTree,
     StringTable,
 )
+from cmk.agent_based.v3_unstable import discover_one_service
 
 from .lib import DETECT_AUDIOCODES
 
@@ -81,10 +82,6 @@ snmp_section_audiocodes_alarms = SNMPSection(
 )
 
 
-def discover_audiocodes_calls(section: Calls) -> DiscoveryResult:
-    yield Service()
-
-
 def check_audiocodes_calls(
     params: Mapping[str, NoLevelsT | FixedLevelsT],
     section: Calls,
@@ -113,14 +110,14 @@ def check_audiocodes_calls_testable(
             value=section.active_calls_in,
             label="Active calls in",
             metric_name="audiocodes_active_calls_in",
-            render_func=lambda x: str(x),
+            render_func=str,
         )
     if section.active_calls_out is not None:
         yield from check_levels(
             value=section.active_calls_out,
             label="Active calls out",
             metric_name="audiocodes_active_calls_out",
-            render_func=lambda x: str(x),
+            render_func=str,
         )
     if section.established_calls_rate_in is not None:
         yield from check_levels(
@@ -161,7 +158,7 @@ def check_audiocodes_calls_testable(
             value=section.abnormal_terminated_calls_in_total,
             label="Abnormal terminated calls in",
             metric_name="audiocodes_abnormal_terminated_calls_in_total",
-            render_func=lambda x: str(x),
+            render_func=str,
             notice_only=True,
         )
     if section.abnormal_terminated_calls_out_total is not None:
@@ -169,7 +166,7 @@ def check_audiocodes_calls_testable(
             value=section.abnormal_terminated_calls_out_total,
             label="Abnormal terminated calls out",
             metric_name="audiocodes_abnormal_terminated_calls_out_total",
-            render_func=lambda x: str(x),
+            render_func=str,
             notice_only=True,
         )
 
@@ -177,7 +174,7 @@ def check_audiocodes_calls_testable(
 check_plugin_audiocodes_calls = CheckPlugin(
     name="audiocodes_calls",
     service_name="SBC calls",
-    discovery_function=discover_audiocodes_calls,
+    discovery_function=discover_one_service,
     check_function=check_audiocodes_calls,
     check_ruleset_name="audiocodes_calls",
     check_default_parameters={

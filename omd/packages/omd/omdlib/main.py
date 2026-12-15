@@ -5,15 +5,12 @@
 
 """The command line tool specific implementations of the omd command and main entry point"""
 
-from __future__ import annotations
-
 import contextlib
-import enum
 import errno
 import fcntl
 import io
+import json
 import os
-import pty
 import pwd
 import re
 import shutil
@@ -22,8 +19,7 @@ import sys
 import tarfile
 import time
 import traceback
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from enum import auto, Enum
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import (
     assert_never,
@@ -31,29 +27,38 @@ from typing import (
     Final,
     IO,
     Literal,
+    NoReturn,
     override,
     TextIO,
 )
-from uuid import uuid4
 
 import omdlib
 import omdlib.backup
-import omdlib.utils
+from omdlib.args_site_user import (
+    args_to_command_line,
+    CheckApacheConfig,
+    Copy,
+    Create,
+    Move,
+    Restore,
+)
+from omdlib.buffer import BufferWithCopy
+from omdlib.config_api import Config, ConfigHookChoices, Error, join_errors, PortHook
 from omdlib.config_hooks import (
-    call_hook,
-    ConfigHook,
-    ConfigHookChoices,
+    config_set_all,
+    config_set_value,
     ConfigHooks,
     create_config_environment,
-    hook_exists,
+    get_hook,
     load_config,
     load_config_hooks,
     load_hook_dependencies,
+    read_site_config,
+    report_port_allocations,
     save_site_conf,
-    sort_hooks,
 )
 from omdlib.console import ok, show_success
-from omdlib.contexts import RootContext, SiteContext
+from omdlib.contexts import RootContext, SelectedSites, SiteContext
 from omdlib.dialog import (
     ask_user_choices,
     dialog_config_choice_has_error,
@@ -63,19 +68,31 @@ from omdlib.dialog import (
     dialog_yesno,
     user_confirms,
 )
-from omdlib.global_options import GlobalOptions
-from omdlib.init_scripts import call_init_scripts, check_status
+from omdlib.finalize import CommandType, finalize_site_as_user, FinalizeOutcome
+from omdlib.global_options import GlobalOptions, parse_global_opts
+from omdlib.init_scripts import all_stopped, call_init_scripts, check_status, daemon_states
 from omdlib.options import (
     Arguments,
     Command,
     CommandOptions,
+    ExecOtherOmd,
+    get_identity,
     is_root,
     main_help,
     parse_args_or_exec_other_omd,
+    RmCommand,
+    Root,
+    Run,
+    RunOnSites,
+    SuCommand,
 )
-from omdlib.package_manager import get_edition, PackageManager, select_matching_packages
+from omdlib.options_legacy import ArgsToDispatch, DispatcherError, parse_arguments_dispatcher
+from omdlib.package_manager import package_manager_factory
+from omdlib.restore import prepare_restore_as_site_user
+from omdlib.scripts import _call_script, call_scripts
 from omdlib.site_name import site_name_from_uid, sitename_must_be_valid
 from omdlib.site_paths import SitePaths
+from omdlib.site_user import site_environment, site_environment_as_root
 from omdlib.sites import all_sites, is_disabled, main_sites
 from omdlib.skel_permissions import (
     get_skel_permissions,
@@ -84,6 +101,9 @@ from omdlib.skel_permissions import (
     skel_permissions_file_path,
 )
 from omdlib.system_apache import (
+    apache_hook_is_outdated,
+    apache_hook_status,
+    apache_settings,
     delete_apache_hook,
     register_with_system_apache,
     unregister_from_system_apache,
@@ -96,55 +116,65 @@ from omdlib.tmpfs import (
     save_tmpfs_dump,
     tmpfs_mounted,
     unmount_tmpfs,
+    unmount_tmpfs_as_root,
 )
-from omdlib.type_defs import Config, ConfigChoiceHasError, Replacements
-from omdlib.update import ManageUpdate
-from omdlib.update_check import check_update_possible, prepare_conflict_resolution
-from omdlib.user_processes import kill_site_user_processes, terminate_site_user_processes
+from omdlib.type_defs import Replacements, Skeleton
+from omdlib.update import (
+    ensure_skel_is_intact,
+    get_conflict_mode_update,
+    get_edition,
+    ManageUpdate,
+    PreFlight,
+)
+from omdlib.update_check import check_update_possible, OptionName, prepare_conflict_resolution
+from omdlib.user_processes import (
+    descriptions_of_processes,
+    kill_site_user_processes,
+    site_user_processes,
+    terminate_site_user_processes,
+)
 from omdlib.users_and_groups import (
     find_processes_of_user,
-    group_exists,
     group_id,
-    groupdel,
-    switch_to_site_user,
+    popen_as_site_user,
+    run_as_site_user,
     user_id,
-    user_logged_in,
     user_verify,
     useradd,
     userdel,
+    UserDeletionError,
 )
 from omdlib.utils import (
     chown_tree,
     create_skeleton_file,
     create_skeleton_files,
     delete_user_file,
-    exec_other_omd,
     get_editor,
     is_containerized,
     replace_tags,
+    site_exists,
 )
-from omdlib.version import (
+from omdlib.version import main_version, main_versions
+from omdlib.version_info import VersionInfo
+from omdlib.version_utils import (
     default_version,
-    main_version,
-    main_versions,
+    ensure_version_exists,
+    exec_other_omd,
     omd_versions,
+    verify_security,
     version_exists,
     version_from_site_dir,
+    werk_18891_warning,
 )
-from omdlib.version_info import VersionInfo
 
 from cmk.ccc import tty
 from cmk.ccc.exceptions import MKTerminate
-from cmk.ccc.resulttype import Error, OK, Result
-from cmk.ccc.site import SiteId
 from cmk.ccc.version import (
     Edition,
     edition_has_enforced_licensing,
 )
 from cmk.crypto.password import Password
 from cmk.crypto.password_hashing import hash_password
-from cmk.utils.certs import agent_root_ca_path, cert_dir, RootCA, SiteCA
-from cmk.utils.licensing.helper import get_instance_id_file_path, save_instance_id
 
 ConfigChangeCommands = list[tuple[str, str]]
 
@@ -203,32 +233,6 @@ def with_update_logging_stderr(logfile: Path) -> Iterator[None]:
         sys.stderr = original
 
 
-class CommandType(Enum):
-    create = auto()
-    move = auto()
-    copy = auto()
-
-    # reuse in options or not:
-    restore_existing_site = auto()
-    restore_as_new_site = auto()
-
-    @property
-    def short(self) -> str:
-        if self is CommandType.create:
-            return "create"
-
-        if self is CommandType.move:
-            return "mv"
-
-        if self is CommandType.copy:
-            return "cp"
-
-        if self in [CommandType.restore_as_new_site, CommandType.restore_existing_site]:
-            return "restore"
-
-        raise TypeError()
-
-
 # .
 #   .--Sites---------------------------------------------------------------.
 #   |                        ____  _ _                                     |
@@ -242,14 +246,27 @@ class CommandType(Enum):
 #   '----------------------------------------------------------------------'
 
 
-def start_site(version_info: VersionInfo, site: SiteContext) -> None:
+def is_stopped(site_name: str) -> bool:
+    return run_as_site_user(site_name, ["omd", "status"], capture_output=True).returncode == 1
+
+
+def stop_site(site_name: str, capture_output: bool) -> subprocess.CompletedProcess[str]:
+    return run_as_site_user(site_name, ["omd", "stop"], capture_output=capture_output)
+
+
+def start_site(site: SiteContext, config: Config) -> None:
     skelroot = "/omd/versions/%s/skel" % omdlib.__version__
-    prepare_and_populate_tmpfs(version_info, site, skelroot)
     site_home = SitePaths.from_site_name(site.name).home
+    prepare_and_populate_tmpfs(
+        config,
+        site.name,
+        site_home,
+        site.tmp_dir,
+        site.replacements(),
+        site.skel_permissions,
+        skelroot,
+    )
     call_init_scripts(site_home, "start")
-    if not (instance_id_file_path := get_instance_id_file_path(Path(site_home))).exists():
-        # Existing sites may not have an instance ID yet. After an update we create a new one.
-        save_instance_id(file_path=instance_id_file_path, instance_id=uuid4())
 
 
 def get_file_permissions(path: str) -> int:
@@ -300,10 +317,8 @@ def save_version_meta_data(site: SiteContext, version: str) -> None:
     B) A copy of the skel.permissions file
     C) A version file containing the version number of the meta data
     """
-    try:
+    with contextlib.suppress(FileNotFoundError):
         shutil.rmtree(site.version_meta_dir)
-    except FileNotFoundError:
-        pass
 
     skelroot = "/omd/versions/%s/skel" % version
     shutil.copytree(skelroot, "%s/skel" % site.version_meta_dir, symlinks=True)
@@ -312,16 +327,6 @@ def save_version_meta_data(site: SiteContext, version: str) -> None:
 
     with open("%s/version" % site.version_meta_dir, "w") as f:
         f.write("%s\n" % version)
-
-
-def try_chown(filename: str, user: str) -> None:
-    if os.path.exists(filename):
-        try:
-            uid = pwd.getpwnam(user).pw_uid
-            gid = pwd.getpwnam(user).pw_gid
-            os.chown(filename, uid, gid)
-        except Exception as e:
-            sys.stderr.write(f"Cannot chown {filename} to {user}: {e}\n")
 
 
 # Walks all files in the skeleton dir to execute a function for each file
@@ -340,17 +345,28 @@ def walk_skel(
 ) -> Iterable[str]:
     # Files that should not be managed by the update process (anymore).
     ignored_files = [
+        # auth.secret is managed dynamical at runtime.
+        # Removed from skel to avoid it from showing up in omd diff.
+        "etc/auth.secret",
+        "etc/diskspace.conf",
         # We have removed the unused htpasswd skel file, but we don't want to ask users if they wish
         # to delete their existing htpasswd.
         "etc/htpasswd",
-        "etc/diskspace.conf",
-        "local/lib/python3/cmk/base/plugins/agent_based",
-        "local/lib/python3/cmk/base/plugins",
+        "etc/mk-livestatus/xinetd.conf",
+        "local/lib/check_mk",
         "local/lib/python3/cmk/base",
+        "local/lib/python3/cmk/base/plugins",
+        "local/lib/python3/cmk/base/plugins/agent_based",
         "local/lib/python3/cmk/special_agents",
         "local/share/check_mk/agents/special",
         "local/share/check_mk/checkman",
         "local/share/check_mk/checks",
+        "local/share/nagios",
+        "local/share/nagios/htdocs",
+        "local/share/nagios/htdocs/theme",
+        "var/check_mk/wato/auth",
+        "var/check_mk/wato/auth/auth.php",
+        "var/check_mk/persisted",
     ]
 
     with contextlib.chdir(root):
@@ -368,10 +384,7 @@ def walk_skel(
                 continue
 
             # In depth first search first handle files, then directories
-            if depth_first:
-                entries = filenames + dirnames
-            else:
-                entries = dirnames + filenames
+            entries = filenames + dirnames if depth_first else dirnames + filenames
             for entry in entries:
                 path = dirpath + "/" + entry
                 if path.startswith("./"):
@@ -402,12 +415,16 @@ def walk_skel(
 # Change site specific information in files originally create from
 # skeleton files. Skip files below tmp/
 def patch_skeleton_files(
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     old_site_name: str,
     new_site: SiteContext,
-    old_replacements: Replacements,
-    new_replacements: Replacements,
 ) -> None:
+    new_replacements = new_site.replacements()
+    old_replacements = {
+        "###SITE###": old_site_name,
+        "###ROOT###": SitePaths.from_site_name(old_site_name).home,
+        "###EDITION###": new_replacements["###EDITION###"],
+    }
     skelroot = "/omd/versions/%s/skel" % omdlib.__version__
     with contextlib.chdir(skelroot):  # make relative paths
         for dirpath, _dirnames, filenames in os.walk("."):
@@ -444,11 +461,11 @@ def patch_skeleton_files(
 
 
 def _is_unpatchable_file(path: str) -> bool:
-    return path.endswith(".png") or path.endswith(".pdf")
+    return path.endswith((".png", ".pdf"))
 
 
 def _patch_template_file(
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     src: str,
     dst: str,
     old_site_name: str,
@@ -458,13 +475,10 @@ def _patch_template_file(
 ) -> None:
     # Create patch from old instantiated skeleton file to new one
     content = Path(src).read_bytes()
-    content = Path(src).read_bytes()
     filename = Path(f"{dst}.skel.{new_site.name}")
     filename.write_bytes(replace_tags(content, new_replacements))
-    try_chown(str(filename), new_site.name)
     filename = Path(f"{dst}.skel.{old_site_name}")
     filename.write_bytes(replace_tags(content, old_replacements))
-    try_chown(str(filename), new_site.name)
 
     # If old and new skeleton file are identical, then do nothing
     old_orig_path = Path(f"{dst}.skel.{old_site_name}")
@@ -478,13 +492,10 @@ def _patch_template_file(
     # existing - possibly user modified - file.
 
     new_site_home = SitePaths.from_site_name(new_site.name).home
-    result = os.system(  # nosec B605 # BNS:2b5952
+    result = os.system(  # noqa: S605
         f"diff -u {old_orig_path} {new_orig_path} | {new_site_home}/bin/patch --force --backup --forward --silent {dst}"
     )
 
-    try_chown(dst, new_site.name)
-    try_chown(dst + ".rej", new_site.name)
-    try_chown(dst + ".orig", new_site.name)
     if result == 0:
         sys.stdout.write(StateMarkers.good + " Converted      %s\n" % src)
     else:
@@ -506,18 +517,23 @@ def _patch_template_file(
         ]
 
         while True:
-            if conflict_mode in ["abort", "install"]:
-                choice = conflict_mode
-            elif conflict_mode == "keepold":
-                choice = "restore"
-            else:
-                choice = ask_user_choices(
-                    "Conflicts in " + src + "!",
-                    "I've tried to merge your changes with the renaming of %s into %s.\n"
-                    "Unfortunately there are conflicts with your changes. \n"
-                    "You have the following options: " % (old_site_name, new_site.name),
-                    options,
-                )
+            match conflict_mode:
+                case Skeleton.ABORT:
+                    choice = "abort"
+                case Skeleton.INSTALL:
+                    choice = "install"
+                case Skeleton.KEEPOLD:
+                    choice = "restore"
+                case Skeleton.ASK:
+                    choice = ask_user_choices(
+                        "Conflicts in " + src + "!",
+                        "I've tried to merge your changes with the renaming of %s into %s.\n"
+                        "Unfortunately there are conflicts with your changes. \n"
+                        "You have the following options: " % (old_site_name, new_site.name),
+                        options,
+                    )
+                case mode:
+                    assert_never(mode)
 
             if choice == "abort":
                 sys.exit("Renaming aborted.")
@@ -529,15 +545,15 @@ def _patch_template_file(
                 ):
                     pass
             elif choice == "diff":
-                os.system(f"diff -u {old_orig_path} {new_orig_path}{pipe_pager()}")  # nosec B605 # BNS:2b5952
+                os.system(f"diff -u {old_orig_path} {new_orig_path}{pipe_pager()}")  # noqa: S605
             elif choice == "brute":
-                os.system(  # nosec B605 # BNS:2b5952
+                os.system(  # noqa: S605
                     f"sed 's@/{old_site_name}/@/{new_site.name}/@g' {dst}.orig > {dst}"
                 )
                 changed = len(
                     [
                         l
-                        for l in os.popen(f"diff {dst}.orig {dst}").readlines()  # nosec B605 # BNS:2b5952
+                        for l in os.popen(f"diff {dst}.orig {dst}").readlines()  # type: ignore[deprecated]  # noqa: S605
                         if l.startswith(">")
                     ]
                 )
@@ -552,17 +568,17 @@ def _patch_template_file(
                         pass
                     break
             elif choice == "you":
-                os.system(f"pwd ; diff -u {old_orig_path} {dst}.orig{pipe_pager()}")  # nosec B605 # BNS:2b5952
+                os.system(f"pwd ; diff -u {old_orig_path} {dst}.orig{pipe_pager()}")  # noqa: S605
             elif choice == "restore":
                 os.rename(dst + ".orig", dst)
                 sys.stdout.write("Restored your version.\n")
                 break
             elif choice == "install":
-                os.rename(new_orig_path, dst)
+                shutil.copyfile(new_orig_path, dst)
                 sys.stdout.write("Installed default file (with site name %s).\n" % new_site.name)
                 break
             elif choice == "shell":
-                relname = src.split("/")[-1]
+                relname = src.rsplit("/", maxsplit=1)[-1]
                 sys.stdout.write(" %-35s the half-converted file\n" % (relname,))
                 sys.stdout.write(" %-35s your original version\n" % (relname + ".orig"))
                 sys.stdout.write(" %-35s the failed parts of the patch\n" % (relname + ".rej"))
@@ -577,13 +593,13 @@ def _patch_template_file(
 
                 sys.stdout.write("\n Starting BASH. Type CTRL-D to continue.\n\n")
                 thedir = "/".join(dst.split("/")[:-1])
-                os.system(f"su - {new_site.name} -c 'cd {thedir} ; bash -i'")  # nosec B605 # BNS:2b5952
+                os.system(f"su - {new_site.name} -c 'cd {thedir} ; bash -i'")  # noqa: S605
     # remove unnecessary files
     try:
-        os.remove(dst + ".skel." + old_site_name)
-        os.remove(dst + ".skel." + new_site.name)
-        os.remove(dst + ".orig")
-        os.remove(dst + ".rej")
+        old_orig_path.unlink(missing_ok=True)
+        new_orig_path.unlink(missing_ok=True)
+        Path(f"{dst}.orig").unlink(missing_ok=True)
+        Path(f"{dst}.rej").unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -592,7 +608,7 @@ def _patch_template_file(
 # old->user version
 def merge_update_file(
     site: SiteContext,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     relpath: str,
     old_version: str,
     new_version: str,
@@ -646,18 +662,23 @@ def merge_update_file(
     ]
 
     while True:
-        if conflict_mode in ["install", "abort"]:
-            choice = conflict_mode
-        elif conflict_mode == "keepold":
-            choice = "restore"
-        else:
-            choice = ask_user_choices(
-                "Conflicts in " + relpath + "!",
-                "I've tried to merge the changes from version %s to %s into %s.\n"
-                "Unfortunately there are conflicts with your changes. \n"
-                "You have the following options: " % (old_version, new_version, relpath),
-                options,
-            )
+        match conflict_mode:
+            case Skeleton.ABORT:
+                choice = "abort"
+            case Skeleton.INSTALL:
+                choice = "install"
+            case Skeleton.KEEPOLD:
+                choice = "restore"
+            case Skeleton.ASK:
+                choice = ask_user_choices(
+                    "Conflicts in " + relpath + "!",
+                    "I've tried to merge the changes from version %s to %s into %s.\n"
+                    "Unfortunately there are conflicts with your changes. \n"
+                    "You have the following options: " % (old_version, new_version, relpath),
+                    options,
+                )
+            case mode:
+                assert_never(mode)
 
         if choice == "abort":
             raise MKTerminate("Update aborted.")
@@ -667,11 +688,11 @@ def merge_update_file(
             with subprocess.Popen([editor, user_path]):
                 pass
         elif choice == "diff":
-            os.system(f"diff -u {user_path}.orig {user_path}-{new_version}{pipe_pager()}")  # nosec B605 # BNS:2b5952
+            os.system(f"diff -u {user_path}.orig {user_path}-{new_version}{pipe_pager()}")  # noqa: S605
         elif choice == "you":
-            os.system(f"diff -u {user_path}-{old_version} {user_path}.orig{pipe_pager()}")  # nosec B605 # BNS:2b5952
+            os.system(f"diff -u {user_path}-{old_version} {user_path}.orig{pipe_pager()}")  # noqa: S605
         elif choice == "new":
-            os.system(  # nosec B605 # BNS:2b5952
+            os.system(  # noqa: S605
                 f"diff -u {user_path}-{old_version} {user_path}-{new_version}{pipe_pager()}"
             )
         elif choice == "missing":
@@ -681,7 +702,7 @@ def merge_update_file(
                 sys.stdout.write("File %s not found.\n" % reject_file)
 
         elif choice == "shell":
-            relname = relpath.split("/")[-1]
+            relname = relpath.rsplit("/", maxsplit=1)[-1]
             sys.stdout.write(" %-25s: the current half-merged file\n" % relname)
             sys.stdout.write(
                 " %-25s: the default version of %s\n" % (relname + "." + old_version, old_version)
@@ -694,7 +715,7 @@ def merge_update_file(
                 sys.stdout.write(" %-25s: changes that haven't been merged\n" % relname + ".rej")
 
             sys.stdout.write("\n Starting BASH. Type CTRL-D to continue.\n\n")
-            os.system("cd '%s' ; bash -i" % user_path.parent)  # nosec B605 # BNS:2b5952
+            os.system("cd '%s' ; bash -i" % user_path.parent)  # noqa: S605
         elif choice == "restore":
             Path(f"{user_path}.orig").rename(user_path)
             user_path.chmod(permissions)
@@ -735,15 +756,49 @@ def merge_update_file(
         "%s.orig" % user_path,
         "%s.rej" % user_path,
     ]:
-        try:
+        with contextlib.suppress(Exception):
             os.remove(p)
+
+
+def _read_skel_content(
+    *,
+    version: str,
+    site_home: str,
+    skel_path: Path,
+    relpath: str,
+    conflict_mode: Skeleton,
+) -> bytes:
+    while True:
+        try:
+            return skel_path.read_bytes()
         except Exception:
-            pass
+            # Do not ask the user in non-interactive mode.
+            if conflict_mode in [Skeleton.ABORT, Skeleton.INSTALL]:
+                sys.exit(f"Skeleton file '{skel_path}' of version {version} not readable.")
+            elif conflict_mode == Skeleton.KEEPOLD or not user_confirms(
+                site_home,
+                conflict_mode,
+                "Skeleton file of version %s not readable" % version,
+                "The file '%s' is not readable for the site user. "
+                "This is most probably due a bug in release 0.42. "
+                "You can either fix that problem by making the file "
+                "readable with doing as root: chmod +r '%s' "
+                "or assume the file as empty. In that case you might "
+                "damage your configuration file "
+                "in case you have made changes to it in your site. What shall we do?"
+                % (skel_path, skel_path),
+                relpath,
+                "retry",
+                "Retry reading the file (after you've fixed it)",
+                "ignore",
+                "Assume the file to be empty",
+            ):
+                return b""
 
 
 def _try_merge(
     site: SiteContext,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     relpath: str,
     old_version: str,
     new_version: str,
@@ -757,41 +812,20 @@ def _try_merge(
         (old_version, site.version_skel_dir, old_replacements),
         (new_version, "/omd/versions/%s/skel" % new_version, new_replacements),
     ]:
-        p = Path(skelroot, relpath)
-        while True:
-            try:
-                skel_content = p.read_bytes()
-                break
-            except Exception:
-                # Do not ask the user in non-interactive mode.
-                if conflict_mode in ["abort", "install"]:
-                    sys.exit(f"Skeleton file '{p}' of version {version} not readable.")
-                elif conflict_mode == "keepold" or not user_confirms(
-                    site_home,
-                    conflict_mode,
-                    "Skeleton file of version %s not readable" % version,
-                    "The file '%s' is not readable for the site user. "
-                    "This is most probably due a bug in release 0.42. "
-                    "You can either fix that problem by making the file "
-                    "readable with doing as root: chmod +r '%s' "
-                    "or assume the file as empty. In that case you might "
-                    "damage your configuration file "
-                    "in case you have made changes to it in your site. What shall we do?" % (p, p),
-                    relpath,
-                    "retry",
-                    "Retry reading the file (after you've fixed it)",
-                    "ignore",
-                    "Assume the file to be empty",
-                ):
-                    skel_content = b""
-                    break
+        skel_content = _read_skel_content(
+            version=version,
+            site_home=site_home,
+            skel_path=Path(skelroot, relpath),
+            relpath=relpath,
+            conflict_mode=conflict_mode,
+        )
         Path(f"{user_path}-{version}").write_bytes(replace_tags(skel_content, replacements))
-    version_patch = os.popen(  # nosec B605 # BNS:2b5952
+    version_patch = os.popen(  # type: ignore[deprecated]  # noqa: S605
         f"diff -u {user_path}-{old_version} {user_path}-{new_version}"
     ).read()
 
     # First try to merge the changes in the version into the users' file
-    f = os.popen(  # nosec B605 # BNS:2b5952
+    f = os.popen(  # type: ignore[deprecated]  # noqa: S605
         f"{site_home}/bin/patch --force --backup --forward --silent --merge {user_path} >/dev/null",
         "w",
     )
@@ -812,21 +846,19 @@ def file_status(
     source_type = filetype(source_path)
     target_type = filetype(target_path)
 
-    if source_type == "file":
-        source_content = file_contents(source_path, source_replacements)
-
-    if target_type == "file":
-        target_content = file_contents(target_path, target_replacements)
+    if source_type == "file" and target_type == "file":
+        changed_content = file_contents(source_path, source_replacements) != file_contents(
+            target_path, target_replacements
+        )
+    else:
+        # FIXME: Was ist, wenn aus einer Datei ein Link gemacht wurde? Oder umgekehrt?
+        changed_content = (
+            source_type == "link"
+            and target_type == "link"
+            and os.readlink(source_path) != os.readlink(target_path)
+        )
 
     changed_type = source_type != target_type
-    # FIXME: Was ist, wenn aus einer Datei ein Link gemacht wurde? Oder umgekehrt?
-    changed_content = (
-        source_type == "file" and target_type == "file" and source_content != target_content
-    ) or (
-        source_type == "link"
-        and target_type == "link"
-        and os.readlink(source_path) != os.readlink(target_path)
-    )
     changed = changed_type or changed_content
 
     return (changed_type, changed_content, changed)
@@ -835,7 +867,7 @@ def file_status(
 def _execute_update_file(
     relpath: str,
     site: SiteContext,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     old_version: str,
     new_version: str,
     old_edition: str,
@@ -874,7 +906,7 @@ def _execute_update_file(
 
             # If running in interactive mode ask the user to terminate or retry
             # In case of non interactive mode just throw the exception
-            if conflict_mode == "ask":
+            if conflict_mode == Skeleton.ASK:
                 options = [
                     ("retry", "Retry the operation"),
                     ("continue", "Continue with next files"),
@@ -895,7 +927,7 @@ def _execute_update_file(
 def update_file(
     relpath: str,
     site: SiteContext,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     old_version: str,
     new_version: str,
     old_edition: str,
@@ -916,16 +948,11 @@ def update_file(
         "###EDITION###": new_edition,
     }
 
-    old_replacements = _patch_livestatus_nagios_cfg_replacements(
-        relpath,
-        old_edition,
-        site_home,
-        {
-            "###SITE###": site.name,
-            "###ROOT###": site_home,
-            "###EDITION###": old_edition,
-        },
-    )
+    old_replacements = {
+        "###SITE###": site.name,
+        "###ROOT###": site_home,
+        "###EDITION###": old_edition,
+    }
 
     old_path = old_skel + "/" + relpath
     new_path = new_skel + "/" + relpath
@@ -1264,32 +1291,10 @@ def update_file(
             )
 
 
-def _patch_livestatus_nagios_cfg_replacements(
-    relpath: str, old_edition: str, site_home: str, replacements: Replacements
-) -> Replacements:
-    """Patch replacements for mk-livestatus.cfg to make transition from 2.2 sites work
-
-    Previously "edition=raw" was written into the mk-livestatus.cfg for all sites which were
-    created with 2.2.0 or newer, independent of the actual used edition. Sites updated from 2.1.0
-    are not affected. This was due to the fact that the edition detection was broken during site
-    creation. The previous mechanism always reported 'raw' instead of the correct edition. We now
-    specifically detect this situation and fix it. See also #15721.
-
-    This can be removed in 2.4.
-    """
-    if (
-        relpath == "etc/mk-livestatus/nagios.cfg"
-        and old_edition != "raw"
-        and "edition=raw" in Path(site_home, "etc/mk-livestatus/nagios.cfg").read_text()
-    ):
-        return {**replacements, "###EDITION###": "raw"}
-    return replacements
-
-
 def permission_action(
     *,
     site_home: str,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     relpath: str,
     old_type: str | None,
     new_type: str | None,
@@ -1410,42 +1415,17 @@ def _instantiate_skel(path: str, replacements: Replacements) -> bytes:
         return b""  # e.g. due to permission error
 
 
-def initialize_site_ca(
-    site: SiteContext, site_key_size: int = 4096, root_key_size: int = 4096
-) -> None:
-    """Initialize the site local CA and create the default site certificate
-    This will be used e.g. for serving SSL secured livestatus
-
-    site_key_size specifies the length of the site certificate's private key. It should only be
-    changed for testing purposes.
-    """
-    site_home = SitePaths.from_site_name(site.name).home
-    site_id = SiteId(site.name)
-    ca_path = cert_dir(Path(site_home))
-    ca = SiteCA.load_or_create(site_id, ca_path, key_size=root_key_size)
-
-    if not ca.site_certificate_exists(ca.cert_dir, site_id):
-        ca.create_site_certificate(site_id, key_size=site_key_size)
-
-
-def initialize_agent_ca(site: SiteContext) -> None:
-    """Initialize the agents CA folder alongside a default agent signing CA.
-    The default CA shall be used for issuing certificates for requesting agent controllers.
-    Additional CAs/root certs that may be placed at the agent CA folder shall be used as additional
-    root certs for agent receiver certificate verification (either as client or server cert)
-    """
-    site_home = Path(SitePaths.from_site_name(site.name).home)
-    RootCA.load_or_create(agent_root_ca_path(site_home), f"Site '{site.name}' agent signing CA")
-
-
 def config_change(
-    version_info: VersionInfo, site: SiteContext, config_hooks: ConfigHooks, verbose: bool
+    site: SiteContext,
+    config: Config,
+    config_hooks: ConfigHooks,
+    verbose: bool,
 ) -> list[str]:
     # Check whether or not site needs to be stopped. Stop and remember to start again later
     site_was_stopped = False
+    site_home = SitePaths.from_site_name(site.name).home
     if not site.is_stopped(verbose):
         site_was_stopped = True
-        site_home = SitePaths.from_site_name(site.name).home
         call_init_scripts(site_home, "stop")
 
     try:
@@ -1457,15 +1437,19 @@ def config_change(
         validate_config_change_commands(config_hooks, settings)
 
         changed: list[str] = []
+        errors: list[Error] = []
         for key, value in settings:
-            config_set_value(site, key, value, verbose, save=False)
+            if (error := config_set_value(site.name, config, key, value, save=False)) is not None:
+                errors.append(error)
             changed.append(key)
 
-        save_site_conf(site)
+        save_site_conf(site_home, config)
+        if (error := join_errors(*errors)) is not None:
+            sys.exit(error)
         return changed
     finally:
         if site_was_stopped:
-            start_site(version_info, site)
+            start_site(site, config)
 
 
 def read_config_change_commands() -> ConfigChangeCommands:
@@ -1492,40 +1476,61 @@ def validate_config_change_commands(
         if not hook:
             sys.exit("Invalid config option: %r" % key)
 
-        error_from_config_choice = _error_from_config_choice(hook.choices, value)
-        if error_from_config_choice.is_error():
-            sys.exit(f"Invalid value for '{value} for {key}'. {error_from_config_choice.error}\n")
+        error_from_config_choice = _error_from_config_choice(
+            get_hook(key).choices(Edition.from_version_string(omdlib.__version__)), value
+        )
+        if error_from_config_choice is not None:
+            sys.exit(f"Invalid value for '{value} for {key}'. {error_from_config_choice}\n")
 
 
 def config_set(
-    site: SiteContext, config_hooks: ConfigHooks, args: Arguments, verbose: bool
-) -> list[str]:
+    site: SiteContext,
+    config: Config,
+    config_hooks: ConfigHooks,
+    args: Arguments,
+) -> Error | list[str]:
     if len(args) != 2:
-        sys.stderr.write("Please specify variable name and value\n")
         config_usage()
-        return []
+        return Error("Please specify variable name and value")
 
-    if not site.is_stopped(verbose):
-        sys.stderr.write("Cannot change config variables while site is running.\n")
-        return []
+    site_home = SitePaths.from_site_name(site.name).home
+    daemons = daemon_states(site_home)
+    if not all_stopped([state for _daemon, state in daemons]):
+        return _site_not_stopped_error(site_home, daemons)
 
     hook_name = args[0]
     value = args[1]
     hook = config_hooks.get(hook_name)
     if not hook:
-        sys.stderr.write("No such variable '%s'\n" % hook_name)
-        return []
+        return Error("No such variable '%s'" % hook_name)
 
-    error_from_config_choice = _error_from_config_choice(hook.choices, value)
-    if error_from_config_choice.is_error():
-        sys.stderr.write(f"Invalid value for '{value}'. {error_from_config_choice.error}\n")
-        return []
+    error_from_config_choice = _error_from_config_choice(
+        get_hook(hook_name).choices(Edition.from_version_string(omdlib.__version__)), value
+    )
+    if error_from_config_choice is not None:
+        return Error(f"Invalid value for '{value}'. {error_from_config_choice}")
 
-    config_set_value(site, hook_name, value, verbose)
+    if (error := config_set_value(site.name, config, hook_name, value, save=True)) is not None:
+        return error
     return [hook_name]
 
 
-def _error_from_config_choice(choices: ConfigHookChoices, value: str) -> Result[None, str]:
+def _site_not_stopped_error(site_home: str, states: Sequence[tuple[str, int]]) -> Error:
+    """Name the init scripts that keep the site from being considered stopped."""
+    if running := [daemon for daemon, state in states if state == 0]:
+        return Error(
+            "Cannot change config variables while site is running. Running daemons: %s."
+            % ", ".join(running)
+        )
+    if states:
+        return Error(
+            "Cannot change config variables: No daemon is running, but all init scripts "
+            "report to be unused: %s." % ", ".join(daemon for daemon, _state in states)
+        )
+    return Error(f"Cannot change config variables: No init scripts found in {site_home}/etc/rc.d.")
+
+
+def _error_from_config_choice(choices: ConfigHookChoices, value: str) -> None | Error:
     # Check if value is valid. Choices are either a list of allowed keys or a
     # regular expression
     if isinstance(choices, list):
@@ -1534,49 +1539,9 @@ def _error_from_config_choice(choices: ConfigHookChoices, value: str) -> Result[
     elif isinstance(choices, re.Pattern):
         if not choices.match(value):
             return Error("Does not match allowed pattern.")
-    elif isinstance(choices, ConfigChoiceHasError):
-        return choices(value)
     else:
-        assert_never(choices)
-    return OK(None)
-
-
-def config_set_all(site: SiteContext, verbose: bool, ignored_hooks: Sequence[str]) -> None:
-    for hook_name in sort_hooks(list(site.conf.keys())):
-        # Hooks may vanish after and up- or downdate
-        if not hook_exists(site, hook_name):
-            continue
-
-        if hook_name in ignored_hooks:
-            continue
-
-        _config_set(site, hook_name, verbose)
-
-
-def _config_set(site: SiteContext, hook_name: str, verbose: bool) -> None:
-    value = site.conf[hook_name]
-
-    exitcode, output = call_hook(site, hook_name, ["set", value], verbose)
-    if exitcode:
-        return
-
-    if output and output != value:
-        site.conf[hook_name] = output
-
-    putenv("CONFIG_" + hook_name, site.conf[hook_name])
-
-
-def config_set_value(
-    site: SiteContext, hook_name: str, value: str, verbose: bool, save: bool = True
-) -> None:
-    site.conf[hook_name] = value
-    _config_set(site, hook_name, verbose)
-
-    if hook_name in ["CORE", "MKEVENTD", "PNP4NAGIOS"]:
-        _update_cmk_core_config(site)
-
-    if save:
-        save_site_conf(site)
+        return choices(value)
+    return None
 
 
 def config_usage() -> None:
@@ -1594,45 +1559,52 @@ omd config change        - change multiple at once. Provide newline separated
     )
 
 
-def config_show(site: SiteContext, config_hooks: ConfigHooks, args: Arguments) -> None:
-    hook: ConfigHook | None
+def config_show(config: Config, config_hooks: ConfigHooks, args: Arguments) -> Error | None:
+    active_map = load_hook_dependencies(config, config_hooks)
+    errors: list[Error] = []
     if len(args) == 0:
         hook_names = sorted(config_hooks.keys())
         for hook_name in hook_names:
-            hook = config_hooks[hook_name]
-            if hook.unstructured["active"] and not hook.unstructured["deprecated"]:
-                sys.stdout.write(f"{hook_name}: {site.conf[hook_name]}\n")
+            if active_map[hook_name]:
+                sys.stdout.write(f"{hook_name}: {config[hook_name]}\n")
     else:
         output = []
         for hook_name in args:
             hook = config_hooks.get(hook_name)
             if not hook:
-                sys.stderr.write("No such variable %s\n" % hook_name)
+                errors.append(Error(f"No such variable {hook_name}"))
             else:
-                output.append(site.conf[hook_name])
+                output.append(config[hook_name])
 
         sys.stdout.write(" ".join(output))
         sys.stdout.write("\n")
+    return join_errors(*errors)
 
 
-def config_configure(site: SiteContext, config_hooks: ConfigHooks, verbose: bool) -> Iterator[str]:
+def config_configure(
+    site: SiteContext,
+    config: Config,
+    config_hooks: ConfigHooks,
+    verbose: bool,
+) -> Iterator[str]:
+    active_map = load_hook_dependencies(config, config_hooks)
     hook_names = sorted(config_hooks.keys())
     current_hook_name: str | None = ""
     menu_open = False
     current_menu = "Basic"
 
     # force certain order in main menu
-    menu_choices = ["Basic", "Web GUI", "Addons", "Distributed Monitoring"]
+    menu_choices = ["Basic", "Web GUI", "Add-ons", "Distributed Monitoring"]
 
     while True:
         # Rebuild hook information (values possible changed)
         menu: dict[str, list[tuple[str, str]]] = {}
         for hook_name in hook_names:
             hook = config_hooks[hook_name]
-            if hook.unstructured["active"] and not hook.unstructured["deprecated"]:
+            if active_map[hook_name]:
                 mp = hook.menu
                 entries = menu.get(mp, [])
-                entries.append((hook_name, site.conf[hook_name]))
+                entries.append((hook_name, config[hook_name]))
                 menu[mp] = entries
                 if mp not in menu_choices:
                     menu_choices.append(mp)
@@ -1659,7 +1631,10 @@ def config_configure(site: SiteContext, config_hooks: ConfigHooks, verbose: bool
             )
             if change:
                 try:
-                    yield from config_configure_hook(site, config_hooks, current_hook_name, verbose)
+                    yield from config_configure_hook(
+                        site, config, config_hooks, current_hook_name, verbose
+                    )
+                    active_map = load_hook_dependencies(config, config_hooks)
                 except MKTerminate:
                     raise
                 except Exception as e:
@@ -1669,45 +1644,42 @@ def config_configure(site: SiteContext, config_hooks: ConfigHooks, verbose: bool
 
 
 def config_configure_hook(
-    site: SiteContext, config_hooks: ConfigHooks, hook_name: str, verbose: bool
+    site: SiteContext, config: Config, config_hooks: ConfigHooks, hook_name: str, verbose: bool
 ) -> Iterator[str]:
+    site_home = SitePaths.from_site_name(site.name).home
     if not site.is_stopped(verbose):
         if not dialog_yesno(
             "You cannot change configuration value while the "
             "site is running. Do you want me to stop the site now?"
         ):
             return
-        site_home = SitePaths.from_site_name(site.name).home
         call_init_scripts(site_home, "stop")
         dialog_message("The site has been stopped.")
 
     hook = config_hooks[hook_name]
     title = hook.alias
     descr = hook.description.replace("\n\n", "\001").replace("\n", " ").replace("\001", "\n\n")
-    value = site.conf[hook_name]
-    choices = hook.choices
+    value = config[hook_name]
+    choices = get_hook(hook_name).choices(Edition.from_version_string(omdlib.__version__))
 
     if isinstance(choices, list):
         change, new_value = dialog_menu(title, descr, choices, value, "Change", "Cancel")
     elif isinstance(choices, re.Pattern):
         change, new_value = dialog_regex(title, descr, choices, value, "Change", "Cancel")
-    elif isinstance(choices, ConfigChoiceHasError):
+    else:
         change, new_value = dialog_config_choice_has_error(
             title, descr, choices, value, "Change", "Cancel"
         )
-    else:
-        assert_never(choices)
 
     if change:
-        config_set_value(site, hook.name, new_value, verbose)
-        save_site_conf(site)
-        config_hooks = load_hook_dependencies(site, config_hooks, verbose)
+        config_set_value(site.name, config, hook.name, new_value, save=False)
+        save_site_conf(site_home, config)
         yield hook_name
 
 
 def init_action(
-    version_info: VersionInfo,
     site: SiteContext,
+    config: Config,
     global_opts: GlobalOptions,
     command: Literal["start", "stop", "reload", "restart", "status"],
     args: Arguments,
@@ -1720,7 +1692,15 @@ def init_action(
 
     if command in ["start", "restart"]:
         skelroot = "/omd/versions/%s/skel" % omdlib.__version__
-        prepare_and_populate_tmpfs(version_info, site, skelroot)
+        prepare_and_populate_tmpfs(
+            config,
+            site.name,
+            site_home,
+            site.tmp_dir,
+            site.replacements(),
+            site.skel_permissions,
+            skelroot,
+        )
 
     if len(args) > 0:
         # restrict to this daemon
@@ -1732,7 +1712,11 @@ def init_action(
     with contextlib.chdir(site_home):
         if command == "status":
             return check_status(
-                site_home, global_opts.verbose, display=True, daemon=daemon, bare="bare" in options
+                site_home,
+                verbose=global_opts.verbose,
+                display=True,
+                daemon=daemon,
+                bare="bare" in options,
             )
         return call_init_scripts(site_home, command, daemon)
 
@@ -1748,81 +1732,6 @@ def init_action(
 #   +----------------------------------------------------------------------+
 #   |  Various helper functions                                            |
 #   '----------------------------------------------------------------------'
-
-
-# No using os.putenv, os.getenv os.unsetenv directly because
-# they seem not to work correctly in debian 503.
-#
-# Unsetting all vars with os.unsetenv and after that using os.getenv to read
-# some vars did not bring the expected result that the environment was empty.
-# The vars were still set.
-#
-# Same for os.putenv. Executing os.getenv right after os.putenv did not bring
-# the expected result.
-#
-# Directly modifying os.environ seems to work.
-def putenv(key: str, value: str) -> None:
-    os.environ[key] = value
-
-
-def getenv(key: str, default: str | None = None) -> str | None:
-    if key not in os.environ:
-        return default
-    return os.environ[key]
-
-
-def clear_environment() -> None:
-    # first remove *all* current environment variables, except:
-    # TERM
-    # CMK_CONTAINERIZED: To better detect when running inside container (e.g. used for omd update)
-    keep = ["TERM", "CMK_CONTAINERIZED"]
-    for key in os.environ:
-        if key not in keep:
-            del os.environ[key]
-
-
-def set_environment(site: SiteContext) -> None:
-    site_home = SitePaths.from_site_name(site.name).home
-    putenv("OMD_SITE", site.name)
-    putenv("OMD_ROOT", site_home)
-    putenv(
-        "PATH",
-        f"{site_home}/local/bin:{site_home}/bin:/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin",
-    )
-    putenv("USER", site.name)
-
-    putenv("LD_LIBRARY_PATH", f"{site_home}/local/lib:{site_home}/lib")
-    putenv("HOME", site_home)
-
-    # allow user to define further environment variable in ~/etc/environment
-    envfile = Path(site_home, "etc", "environment")
-    if envfile.exists():
-        lineno = 0
-        with envfile.open() as opened_file:
-            for line in opened_file:
-                lineno += 1
-                line = line.strip()
-                if line == "" or line[0] == "#":
-                    continue  # allow empty lines and comments
-                parts = line.split("=")
-                if len(parts) != 2:
-                    sys.exit("%s: syntax error in line %d" % (envfile, lineno))
-                varname = parts[0]
-                value = parts[1]
-                if value.startswith('"'):
-                    value = value.strip('"')
-
-                # Add the present environment when someone wants to append some
-                if value.startswith("$%s:" % varname):
-                    before = getenv(varname, None)
-                    if before:
-                        value = before + ":" + value.replace("$%s:" % varname, "")
-
-                if value.startswith("'"):
-                    value = value.strip("'")
-                putenv(varname, value)
-
-    create_config_environment(site)
 
 
 def hostname() -> str:
@@ -1842,81 +1751,12 @@ def hostname() -> str:
 
 # return "| $PAGER", if a pager is available
 def pipe_pager() -> str:
-    pager = getenv("PAGER")
+    pager = os.environ.get("PAGER")
     if not pager and os.path.exists("/usr/bin/less"):
         pager = "less -F -X"
     if pager:
         return "| %s" % pager
     return ""
-
-
-def call_scripts(
-    site: SiteContext, phase: str, open_pty: bool, add_env: Mapping[str, str] | None = None
-) -> None:
-    """Calls hook scripts in defined directories."""
-    site_home = SitePaths.from_site_name(site.name).home
-    path = Path(site_home, "lib", "omd", "scripts", phase)
-    if not path.exists():
-        return
-
-    env = {
-        **os.environ,
-        "OMD_ROOT": site_home,
-        "OMD_SITE": site.name,
-        **(add_env if add_env else {}),
-    }
-
-    # NOTE: scripts have an order!
-    for file in sorted(path.iterdir()):
-        if file.name[0] == ".":
-            continue
-        sys.stdout.write(f'Executing {phase} script "{file.name}"...')
-        returncode = _call_script(open_pty, env, [str(file)])
-
-        if not returncode:
-            sys.stdout.write(tty.ok + "\n")
-        else:
-            sys.stdout.write(tty.error + " (exit code: %d)\n" % returncode)
-            raise SystemExit(1)
-
-
-def _call_script(
-    open_pty: bool,
-    env: Mapping[str, str],
-    command: Sequence[str],
-) -> int:
-    def forward_to_stdout(text_io: IO[str]) -> None:
-        line = text_io.readline()
-        if line:
-            sys.stdout.write("\n")
-            sys.stdout.write(f"-| {line}")
-            for line in text_io:
-                sys.stdout.write(f"-| {line}")
-
-    if open_pty:
-        fd_parent, fd_child = pty.openpty()
-        with subprocess.Popen(
-            command,
-            stdout=fd_child,
-            stderr=fd_child,
-            encoding="utf-8",
-            env=env,
-        ) as proc:
-            os.close(fd_child)
-            with open(fd_parent) as parent:
-                with contextlib.suppress(OSError):
-                    forward_to_stdout(parent)
-    else:
-        with subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            env=env,
-        ) as proc:
-            assert proc.stdout is not None
-            forward_to_stdout(proc.stdout)
-    return proc.returncode
 
 
 # .
@@ -1944,7 +1784,7 @@ def main_setversion(
         versions = [
             (v, "Version %s" % v)
             for v in omd_versions(versions_path)
-            if not v == default_version(versions_path)
+            if v != default_version(versions_path)
         ]
 
         if use_update_alternatives():
@@ -1967,6 +1807,8 @@ def main_setversion(
         sys.exit("The given version does not exist.")
     if version == default_version(versions_path):
         sys.exit("The given version is already default.")
+    if not verify_security(version):
+        sys.stderr.write(werk_18891_warning(version))
 
     # Special handling for debian based distros which use update-alternatives
     # to control the path to the omd binary, manpage and so on
@@ -1989,26 +1831,14 @@ def use_update_alternatives() -> bool:
     return os.path.exists("/var/lib/dpkg/alternatives/omd")
 
 
-def _crontab_access() -> bool:
-    return (
-        subprocess.run(
-            ["crontab", "-e"],
-            env={"VISUAL": "true", "EDITOR": "true"},
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
-
-
 def main_create(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
     _args: object,
     options: CommandOptions,
 ) -> None:
+    site = SiteContext(site_name)
     reuse = False
     if "reuse" in options:
         reuse = True
@@ -2043,30 +1873,30 @@ def main_create(
         outcome, admin_password = init_site(
             version_info, site, global_opts, config_settings, options
         )
-        welcome_message(site, admin_password)
+        welcome_message(site_name, admin_password)
         sys.exit(outcome.value)
     else:
         sys.stdout.write(
-            f"Create new site {site.name} in disabled state and with empty {site_home}.\n"
+            f"Create new site {site_name} in disabled state and with empty {site_home}.\n"
         )
         sys.stdout.write("You can now mount a filesystem to %s.\n" % (site_home))
         sys.stdout.write("Afterwards you can initialize the site with 'omd init'.\n")
 
 
-def welcome_message(site: SiteContext, admin_password: Password) -> None:
-    sys.stdout.write(f"Created new site {site.name} with version {omdlib.__version__}.\n\n")
+def welcome_message(site_name: str, admin_password: Password) -> None:
+    sys.stdout.write(f"Created new site {site_name} with version {omdlib.__version__}.\n\n")
     sys.stdout.write(
-        f"  The site can be started with {tty.bold}omd start {site.name}{tty.normal}.\n"
+        f"  The site can be started with {tty.bold}omd start {site_name}{tty.normal}.\n"
     )
     sys.stdout.write(
-        f"  The default web UI is available at {tty.bold}http://{hostname()}/{site.name}/{tty.normal}\n"
+        f"  The default web UI is available at {tty.bold}http://{hostname()}/{site_name}/{tty.normal}\n"
     )
     sys.stdout.write("\n")
     sys.stdout.write(
         f"  The admin user for the web applications is {tty.bold}cmkadmin{tty.normal} with password: {tty.bold}{admin_password.raw}{tty.normal}\n"
     )
     sys.stdout.write(
-        f"  For command line administration of the site, log in with {tty.bold}'omd su {site.name}'{tty.normal}.\n"
+        f"  For command line administration of the site, log in with {tty.bold}'omd su {site_name}'{tty.normal}.\n"
     )
     sys.stdout.write(
         "  After logging in, you can change the password for cmkadmin with "
@@ -2077,22 +1907,24 @@ def welcome_message(site: SiteContext, admin_password: Password) -> None:
 
 def main_init(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
     _args: object,
     options: CommandOptions,
 ) -> None:
-    if not is_disabled(SitePaths.from_site_name(site.name).apache_conf):
+    site_paths = SitePaths.from_site_name(site_name)
+    site_home, apache_conf = site_paths.home, site_paths.apache_conf
+    if not is_disabled(apache_conf):
         sys.exit(
             "Cannot initialize site that is not disabled.\n"
-            "Please call 'omd disable %s' first." % site.name
+            "Please call 'omd disable %s' first." % site_name
         )
 
-    if not site.is_empty():
+    if os.listdir(site_home):
         if not global_opts.force:
             sys.exit(
                 "The site's home directory is not empty. Please add use\n"
-                "'omd --force init %s' if you want to erase all data." % site.name
+                "'omd --force init %s' if you want to erase all data." % site_name
             )
 
         # We must not delete the directory itself, just its contents.
@@ -2100,7 +1932,6 @@ def main_init(
         # unlikely, since people using 'omd init' are doing this most times
         # because they are working with clusters and separate filesystems for
         # each site.
-        site_home = SitePaths.from_site_name(site.name).home
         sys.stdout.write("Wiping the contents of %s..." % site_home)
         for entry in os.listdir(site_home):
             if entry not in [".", ".."]:
@@ -2115,9 +1946,9 @@ def main_init(
 
     # Do the things that have been ommited on omd create --disabled
     outcome, admin_password = init_site(
-        version_info, site, global_opts, config_settings={}, options=options
+        version_info, SiteContext(site_name), global_opts, config_settings={}, options=options
     )
-    welcome_message(site, admin_password)
+    welcome_message(site_name, admin_password)
     sys.exit(outcome.value)
 
 
@@ -2153,143 +1984,149 @@ def init_site(
     # Change ownership of all files and dirs to site user
     chown_tree(site_home, site.name)
 
-    site.set_config(load_config(site, global_opts.verbose))
-    if config_settings:  # add specific settings
-        for hook_name, value in config_settings.items():
-            site.conf[hook_name] = value
-    create_config_environment(site)
-
-    # Change the few files that config save as created as root
-    chown_tree(site_home, site.name)
-
-    outcome = finalize_site(
-        version_info, site, CommandType.create, apache_reload, global_opts.verbose
+    create = Create(
+        site=site.name,
+        verbose=global_opts.verbose,
+        autostart=config_settings.get("AUTOSTART") != "off",
+        tmpfs=config_settings.get("TMPFS") != "off",
     )
-    return outcome, admin_password
+    returncode = run_as_site_user(site.name, args_to_command_line(create), False).returncode
+    if returncode not in (0, 2):  # 2 - ignore warnings.
+        sys.exit("Error in non-privileged sub-process.")
+    outcome = FinalizeOutcome(returncode)
 
-
-# Is being called at the end of create, cp and mv.
-# What is "create", "mv" or "cp". It is used for
-# running the appropriate hooks.
-def finalize_site(
-    version_info: VersionInfo,
-    site: SiteContext,
-    command_type: CommandType,
-    apache_reload: bool,
-    verbose: bool,
-) -> FinalizeOutcome:
-    # Now we need to do a few things as site user. Note:
-    # - We cannot use setuid() here, since we need to get back to root.
-    # - We cannot use seteuid() here, since the id command call will then still
-    #   report root and confuse some tools
-    # - We cannot sue setresuid() here, since that is not supported an Python 2.4
-    # So we need to fork() and use a real setuid() here and leave the main process
-    # at being root.
-    pid = os.fork()
-    if pid == 0:
-        try:
-            # From now on we run as normal site user!
-            switch_to_site_user(site)
-
-            # avoid executing hook 'TMPFS' and cleaning an initialized tmp directory
-            # see CMK-3067
-            outcome = finalize_site_as_user(
-                version_info, site, command_type, verbose, ignored_hooks=["TMPFS"]
-            )
-            sys.exit(outcome.value)
-        except Exception as e:
-            sys.stderr.write(f"Failed to finalize site: {e}\n")
-            sys.exit(FinalizeOutcome.ABORTED.value)
-    else:
-        _wpid, status = os.waitpid(pid, 0)
-        if (
-            not os.WIFEXITED(status)
-            or (outcome := FinalizeOutcome(os.WEXITSTATUS(status))) is FinalizeOutcome.ABORTED
-        ):
-            sys.exit("Error in non-priviledged sub-process.")
-
-    # The config changes above, made with the site user, have to be also available for
-    # the root user, so load the site config again. Otherwise e.g. changed
-    # APACHE_TCP_PORT would not be recognized
-    site.set_config(load_config(site, verbose))
-    site_home = SitePaths.from_site_name(site.name).home
+    config = read_site_config(site_home)
     register_with_system_apache(
         version_info,
         SitePaths.from_site_name(site.name).apache_conf,
         site.name,
-        site_home,
-        site.conf["APACHE_TCP_ADDR"],
-        site.conf["APACHE_TCP_PORT"],
+        apache_settings(config),
         apache_reload,
-        verbose=verbose,
+        verbose=global_opts.verbose,
     )
-    return outcome
-
-
-class FinalizeOutcome(enum.Enum):
-    OK = 0
-    ABORTED = 1
-    WARN = 2
-
-
-def finalize_site_as_user(
-    version_info: VersionInfo,
-    site: SiteContext,
-    command_type: CommandType,
-    verbose: bool,
-    ignored_hooks: Sequence[str],
-) -> FinalizeOutcome:
-    # Mount and create contents of tmpfs. This must be done as normal
-    # user. We also could do this at 'omd start', but this might confuse
-    # users. They could create files below tmp which would be shadowed
-    # by the mount.
-    skelroot = "/omd/versions/%s/skel" % omdlib.__version__
-    prepare_and_populate_tmpfs(version_info, site, skelroot)
-
-    # Run all hooks in order to setup things according to the
-    # configuration settings
-    config_set_all(site, verbose, ignored_hooks)
-    initialize_site_ca(site)
-    initialize_agent_ca(site)
-    save_site_conf(site)
-    _update_cmk_core_config(site)
-
-    site_home = SitePaths.from_site_name(site.name).home
-    if command_type in [CommandType.create, CommandType.copy, CommandType.restore_as_new_site]:
-        save_instance_id(file_path=get_instance_id_file_path(Path(site_home)), instance_id=uuid4())
-
-    call_scripts(site, "post-" + command_type.short, open_pty=sys.stdout.isatty())
-    if not _crontab_access():
-        sys.stderr.write("Warning: site user cannot access crontab\n")
-        return FinalizeOutcome.WARN
-    return FinalizeOutcome.OK
+    return outcome, admin_password
 
 
 def main_rm(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_names: Sequence[str],
     global_opts: GlobalOptions,
     _args: object,
     options: CommandOptions,
 ) -> None:
+    for site_name in site_names:
+        if not site_exists(Path(SitePaths.from_site_name(site_name).home)):
+            sys.exit(f"omd: The site '{site_name}' does not exist.")
+    removed = [_rm_site(version_info, site_name, global_opts, options) for site_name in site_names]
+    if not all(removed):
+        sys.exit(1)
+
+
+def _rm_site(
+    version_info: VersionInfo,
+    site_name: str,
+    global_opts: GlobalOptions,
+    options: CommandOptions,
+) -> bool:
+    site_version = version_from_site_dir(Path(SitePaths.from_site_name(site_name).home))
+    if site_version not in (None, omdlib.__version__) and verify_security(site_version):
+        return (
+            subprocess.run(
+                [
+                    f"/omd/versions/{site_version}/bin/omd",
+                    *(["--force"] if global_opts.force else []),
+                    *(["--verbose"] if global_opts.verbose else []),
+                    "rm",
+                    *(f"--{option}" for option in options),
+                    site_name,
+                ],
+                env={
+                    name: value
+                    for name, value in os.environ.items()
+                    if name not in ("PYTHONPATH", "LD_LIBRARY_PATH")
+                },
+                check=False,
+            ).returncode
+            == 0
+        )
+    try:
+        _confirm_and_rm(version_info, site_name, global_opts, options)
+    except SystemExit as system_exit:
+        if isinstance(system_exit.code, str):
+            sys.stderr.write(f"{system_exit.code}\n")
+        return False
+    return True
+
+
+def _confirm_and_rm(
+    version_info: VersionInfo,
+    site_name: str,
+    global_opts: GlobalOptions,
+    options: CommandOptions,
+) -> None:
+    if not global_opts.force:
+        confirm_text = (
+            "PLEASE NOTE: This action removes all configuration files\n"
+            "             and variable data of the site.\n"
+            "\n"
+            "In detail the following steps will be done:\n"
+            "- Stop all processes of the site\n"
+            "- Unmount tmpfs of the site\n"
+            "- Remove tmpfs of the site from fstab\n"
+            f"- Remove the system user {site_name}\n"
+            f"- Remove the system group {site_name}\n"
+            "- Remove the site home directory\n"
+            "- Restart the system wide apache daemon\n"
+            " [yes/NO]:"
+        )
+        answer: str | None = None
+        while answer not in ["", "yes", "no"]:
+            answer = input(confirm_text).strip().lower()
+        if answer in ["", "no"]:
+            sys.exit("Aborted.")
+    _main_rm(version_info, site_name, global_opts, options)
+
+
+def _main_rm(
+    version_info: VersionInfo,
+    site_name: str,
+    global_opts: GlobalOptions,
+    options: CommandOptions,
+) -> None:
+    site_home = SitePaths.from_site_name(site_name).home
+    if os.path.ismount(site_home):
+        sys.exit(
+            f"Cannot delete {site_name}: Site home '{site_home}' is mounted. Please unmount it first and then retry."
+        )
+
     # omd rm is called as root but the init scripts need to be called as
     # site user but later steps need root privilegies. So a simple user
     # switch to the site user would not work. Better create a subprocess
     # for this dedicated action and switch to the user in that subprocess
-    with subprocess.Popen(["omd", "stop", site.name]):
-        pass
+    stop_site(site_name, capture_output=False)
 
     reuse = "reuse" in options
     kill = "kill" in options
 
-    if user_logged_in(site.name):
+    if remaining_processes := site_user_processes(site_name):
         if not kill:
-            sys.exit("User '%s' still logged in or running processes." % site.name)
+            if descriptions := list(descriptions_of_processes(remaining_processes)):
+                sys.exit(
+                    "\n".join(
+                        [
+                            f"User '{site_name}' still logged in or running processes.",
+                            *descriptions,
+                        ]
+                    )
+                )
+            # The process vanished in the meantime. Technically, still an error but without the
+            # description we might as well do what the user asked for.
         else:
-            kill_site_user_processes(site.name, global_opts.verbose)
+            kill_site_user_processes(site_name, global_opts.verbose)
 
-    if tmpfs_mounted(site.name):
-        unmount_tmpfs(site, kill=kill)
+    site = SiteContext(site_name)
+    if tmpfs_mounted(site_name):
+        unmount_tmpfs_as_root(site_name, kill=kill, capture_output=False)
 
     # Remove include-hook for Apache and tell apache
     # Needs to be cleaned up before removing the site directory. Otherwise a
@@ -2303,13 +2140,17 @@ def main_rm(
     )
 
     if not reuse:
-        remove_from_fstab(site)
+        remove_from_fstab(site.name, site.tmp_dir)
         sys.stdout.write("Deleting user and group %s..." % site.name)
         os.chdir("/")  # Site directory not longer existant after userdel
-        userdel(site.name)
+        try:
+            userdel(site.name)
+        except UserDeletionError as e:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            sys.exit(f"{tty.error}: {e}")
         ok()
 
-    site_home = SitePaths.from_site_name(site.name).home
     if os.path.exists(site_home):  # should be done by userdel
         sys.stdout.write("Deleting all data (%s)..." % site_home)
         shutil.rmtree(site_home)
@@ -2330,29 +2171,28 @@ def create_site_home(site_name: str) -> None:
             raise
     os.chown(site_home, user_id(site_name), group_id(site_name))
     # If the site_home is not world executable files in the site are all not readable/writeable
-    os.chmod(site_home, 0o751)  # nosec B103 # BNS:7e6b08
+    os.chmod(site_home, 0o751)  # noqa: S103
 
 
 def main_disable(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
     _args: object,
     options: CommandOptions,
 ) -> None:
-    site_paths = SitePaths.from_site_name(site.name)
-    site_home = site_paths.home
-    if is_disabled(SitePaths.from_site_name(site.name).apache_conf):
+    apache_conf = SitePaths.from_site_name(site_name).apache_conf
+    if is_disabled(apache_conf):
         sys.stderr.write("This site is already disabled.\n")
         sys.exit(0)
 
-    if not site.is_stopped(global_opts.verbose):
-        call_init_scripts(site_home, "stop")
-    unmount_tmpfs(site, kill="kill" in options)
+    if not is_stopped(site_name):
+        stop_site(site_name, capture_output=False)
+    unmount_tmpfs_as_root(site_name, kill="kill" in options, capture_output=False)
     sys.stdout.write("Disabling Apache configuration for this site...")
     unregister_from_system_apache(
         version_info,
-        SitePaths.from_site_name(site.name).apache_conf,
+        apache_conf,
         apache_reload=False,
         verbose=global_opts.verbose,
     )
@@ -2360,24 +2200,22 @@ def main_disable(
 
 def main_enable(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
     _args: object,
     _options: object,
 ) -> None:
-    site_paths = SitePaths.from_site_name(site.name)
-    site_home = site_paths.home
+    site_paths = SitePaths.from_site_name(site_name)
     if not is_disabled(site_paths.apache_conf):
         sys.stderr.write("This site is already enabled.\n")
         sys.exit(0)
     sys.stdout.write("Re-enabling Apache configuration for this site...")
+    config = read_site_config(site_paths.home)
     register_with_system_apache(
         version_info,
         site_paths.apache_conf,
-        site.name,
-        site_home,
-        site.conf["APACHE_TCP_ADDR"],
-        site.conf["APACHE_TCP_PORT"],
+        site_name,
+        apache_settings(config),
         False,
         verbose=global_opts.verbose,
     )
@@ -2385,55 +2223,53 @@ def main_enable(
 
 def main_update_apache_config(
     version_info: VersionInfo,
-    site: SiteContext,
+    site_name: str,
     global_opts: GlobalOptions,
     _args: object,
     _options: object,
 ) -> None:
-    site.set_config(load_config(site, global_opts.verbose))
-    site_paths = SitePaths.from_site_name(site.name)
-    site_home = site_paths.home
-    if _is_apache_enabled(site):
-        register_with_system_apache(
-            version_info,
-            site_paths.apache_conf,
-            site.name,
-            site_home,
-            site.conf["APACHE_TCP_ADDR"],
-            site.conf["APACHE_TCP_PORT"],
-            True,
-            verbose=global_opts.verbose,
-        )
-    else:
-        unregister_from_system_apache(
-            version_info,
-            SitePaths.from_site_name(site.name).apache_conf,
-            apache_reload=True,
-            verbose=global_opts.verbose,
-        )
+    site_paths = SitePaths.from_site_name(site_name)
+    register_with_system_apache(
+        version_info,
+        site_paths.apache_conf,
+        site_name,
+        apache_settings(read_site_config(site_paths.home)),
+        True,
+        verbose=global_opts.verbose,
+    )
 
 
-def _is_apache_enabled(site: SiteContext) -> bool:
-    return site.conf["APACHE_MODE"] != "none"
+def main_check_apache_config(args: CheckApacheConfig) -> int:
+    site_paths = SitePaths.from_site_name(args.site)
+    status = apache_hook_status(
+        site_paths.apache_conf, apache_settings(read_site_config(site_paths.home))
+    )
+    sys.stdout.write(json.dumps({"state": status.state, "changed": status.changed}) + "\n")
+    return 0
 
 
-def _get_conflict_mode(options: CommandOptions) -> str:
+def _get_conflict_mode(options: CommandOptions) -> Skeleton:
     conflict_mode = cast(str, options.get("conflict", "ask"))
 
     if conflict_mode not in ["ask", "install", "keepold", "abort"]:
         sys.exit("Argument to --conflict must be one of ask, install, keepold and abort.")
 
-    return conflict_mode
+    return Skeleton(conflict_mode)
 
 
 def main_mv_or_cp(
     version_info: VersionInfo,
-    old_site: SiteContext,
+    old_site_name: str,
     global_opts: GlobalOptions,
     command_type: CommandType,
     args: Arguments,
     options: CommandOptions,
 ) -> None:
+    old_site_home = SitePaths.from_site_name(old_site_name).home
+    if command_type is CommandType.move and os.path.ismount(old_site_home):
+        sys.exit(
+            f"Cannot rename {old_site_name}: Site home '{old_site_home}' is mounted. Please unmount it first and then retry."
+        )
     conflict_mode = _get_conflict_mode(options)
     action = "rename" if command_type is CommandType.move else "copy"
 
@@ -2451,7 +2287,8 @@ def main_mv_or_cp(
     new_site_home = SitePaths.from_site_name(new_site.name).home
     sitename_must_be_valid(new_site.name, Path(new_site_home), reuse)
 
-    if not old_site.is_stopped(global_opts.verbose):
+    old_site = SiteContext(old_site_name)
+    if not is_stopped(old_site.name):
         sys.exit(f"Cannot {action} site '{old_site.name}' while it is running.")
 
     pids = find_processes_of_user(old_site.name)
@@ -2462,12 +2299,12 @@ def main_mv_or_cp(
         )
 
     if command_type is CommandType.move:
-        unmount_tmpfs(old_site, kill="kill" in options)
+        unmount_tmpfs_as_root(old_site.name, kill="kill" in options, capture_output=False)
         if not reuse:
-            remove_from_fstab(old_site)
+            remove_from_fstab(old_site.name, old_site.tmp_dir)
 
     sys.stdout.write(
-        "{}ing site {} to {}...".format(
+        "{}ing site {} to {}...\n".format(
             command_type is CommandType.move and "Mov" or "Copy", old_site.name, new_site.name
         )
     )
@@ -2480,11 +2317,6 @@ def main_mv_or_cp(
     if not reuse:
         useradd(version_info, new_site, uid, gid)  # None for uid/gid means: let Linux decide
 
-    # Needs to be computed before the site is moved to be able to derive the version from the
-    # version symlink
-    old_replacements = old_site.replacements()
-
-    old_site_home = SitePaths.from_site_name(old_site.name).home
     if command_type is CommandType.move and not reuse:
         # Rename base directory and apache config
         os.rename(old_site_home, new_site_home)
@@ -2495,7 +2327,9 @@ def main_mv_or_cp(
             os.mkdir(new_site_home)
 
         addopts = []
-        for p in omdlib.backup.get_exclude_patterns(options):
+        for p in omdlib.backup.get_exclude_patterns(
+            omdlib.backup.BackupExclusions.from_options(options)
+        ):
             addopts += ["--exclude", "/%s" % p]
 
         if global_opts.verbose:
@@ -2517,34 +2351,48 @@ def main_mv_or_cp(
     # give new user all files
     chown_tree(new_site_home, new_site.name)
 
-    # Change config files from old to new site (see rename_site())
-    patch_skeleton_files(
-        conflict_mode, old_site.name, new_site, old_replacements, new_site.replacements()
-    )
-
     # In case of mv now delete old user
     if command_type is CommandType.move and not reuse:
         userdel(old_site.name)
 
     # clean up old site
     if command_type is CommandType.move and reuse:
-        main_rm(version_info, old_site, global_opts, [], {"reuse": None})
-
-    sys.stdout.write("OK\n")
-
-    # Now switch over to the new site as currently active site
-    new_site.set_config(load_config(new_site, global_opts.verbose))
-    set_environment(new_site)
+        _main_rm(version_info, old_site.name, global_opts, {"reuse": None})
 
     # Entry for tmps in /etc/fstab
     if not reuse:
         add_to_fstab(new_site.name, new_site.real_tmp_dir, tmpfs_size=options.get("tmpfs-size"))
 
-    # Needed by the post-rename-site script
-    putenv("OLD_OMD_SITE", old_site.name)
+    if command_type is CommandType.move:
+        finalize: Move | Copy = Move(
+            site=new_site.name,
+            verbose=global_opts.verbose,
+            old_site=old_site_name,
+            skeleton=conflict_mode,
+        )
+    else:
+        assert command_type is CommandType.copy
+        finalize = Copy(
+            site=new_site.name,
+            verbose=global_opts.verbose,
+            old_site=old_site_name,
+            skeleton=conflict_mode,
+        )
+    returncode = run_as_site_user(
+        new_site.name, args_to_command_line(finalize), False, None
+    ).returncode
 
-    outcome = finalize_site(
-        version_info, new_site, command_type, "apache-reload" in options, global_opts.verbose
+    if returncode not in (0, 2):  # 2 - ignore warnings.
+        sys.exit("Error in non-privileged sub-process.")
+    outcome = FinalizeOutcome(returncode)
+    config = read_site_config(new_site_home)
+    register_with_system_apache(
+        version_info,
+        SitePaths.from_site_name(new_site.name).apache_conf,
+        new_site.name,
+        apache_settings(config),
+        "apache-reload" in options,
+        verbose=global_opts.verbose,
     )
     sys.exit(outcome.value)
 
@@ -2668,10 +2516,11 @@ def print_diff(
             arrow = tty.magenta + "->" + tty.normal
             if "c" in status:
                 source_content = file_contents(source_file, site.replacements())
-                if os.system("which colordiff > /dev/null 2>&1") == 0:  # nosec B605 # BNS:2b5952
-                    diff = "colordiff"
-                else:
-                    diff = "diff"
+                diff = (
+                    "colordiff"
+                    if os.system("which colordiff > /dev/null 2>&1") == 0  # noqa: S605
+                    else "diff"
+                )
                 subprocess.run(
                     [diff, "-", target_file],
                     close_fds=True,
@@ -2702,24 +2551,23 @@ def print_diff(
 
 
 def main_update(
-    version_info: VersionInfo,
     site: SiteContext,
     global_opts: GlobalOptions,
     _args: object,
     options: CommandOptions,
     versions_path: Path = Path("/omd/versions/"),
 ) -> None:
-    conflict_mode = _get_conflict_mode(options)
+    skeleton_mode, conflict_mode = get_conflict_mode_update(options)
 
     if not site.is_stopped(global_opts.verbose):
         sys.exit("Please completely stop '%s' before updating it." % site.name)
 
+    site_home = SitePaths.from_site_name(site.name).home
     # Unmount tmp. We need to recreate the files and directories
     # from the new version after updating.
-    unmount_tmpfs(site)
+    unmount_tmpfs(site.name, site_home, site.tmp_dir)
 
     # Source version: the version of the site we deal with
-    site_home = SitePaths.from_site_name(site.name).home
     from_version = version_from_site_dir(Path(site_home))
     if from_version is None:
         sys.exit("Failed to determine site version")
@@ -2729,7 +2577,8 @@ def main_update(
     # Target version: the version of the OMD binary
     to_version = omdlib.__version__
 
-    from_edition, to_edition = get_edition(from_version), get_edition(to_version)
+    from_edition = get_edition(from_version)
+    to_edition = get_edition(to_version)
     check_update_possible(
         from_edition,
         to_edition,
@@ -2765,16 +2614,35 @@ def main_update(
 
         from_skelroot = site.version_skel_dir
         to_skelroot = "/omd/versions/%s/skel" % to_version
+        ensure_skel_is_intact(Path(from_skelroot))
+        ensure_skel_is_intact(Path(to_skelroot))
 
+        additional_update_env = {
+            "OMD_FROM_EDITION": from_edition,
+            "OMD_FROM_VERSION": from_version,
+            "OMD_TO_EDITION": to_edition,
+            "OMD_TO_VERSION": to_version,
+        }
+        update_env = {
+            **os.environ,
+            "OMD_ROOT": site_home,
+            "OMD_SITE": site.name,
+            **additional_update_env,
+        }
         with ManageUpdate(
-            site.name, site.tmp_dir, Path(site_home), Path(from_skelroot), Path(to_skelroot)
+            site.name,
+            site.tmp_dir,
+            Path(site_home),
+            Path(from_skelroot),
+            Path(to_skelroot),
+            lambda command: _call_script(is_tty, update_env, command),
         ) as mu:
             # First walk through skeleton files of new version
             for relpath in walk_skel(to_skelroot, depth_first=False):
                 _execute_update_file(
                     relpath,
                     site,
-                    conflict_mode,
+                    skeleton_mode,
                     from_version,
                     to_version,
                     from_edition,
@@ -2788,7 +2656,7 @@ def main_update(
                 _execute_update_file(
                     relpath,
                     site,
-                    conflict_mode,
+                    skeleton_mode,
                     from_version,
                     to_version,
                     from_edition,
@@ -2803,32 +2671,28 @@ def main_update(
 
             # Prepare for config_set_all: Refresh the site configuration, because new hooks may introduce
             # new settings and default values.
-            site.set_config(load_config(site, global_opts.verbose))
+            report_port_allocations()
+            config = load_config(site.name, site.hook_dir)
 
             # Let hooks of the new(!) version do their work and update configuration.
-            config_set_all(site, global_opts.verbose, ())
-            save_site_conf(site)
+            config_set_all(site.name, site.hook_dir, config, ())
+            save_site_conf(site_home, config)
 
             # Before the hooks can be executed the tmpfs needs to be mounted. This requires access to the
             # initialized tmpfs.
-            mu.prepare_and_populate_tmpfs(version_info, site)
+            mu.prepare_and_populate_tmpfs(config, site.replacements(), site.skel_permissions)
 
-            additional_update_env = {
-                "OMD_TO_EDITION": to_edition,
-                "OMD_TO_VERSION": to_version,
-            }
-            command = ["cmk-update-config", "--conflict", conflict_mode, "--dry-run"]
+            mu.update_active_mkps()
+
+            command = [
+                "cmk-update-config",
+                "--conflict",
+                "force" if conflict_mode is PreFlight.IGNORE else conflict_mode.value,
+                "--verified-marker",
+                str(mu.config_verified),
+            ]
             sys.stdout.write(f"Executing '{subprocess.list2cmdline(command)}'")
-            returncode = _call_script(
-                is_tty,
-                {
-                    **os.environ,
-                    "OMD_ROOT": site_home,
-                    "OMD_SITE": site.name,
-                    **additional_update_env,
-                },
-                command,
-            )
+            returncode = _call_script(is_tty, update_env, command)
             if returncode != 0:
                 sys.exit(returncode)
             sys.stdout.write(
@@ -2836,38 +2700,25 @@ def main_update(
             )
 
         call_scripts(
-            site,
-            "update-pre-hooks",
+            site.name,
+            "post-update",
             open_pty=is_tty,
             add_env=additional_update_env,
         )
-
-        call_scripts(site, "post-update", open_pty=is_tty)
 
         if from_edition != to_edition and edition_has_enforced_licensing(
             to_ed := Edition.from_long_edition(to_edition)
         ):
             sys.stdout.write(
                 f"{tty.bold}You have now upgraded your product to {to_ed.title}. If you have not "
-                f"applied a valid license yet, you are now starting your trial of {to_ed.title}. If you"
-                f" are intending to use Checkmk to monitor more than 750 services after 30 days, you "
+                f"applied a valid license yet, you will be in trial period in {to_ed.title}. If you"
+                f" are intending to use Checkmk to monitor more than 750 services after the trial period, you "
                 f"must purchase a license. In case you already have a license, please enter your "
                 f"license credentials on the product's licensing page "
                 f"(Setup > Maintenance > Licensing > Edit settings)..{tty.normal}\n"
             )
 
         sys.stdout.write("Finished update.\n\n")
-
-
-def _update_cmk_core_config(site: SiteContext) -> None:
-    if site.conf["CORE"] == "none":
-        return  # No core config is needed in this case
-
-    sys.stdout.write("Updating core configuration...\n")
-    try:
-        subprocess.check_call(["cmk", "-U"], shell=False)
-    except subprocess.SubprocessError:
-        sys.exit("Could not update core configuration. Aborting.")
 
 
 def main_umount(
@@ -2878,6 +2729,7 @@ def main_umount(
     options: CommandOptions,
 ) -> None:
     only_version = options.get("version")
+    kill = "kill" in options
 
     # if no site is selected, all sites are affected
     exit_status = 0
@@ -2891,7 +2743,7 @@ def main_umount(
                 continue
 
             # Skip the site even when it is partly running
-            if not site.is_stopped(global_opts.verbose):
+            if not is_stopped(site_id):
                 sys.stderr.write(
                     "Cannot unmount tmpfs of site '%s' while it is running.\n" % site.name
                 )
@@ -2900,27 +2752,33 @@ def main_umount(
             sys.stdout.write(f"{tty.bold}Unmounting tmpfs of site {site.name}{tty.normal}...")
             sys.stdout.flush()
 
-            if not show_success(unmount_tmpfs(site, False, kill="kill" in options)):
+            returncode = unmount_tmpfs_as_root(site_id, kill=kill, capture_output=True)
+            if show_success(returncode):
                 exit_status = 1
     else:
         # Skip the site even when it is partly running
         if not site.is_stopped(global_opts.verbose):
             sys.exit("Cannot unmount tmpfs of site '%s' while it is running." % site.name)
-        unmount_tmpfs(site, kill="kill" in options)
+        unmount_tmpfs(
+            site.name,
+            SitePaths.from_site_name(site.name).home,
+            site.tmp_dir,
+            kill="kill" in options,
+        )
     sys.exit(exit_status)
 
 
 def main_init_action(
-    version_info: VersionInfo,
-    site: SiteContext | RootContext,
+    site: SiteContext | RootContext | SelectedSites,
     global_opts: GlobalOptions,
     command: Literal["start", "stop", "restart", "reload", "status"],
     args: Arguments,
     options: CommandOptions,
 ) -> None:
     if isinstance(site, SiteContext):
-        site_home = str(SitePaths.from_site_name(site.name).home)
-        exit_status = init_action(version_info, site, global_opts, command, args, options)
+        site_home = SitePaths.from_site_name(site.name).home
+        config = read_site_config(site_home)
+        exit_status = init_action(site, config, global_opts, command, args, options)
 
         # When the whole site is about to be stopped check for remaining
         # processes and terminate them
@@ -2931,26 +2789,32 @@ def main_init_action(
             save_tmpfs_dump(site_home, site.tmp_dir)
 
         if command == "start":
-            if not (instance_id_file_path := get_instance_id_file_path(Path(site_home))).exists():
-                # Existing sites may not have an instance ID yet. After an update we create a new one.
-                save_instance_id(file_path=instance_id_file_path, instance_id=uuid4())
             _update_license_usage(site)
 
         sys.exit(exit_status)
 
-    # if no site is selected, all sites are affected
+    site_names: Iterable[str]
+    if isinstance(site, SelectedSites):
+        for site_name in site.names:
+            if version_from_site_dir(Path(SitePaths.from_site_name(site_name).home)) is None:
+                sys.exit(f"omd: The site '{site_name}' does not exist.")
+        site_names = site.names
+    else:
+        # if no site is selected, all sites are affected
+        site_names = all_sites(Path("/omd/"))
+    all_sites_affected = isinstance(site, RootContext)
 
     only_version = options.get("version")
     bare = "bare" in options
     parallel = "parallel" in options
 
-    max_site_len = max([8] + [len(site_id) for site_id in all_sites(Path("/omd/"))])
+    max_site_len = max([8] + [len(site_id) for site_id in site_names])
 
     def parallel_output(site_id: str, line: str) -> None:
         sys.stdout.write(("%-" + str(max_site_len) + "s - %s") % (site_id, line))
 
     exit_states, processes = [], []
-    for sitename in all_sites(Path("/omd/")):
+    for sitename in site_names:
         site = SiteContext(sitename)
         site_paths = SitePaths.from_site_name(sitename)
         site_home = SitePaths.from_site_name(sitename).home
@@ -2963,24 +2827,29 @@ def main_init_action(
             continue
 
         # Skip disabled sites completely
-        if is_disabled(site_paths.apache_conf):
+        if all_sites_affected and is_disabled(site_paths.apache_conf):
             continue
 
-        config = load_config(site, global_opts.verbose)
-        site.set_config(config)
+        config = read_site_config(site_home)
 
         # Handle non autostart sites
-        if command in ["start", "restart", "reload"] or ("auto" in options and command == "status"):
-            if not global_opts.force and config.get("AUTOSTART", "on") != "on":
-                if bare:
-                    continue
-
-                if not parallel:
-                    sys.stdout.write("Ignoring site '%s': AUTOSTART != on\n" % site.name)
-                else:
-                    parallel_output(site.name, "Ignoring since autostart is disabled\n")
-
+        if (
+            (
+                (all_sites_affected and command in ["start", "restart", "reload"])
+                or ("auto" in options and command == "status")
+            )
+            and not global_opts.force
+            and config.get("AUTOSTART", "on") != "on"
+        ):
+            if bare:
                 continue
+
+            if not parallel:
+                sys.stdout.write("Ignoring site '%s': AUTOSTART != on\n" % site.name)
+            else:
+                parallel_output(site.name, "Ignoring since autostart is disabled\n")
+
+            continue
 
         if command == "status" and bare:
             sys.stdout.write("[%s]\n" % site.name)
@@ -2995,12 +2864,13 @@ def main_init_action(
         stdout: int | IO[str] = sys.stdout if not parallel else subprocess.PIPE
         stderr: int | IO[str] = sys.stderr if not parallel else subprocess.STDOUT
         bare_arg = ["--bare"] if bare else []
-        p = subprocess.Popen(
-            [sys.argv[0], command] + bare_arg + [site.name] + args,
+        p = popen_as_site_user(
+            site.name,
+            ["omd", command, *bare_arg, *args],
+            encoding="utf-8",
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
-            encoding="utf-8",
         )
 
         if parallel:
@@ -3078,7 +2948,6 @@ def _update_license_usage(site: SiteContext) -> None:
 
 
 def main_config(
-    version_info: VersionInfo,
     site: SiteContext,
     global_opts: GlobalOptions,
     args: Arguments,
@@ -3095,96 +2964,71 @@ def main_config(
     else:
         need_start = False
 
-    config_hooks = load_config_hooks(site, global_opts.verbose)
+    config_hooks = load_config_hooks(site.hook_dir)
     set_hooks: list[str] = []
+    error: Error | None = None
+    config = read_site_config(site_home)
     if len(args) == 0:
-        set_hooks = list(config_configure(site, config_hooks, global_opts.verbose))
+        set_hooks = list(config_configure(site, config, config_hooks, global_opts.verbose))
     else:
         command = args[0]
         args = args[1:]
         if command == "show":
-            config_show(site, config_hooks, args)
+            error = config_show(config, config_hooks, args)
         elif command == "set":
-            set_hooks = config_set(site, config_hooks, args, global_opts.verbose)
+            match config_set(site, config, config_hooks, args):
+                case Error() as config_error:
+                    error = config_error
+                case hook_names:
+                    set_hooks = hook_names
         elif command == "change":
-            set_hooks = config_change(version_info, site, config_hooks, global_opts.verbose)
+            set_hooks = config_change(site, config, config_hooks, global_opts.verbose)
         else:
             config_usage()
+            error = Error(f"No such command '{command}'")
 
     if (
-        set(set_hooks).intersection({"APACHE_TCP_ADDR", "APACHE_TCP_PORT", "APACHE_MODE"})
+        set(set_hooks).intersection(
+            {"APACHE_TCP_ADDR", "APACHE_TCP_PORT", "APACHE_MODE", "APACHE_FORWARDED_HEADERS"}
+        )
         and not is_containerized()
     ):
         sys.stdout.write(
             f"WARNING: You have to execute 'omd update-apache-config {site.name}' as "
             "root to update and apply the configuration of the system apache.\n"
         )
+    if any(isinstance(get_hook(hook_name), PortHook) for hook_name in set_hooks):
+        report_port_allocations(Path("/omd/"))
 
     if need_start:
-        start_site(version_info, site)
+        start_site(site, config)
+
+    if error is not None:
+        sys.exit(error)
 
 
 def main_su(
     _version_info: object,
-    site: SiteContext,
+    site_name: str,
     _global_opts: object,
     _args: object,
     _options: object,
-) -> None:
+) -> NoReturn:
     try:
-        os.execl("/bin/su", "su", "-", "%s" % site.name)
+        os.execl("/bin/su", "su", "-", "%s" % site_name)
     except OSError:
-        sys.exit("Cannot open a shell for user %s" % site.name)
+        sys.exit("Cannot open a shell for user %s" % site_name)
 
 
-def _restore_backup_from_tar(
-    *,
+def _process_backup_tar(
     tar: tarfile.TarFile,
-    options: CommandOptions,
-    global_opts: GlobalOptions,
-    version_info: VersionInfo,
-    source_descr: str,
-    new_site_name: str | None,
-    versions_path: Path = Path("/omd/versions/"),
-) -> SiteContext:
-    try:
-        sitename, version = omdlib.backup.get_site_and_version_from_backup(tar)
-    except Exception as e:
-        sys.exit("%s" % e)
+    verbose: bool,
+    conflict_mode: Skeleton,
+    old_site_name: str,
+    new_site: SiteContext,
+) -> None:
+    site_home = str(SitePaths.from_site_name(new_site.name).home)
 
-    if not version_exists(version, versions_path):
-        sys.exit(
-            "You need to have version %s installed to be able to restore this backup." % version
-        )
-
-    if is_root():
-        # Ensure the restore is done with the sites version
-        if version != omdlib.__version__:
-            exec_other_omd(version)
-
-        # Restore site with its original name, or specify a new one
-        new_sitename = new_site_name or sitename
-    else:
-        new_sitename = site_name_from_uid()
-
-    site = SiteContext(new_sitename)
-
-    if is_root():
-        sys.stdout.write(f"Restoring site {site.name} from {source_descr}...\n")
-        sys.stdout.flush()
-
-        prepare_restore_as_root(version_info, site, options, global_opts.verbose)
-
-    else:
-        sys.stdout.write("Restoring site from %s...\n" % source_descr)
-        sys.stdout.flush()
-
-        site.set_config(load_config(site, global_opts.verbose))
-        orig_apache_port = site.conf["APACHE_TCP_PORT"]
-
-        prepare_restore_as_site_user(site, options, global_opts.verbose)
-
-    site_home = str(SitePaths.from_site_name(site.name).home)
     # Now extract all files
     for tarinfo in tar:
         # The files in the tar archive start with the siteid as first element.
@@ -3193,61 +3037,168 @@ def _restore_backup_from_tar(
 
         # Remove leading site name from paths
         tarinfo.name = "/".join(tarinfo.name.split("/")[1:])
-        if global_opts.verbose:
+        if verbose:
             sys.stdout.write("Restoring %s...\n" % tarinfo.name)
 
         if tarinfo.islnk():
             parts = tarinfo.linkname.split("/")
 
-            if parts[0] == sitename:
+            if parts[0] == old_site_name:
                 new_linkname = "/".join(parts[1:])
 
-                if global_opts.verbose:
+                if verbose:
                     sys.stdout.write(
                         f"  Rewriting link target from {tarinfo.linkname} to {new_linkname}\n"
                     )
                 tarinfo.linkname = new_linkname
 
-        tar.extract(tarinfo, path=site_home)
-
-    site.set_config(load_config(site, global_opts.verbose))
-
-    # give new user all files
-    chown_tree(site_home, site.name)
+        # TODO: Using "fully_trusted" below is a bit scary, but it was the default until Python 3.14
+        # changed it to "data". The problem with "data" is that it rejects our "version" symlinks
+        # (yes, plural, for some strange reason there are *two* of these in the backup) in the
+        # tarfile. These point outside the destination and are therefore a potential security
+        # problem: Later tarfile entries could write outside the destination via that symlink.
+        # Perhaps using the "tar" filter below is already enough, but to be on the safe side
+        # regarding compatibility, let's use "fully_trusted" for now until somebody had a very close
+        # look at our backup/restore mechanism...
+        tar.extract(tarinfo, path=site_home, filter="fully_trusted")
 
     # Change config files from old to new site (see rename_site())
-    if sitename != site.name:
-        old_site = SiteContext(sitename)
-        old_site_home = SitePaths.from_site_name(sitename).home
-        site_replacements = site.replacements()
-        old_replacements = {
-            "###SITE###": sitename,
-            "###ROOT###": old_site_home,
-            "###EDITION###": site_replacements["###EDITION###"],
-        }
-        patch_skeleton_files(
-            _get_conflict_mode(options),
-            old_site.name,
-            site,
-            old_replacements,
-            site_replacements,
+    if old_site_name != new_site.name:
+        patch_skeleton_files(conflict_mode, old_site_name, new_site)
+
+
+@contextlib.contextmanager
+def _managed_pipe() -> Iterator[tuple[int, int]]:
+    read, write = os.pipe()
+    try:
+        yield read, write
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(read)
+        with contextlib.suppress(OSError):
+            os.close(write)
+
+
+def _restore_backup_from_tar_root(
+    buffer: IO[bytes],
+    *,
+    options: CommandOptions,
+    global_opts: GlobalOptions,
+    version_info: VersionInfo,
+    source_descr: str,
+    new_site_name: str | None,
+) -> None:
+    buffer_with_copy = BufferWithCopy(buffer)
+    # astrein: disable=tarfile-open-read
+    with tarfile.open(fileobj=buffer_with_copy, mode="r|*") as tar:
+        old_site_name, version = omdlib.backup.get_site_and_version_from_backup(tar)
+    # Ensure the restore is done with the sites version
+    if version != omdlib.__version__:
+        if not verify_security(version) and is_root():
+            sys.stderr.write(werk_18891_warning(version))
+        exec_other_omd(version)
+
+    if not version_exists(version, Path("/omd/versions/")):
+        sys.exit(
+            "You need to have version %s installed to be able to restore this backup." % version
         )
 
-    # Now switch over to the new site as currently active site
-    os.chdir(site_home)
-    set_environment(site)
+    # Restore site with its original name, or specify a new one
+    site = SiteContext(new_site_name or old_site_name)
 
-    # Needed by the post-rename-site script
-    putenv("OLD_OMD_SITE", sitename)
+    sys.stdout.write(f"Restoring site {site.name} from {source_descr}...\n")
+    sys.stdout.flush()
 
-    if is_root():
-        postprocess_restore_as_root(version_info, site, options, global_opts.verbose)
+    site_home = SitePaths.from_site_name(site.name).home
+    reuse = "reuse" in options
+    if reuse:
+        if not user_verify(version_info, site, allow_populated=True):
+            sys.exit("Error verifying site user.")
+        fstab_verify(site.name, site.tmp_dir)
+        sitename_must_be_valid(site.name, Path(site_home), reuse)
     else:
-        postprocess_restore_as_site_user(
-            version_info, site, options, orig_apache_port, global_opts.verbose
+        sitename_must_be_valid(site.name, Path(site_home), reuse)
+        uid = options.get("uid")
+        gid = options.get("gid")
+        useradd(version_info, site, uid, gid)  # None for uid/gid means: let Linux decide
+        create_site_home(site.name)
+        add_to_fstab(site.name, site.real_tmp_dir, tmpfs_size=options.get("tmpfs-size"))
+
+    with _managed_pipe() as (read, write):
+        restore = Restore(
+            site=site.name,
+            verbose=global_opts.verbose,
+            old_site=old_site_name,
+            descriptor=read,
+            reuse=reuse,
+            skeleton=_get_conflict_mode(options),
+            kill="kill" in options,
+        )
+        with (
+            popen_as_site_user(
+                site.name,
+                args_to_command_line(restore),
+                encoding=None,
+                stdin=None,
+                stdout=None,
+                stderr=None,
+                pass_fds=[read],
+            ) as process,
+            open(write, mode="wb") as stream,
+        ):
+            os.close(read)
+            with contextlib.suppress(BrokenPipeError):
+                for chunk in buffer_with_copy.stream_content():
+                    stream.write(chunk)
+    if process.returncode < 0 or process.returncode == 1:
+        sys.exit("Error in non-priviledged sub-process.")
+    outcome = FinalizeOutcome(process.returncode)
+    config = read_site_config(site_home)
+    register_with_system_apache(
+        version_info,
+        SitePaths.from_site_name(site.name).apache_conf,
+        site.name,
+        apache_settings(config),
+        "apache-reload" in options,
+        verbose=global_opts.verbose,
+    )
+    sys.exit(outcome.value)
+
+
+def _restore_backup_from_tar_site(
+    buffer: IO[bytes],
+    *,
+    options: CommandOptions,
+    global_opts: GlobalOptions,
+    version_info: VersionInfo,
+    source_descr: str,
+) -> None:
+    with tarfile.open(fileobj=buffer, mode="r|*") as tar:  # astrein: disable=tarfile-open-read
+        old_site_name, version = omdlib.backup.get_site_and_version_from_backup(tar)
+
+        if not version_exists(version, Path("/omd/versions/")):
+            sys.exit(
+                "You need to have version %s installed to be able to restore this backup." % version
+            )
+
+        site = SiteContext(site_name_from_uid())
+        user_verify(version_info, site, allow_populated=True)
+        sitename_must_be_valid(
+            site.name, Path(SitePaths.from_site_name(site.name).home), reuse=True
         )
 
-    return site
+        sys.stdout.write("Restoring site from %s...\n" % source_descr)
+        sys.stdout.flush()
+
+        config = load_config(site.name, site.hook_dir)
+        orig_apache_port = config.get("APACHE_TCP_PORT")
+        site = site_environment_as_root(site.name)
+        prepare_restore_as_site_user(site, "kill" in options, global_opts.verbose)
+        _process_backup_tar(
+            tar, global_opts.verbose, _get_conflict_mode(options), old_site_name, site
+        )
+        site = site_environment_as_root(site.name)
+        postprocess_restore_as_site_user(old_site_name, site, options, orig_apache_port)
 
 
 def main_restore(
@@ -3266,151 +3217,58 @@ def main_restore(
     source_descr = "stdin" if source == "-" else source
     new_site_name = args[0] if len(args) == 2 else None
 
-    name = None
-    fileobj = None
-
-    mode: Literal["r|*", "r:*"]
     if source == "-":
-        fileobj = sys.stdin.buffer
-        mode = "r|*"
+        buffer = sys.stdin.buffer
     elif (source_path := Path(source)).exists():
-        name = source_path
-        mode = "r:*"
+        buffer = source_path.open("rb")
     else:
         sys.exit("The backup archive does not exist.")
 
-    try:
-        with tarfile.open(
-            name=name,
-            fileobj=fileobj,
-            mode=mode,
-        ) as tar:
-            _restore_backup_from_tar(
-                tar=tar,
-                options=options,
-                global_opts=global_opts,
-                version_info=version_info,
-                source_descr=source_descr,
-                new_site_name=new_site_name,
-            )
-    except tarfile.ReadError as e:
-        sys.exit("Failed to open the backup: %s" % e)
-
-
-def prepare_restore_as_root(
-    version_info: VersionInfo, site: SiteContext, options: CommandOptions, verbose: bool
-) -> None:
-    reuse = False
-    if "reuse" in options:
-        reuse = True
-        if not user_verify(version_info, site, allow_populated=True):
-            sys.exit("Error verifying site user.")
-        fstab_verify(site.name, site.tmp_dir)
-
-    site_home = SitePaths.from_site_name(site.name).home
-    sitename_must_be_valid(site.name, Path(site_home), reuse)
-
-    if reuse:
-        if not site.is_stopped(verbose) and "kill" not in options:
-            sys.exit("Cannot restore '%s' while it is running." % (site.name))
-        else:
-            with subprocess.Popen(["omd", "stop", site.name]):
-                pass
-        unmount_tmpfs(site, kill="kill" in options)
-
-    if not reuse:
-        uid = options.get("uid")
-        gid = options.get("gid")
-        useradd(version_info, site, uid, gid)  # None for uid/gid means: let Linux decide
-    else:
-        sys.stdout.write("Deleting existing site data...\n")
-        shutil.rmtree(site_home)
-        ok()
-
-    os.mkdir(site_home)
-
-
-def prepare_restore_as_site_user(site: SiteContext, options: CommandOptions, verbose: bool) -> None:
-    if not site.is_stopped(verbose) and "kill" not in options:
-        sys.exit("Cannot restore site while it is running.")
-    site_home = SitePaths.from_site_name(site.name).home
-    verify_directory_write_access(site_home)
-
-    sys.stdout.write("Stopping site processes...\n")
-    call_init_scripts(site_home, "stop")
-    kill_site_user_processes(site.name, verbose)
-    ok()
-
-    unmount_tmpfs(site)
-
-    sys.stdout.write("Deleting existing site data...")
-    for f in os.listdir(site_home):
-        path = site_home + "/" + f
-        if os.path.islink(path) or os.path.isfile(path):
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-    ok()
-
-
-# Scans all site directories and ensures the site user is able to write all directories.
-# This is needed to prevent eventual permission issues during the rmtree process.
-def verify_directory_write_access(site_home: str) -> None:
-    wrong = []
-    for dirpath, dirnames, _filenames in os.walk(site_home):
-        for dirname in dirnames:
-            path = dirpath + "/" + dirname
-            if os.path.islink(path):
-                continue
-
-            if not os.access(path, os.W_OK):
-                wrong.append(path)
-
-    if wrong:
-        sys.exit(
-            "Unable to start restore because of a permission issue.\n\n"
-            "The restore needs to be able to clean the whole site to be able to restore "
-            "the backup. Missing write access on the following paths:\n\n"
-            "    %s" % "\n    ".join(wrong)
-        )
-
-
-def postprocess_restore_as_root(
-    version_info: VersionInfo, site: SiteContext, options: CommandOptions, verbose: bool
-) -> None:
-    # Entry for tmps in /etc/fstab
-    if "reuse" in options:
-        command_type = CommandType.restore_existing_site
-    else:
-        command_type = CommandType.restore_as_new_site
-        add_to_fstab(site.name, site.real_tmp_dir, tmpfs_size=options.get("tmpfs-size"))
-
-    outcome = finalize_site(version_info, site, command_type, "apache-reload" in options, verbose)
-    sys.exit(outcome.value)
+    with contextlib.closing(buffer):
+        try:
+            if is_root():
+                _restore_backup_from_tar_root(
+                    buffer,
+                    options=options,
+                    global_opts=global_opts,
+                    version_info=version_info,
+                    source_descr=source_descr,
+                    new_site_name=new_site_name,
+                )
+            else:
+                _restore_backup_from_tar_site(
+                    buffer,
+                    options=options,
+                    global_opts=global_opts,
+                    version_info=version_info,
+                    source_descr=source_descr,
+                )
+        except tarfile.ReadError as e:
+            sys.exit("Failed to open the backup: %s" % e)
 
 
 def postprocess_restore_as_site_user(
-    version_info: VersionInfo,
+    old_site_name: str,
     site: SiteContext,
     options: CommandOptions,
-    orig_apache_port: str,
-    verbose: bool,
+    orig_apache_port: str | None,
 ) -> None:
     # Keep the apache port the site currently being replaced had before
     # (we can not restart the system apache as site user)
-    site.conf["APACHE_TCP_PORT"] = orig_apache_port
-    save_site_conf(site)
+    config = load_config(site.name, site.hook_dir)
+    if orig_apache_port is not None:
+        config["APACHE_TCP_PORT"] = orig_apache_port
+    # Needed by the post-rename-site script
+    os.environ["OLD_OMD_SITE"] = old_site_name
 
     finalize_site_as_user(
-        version_info,
         site,
+        config,
         (
             CommandType.restore_existing_site
             if "reuse" in options
             else CommandType.restore_as_new_site
         ),
-        verbose,
-        (),
     )
 
 
@@ -3422,11 +3280,9 @@ def main_cleanup(
     _options: object,
     versions_path: Path = Path("/omd/versions/"),
 ) -> None:
-    package_manager = PackageManager.factory(version_info.DISTRO_CODE)
+    package_manager = package_manager_factory(version_info.DISTRO_CODE)
     if package_manager is None:
         sys.exit("Command is not supported on this platform")
-
-    all_installed_packages = package_manager.get_all_installed_packages(global_opts.verbose)
 
     for version in omd_versions(versions_path):
         if version == default_version(versions_path):
@@ -3452,7 +3308,9 @@ def main_cleanup(
             )
             continue
 
-        matching_installed_packages = select_matching_packages(version, all_installed_packages)
+        matching_installed_packages = package_manager.get_package(
+            f"{version_info.OMD_PHYSICAL_BASE}/versions/{version}", global_opts.verbose
+        )
 
         if len(matching_installed_packages) != 1:
             sys.stdout.write(
@@ -3470,30 +3328,6 @@ def main_cleanup(
         if os.path.exists(version_path):
             shutil.rmtree(version_path)
 
-    # In case the last version has been removed ensure some things created globally
-    # are removed.
-    if not omd_versions(versions_path):
-        _cleanup_global_files(version_info)
-
-
-def _cleanup_global_files(version_info: VersionInfo) -> None:
-    sys.stdout.write("No version left. Cleaning up global files.\n")
-    shutil.rmtree(version_info.OMD_PHYSICAL_BASE, ignore_errors=True)
-
-    for path in [
-        "/omd",
-        version_info.APACHE_CONF_DIR + "/zzz_omd.conf",
-        "/etc/init.d/omd",
-        "/usr/bin/omd",
-    ]:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-
-    if group_exists("omd"):
-        groupdel("omd")
-
 
 # .
 #   .--Main----------------------------------------------------------------.
@@ -3508,32 +3342,14 @@ def _cleanup_global_files(version_info: VersionInfo) -> None:
 #   '----------------------------------------------------------------------'
 
 
-def _site_environment(site_name: str, command: Command, verbose: bool) -> SiteContext:
-    site = SiteContext(site_name)
-    site.set_config(load_config(site, verbose))
-
-    # Commands which affect a site and can be called as root *or* as
-    # site user should always run with site user privileges. That way
-    # we are sure that new files and processes are created under the
-    # site user and never as root.
-    if not command.no_suid and is_root() and not command.only_root:
-        switch_to_site_user(site)
-
-    # Make sure environment is in a defined state
-    clear_environment()
-    set_environment(site)
-    return site
-
-
 def _run_command(
     command: Command,
-    version_info: VersionInfo,
-    site: SiteContext | RootContext,
+    site: SiteContext | RootContext | SelectedSites | str,
     global_opts: GlobalOptions,
     args: Arguments,
     command_options: CommandOptions,
-    orig_working_directory: str,
 ) -> None:
+    version_info = VersionInfo()
     try:
         match command.command:
             case "help":
@@ -3547,68 +3363,70 @@ def _run_command(
             case "sites":
                 main_sites(object(), object(), object(), object(), command_options)
             case "create":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_create(version_info, site, global_opts, object(), command_options)
             case "init":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_init(version_info, site, global_opts, object(), command_options)
-            case "rm":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
-                main_rm(version_info, site, global_opts, object(), command_options)
             case "disable":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_disable(version_info, site, global_opts, object(), command_options)
             case "enable":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_enable(version_info, site, global_opts, object(), command_options)
             case "update-apache-config":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_update_apache_config(version_info, site, global_opts, object(), object())
             case "mv":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_mv_or_cp(
                     version_info, site, global_opts, CommandType.move, args, command_options
                 )
             case "cp":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
+                assert command.needs_site == 1 and isinstance(site, str)
                 main_mv_or_cp(
                     version_info, site, global_opts, CommandType.copy, args, command_options
                 )
             case "update":
                 assert command.needs_site == 1 and isinstance(site, SiteContext)
-                main_update(version_info, site, global_opts, object(), command_options)
+                main_update(site, global_opts, object(), command_options)
             case "start":
-                main_init_action(version_info, site, global_opts, "start", args, command_options)
+                assert isinstance(site, SiteContext | RootContext | SelectedSites)
+                main_init_action(site, global_opts, "start", args, command_options)
             case "stop":
-                main_init_action(version_info, site, global_opts, "stop", args, command_options)
+                assert isinstance(site, SiteContext | RootContext | SelectedSites)
+                main_init_action(site, global_opts, "stop", args, command_options)
             case "restart":
-                main_init_action(version_info, site, global_opts, "restart", args, command_options)
+                assert isinstance(site, SiteContext | RootContext | SelectedSites)
+                main_init_action(site, global_opts, "restart", args, command_options)
             case "reload":
-                main_init_action(version_info, site, global_opts, "reload", args, command_options)
+                assert isinstance(site, SiteContext | RootContext | SelectedSites)
+                main_init_action(site, global_opts, "reload", args, command_options)
             case "status":
-                main_init_action(version_info, site, global_opts, "status", args, command_options)
+                assert isinstance(site, SiteContext | RootContext | SelectedSites)
+                main_init_action(site, global_opts, "status", args, command_options)
             case "config":
                 assert command.needs_site == 1 and isinstance(site, SiteContext)
-                main_config(version_info, site, global_opts, args, object())
+                main_config(site, global_opts, args, object())
             case "diff":
                 assert command.needs_site == 1 and isinstance(site, SiteContext)
                 main_diff(object(), site, global_opts, args, command_options)
-            case "su":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
-                main_su(object(), site, object(), object(), object())
             case "umount":
+                assert isinstance(site, SiteContext | RootContext)
                 main_umount(object(), site, global_opts, object(), command_options)
             case "backup":
-                assert command.needs_site == 1 and isinstance(site, SiteContext)
-                omdlib.backup.main_backup(
-                    object(), site, global_opts, args, command_options, orig_working_directory
-                )
+                assert command.needs_site == 1 and isinstance(site, str)
+                omdlib.backup.main_backup(object(), site, global_opts, args, command_options)
             case "restore":
                 main_restore(version_info, object(), global_opts, args, command_options)
             case "cleanup":
                 main_cleanup(version_info, object(), global_opts, object(), object())
+            case _:
+                pass  # TODO: Hmmmm...
     except MKTerminate as e:
         sys.exit(str(e))
+    except UserDeletionError as e:
+        sys.exit(f"{tty.error}: {e}")
     except KeyboardInterrupt:
         sys.exit(tty.normal + "Aborted.")
 
@@ -3616,34 +3434,155 @@ def _run_command(
 def main() -> None:
     omdlib.backup.ensure_mkbackup_lock_dir_rights()
 
-    version_info = VersionInfo(omdlib.__version__)
-    version_info.load()
+    user = get_identity()
+    match parse_args_or_exec_other_omd(user, sys.argv[1:]):
+        case ExecOtherOmd(version):
+            if verify_security(version) or not is_root():
+                exec_other_omd(version)
+            ensure_version_exists(version)
+            _escape_to_site_context(version, sys.argv[1:])
+        case Run(site_name, global_opts, command, options, args):
+            if (
+                command.command == "update"
+                and isinstance(user, Root)
+                and site_name is not None
+                and version_from_site_dir(Path(SitePaths.from_site_name(site_name).home))
+                != omdlib.__version__
+            ):
+                sys.exit(_update_as_root(site_name, sys.argv[1:]))
+            # Commands which affect a site and can be called as root *or* as
+            # site user should always run with site user privileges. That way
+            # we are sure that new files and processes are created under the
+            # site user and never as root.
+            if site_name is None:
+                site: SiteContext | RootContext | str = RootContext()
+            elif not command.no_suid and not command.only_root:
+                if isinstance(user, Root):
+                    site = site_environment(site_name)
+                else:
+                    site = site_environment_as_root(site_name)
+            else:
+                site = site_name
 
-    try:
-        orig_working_directory = os.getcwd()
-    except FileNotFoundError:
-        orig_working_directory = "/"
+            _run_command(command, site, global_opts, args, options)
+        case RunOnSites(site_names, global_opts, command, options, args):
+            _run_command(command, SelectedSites(site_names), global_opts, args, options)
+        case SuCommand(target_site):
+            main_su(object(), target_site, object(), object(), object())
+        case RmCommand(target_sites, global_opts, command_options):
+            main_rm(VersionInfo(), target_sites, global_opts, object(), command_options)
 
-    site_name, global_opts, command, command_options, args = parse_args_or_exec_other_omd(
-        sys.argv[1:]
+
+def _update_as_root(site_name: str, args: list[str]) -> int:
+    """Update as the site user, then install the system Apache hook, which only root can do"""
+    global_opts, command_args = parse_global_opts(list(args))
+    global_args = args[: len(args) - len(command_args)]
+    # The hook is installed below, and --force cannot be combined with the option
+    confirm = [] if global_opts.force else [f"--{OptionName.confirm_requires_root}"]
+    returncode = run_as_site_user(
+        site_name,
+        [
+            f"/omd/versions/{omdlib.__version__}/bin/omd",
+            *global_args,
+            command_args[0],
+            *confirm,
+            *command_args[1:],
+        ],
+        capture_output=False,
+    ).returncode
+    if apache_hook_needs_install(SitePaths.from_site_name(site_name)):
+        main_update_apache_config(VersionInfo(), site_name, global_opts, object(), object())
+    return returncode
+
+
+def apache_hook_needs_install(site_paths: SitePaths) -> bool:
+    """Whether root has to install the hook after updating the site as the site user"""
+    # Not the exit code: an update that fails after the configuration was verified is not rolled
+    # back and leaves the site on this version
+    return version_from_site_dir(Path(site_paths.home)) == omdlib.__version__ and (
+        apache_hook_is_outdated(site_paths.apache_conf)
     )
 
-    if not is_root() and command.only_root:
-        sys.exit("omd: root permissions are needed for this command.")
 
-    site = (
-        RootContext()
-        if site_name is None
-        else _site_environment(site_name, command, global_opts.verbose)
-    )
+def _escape_to_site_context(version: str, args: Sequence[str]) -> NoReturn:
+    match parse_arguments_dispatcher(version, args):
+        case ArgsToDispatch(version, target_site, command):
+            returncode = run_as_site_user(
+                target_site,
+                [f"/omd/versions/{version}/bin/omd", *command],
+                capture_output=False,
+            ).returncode
+            sys.exit(returncode)
+        case ExecOtherOmd(version):
+            exec_other_omd(version)
+        case SuCommand(target_site):
+            main_su(object(), target_site, object(), object(), object())
+        case RmCommand(target_sites, global_opts, command_options):
+            main_rm(VersionInfo(), target_sites, global_opts, object(), command_options)
+            sys.exit(0)
+        case DispatcherError(message):
+            sys.stderr.write(message)
+            exec_other_omd(version)
 
-    if (global_opts.interactive or command.confirm) and not global_opts.force:
-        answer = None
-        while answer not in ["", "yes", "no"]:
-            answer = input(f"{command.confirm_text} [yes/NO]: ").strip().lower()
-        if answer in ["", "no"]:
-            sys.exit(tty.normal + "Aborted.")
 
-    _run_command(
-        command, version_info, site, global_opts, args, command_options, orig_working_directory
-    )
+def main_finalize_create(args: Create) -> int:
+    site = site_environment_as_root(args.site)
+    config = load_config(site.name, site.hook_dir)
+    if not args.autostart:
+        config["AUTOSTART"] = "off"
+    if not args.tmpfs:
+        config["TMPFS"] = "off"
+    create_config_environment(config)
+    return finalize_site_as_user(
+        site=site,
+        config=config,
+        command_type=CommandType.create,
+    ).value
+
+
+def main_finalize_restore(args: Restore) -> int:
+    site = site_environment_as_root(args.site)
+    site_home = SitePaths.from_site_name(site.name).home
+    if args.reuse:
+        prepare_restore_as_site_user(site, args.kill, args.verbose)
+    with (
+        open(args.descriptor, mode="rb") as fileobj,
+        tarfile.open(fileobj=fileobj, mode="r|*") as tar,  # astrein: disable=tarfile-open-read
+    ):
+        tar.next()  # skip version entry
+        _process_backup_tar(tar, args.verbose, args.skeleton, args.old_site, SiteContext(args.site))
+    site = site_environment_as_root(args.site)
+    os.environ["OLD_OMD_SITE"] = args.old_site
+    return finalize_site_as_user(
+        site=site,
+        config=read_site_config(site_home),
+        command_type=(
+            CommandType.restore_existing_site if args.reuse else CommandType.restore_as_new_site
+        ),
+    ).value
+
+
+def main_finalize_move(args: Move) -> int:
+    site = site_environment_as_root(args.site)
+    site_home = SitePaths.from_site_name(site.name).home
+    config = read_site_config(site_home)
+    patch_skeleton_files(args.skeleton, args.old_site, site)
+    os.environ["OLD_OMD_SITE"] = args.old_site
+    return finalize_site_as_user(
+        site=site,
+        config=config,
+        command_type=CommandType.move,
+    ).value
+
+
+def main_finalize_copy(args: Copy) -> int:
+    site = site_environment_as_root(args.site)
+    site_home = SitePaths.from_site_name(site.name).home
+    config = read_site_config(site_home)
+    patch_skeleton_files(args.skeleton, args.old_site, site)
+    os.environ["OLD_OMD_SITE"] = args.old_site
+    return finalize_site_as_user(
+        site=site,
+        config=config,
+        command_type=CommandType.copy,
+    ).value

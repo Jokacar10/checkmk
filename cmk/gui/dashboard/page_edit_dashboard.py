@@ -8,9 +8,8 @@
 import time
 
 from cmk.gui import visuals
-from cmk.gui.config import Config
 from cmk.gui.i18n import _
-from cmk.gui.permissions import permission_registry
+from cmk.gui.pages import PageContext
 from cmk.gui.type_defs import SingleInfos
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.valuespec import Checkbox, Dictionary
@@ -21,13 +20,15 @@ from .type_defs import DashboardConfig
 __all__ = ["page_edit_dashboard", "dashboard_info_handler"]
 
 
-def page_edit_dashboard(config: Config) -> None:
+def page_edit_dashboard(ctx: PageContext) -> None:
     visuals.page_edit_visual(
         "dashboards",
         get_all_dashboards(),
-        UserPermissions.from_config(config, permission_registry),
+        ctx.user_permissions,
+        ctx.config,
         create_handler=create_dashboard,
         custom_field_handler=dashboard_fields_handler,
+        custom_fields_after_context=True,
         info_handler=dashboard_info_handler,
         help_text_context=_(
             "A dashboard can have an optional context. It can for example be restricted to display "
@@ -37,14 +38,14 @@ def page_edit_dashboard(config: Config) -> None:
     )
 
 
-def dashboard_info_handler(visual: DashboardConfig) -> SingleInfos:
+def dashboard_info_handler(visual: DashboardConfig) -> SingleInfos:  # noqa: ARG001
     # We could use all available infos here, but there is a lot of normally unused stuff. For better
     # usability reduce the list to the (assumed) relevant used ones.
     return ["host", "service"]
 
 
 def dashboard_fields_handler(dashboard: DashboardConfig) -> None:
-    _vs_dashboard().render_input("dashboard", dict(dashboard) if dashboard else None)
+    _vs_dashboard().render_input("dashboard", dict(dashboard) if dashboard else None)  # type: ignore[redundant-expr]
 
 
 def create_dashboard(old_dashboard: DashboardConfig, dashboard: DashboardConfig) -> DashboardConfig:
@@ -56,8 +57,12 @@ def create_dashboard(old_dashboard: DashboardConfig, dashboard: DashboardConfig)
     # data.
     dashboard.update(board_properties)  # type: ignore[typeddict-item]
 
-    # Do not remove the dashlet configuration during general property editing
-    dashboard["dashlets"] = old_dashboard.get("dashlets", [])
+    dashboard["widgets"] = old_dashboard.get("widgets", {})
+    dashboard["embedded_views"] = old_dashboard.get("embedded_views", {})
+    if "layout" in old_dashboard:
+        dashboard["layout"] = old_dashboard["layout"]
+    if "public_token_id" in old_dashboard:
+        dashboard["public_token_id"] = old_dashboard["public_token_id"]
     dashboard["mtime"] = int(time.time())
 
     return dashboard

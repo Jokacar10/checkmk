@@ -1,5 +1,3 @@
-#!/bin/bash
-
 # Alias: Start agent-receiver WSGI HTTP server
 # Menu: Basic
 # Description:
@@ -7,13 +5,3 @@
 #  for communication with remote hosts. It supports
 #  communication with pull and push hosts via HTTP
 #  requests.
-
-case "$1" in
-default)
-    echo "on"
-    ;;
-choices)
-    echo "on: enable"
-    echo "off: disable"
-    ;;
-esac

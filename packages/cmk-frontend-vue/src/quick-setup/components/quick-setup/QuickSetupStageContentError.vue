@@ -4,13 +4,11 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkAlertBoxDeprecated from 'cmk-ui-library/components/CmkAlertBoxDeprecated.vue'
+import CmkButton from 'cmk-ui-library/components/CmkButton'
+import CmkHtml from 'cmk-ui-library/components/CmkHtml.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
 import { computed, ref } from 'vue'
-
-import usei18n from '@/lib/i18n'
-
-import CmkAlertBox from '@/components/CmkAlertBox.vue'
-import CmkButton from '@/components/CmkButton.vue'
-import CmkHtml from '@/components/CmkHtml.vue'
 
 import {
   type DetailedError,
@@ -32,16 +30,28 @@ const detailedErrors = computed<Array<DetailedError>>(() => props.errors.filter(
 </script>
 
 <template>
-  <CmkAlertBox v-for="error in detailedErrors" :key="error.details" variant="error">
-    <CmkHtml :html="error.message" />
+  <CmkAlertBoxDeprecated v-for="error in detailedErrors" :key="error.details" variant="error">
+    <div class="qs-stage-content-error__message">
+      <CmkHtml :html="error.message" />
+    </div>
     <CmkButton v-if="details === false" @click="details = true">{{ _t('Show details') }}</CmkButton>
     <div v-else>
       <pre>{{ error.details }}</pre>
     </div>
-  </CmkAlertBox>
-  <CmkAlertBox v-if="validationErrors.length > 0" variant="error">
+  </CmkAlertBoxDeprecated>
+  <CmkAlertBoxDeprecated v-if="validationErrors.length > 0" variant="error">
     <div v-for="error in validationErrors" :key="error">
-      <CmkHtml :html="error" />
+      <div class="qs-stage-content-error__message">
+        <CmkHtml :html="error" />
+      </div>
     </div>
-  </CmkAlertBox>
+  </CmkAlertBoxDeprecated>
 </template>
+
+<style scoped>
+/* stylelint-disable-next-line selector-pseudo-class-no-unknown */
+.qs-stage-content-error__message :deep(pre) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+</style>

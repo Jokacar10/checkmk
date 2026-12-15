@@ -4,13 +4,12 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import pytest
 
 from cmk.gui.dashboard import title_macros
 from cmk.gui.type_defs import SingleInfos, VisualContext
-from cmk.utils.macros import MacroMapping
 
 
 @pytest.mark.parametrize(
@@ -108,7 +107,7 @@ def test_macro_mapping_from_context(
     context: VisualContext,
     single_infos: SingleInfos,
     title: str,
-    result: MacroMapping,
+    result: Mapping[str, str],
     additional_macros: dict[str, str],
 ) -> None:
     monkeypatch.setattr(
@@ -151,7 +150,7 @@ def test_macro_mapping_from_context(
 def test_get_title_macros_from_single_infos(
     single_infos: SingleInfos, result: Sequence[str]
 ) -> None:
-    assert list(title_macros._get_title_macros_from_single_infos(single_infos)) == result
+    assert list(title_macros._get_title_macros_from_single_infos(single_infos)) == result  # noqa: SLF001
 
 
 @pytest.mark.parametrize(

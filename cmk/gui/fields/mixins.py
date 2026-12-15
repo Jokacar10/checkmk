@@ -2,6 +2,10 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import abc
 import itertools
 from collections.abc import Mapping
@@ -13,11 +17,13 @@ from marshmallow import fields, post_load, pre_dump, ValidationError
 class Converter(abc.ABC):
     """A converter class to map values from and to Checkmk"""
 
+    @abc.abstractmethod
     def to_checkmk(self, data: Any) -> object:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @abc.abstractmethod
     def from_checkmk(self, data: Any) -> object:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 type _TupleFields = tuple[str | _TupleFields, ...]
@@ -52,7 +58,7 @@ class CheckmkTuple:
     converter: _ConverterTuple = ()
 
     @post_load
-    def to_checkmk_tuple(self, data: Mapping[str, object], **kwargs: object) -> tuple:
+    def to_checkmk_tuple(self, data: Mapping[str, object], **kwargs: object) -> tuple:  # type: ignore[misc]  # noqa: ARG002
         def _convert_to_tuple(
             _fields: _TupleFields, _converter: _ConverterTuple, _result: list
         ) -> tuple:
@@ -63,7 +69,7 @@ class CheckmkTuple:
                     assert converter is None or isinstance(converter, tuple), (
                         "Converter for nested field must be a tuple of converters"
                     )
-                    _result.append(_convert_to_tuple(field, converter or tuple(), []))
+                    _result.append(_convert_to_tuple(field, converter or (), []))
                 else:
                     try:
                         entry = data[field]
@@ -77,7 +83,7 @@ class CheckmkTuple:
         return _convert_to_tuple(self.tuple_fields, self.converter, [])
 
     @pre_dump
-    def from_checkmk_tuple(self, data: tuple, **kwargs: object) -> Mapping[str, object]:
+    def from_checkmk_tuple(self, data: tuple, **kwargs: object) -> Mapping[str, object]:  # type: ignore[misc]  # noqa: ARG002
         # We use result as the aggregation variable. In this case a dict we pass around everywhere.
         def _convert_tuple(
             _fields: _TupleFields,
@@ -99,7 +105,7 @@ class CheckmkTuple:
                         "Converter for nested field must be a tuple of converters"
                     )
                     # Recursive call
-                    _convert_tuple(field, value, converter or tuple(), _result)
+                    _convert_tuple(field, value, converter or (), _result)
                 else:
                     if field not in self.declared_fields:
                         raise ValidationError(

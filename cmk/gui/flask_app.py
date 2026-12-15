@@ -14,8 +14,8 @@ from cmk.gui.features import Features
 
 
 class CheckmkFlaskApp(Flask):
-    request_class = http.Request
-    response_class = http.Response
+    request_class = http.Request  # type: ignore[mutable-override]
+    response_class = http.Response  # type: ignore[mutable-override]
 
     def __init__(
         self,

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice, Float, ListOf, Tuple
 
 
-def _parameter_valuespec_pll_lock_voltage():
+def _parameter_valuespec_pll_lock_voltage() -> Dictionary:
     return Dictionary(
         help=_("PLL lock voltages by freqency"),
         elements=[
@@ -72,6 +72,6 @@ rulespec_registry.register(
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_pll_lock_voltage,
-        title=lambda: _("Lock Voltage for PLLs"),
+        title=lambda: _("Lock voltage for PLLs"),
     )
 )

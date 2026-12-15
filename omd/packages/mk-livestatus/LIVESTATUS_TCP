@@ -1,5 +1,3 @@
-#!/bin/bash
-
 # Alias: Make MK Livestatus accessable via TCP
 # Menu: Distributed Monitoring
 # Description:
@@ -7,24 +5,3 @@
 #  for reasons of performance and security. This option is used
 #  to make it reachable via TCP on a port configurable with
 #  LIVESTATUS_TCP_PORT.
-
-case "$1" in
-    default)
-        echo "off"
-    ;;
-    choices)
-        echo "on: enable"
-        echo "off: disable"
-    ;;
-    set)
-        if [ "$2" == "on" ]
-        then
-            ln -sfn ../mk-livestatus/xinetd.conf $OMD_ROOT/etc/xinetd.d/mk-livestatus
-        else
-            rm -f $OMD_ROOT/etc/xinetd.d/mk-livestatus
-        fi
-    ;;
-    depends)
-        [ "$CONFIG_CORE" != none ]
-    ;;
-esac

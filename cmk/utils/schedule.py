@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 # Computes for a scheduling entry the last/next time that this entry
 # should have run or will be run. Such a scheduling entry is specified
 # by a period specification as produced by the SchedulePeriod() valuespec
@@ -11,6 +12,7 @@
 import abc
 import datetime
 import time
+from typing import override
 
 from dateutil.relativedelta import relativedelta
 from dateutil.rrule import DAILY, MONTHLY, rrule, WEEKLY
@@ -34,12 +36,18 @@ class Schedule(abc.ABC):
     def delta(self) -> relativedelta:
         pass
 
-    def next(self, t):
-        return self.rule.replace(dtstart=t).after(t)
+    def next(self, t: datetime.datetime) -> datetime.datetime:
+        result = self.rule.replace(dtstart=t).after(t)
+        # dateutil.rrule.after() returns datetime.datetime but is typed as Any
+        assert isinstance(result, datetime.datetime)
+        return result
 
-    def last(self, t):
+    def last(self, t: datetime.datetime) -> datetime.datetime:
         from_ = t + self.delta
-        return self.rule.replace(dtstart=from_, until=t).before(t)
+        result = self.rule.replace(dtstart=from_, until=t).before(t)
+        # dateutil.rrule.before() returns datetime.datetime but is typed as Any
+        assert isinstance(result, datetime.datetime)
+        return result
 
 
 class DaySchedule(Schedule):
@@ -52,10 +60,12 @@ class DaySchedule(Schedule):
         self._rule = rrule(DAILY, byhour=timeofday.hour, byminute=timeofday.minute, bysecond=0)
 
     @property
+    @override
     def rule(self) -> rrule:
         return self._rule
 
     @property
+    @override
     def delta(self) -> relativedelta:
         return relativedelta(days=-1)
 
@@ -74,10 +84,12 @@ class WeekSchedule(Schedule):
         )
 
     @property
+    @override
     def rule(self) -> rrule:
         return self._rule
 
     @property
+    @override
     def delta(self) -> relativedelta:
         return relativedelta(weeks=-1)
 
@@ -96,10 +108,12 @@ class StartMonthSchedule(Schedule):
         )
 
     @property
+    @override
     def rule(self) -> rrule:
         return self._rule
 
     @property
+    @override
     def delta(self) -> relativedelta:
         return relativedelta(months=-2)
 
@@ -119,10 +133,12 @@ class EndMonthSchedule(Schedule):
         )
 
     @property
+    @override
     def rule(self) -> rrule:
         return self._rule
 
     @property
+    @override
     def delta(self) -> relativedelta:
         return relativedelta(months=-2)
 
@@ -136,7 +152,7 @@ def _get_schedule(period: str | tuple[str, int], timeofday: tuple[int, int]) -> 
     if period == "day":
         return DaySchedule(t)
     assert isinstance(period, tuple)
-    match period[0]:
+    match period[0]:  # type: ignore[exhaustive-match]
         case "week":
             return WeekSchedule(period[1], t)
         case "month_begin":

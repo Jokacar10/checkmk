@@ -19,6 +19,7 @@ from cmk.gui.valuespec import (
     RegExp,
     TextInput,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 _DEFAULT_DATADOG_AND_CHECKMK_STATES = (
     ("Alert", 2),
@@ -63,13 +64,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="datadog_monitors_discovery",
+        name=RuleGroup.DiscoveryParameters("datadog_monitors_discovery"),
         valuespec=_valuespec_datadog_monitors_discovery,
     ),
 )
 
 
-def _item_spec_datadog_monitors():
+def _item_spec_datadog_monitors() -> TextInput:
     return TextInput(
         title=_("Datadog monitor"),
         help=_("The name of the Datadog monitor."),

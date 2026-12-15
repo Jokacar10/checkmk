@@ -3,15 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import abc
 from collections.abc import Callable, Sequence
-from typing import Generic, Literal, TypeVar
+from typing import Literal
 
-from livestatus import SiteConfigurations
-
-from cmk.ccc.version import Edition, edition
+from cmk.ccc.version import Edition
+from cmk.events.notify_types import EventRule
 from cmk.gui.http import request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
 from cmk.gui.userdb import UserSelection
 from cmk.gui.utils.transaction_manager import transactions
 from cmk.gui.valuespec import (
@@ -25,26 +27,28 @@ from cmk.gui.valuespec import (
     RegExp,
     Tuple,
 )
-from cmk.gui.watolib.hosts_and_folders import folder_tree
+from cmk.gui.watolib.hosts_and_folders import FolderTree
 from cmk.gui.watolib.mode import WatoMode
+from cmk.gui.watolib.pending_changes import PendingChanges
 from cmk.gui.watolib.timeperiods import TimeperiodSelection
-from cmk.utils import paths
-from cmk.utils.notify_types import EventRule
+from cmk.livestatus_client import SiteConfigurations
 
 from .._check_plugin_selection import CheckPluginSelection
 from .._group_selection import sorted_contact_group_choices, sorted_service_group_choices
 from ._match_conditions import common_host_rule_match_conditions, site_rule_match_condition
 
-_T_EventSpec = TypeVar("_T_EventSpec", bound=EventRule | dict)
 
-
-class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
+class ABCEventsMode[T_EventSpec: EventRule | dict](WatoMode, abc.ABC):
     @classmethod
     @abc.abstractmethod
     def _rule_match_conditions(
-        cls, service_levels: Sequence[tuple[int, str]]
+        cls,
+        edition: Edition,
+        sites: SiteConfigurations,
+        tree: FolderTree,
+        service_levels: Sequence[tuple[int, str]],
     ) -> list[DictionaryEntry | tuple[str, ListChoice]]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     def _event_rule_match_conditions(
@@ -74,9 +78,11 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
                             "Select the host event types and transitions this rule should handle.<br>"
                             "Note: If you activate this option and do <b>not</b> also specify service event "
                             "types then this rule will never hold for service notifications!<br>"
-                            'Note: You can only match on event types <a href="%s">created by the core</a>.'
+                            'Note: You can only match on event types <a href="%(url)s">created by the core</a>.'
                         )
-                        % "wato.py?mode=edit_ruleset&varname=extra_host_conf%3Anotification_options"
+                        % {
+                            "url": "wato.py?mode=edit_ruleset&varname=extra_host_conf%3Anotification_options"
+                        }
                     ),
                     choices=_get_host_event_choices(add_choices),
                     default_value=[
@@ -95,9 +101,11 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
                             "Select the service event types and transitions this rule should handle.<br>"
                             "Note: If you activate this option and do <b>not</b> also specify host event "
                             "types then this rule will never hold for host notifications!<br>"
-                            'Note: You can only match on event types <a href="%s">created by the core</a>.'
+                            'Note: You can only match on event types <a href="%(url)s">created by the core</a>.'
                         )
-                        % "wato.py?mode=edit_ruleset&varname=extra_service_conf%3Anotification_options"
+                        % {
+                            "url": "wato.py?mode=edit_ruleset&varname=extra_service_conf%3Anotification_options"
+                        }
                     ),
                     choices=_get_service_event_choices(flavour, add_choices),
                     default_value=[
@@ -115,9 +123,13 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
 
     @classmethod
     def _generic_rule_match_conditions(
-        cls, service_levels: Sequence[tuple[int, str]]
+        cls,
+        edition: Edition,
+        sites: SiteConfigurations,
+        tree: FolderTree,
+        service_levels: Sequence[tuple[int, str]],
     ) -> list[DictionaryEntry]:
-        return _simple_host_rule_match_conditions() + [
+        return _simple_host_rule_match_conditions(sites, tree) + [
             (
                 "match_servicelabels",
                 Labels(
@@ -240,7 +252,7 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
                 CheckPluginSelection(
                     title=_("Match check types"),
                     help_=_(
-                        "Only apply the rule if the notification originates from certain types of check plug-ins. "
+                        "Only apply the rule, if the notification originates from certain types of check plug-ins. "
                         "Note: Host notifications never match this rule, if this option is being used."
                     ),
                 ),
@@ -280,7 +292,7 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
                     choices=sorted_contact_group_choices,
                 ),
             ),
-            *cls._match_service_level_elements(service_levels),
+            *cls._match_service_level_elements(edition, service_levels),
             (
                 "match_timeperiod",
                 TimeperiodSelection(
@@ -295,9 +307,9 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
 
     @classmethod
     def _match_service_level_elements(
-        cls, service_levels: Sequence[tuple[int, str]]
+        cls, edition: Edition, service_levels: Sequence[tuple[int, str]]
     ) -> list[DictionaryEntry]:
-        if edition(paths.omd_root) is Edition.CSE:  # disabled in CSE
+        if edition is Edition.CLOUD:  # disabled in Cloud
             return []
         return [
             (
@@ -327,17 +339,22 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
 
     @abc.abstractmethod
     def _add_change(
-        self, *, action_name: str, text: str, use_git: bool, site_configs: SiteConfigurations
+        self,
+        *,
+        action_name: str,
+        text: str,
+        pending_changes: PendingChanges,
+        site_configs: SiteConfigurations,
     ) -> None: ...
 
     def _generic_rule_list_actions(
         self,
-        rules: Sequence[_T_EventSpec],
+        rules: Sequence[T_EventSpec],
         what: Literal["alert_handler", "notification"],
         what_title: str,
-        save_rules: Callable[[list[_T_EventSpec]], None],
+        save_rules: Callable[[list[T_EventSpec]], None],
         *,
-        use_git: bool,
+        pending_changes: PendingChanges,
         site_configs: SiteConfigurations,
     ) -> None:
         edit_rules = list(rules)
@@ -345,37 +362,39 @@ class ABCEventsMode(WatoMode, abc.ABC, Generic[_T_EventSpec]):
             nr = request.get_integer_input_mandatory("_delete")
             self._add_change(
                 action_name=what + "-delete-rule",
-                text=_("Deleted %s %d") % (what_title, nr),
-                use_git=use_git,
+                text=_("Deleted %(what_title)s %(nr)d") % {"what_title": what_title, "nr": nr},
+                pending_changes=pending_changes,
                 site_configs=site_configs,
             )
             del edit_rules[nr]
             save_rules(edit_rules)
 
-        elif request.has_var("_move"):
-            if transactions.check_transaction():
-                from_pos = request.get_integer_input_mandatory("_move")
-                to_pos = request.get_integer_input_mandatory("_index")
-                rule = edit_rules[from_pos]
-                del edit_rules[from_pos]  # make to_pos now match!
-                edit_rules[to_pos:to_pos] = [rule]
-                save_rules(edit_rules)
-                self._add_change(
-                    action_name=what + "-move-rule",
-                    text=_("Changed position of %s %d") % (what_title, from_pos),
-                    use_git=use_git,
-                    site_configs=site_configs,
-                )
+        elif request.has_var("_move") and transactions.check_transaction(request):
+            from_pos = request.get_integer_input_mandatory("_move")
+            to_pos = request.get_integer_input_mandatory("_index")
+            rule = edit_rules[from_pos]
+            del edit_rules[from_pos]  # make to_pos now match!
+            edit_rules[to_pos:to_pos] = [rule]
+            save_rules(edit_rules)
+            self._add_change(
+                action_name=what + "-move-rule",
+                text=_("Changed position of %(what_title)s %(from_pos)d")
+                % {"what_title": what_title, "from_pos": from_pos},
+                pending_changes=pending_changes,
+                site_configs=site_configs,
+            )
 
 
-def _simple_host_rule_match_conditions() -> list[DictionaryEntry]:
+def _simple_host_rule_match_conditions(
+    sites: SiteConfigurations, tree: FolderTree
+) -> list[DictionaryEntry]:
     return [
-        site_rule_match_condition(only_sites_with_replication=False),
-        _single_folder_rule_match_condition(),
+        site_rule_match_condition(sites, only_sites_with_replication=False),
+        _single_folder_rule_match_condition(tree),
     ] + common_host_rule_match_conditions()
 
 
-def _single_folder_rule_match_condition() -> DictionaryEntry:
+def _single_folder_rule_match_condition(tree: FolderTree) -> DictionaryEntry:
     return (
         "match_folder",
         DropdownChoice(
@@ -385,7 +404,7 @@ def _single_folder_rule_match_condition() -> DictionaryEntry:
                 "via Setup and that are contained in this folder - either directly "
                 "or in one of its subfolders."
             ),
-            choices=folder_tree().folder_choices,
+            choices=lambda: tree.folder_choices(user),
         ),
     )
 

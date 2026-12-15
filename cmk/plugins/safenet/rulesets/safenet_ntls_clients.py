@@ -17,7 +17,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostCondition, Topic
 
 
-def _parameter_ruleset_safenet_ntls_clients():
+def _parameter_ruleset_safenet_ntls_clients() -> Dictionary:
     return Dictionary(
         elements={
             "levels": DictElement(

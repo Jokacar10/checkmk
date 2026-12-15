@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+
+from collections.abc import Mapping, Sequence
+from typing import Final, TypedDict
+
+from cmk.graphing_engine import (
+    drawn_curves,
+    DrawnCurve,
+    EvaluatedCurve,
+    EvaluatedGraph,
+    SeriesAttributes,
+)
+from cmk.graphing_engine import TimeRange as EngineTimeRange
+
+from ._line_types import line_type_with_mirroring, LineType
+from ._metric_query import AttributeGroup
+
+_ATTRIBUTE_GROUPS: Final[tuple[AttributeGroup, ...]] = ("resource", "scope", "data_point")
+
+
+class Curve(TypedDict):
+    line_type: LineType
+    color: str
+    title: str
+    attributes: Mapping[AttributeGroup, Mapping[str, str]]
+    rrddata: Sequence[float | None]
+
+
+class GraphSpec(TypedDict):
+    start_time: int
+    end_time: int
+    step: int
+    curves: Sequence[Curve]
+
+
+def _attributes(
+    series_attributes: SeriesAttributes,
+) -> Mapping[AttributeGroup, Mapping[str, str]]:
+    return {
+        group: series_attributes[group] for group in _ATTRIBUTE_GROUPS if group in series_attributes
+    }
+
+
+def _curve(drawn: DrawnCurve[EvaluatedCurve]) -> Curve:
+    return Curve(
+        line_type=line_type_with_mirroring(drawn.line_type, drawn.inverse),
+        color=drawn.curve.attributes.color,
+        title=drawn.curve.attributes.title,
+        attributes=_attributes(drawn.curve.series_attributes),
+        rrddata=drawn.curve.time_series.values,
+    )
+
+
+def empty_graph_spec(time_range: EngineTimeRange) -> GraphSpec:
+    """The graph spec of a request that matched no graph."""
+    return GraphSpec(
+        start_time=time_range.start,
+        end_time=time_range.end,
+        step=time_range.step,
+        curves=[],
+    )
+
+
+def evaluated_to_graph_spec(evaluated: EvaluatedGraph) -> GraphSpec:
+    """The evaluated graph in the shape of a graph spec."""
+    return GraphSpec(
+        start_time=evaluated.time_range.start,
+        end_time=evaluated.time_range.end,
+        step=evaluated.time_range.step,
+        curves=[_curve(drawn) for drawn in drawn_curves(evaluated.stacks, evaluated.lines)],
+    )

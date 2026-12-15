@@ -3,11 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
-import hashlib
 import secrets
 from pathlib import Path
-from typing import assert_never
+from typing import assert_never, override
 
 from cmk.ccc import store
 from cmk.ccc.user import UserId
@@ -20,42 +18,31 @@ class AuthenticationSecret(LocalSecret):
     """Secret used to derive cookie authentication hash"""
 
     @property
+    @override
     def path(self) -> Path:
         return paths.auth_secret_file
-
-
-class PasswordStoreSecret(LocalSecret):
-    """Secret used to obfuscate passwords in the password store
-
-    Note: Previously these secrets were created as 256 letters and uppercase digits.
-    These existing secrets will be loaded and used, even if they look different from
-    the secrets created now.
-    """
-
-    @property
-    def path(self) -> Path:
-        return paths.password_store_secret_file
-
-    def derive_secret_key(self, salt: bytes) -> bytes:
-        """Derive a symmetric key from the local secret"""
-        # TODO: in a future step (that requires migration of passwords) we could switch to HKDF.
-        # Scrypt is slow by design but that isn't necessary here because the secret is not just a
-        # password but "real" random data.
-        # Note that key derivation and encryption/decryption of passwords is duplicated in omd
-        # cmk_password_store.h and must be kept compatible!
-        return hashlib.scrypt(self.secret.reveal(), salt=salt, n=2**14, r=8, p=1, dklen=32)
 
 
 class SiteInternalSecret(LocalSecret):
     """Used to authenticate between site internal components, e.g. agent-receiver and rest_api"""
 
     @property
+    @override
     def path(self) -> Path:
         return paths.site_internal_secret_file
 
     def check(self, other: Secret) -> bool:
         """Check if a given secret is the same as this one in a timing attack safe manner"""
         return self.secret.compare(other)
+
+
+class LoginTimeoutSecret(LocalSecret):
+    """Used to anonymise client IPs (HMAC-SHA256) stored in the login timeout data file"""
+
+    @property
+    @override
+    def path(self) -> Path:
+        return paths.var_dir / "login_timeout.secret"
 
 
 class AutomationUserSecret:
@@ -105,6 +92,10 @@ class AutomationUserSecret:
         return secrets.compare_digest(self.read().encode("utf-8"), other.encode("utf-8"))
 
 
+def get_automation_secret_path(username: str, profile_dir: Path | None = None) -> Path:
+    return AutomationUserSecret(UserId(username), profile_dir).path
+
+
 class DistributedSetupSecret:
     """The secret used by the central site to sync the config"""
 
@@ -114,7 +105,7 @@ class DistributedSetupSecret:
     def __init__(self) -> None:
         self.password = (
             Password(pw)
-            if (pw := store.load_object_from_file(self.path, default=None)) is not None
+            if (pw := store.load_object_from_file(self.path, default=None, debug=False)) is not None
             else None
         )
         self._secret = None if self.password is None else Secret(self.password.raw_bytes)

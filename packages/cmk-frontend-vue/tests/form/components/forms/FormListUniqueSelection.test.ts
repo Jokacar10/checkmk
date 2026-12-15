@@ -6,9 +6,9 @@
 import { fireEvent, queryByText, render, screen } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormEdit from '@/form/components/FormEdit.vue'
+import FormEdit from '@/form/FormEdit.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const stringValidators: FormSpec.Validator[] = [
   {
@@ -37,7 +37,7 @@ const stringFormSpec: FormSpec.String = {
   validators: stringValidators,
   input_hint: '',
   autocompleter: null,
-  field_size: 'SMALL'
+  field_size: 'small'
 }
 
 const cascadingSingleChoiceSpec: FormSpec.CascadingSingleChoice = {
@@ -45,6 +45,7 @@ const cascadingSingleChoiceSpec: FormSpec.CascadingSingleChoice = {
   title: 'fooTitle',
   label: 'fooLabel',
   layout: 'horizontal',
+  button_group_size: 'medium',
   help: 'fooHelp',
   validators: [],
   input_hint: '',
@@ -107,7 +108,7 @@ const listSpec: FormSpec.ListUniqueSelection = {
 }
 
 test('FormListUniqueSelection (CascadingSingleChoice) no add button if selected and both are unique', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec: listCascadingSpec,
     data: [['integerChoice', 10]],
     backendValidation: []
@@ -125,7 +126,7 @@ test('FormListUniqueSelection (CascadingSingleChoice) no add button if selected 
 })
 
 test('FormListUniqueSelection (SingleChoice) no add button if selected and both are unique', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec: listSpec,
     data: ['choice1'],
     backendValidation: []
@@ -148,7 +149,11 @@ test('FormListUniqueSelection local child validation overwrites backend validati
       spec: listCascadingSpec,
       data: [['stringChoice', 'some value']],
       backendValidation: [
-        { location: ['0', '1'], message: 'Backend error message', replacement_value: 'other value' }
+        {
+          location: ['0', '1'],
+          message: 'Backend error message',
+          replacement_value: 'other value'
+        }
       ]
     }
   })

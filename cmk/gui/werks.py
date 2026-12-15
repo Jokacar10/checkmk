@@ -3,34 +3,32 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 # Functions for parsing Werks and showing the users a browsable change
 # log
 
 import itertools
 import time
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from functools import partial
 from typing import Any, cast, Literal, override, TypedDict
 
-import cmk.werks.utils as werks_utils
-from cmk.ccc.version import Edition
+import cmk.werks.flavor.cmk.translator as werks_utils
+from cmk.ccc.version import Edition, edition
 from cmk.discover_plugins import discover_families, PluginGroup
 from cmk.gui.breadcrumb import (
     Breadcrumb,
-    BreadcrumbItem,
-    make_current_page_breadcrumb_item,
-    make_main_menu_breadcrumb,
     make_simple_page_breadcrumb,
 )
-from cmk.gui.config import Config
-from cmk.gui.exceptions import MKUserError
+from cmk.gui.exceptions import MKAuthException, MKUserError
+from cmk.gui.header import make_header
 from cmk.gui.hooks import request_memoize
 from cmk.gui.htmllib.generator import HTMLWriter
-from cmk.gui.htmllib.header import make_header
 from cmk.gui.htmllib.html import html
-from cmk.gui.htmllib.tag_rendering import HTMLContent
-from cmk.gui.http import request
-from cmk.gui.i18n import _
+from cmk.gui.http import Request
+from cmk.gui.i18n import _, ungettext
 from cmk.gui.logged_in import user
 from cmk.gui.main_menu import main_menu_registry
 from cmk.gui.num_split import cmp_version
@@ -43,14 +41,17 @@ from cmk.gui.page_menu import (
     PageMenuSidePopup,
     PageMenuTopic,
 )
-from cmk.gui.pages import Page, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.pages import (
+    AjaxPage,
+    Page,
+    PageContext,
+    PageEndpoint,
+    PageRegistry,
+    PageResult,
+)
 from cmk.gui.table import Table, table_element
-from cmk.gui.utils.escaping import escape_to_html_permissive, strip_tags
-from cmk.gui.utils.flashed_messages import get_flashed_messages
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import make_confirm_delete_link, makeactionuri, makeuri, makeuri_contextless
 from cmk.gui.valuespec import (
     DropdownChoice,
     Integer,
@@ -60,33 +61,46 @@ from cmk.gui.valuespec import (
     Tuple,
     ValueSpec,
 )
+from cmk.gui.web_pages import web_page_endpoint
+from cmk.utils import paths
 from cmk.utils.man_pages import make_man_page_path_map
-from cmk.utils.werks import load_werk_entries
-from cmk.utils.werks.acknowledgement import is_acknowledged
-from cmk.utils.werks.acknowledgement import load_acknowledgements as werks_load_acknowledgements
-from cmk.utils.werks.acknowledgement import save_acknowledgements as werks_save_acknowledgements
-from cmk.werks.models import Compatibility, Werk
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.escaping import escape_to_html_permissive, strip_tags
+from cmk.web.utils.flashed_messages import get_flashed_messages
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeactionuri, makeuri, makeuri_contextless
+from cmk.werks.flavor.cmk.models import WerkV3
+from cmk.werks.site import load_werk_entries
+from cmk.werks.site.acknowledgement import is_acknowledged
+from cmk.werks.site.acknowledgement import load_acknowledgements as werks_load_acknowledgements
+from cmk.werks.site.acknowledgement import save_acknowledgements as werks_save_acknowledgements
+from cmk.werks.tool.models import Compatibility
+from cmk.werks.web import WerkDetailPage
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
 def register(page_registry: PageRegistry) -> None:
-    page_registry.register(PageEndpoint("change_log", ChangeLogPage))
-    page_registry.register(PageEndpoint("werk", page_werk))
+    page_registry.register(PageEndpoint("change_log", ChangeLogPage()))
+    page_registry.register(web_page_endpoint("werk", WerkDetailPage()))
+    page_registry.register(
+        PageEndpoint("ajax_sidebar_get_unack_incomp_werks", PageAjaxSidebarGetUnackIncompWerks())
+    )
 
 
-def get_werk_by_id(werk_id: int) -> Werk:
+def get_werk_by_id(werk_id: int) -> WerkV3:
     for werk in load_werk_entries():
         if werk.id == werk_id:
             return werk
-    raise MKUserError("werk", _("This werk does not exist."))
+    raise MKUserError("werk", _("This Werk does not exist."))
 
 
-def sort_by_date(werks: Iterable[Werk]) -> list[Werk]:
+def sort_by_date(werks: Iterable[WerkV3]) -> list[WerkV3]:
     return sorted(werks, key=lambda werk: werk.date, reverse=True)
 
 
-def unacknowledged_incompatible_werks() -> list[Werk]:
+def unacknowledged_incompatible_werks() -> list[WerkV3]:
     acknowledged_werk_ids = load_acknowledgements()
     return sort_by_date(
         werk
@@ -129,33 +143,44 @@ _WerkTableOptionColumns = Literal[
 
 class ChangeLogPage(Page):
     @override
-    def page(self, config: Config) -> PageResult:
+    def page(self, ctx: PageContext) -> PageResult:
         breadcrumb = make_simple_page_breadcrumb(
-            main_menu_registry["help"], _("Change log (Werks)")
+            main_menu_registry.menu_help(), _("Change log (Werks)")
         )
 
-        werk_table_options = _werk_table_options_from_request()
+        werk_table_options = _werk_table_options_from_request(ctx.request)
 
         make_header(
             html,
-            _("Change log (Werks)"),
-            breadcrumb,
-            self._page_menu(breadcrumb, werk_table_options),
+            title=_("Change log (Werks)"),
+            breadcrumb=breadcrumb,
+            page_menu=self._page_menu(ctx.request, breadcrumb, werk_table_options),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
         )
 
         for message in get_flashed_messages():
             html.show_message(message.msg)
 
-        handle_acknowledgement()
+        handle_acknowledgement(ctx.request)
 
         html.open_div(class_="wato")
-        render_werks_table(werk_table_options)
+        render_werks_table(ctx.request, werk_table_options)
         html.close_div()
 
         html.footer()
         return None
 
-    def _page_menu(self, breadcrumb: Breadcrumb, werk_table_options: WerkTableOptions) -> PageMenu:
+    def _page_menu(
+        self, request: Request, breadcrumb: Breadcrumb, werk_table_options: WerkTableOptions
+    ) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
                 PageMenuDropdown(
@@ -163,20 +188,20 @@ class ChangeLogPage(Page):
                     title=_("Werks"),
                     topics=[
                         PageMenuTopic(
-                            title=_("Incompatible werks"),
-                            entries=list(_page_menu_entries_ack_all_werks()),
+                            title=_("Incompatible Werks"),
+                            entries=list(_page_menu_entries_ack_all_werks(request)),
                         ),
                     ],
                 ),
             ],
             breadcrumb=breadcrumb,
         )
-        _extend_display_dropdown(menu, werk_table_options)
+        _extend_display_dropdown(request, menu, werk_table_options)
         return menu
 
 
-def handle_acknowledgement() -> None:
-    if not transactions.check_transaction():
+def handle_acknowledgement(request: Request) -> None:
+    if not transactions.check_transaction(request):
         return
 
     if request.var("_werk_ack"):
@@ -187,30 +212,31 @@ def handle_acknowledgement() -> None:
         ):
             acknowledge_werk(werk)
             html.show_message(
-                _("Werk %s - %s has been acknowledged.")
-                % (render_werk_id(werk), render_werk_title(werk))
+                _("Werk %(werk_id)s - %(title)s has been acknowledged.")
+                % {"werk_id": render_werk_id(werk), "title": render_werk_title(request, werk)}
             )
-            render_unacknowleged_werks()
+            render_unacknowleged_werks(request)
 
     elif request.var("_ack_all"):
         num = len(unacknowledged_incompatible_werks())
         acknowledge_all_werks()
-        html.show_message(_("%d incompatible Werks have been acknowledged.") % num)
+        html.show_message(_("%(num)d incompatible Werks have been acknowledged.") % {"num": num})
 
 
-def _page_menu_entries_ack_all_werks() -> Iterator[PageMenuEntry]:
+def _page_menu_entries_ack_all_werks(request: Request) -> Iterator[PageMenuEntry]:
     if not may_acknowledge():
         return
 
     yield PageMenuEntry(
         title=_("Acknowledge all"),
-        icon_name="werk_ack",
+        icon_name=StaticIcon(IconNames.werk_ack),
         is_shortcut=True,
         is_suggested=True,
         item=make_simple_link(
             make_confirm_delete_link(
-                url=makeactionuri(request, transactions, [("_ack_all", "1")]),
-                title=_("Acknowledge all incompatible werks"),
+                i18n=_,
+                url=makeactionuri(request, transactions.get(), [("_ack_all", "1")]),
+                title=_("Acknowledge all incompatible Werks"),
                 confirm_button=_("Acknowledge all"),
             )
         ),
@@ -218,7 +244,9 @@ def _page_menu_entries_ack_all_werks() -> Iterator[PageMenuEntry]:
     )
 
 
-def _extend_display_dropdown(menu: PageMenu, werk_table_options: WerkTableOptions) -> None:
+def _extend_display_dropdown(
+    request: Request, menu: PageMenu, werk_table_options: WerkTableOptions
+) -> None:
     display_dropdown = menu.get_dropdown_by_name("display", make_display_options_dropdown())
     display_dropdown.topics.insert(
         0,
@@ -227,8 +255,8 @@ def _extend_display_dropdown(menu: PageMenu, werk_table_options: WerkTableOption
             entries=[
                 PageMenuEntry(
                     title=_("Filter"),
-                    icon_name="filter",
-                    item=PageMenuSidePopup(_render_werk_options_form(werk_table_options)),
+                    icon_name=StaticIcon(IconNames.filter),
+                    item=PageMenuSidePopup(_render_werk_options_form(request, werk_table_options)),
                     name="filters",
                     is_shortcut=True,
                 ),
@@ -237,12 +265,12 @@ def _extend_display_dropdown(menu: PageMenu, werk_table_options: WerkTableOption
     )
 
 
-def _render_werk_options_form(werk_table_options: WerkTableOptions) -> HTML:
+def _render_werk_options_form(request: Request, werk_table_options: WerkTableOptions) -> HTML:
     with output_funnel.plugged():
         with html.form_context("werks"):
             html.hidden_field("wo_set", "set")
 
-            _show_werk_options_controls()
+            _show_werk_options_controls(request)
 
             html.open_div(class_="side_popup_content")
             for name, height, vs, _default_value in _werk_table_option_entries():
@@ -261,7 +289,7 @@ def _render_werk_options_form(werk_table_options: WerkTableOptions) -> HTML:
         return HTML.without_escaping(output_funnel.drain())
 
 
-def _show_werk_options_controls() -> None:
+def _show_werk_options_controls(request: Request) -> None:
     html.open_div(class_="side_popup_controls")
 
     html.open_div(class_="update_buttons")
@@ -272,107 +300,15 @@ def _show_werk_options_controls() -> None:
     html.close_div()
 
 
-def page_werk(config: Config) -> None:
-    werk = get_werk_by_id(request.get_integer_input_mandatory("werk"))
-
-    title = ("%s %s - %s") % (
-        _("Werk"),
-        render_werk_id(werk),
-        werk.title,
-    )
-
-    breadcrumb = make_main_menu_breadcrumb(main_menu_registry["help"])
-    breadcrumb.append(
-        BreadcrumbItem(
-            title=_("Change log (Werks)"),
-            url="change_log.py",
-        )
-    )
-    breadcrumb.append(make_current_page_breadcrumb_item(title))
-    make_header(html, title, breadcrumb, _page_menu_werk(breadcrumb, werk))
-
-    html.open_table(class_=["data", "headerleft", "werks"])
-
-    def werk_table_row(caption: HTMLContent, content: HTMLContent, css: None | str = None) -> None:
-        html.open_tr()
-        html.th(caption)
-        html.td(content, class_=css)
-        html.close_tr()
-
-    translator = werks_utils.WerkTranslator()
-    werk_table_row(_("ID"), render_werk_id(werk))
-    werk_table_row(_("Title"), HTMLWriter.render_b(render_werk_title(werk)))
-    werk_table_row(_("Component"), translator.component_of(werk))
-    werk_table_row(_("Date"), get_date_formatted(werk))
-    werk_table_row(_("Checkmk Version"), werk.version)
-    werk_table_row(
-        _("Level"),
-        translator.level_of(werk),
-        css="werklevel werklevel%d" % werk.level.value,
-    )
-    werk_table_row(
-        _("Class"),
-        translator.class_of(werk),
-        css="werkclass werkclass%s" % werk.level.value,
-    )
-    werk_table_row(
-        _("Compatibility"),
-        compatibility_of(werk.compatible, is_acknowledged(werk, load_acknowledgements())),
-        css="werkcomp werkcomp%s" % _to_ternary_compatibility(werk),
-    )
-    werk_table_row(
-        _("Description"), HTML.without_escaping(werk.description), css="nowiki"
-    )  # TODO: remove nowiki
-
-    html.close_table()
-
-    html.footer()
-
-
-def _page_menu_werk(breadcrumb: Breadcrumb, werk: Werk) -> PageMenu:
-    return PageMenu(
-        dropdowns=[
-            PageMenuDropdown(
-                name="Werk",
-                title="Werk",
-                topics=[
-                    PageMenuTopic(
-                        title=_("Incompatible werk"),
-                        entries=list(_page_menu_entries_ack_werk(werk)),
-                    ),
-                ],
-            ),
-        ],
-        breadcrumb=breadcrumb,
-    )
-
-
-def _page_menu_entries_ack_werk(werk: Werk) -> Iterator[PageMenuEntry]:
-    if not may_acknowledge():
-        return
-
-    ack_url = makeactionuri(
-        request, transactions, [("_werk_ack", werk.id)], filename="change_log.py"
-    )
-    yield PageMenuEntry(
-        title=_("Acknowledge"),
-        icon_name="werk_ack",
-        item=make_simple_link(ack_url),
-        is_enabled=not is_acknowledged(werk, load_acknowledgements()),
-        is_shortcut=True,
-        is_suggested=True,
-    )
-
-
 def may_acknowledge() -> bool:
     return user.may("general.acknowledge_werks")
 
 
-def acknowledge_werk(werk: Werk) -> None:
+def acknowledge_werk(werk: WerkV3) -> None:
     acknowledge_werks([werk])
 
 
-def acknowledge_werks(werks: Iterable[Werk], check_permission: bool = True) -> None:
+def acknowledge_werks(werks: Iterable[WerkV3], check_permission: bool = True) -> None:
     if check_permission:
         user.need_permission("general.acknowledge_werks")
 
@@ -400,10 +336,47 @@ def num_unacknowledged_incompatible_werks() -> int:
     return len(unacknowledged_incompatible_werks())
 
 
+class PageAjaxSidebarGetUnackIncompWerks(AjaxPage):
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        if not may_acknowledge():
+            raise MKAuthException(_("You are not allowed to acknowlegde Werks"))
+
+        num_unack_werks = num_unacknowledged_incompatible_werks()
+        tooltip_text = ungettext(
+            "%(count)d unacknowledged incompatible Werk",
+            "%(count)d unacknowledged incompatible Werks",
+            num_unack_werks,
+        ) % {"count": num_unack_werks}
+
+        return {
+            "count": num_unack_werks,
+            "text": _("%(count)d open incompatible Werks") % {"count": num_unack_werks},
+            "tooltip": tooltip_text,
+        }
+
+
+def _edition_layer(current_edition: Edition) -> Sequence[Edition]:
+    match current_edition:
+        case Edition.COMMUNITY:
+            return [Edition.COMMUNITY]
+        case Edition.PRO:
+            return [Edition.COMMUNITY, Edition.PRO]
+        case Edition.ULTIMATE:
+            return [Edition.COMMUNITY, Edition.PRO, Edition.ULTIMATE]
+        case Edition.ULTIMATEMT:
+            return [Edition.COMMUNITY, Edition.PRO, Edition.ULTIMATE, Edition.ULTIMATEMT]
+        case Edition.CLOUD:
+            return [Edition.COMMUNITY, Edition.PRO, Edition.ULTIMATE, Edition.CLOUD]
+
+
 def _werk_table_option_entries() -> list[tuple[_WerkTableOptionColumns, str, ValueSpec, Any]]:
     translator = werks_utils.WerkTranslator()
     component_choices: list[tuple[None | str, str]] = [(None, _("All components"))]
     component_choices += sorted(translator.components())
+
+    available_editions = _edition_layer(edition(paths.omd_root))
+
     return [
         (
             "classes",
@@ -475,14 +448,8 @@ def _werk_table_option_entries() -> list[tuple[_WerkTableOptionColumns, str, Val
                 choices=[
                     (None, _("All editions")),
                     *(
-                        (e.short, _("Werks only concerning the %s") % e.title)
-                        for e in (
-                            Edition.CCE,
-                            Edition.CME,
-                            Edition.CEE,
-                            Edition.CRE,
-                            Edition.CSE,
-                        )
+                        (e.short, _("Werks only concerning the %(title)s") % {"title": e.title})
+                        for e in available_editions
                     ),
                 ],
             ),
@@ -501,7 +468,7 @@ def _werk_table_option_entries() -> list[tuple[_WerkTableOptionColumns, str, Val
             "version",
             "single",
             Tuple(
-                title=_("Checkmk Version"),
+                title=_("Checkmk version"),
                 orientation="float",
                 elements=[
                     TextInput(label=_("from:"), size=12),
@@ -516,7 +483,7 @@ def _werk_table_option_entries() -> list[tuple[_WerkTableOptionColumns, str, Val
             DropdownChoice(
                 title=_("Group Werks by"),
                 choices=[
-                    ("version", _("Checkmk Version")),
+                    ("version", _("Checkmk version")),
                     ("day", _("Day of creation")),
                     ("week", _("Week of creation")),
                     (None, _("Do not group")),
@@ -537,40 +504,40 @@ def _werk_table_option_entries() -> list[tuple[_WerkTableOptionColumns, str, Val
     ]
 
 
-def render_unacknowleged_werks() -> None:
+def render_unacknowleged_werks(request: Request) -> None:
     werks = unacknowledged_incompatible_werks()
     if werks and not request.has_var("show_unack"):
         html.open_div(class_=["warning"])
         html.write_text_permissive(
-            _("<b>Warning:</b> There are %d unacknowledged incompatible werks:") % len(werks)
+            _("<b>Warning:</b> There are %(count)d unacknowledged incompatible Werks:")
+            % {"count": len(werks)}
         )
         html.br()
         html.br()
         html.a(
-            _("Show unacknowledged incompatible werks"),
+            _("Show unacknowledged incompatible Werks"),
             href=makeuri_contextless(request, [("show_unack", "1"), ("wo_compatibility", "3")]),
         )
         html.close_div()
 
 
 def get_sort_key_by_version_and_component(
-    translator: werks_utils.WerkTranslator, werk: Werk
-) -> tuple[str | int, ...]:
-    werk_result = werks_utils.get_sort_key_by_version_and_component(translator, werk)
-    result = (
+    translator: werks_utils.WerkTranslator, werk: WerkV3
+) -> tuple[werks_utils.NewestFirst | str | int, ...]:
+    werk_result = werks_utils.get_sort_key_by_version_and_component(translator, None, werk)
+    return (
         *werk_result[:4],
         int(is_acknowledged(werk, load_acknowledgements())),
         *werk_result[4:],
     )
-    return result
 
 
-def sort_by_version_and_component(werks: Iterable[Werk]) -> list[Werk]:
+def sort_by_version_and_component(werks: Iterable[WerkV3]) -> list[WerkV3]:
     translator = werks_utils.WerkTranslator()
     return sorted(werks, key=partial(get_sort_key_by_version_and_component, translator))
 
 
-def get_date_formatted(werk: Werk) -> str:
+def get_date_formatted(werk: WerkV3) -> str:
     # return date formatted as string in local timezone
     return werk.date.astimezone().strftime(TIME_FORMAT)
 
@@ -579,8 +546,8 @@ def get_date_formatted(werk: Werk) -> str:
 _SORT_AND_GROUP: dict[
     str | None,
     tuple[
-        Callable[[Iterator[Werk]], list[Werk]],
-        Callable[[Werk], None | str],
+        Callable[[Iterator[WerkV3]], list[WerkV3]],
+        Callable[[WerkV3], None | str],
     ],
 ] = {
     "version": (sort_by_version_and_component, lambda werk: werk.version),
@@ -598,7 +565,7 @@ _SORT_AND_GROUP: dict[
 # TODO: validate version field of markdown files!
 
 
-def render_werks_table(werk_table_options: WerkTableOptions) -> None:
+def render_werks_table(request: Request, werk_table_options: WerkTableOptions) -> None:
     translator = werks_utils.WerkTranslator()
     number_of_werks = 0
     sorter, grouper = _SORT_AND_GROUP[werk_table_options["grouping"]]
@@ -610,11 +577,15 @@ def render_werks_table(werk_table_options: WerkTableOptions) -> None:
     groups = itertools.groupby(list_of_werks, key=grouper)
     for group_title, werks in itertools.islice(groups, werk_table_options["group_limit"]):
         with table_element(
-            title=group_title, limit=None, searchable=False, sortable=False, css="werks"
+            title=group_title,
+            limit=0,
+            searchable=False,
+            sortable=False,
+            css="werks",
         ) as table:
             for werk in werks:
                 number_of_werks += 1
-                render_werks_table_row(table, translator, werk)
+                render_werks_table_row(request, table, translator, werk)
     if not number_of_werks:
         html.h3(_("No matching Werks found."))
 
@@ -631,10 +602,10 @@ def compatibility_of(compatible: Compatibility, acknowledged: bool) -> str:
 
 
 def render_werks_table_row(
-    table: Table, translator: werks_utils.WerkTranslator, werk: Werk
+    request: Request, table: Table, translator: werks_utils.WerkTranslator, werk: WerkV3
 ) -> None:
     table.row()
-    table.cell(_("ID"), render_werk_link(werk), css=["number narrow"])
+    table.cell(_("ID"), render_werk_link(request, werk), css=["number narrow"])
     table.cell(_("Version"), werk.version, css=["number narrow"])
     table.cell(_("Date"), get_date_formatted(werk), css=["number narrow"])
     table.cell(
@@ -653,10 +624,10 @@ def render_werks_table_row(
         css=["werkcomp werkcomp%s" % _to_ternary_compatibility(werk)],
     )
     table.cell(_("Component"), translator.component_of(werk), css=["nowrap"])
-    table.cell(_("Title"), render_werk_title(werk))
+    table.cell(_("Title"), render_werk_title(request, werk))
 
 
-def _to_ternary_compatibility(werk: Werk) -> str:
+def _to_ternary_compatibility(werk: WerkV3) -> str:
     if werk.compatible == Compatibility.NOT_COMPATIBLE:
         if is_acknowledged(werk, load_acknowledgements()):
             return "incomp_ack"
@@ -664,7 +635,7 @@ def _to_ternary_compatibility(werk: Werk) -> str:
     return "compat"
 
 
-def werk_matches_options(werk: Werk, werk_table_options: WerkTableOptions) -> bool:
+def werk_matches_options(werk: WerkV3, werk_table_options: WerkTableOptions) -> bool:
     # TODO: Fix this silly typing chaos below!
     # check if werk id is int because valuespec is TextInput
     # else, set empty id to return all results beside input warning
@@ -712,7 +683,7 @@ def _default_werk_table_options() -> WerkTableOptions:
     return cast(WerkTableOptions, werk_table_options)
 
 
-def _werk_table_options_from_request() -> WerkTableOptions:
+def _werk_table_options_from_request(request: Request) -> WerkTableOptions:
     if request.var("show_unack") and not request.has_var("wo_set"):
         return _default_werk_table_options()
 
@@ -734,23 +705,23 @@ def _werk_table_options_from_request() -> WerkTableOptions:
     return cast(WerkTableOptions, werk_table_options)
 
 
-def render_werk_id(werk: Werk) -> str:
+def render_werk_id(werk: WerkV3) -> str:
     return "#%04d" % werk.id
 
 
-def render_werk_link(werk: Werk) -> HTML:
+def render_werk_link(request: Request, werk: WerkV3) -> HTML:
     werk_id = render_werk_id(werk)
     url = makeuri_contextless(request, [("werk", werk.id)], filename="werk.py")
     return HTMLWriter.render_a(werk_id, href=url)
 
 
-def render_werk_title(werk: Werk) -> HTML:
+def render_werk_title(request: Request, werk: WerkV3) -> HTML:
     title = werk.title
     # if the title begins with the name or names of check plug-ins, then
     # we link to the man pages of those checks
     if ":" in title:
         parts = title.split(":", 1)
-        return insert_manpage_links(parts[0]) + escape_to_html_permissive(":" + parts[1])
+        return insert_manpage_links(request, parts[0]) + escape_to_html_permissive(":" + parts[1])
     return escape_to_html_permissive(title)
 
 
@@ -783,7 +754,7 @@ def render_nowiki_werk_description(
                         html.div(file_name, class_="filename")
                     html.open_pre(class_="file")
                     in_code = True
-                elif line.startswith("C-:") or line.startswith("F-:"):
+                elif line.startswith(("C-:", "F-:")):
                     html.close_pre()
                     in_code = False
                 elif line.startswith("OM:"):
@@ -804,7 +775,7 @@ def render_nowiki_werk_description(
         return HTML.without_escaping(output_funnel.drain())
 
 
-def insert_manpage_links(text: str) -> HTML:
+def insert_manpage_links(request: Request, text: str) -> HTML:
     parts = text.replace(",", " ").split()
     known_checks = _get_known_checks()
     new_parts: list[HTML] = []

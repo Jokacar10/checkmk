@@ -2,6 +2,9 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 import datetime
 import re
 from collections.abc import Mapping
@@ -9,7 +12,7 @@ from typing import Any, Literal, override
 
 from marshmallow import ValidationError
 from marshmallow.decorators import post_load, pre_dump, validates_schema
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk.ccc.user import UserId
 from cmk.fields import Boolean, Constant, Integer, List, Nested, String, Time
@@ -19,7 +22,7 @@ from cmk.gui.fields.base import BaseSchema
 from cmk.gui.fields.definitions import GroupField, Timestamp
 from cmk.gui.fields.mixins import CheckmkTuple, Converter
 from cmk.gui.watolib.tags import load_tag_group
-from cmk.utils.tags import TagGroupID
+from cmk.ruleset_matcher.tags import TagGroupID
 
 from .definitions import CmkOneOfSchema
 
@@ -51,7 +54,7 @@ class RegexpRewrites(BaseSchema, CheckmkTuple):
 
     """
 
-    tuple_fields = ("search", "replace_with")
+    tuple_fields = ("search", "replace_with")  # type: ignore[mutable-override]
     cast_to_dict = True
 
     search = String(
@@ -74,7 +77,7 @@ class RegexpRewrites(BaseSchema, CheckmkTuple):
     )
 
     @validates_schema
-    def validate_replacement(self, data: Mapping[str, str], **kwargs: object) -> None:
+    def validate_replacement(self, data: Mapping[str, str], **kwargs: object) -> None:  # type: ignore[misc]  # noqa: ARG002
         search = re.compile(data["search"])
         replace_groups = list(set(re.findall(r"\\((?:[1-9]|\d\d)+)", data["replace_with"])))
         replace_groups.sort()
@@ -107,12 +110,13 @@ class IPAddressRange(BaseSchema, CheckmkTuple):
 
     """
 
-    tuple_fields = ("type", ("from_address", "to_address"))
+    tuple_fields = ("type", ("from_address", "to_address"))  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="A range of addresses.",
         constant="ip_range",
+        required=True,
     )
     from_address = String(
         description="The first IPv4 address of this range.",
@@ -138,10 +142,10 @@ class IPNetworkCIDR(String):
     Traceback (most recent call last):
     ...
     marshmallow.exceptions.ValidationError: {'blah': ["Expected an IP network in CIDR notation like '192.168.0.0/24'"]}
-    >>> schema.dump({"blah": "broken"})
+    >>> schema.dump({"blah": "10"})
     Traceback (most recent call last):
     ...
-    marshmallow.exceptions.ValidationError: Error handling 'broken', expected a tuple of IPv4 address and network size e.g. ('192.168.0.0', 24)
+    marshmallow.exceptions.ValidationError: Error handling '10', expected a tuple of IPv4 address and network size e.g. ('192.168.0.0', 24)
     """
 
     @override
@@ -157,7 +161,7 @@ class IPNetworkCIDR(String):
     @override
     def _serialize(
         self,
-        value: tuple[str, int] | list[str | int],
+        value: object,
         attr: str | None,
         obj: object,
         **kwargs: object,
@@ -179,12 +183,13 @@ class IPNetwork(BaseSchema, CheckmkTuple):
     ('ip_network', ('192.168.0.0', 24))
     """
 
-    tuple_fields = ("type", "network")
+    tuple_fields = ("type", "network")  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="A single IPv4 network in CIDR notation.",
         constant="ip_network",
+        required=True,
     )
     network = IPNetworkCIDR(
         description=(
@@ -210,12 +215,13 @@ class IPAddresses(BaseSchema, CheckmkTuple):
 
     """
 
-    tuple_fields = ("type", "addresses")
+    tuple_fields = ("type", "addresses")  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="A list of single IPv4 addresses.",
         constant="ip_list",
+        required=True,
     )
     addresses = List(
         String(
@@ -234,12 +240,13 @@ class IPRegexp(BaseSchema, CheckmkTuple):
 
     """
 
-    tuple_fields = ("type", "regexp_list")
+    tuple_fields = ("type", "regexp_list")  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="IPv4 addresses which match a regexp pattern",
         constant="ip_regex_list",
+        required=True,
     )
     regexp_list = List(
         String(validate=IsValidRegexp()),
@@ -281,7 +288,7 @@ class IPRange(OneOfSchema):
     """
 
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "address_range": IPAddressRange,
         "network_range": IPNetwork,
         "explicit_addresses": IPAddresses,
@@ -298,7 +305,7 @@ class IPRange(OneOfSchema):
 
 class IPRangeWithRegexp(OneOfSchema):
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "address_range": IPAddressRange,
         "network_range": IPNetwork,
         "explicit_addresses": IPAddresses,
@@ -356,8 +363,8 @@ class TimeAllowedRange(BaseSchema, CheckmkTuple):
 
     """
 
-    tuple_fields = ("start", "end")
-    converter = (DateConverter(), DateConverter())
+    tuple_fields = ("start", "end")  # type: ignore[mutable-override]
+    converter = (DateConverter(), DateConverter())  # type: ignore[mutable-override]
 
     start = Time(
         description=("The start time of day. Inclusive. Use ISO8601 format. Seconds are stripped."),
@@ -393,7 +400,7 @@ def _enum_options(options: list[tuple[str, str]]) -> str:
 
 
 class DirectMapping(BaseSchema, CheckmkTuple):
-    tuple_fields = ("hostname", "replace_with")
+    tuple_fields = ("hostname", "replace_with")  # type: ignore[mutable-override]
 
     hostname = String(
         description="The host name to be replaced.",
@@ -557,7 +564,7 @@ class NetworkScan(BaseSchema):
     translate_names = Nested(TranslateNames)
 
     @validates_schema
-    def validate_tag_criticality(self, data: dict[str, Any], **kwargs: Any) -> None:
+    def validate_tag_criticality(self, data: dict[str, Any], **kwargs: Any) -> None:  # type: ignore[misc]  # noqa: ARG002
         tag_criticality = load_tag_group(TagGroupID("criticality"))
         if tag_criticality is None:
             if "tag_criticality" in data:
@@ -620,7 +627,7 @@ class LockedBy(BaseSchema, CheckmkTuple):
     ('site', 'dcd', 'conn')
     """
 
-    tuple_fields = ("site_id", "program_id", "instance_id")
+    tuple_fields = ("site_id", "program_id", "instance_id")  # type: ignore[mutable-override]
     cast_to_dict = True
     site_id = String(
         description="Site ID",
@@ -645,6 +652,7 @@ PrivacyProtocolType = Literal[
     "AES-256",
     "AES-192-Blumenthal",
     "AES-256-Blumenthal",
+    "AES-256-C",
 ]
 
 
@@ -665,6 +673,7 @@ PRIV_PROT_MAP: Mapping[PrivacyProtocolType, str] = {
     "AES-256": "AES-256",
     "AES-192-Blumenthal": "AES-192-Blumenthal",
     "AES-256-Blumenthal": "AES-256-Blumenthal",
+    "AES-256-C": "AES-256-C",
 }
 
 
@@ -720,18 +729,18 @@ PrivacyProtocolConverter = MappingConverter(PRIV_PROT_MAP)
 class SNMPCommunity(BaseSchema):
     cast_to_dict = True
 
-    type = Constant(constant="v1_v2_community")
+    type = Constant(constant="v1_v2_community", required=True)
     community = String(
         description="SNMP community (SNMP Versions 1 and 2c)",
         required=True,
     )
 
     @post_load
-    def to_checkmk_str(self, data: dict[str, str], **kwargs: object) -> str:
+    def to_checkmk_str(self, data: dict[str, str], **kwargs: object) -> str:  # type: ignore[misc]  # noqa: ARG002
         return data["community"]
 
     @pre_dump
-    def from_tuple(self, data: object, **kwargs: object) -> dict[str, str] | None:
+    def from_tuple(self, data: object, **kwargs: object) -> dict[str, str] | None:  # type: ignore[misc]  # noqa: ARG002
         """
 
         v1 'community'
@@ -755,12 +764,13 @@ class SNMPCommunity(BaseSchema):
 
 
 class SNMPv3NoAuthNoPrivacy(BaseSchema, CheckmkTuple):
-    tuple_fields = ("type", "security_name")
+    tuple_fields = ("type", "security_name")  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="The type of credentials to use.",
         constant="noAuthNoPriv",
+        required=True,
     )
     security_name = String(
         description="Security name",
@@ -769,13 +779,14 @@ class SNMPv3NoAuthNoPrivacy(BaseSchema, CheckmkTuple):
 
 
 class SNMPv3AuthNoPrivacy(BaseSchema, CheckmkTuple):
-    tuple_fields = ("type", "auth_protocol", "security_name", "auth_password")
-    converter = (None, AuthProtocolConverter, None, None)
+    tuple_fields = ("type", "auth_protocol", "security_name", "auth_password")  # type: ignore[mutable-override]
+    converter = (None, AuthProtocolConverter, None, None)  # type: ignore[mutable-override]
     cast_to_dict = True
 
     type = Constant(
         description="The type of credentials to use.",
         constant="authNoPriv",
+        required=True,
     )
     auth_protocol = String(
         description="Authentication protocol.",
@@ -794,7 +805,7 @@ class SNMPv3AuthNoPrivacy(BaseSchema, CheckmkTuple):
 
 
 class SNMPv3AuthPrivacy(BaseSchema, CheckmkTuple):
-    tuple_fields = (
+    tuple_fields = (  # type: ignore[mutable-override]
         "type",
         "auth_protocol",
         "security_name",
@@ -802,7 +813,7 @@ class SNMPv3AuthPrivacy(BaseSchema, CheckmkTuple):
         "privacy_protocol",
         "privacy_password",
     )
-    converter = (
+    converter = (  # type: ignore[mutable-override]
         None,
         AuthProtocolConverter,
         None,
@@ -815,6 +826,7 @@ class SNMPv3AuthPrivacy(BaseSchema, CheckmkTuple):
     type = Constant(
         description="SNMPv3 with authentication and privacy.",
         constant="authPriv",
+        required=True,
     )
     auth_protocol = String(
         description="Authentication protocol.",
@@ -833,7 +845,7 @@ class SNMPv3AuthPrivacy(BaseSchema, CheckmkTuple):
     privacy_protocol = String(
         description=(
             "The privacy protocol. "
-            "The only supported values in the Raw Edition are CBC-DES and AES-128. "
+            "The only supported values in Checkmk Community are CBC-DES and AES-128. "
             "If selected, privacy_password needs to be supplied as well."
         ),
         required=True,
@@ -891,9 +903,9 @@ class SNMPCredentials(CmkOneOfSchema):
         ('authPriv', 'md5', 'foo', 'barbarbar', 'DES', 'barbarbar')
 
         >>> rv = schema.dump(('authPriv', 'md5', 'foo', 'barbarbar', 'DES', 'barbaric'))
-        >>>
-        {'type': 'v3_auth_privacy', 'security_name': 'foo', 'auth_password': 'barbarbar', \
-'auth_protocol': 'MD5-96', 'privacy_protocol': 'CBC-DES', 'privacy_password': 'barbaric'}
+        >>> rv
+        {'type': 'v3_auth_privacy', 'auth_protocol': 'MD5-96', 'security_name': 'foo', \
+'auth_password': 'barbarbar', 'privacy_protocol': 'CBC-DES', 'privacy_password': 'barbaric'}
 
         >>> schema.load(rv)
         ('authPriv', 'md5', 'foo', 'barbarbar', 'DES', 'barbaric')
@@ -907,7 +919,9 @@ class SNMPCredentials(CmkOneOfSchema):
 
     """
 
-    type_schemas = {
+    # The sub-schemas require their type field, so it must survive loading.
+    type_field_remove = False
+    type_schemas = {  # type: ignore[mutable-override]
         "v1_v2_community": SNMPCommunity,
         "v3_no_auth_no_privacy": SNMPv3NoAuthNoPrivacy,
         "v3_auth_no_privacy": SNMPv3AuthNoPrivacy,

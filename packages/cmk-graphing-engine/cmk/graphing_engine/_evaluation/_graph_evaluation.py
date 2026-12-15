@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import colorsys
+import enum
+import itertools
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import assert_never
+
+from cmk.graphing_engine._data._fetched import MACRO_SERIES_ID, SeriesAttributes
+from cmk.graphing_engine._data._naming import Service
+from cmk.graphing_engine._data._timeseries import fitted, TimeRange, TimeSeries
+from cmk.graphing_engine._data._units import CurveAttributes
+from cmk.graphing_engine._graphs._graph import (
+    Bound,
+    Curve,
+    FixedRange,
+    Graph,
+    MinimalRange,
+    Region,
+    Rule,
+    VerticalRange,
+)
+from cmk.graphing_engine._layout._layout import AreaLayout, AreaSeries, LineLayout, stacks_of
+from cmk.graphing_engine._quantities._quantity import (
+    EvaluationContext,
+    first_value,
+    QuantityProtocol,
+)
+
+from ._fetch import FetchDataProtocol, fetched_time_range
+from ._title import evaluate_title, title_metrics
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedCurve:
+    id: str
+    attributes: CurveAttributes
+    value: float | None
+    time_series: TimeSeries
+    source_id: str | None = None
+    series_attributes: SeriesAttributes = field(default_factory=dict)
+    origin: Service | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedStack:
+    members: Sequence[EvaluatedCurve]
+    inverse: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedLine:
+    curve: EvaluatedCurve
+    inverse: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedRegion:
+    id: str
+    attributes: CurveAttributes
+    lower: TimeSeries | None
+    upper: TimeSeries | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedRule:
+    id: str
+    attributes: CurveAttributes
+    value: float
+    inverse: bool
+
+
+class VerticalRangeKind(enum.StrEnum):
+    MINIMAL = "minimal"
+    FIXED = "fixed"
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedVerticalRange:
+    range_kind: VerticalRangeKind
+    lower: float | None
+    upper: float | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EvaluatedGraph:
+    name: str
+    title: str
+    time_range: TimeRange
+    vertical_range: EvaluatedVerticalRange | None
+    stacks: Sequence[EvaluatedStack]
+    lines: Sequence[EvaluatedLine]
+    rules: Sequence[EvaluatedRule] = ()
+    regions: Sequence[EvaluatedRegion] = ()
+
+
+def _evaluate_bound(bound: Bound | None, context: EvaluationContext) -> float | None:
+    if bound is None:
+        return None
+    if isinstance(bound, int | float):
+        return float(bound)
+    return first_value(context.evaluate(bound))
+
+
+def _evaluate_vertical_range(
+    vertical_range: VerticalRange | None,
+    context: EvaluationContext,
+) -> EvaluatedVerticalRange | None:
+    match vertical_range:
+        case None:
+            return None
+        case MinimalRange():
+            range_kind = VerticalRangeKind.MINIMAL
+        case FixedRange():
+            range_kind = VerticalRangeKind.FIXED
+        case _:
+            assert_never(vertical_range)
+    return EvaluatedVerticalRange(
+        range_kind=range_kind,
+        lower=_evaluate_bound(vertical_range.lower, context),
+        upper=_evaluate_bound(vertical_range.upper, context),
+    )
+
+
+def _create_id(ident: str, *, inverse: bool, seen: Counter[str]) -> str:
+    base = ("-" if inverse else "") + ident
+    seen[base] += 1
+    return base if seen[base] == 1 else f"{base}#{seen[base]}"
+
+
+def distinct_color(index: int) -> str:
+    # Golden-ratio hue stepping gives each fanned-out curve a visually distinct colour.
+    hue = (index * 0.618033988749895) % 1.0
+    red, green, blue = colorsys.hls_to_rgb(hue, 0.5, 0.6)
+    return f"#{round(red * 255):02x}{round(green * 255):02x}{round(blue * 255):02x}"
+
+
+def _resolve_series_title(title: str, label_macros: Mapping[str, str], *, fanned: bool) -> str:
+    resolved = title
+    for macro, value in label_macros.items():
+        resolved = resolved.replace(macro, value)
+    if resolved != title:
+        return resolved
+    if fanned and (series_id := label_macros.get(MACRO_SERIES_ID, "")):
+        return f"{title} - {series_id}" if title else series_id
+    return title
+
+
+def _series_curve_attributes(
+    attributes: CurveAttributes,
+    *,
+    fanned: bool,
+    label_macros: Mapping[str, str],
+    series_colors: Iterator[str],
+) -> CurveAttributes:
+    return CurveAttributes(
+        title=_resolve_series_title(attributes.title, label_macros, fanned=fanned),
+        unit=attributes.unit,
+        color=next(series_colors) if fanned else attributes.color,
+        short_title=(
+            None
+            if attributes.short_title is None
+            else _resolve_series_title(attributes.short_title, label_macros, fanned=fanned)
+        ),
+    )
+
+
+def _evaluate_curve(
+    curve: Curve, *, seen: Counter[str], series_colors: Iterator[str], context: EvaluationContext
+) -> Sequence[EvaluatedCurve]:
+    results = context.evaluate(curve.quantity)
+    return [
+        EvaluatedCurve(
+            id=_create_id(
+                curve.source_id or curve.quantity.ident(), inverse=curve.layout.inverse, seen=seen
+            ),
+            attributes=_series_curve_attributes(
+                curve.attributes,
+                fanned=evaluated.fanned,
+                label_macros=evaluated.label_macros,
+                series_colors=series_colors,
+            ),
+            value=evaluated.value,
+            time_series=evaluated.time_series,
+            source_id=curve.source_id,
+            series_attributes=evaluated.series_attributes,
+            origin=evaluated.origin,
+        )
+        for evaluated in results
+    ]
+
+
+def _shown_curves(curves: Sequence[EvaluatedCurve], graph: Graph) -> Sequence[EvaluatedCurve]:
+    if not graph.omit_zero_curves:
+        return curves
+    return [curve for curve in curves if any(curve.time_series.values)]
+
+
+def _evaluate_bound_series(
+    bound: QuantityProtocol | None, context: EvaluationContext
+) -> tuple[TimeSeries | None, bool]:
+    if bound is None:
+        return None, True
+    results = context.evaluate(bound)
+    if not results:
+        return None, False
+    return results[0].time_series, True
+
+
+def _evaluate_region(
+    region: Region, region_id: str, context: EvaluationContext
+) -> EvaluatedRegion | None:
+    lower, lower_present = _evaluate_bound_series(region.lower, context)
+    upper, upper_present = _evaluate_bound_series(region.upper, context)
+    if not lower_present or not upper_present:
+        return None
+    return EvaluatedRegion(id=region_id, attributes=region.attributes, lower=lower, upper=upper)
+
+
+def _evaluate_rule(rule: Rule, rule_id: str, context: EvaluationContext) -> EvaluatedRule | None:
+    value = first_value(context.evaluate(rule.quantity))
+    if value is None:
+        return None
+    return EvaluatedRule(
+        id=rule_id,
+        attributes=rule.attributes,
+        value=value,
+        inverse=rule.inverse,
+    )
+
+
+def _drawn_time_range(
+    stacks: Sequence[EvaluatedStack], lines: Sequence[EvaluatedLine], *, fallback: TimeRange
+) -> TimeRange:
+    return next(
+        (
+            *it
+            for it in (
+                (member.time_series.time_range for stack in stacks for member in stack.members),
+                (line.curve.time_series.time_range for line in lines),
+            )
+        ),
+        fallback,
+    )
+
+
+def _fitted_curve(curve: EvaluatedCurve, time_range: TimeRange) -> EvaluatedCurve:
+    return EvaluatedCurve(
+        id=curve.id,
+        attributes=curve.attributes,
+        value=curve.value,
+        time_series=fitted(curve.time_series, time_range),
+        source_id=curve.source_id,
+        series_attributes=curve.series_attributes,
+        origin=curve.origin,
+    )
+
+
+def _fitted_stack(stack: EvaluatedStack, time_range: TimeRange) -> EvaluatedStack:
+    return EvaluatedStack(
+        members=[_fitted_curve(member, time_range) for member in stack.members],
+        inverse=stack.inverse,
+    )
+
+
+def _fitted_region(region: EvaluatedRegion, time_range: TimeRange) -> EvaluatedRegion:
+    return EvaluatedRegion(
+        id=region.id,
+        attributes=region.attributes,
+        lower=None if region.lower is None else fitted(region.lower, time_range),
+        upper=None if region.upper is None else fitted(region.upper, time_range),
+    )
+
+
+def _evaluate_graph(graph: Graph, context: EvaluationContext) -> EvaluatedGraph:
+    seen: Counter[str] = Counter()
+    series_colors = map(distinct_color, itertools.count())
+
+    def shown_series(curve: Curve) -> Sequence[EvaluatedCurve]:
+        return _shown_curves(
+            _evaluate_curve(curve, seen=seen, series_colors=series_colors, context=context), graph
+        )
+
+    areas = [
+        AreaSeries(
+            layout=curve.layout,
+            series=shown_series(curve),
+            fans_out=any(result.fanned for result in context.evaluate(curve.quantity)),
+        )
+        for curve in graph.curves
+        if isinstance(curve.layout, AreaLayout)
+    ]
+    stacks = [
+        EvaluatedStack(members=stack.members, inverse=stack.inverse) for stack in stacks_of(areas)
+    ]
+    lines = [
+        EvaluatedLine(curve=series, inverse=curve.layout.inverse)
+        for curve in graph.curves
+        if isinstance(curve.layout, LineLayout)
+        for series in shown_series(curve)
+    ]
+    rules = []
+    for rule in graph.rules:
+        rule_id = _create_id(rule.quantity.ident(), inverse=rule.inverse, seen=seen)
+        if (evaluated := _evaluate_rule(rule, rule_id, context)) is not None:
+            rules.append(evaluated)
+    regions = tuple(
+        evaluated_region
+        for index, region in enumerate(graph.regions)
+        if (evaluated_region := _evaluate_region(region, f"region-{index}", context)) is not None
+    )
+    time_range = _drawn_time_range(stacks, lines, fallback=context.time_range)
+    return EvaluatedGraph(
+        name=graph.name,
+        title=evaluate_title(graph.title, graph.metrics(), context),
+        time_range=time_range,
+        vertical_range=_evaluate_vertical_range(graph.vertical_range, context),
+        stacks=[_fitted_stack(stack, time_range) for stack in stacks],
+        lines=[
+            EvaluatedLine(curve=_fitted_curve(line.curve, time_range), inverse=line.inverse)
+            for line in lines
+        ],
+        rules=rules,
+        regions=tuple(_fitted_region(region, time_range) for region in regions),
+    )
+
+
+def evaluate_graphs(
+    *,
+    time_range: TimeRange,
+    graphs: Sequence[Graph],
+    fetch_data: FetchDataProtocol,
+) -> Sequence[EvaluatedGraph]:
+    metrics = list(
+        dict.fromkeys(
+            *(*graph.metrics(), *title_metrics(graph.title, graph.metrics())) for graph in graphs
+        )
+    )
+    fetched = fetch_data(metrics, time_range=time_range)
+    context = EvaluationContext(
+        time_range=fetched_time_range(fetched, fallback=time_range), fetched=fetched
+    )
+    return [_evaluate_graph(graph, context) for graph in graphs]

@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -67,10 +68,10 @@ using namespace std::string_literals;
 using namespace std::string_view_literals;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
-NEB_API_VERSION(CURRENT_NEB_API_VERSION)
-
 // TODO(sp) Globals are accessed in NebCore/TimeperiodsCache without any header.
 // NOLINTBEGIN(misc-use-internal-linkage)
+NEB_API_VERSION(CURRENT_NEB_API_VERSION)
+
 size_t g_livestatus_threads = 10;
 int g_num_queued_connections = 0;
 std::atomic_int32_t g_livestatus_active_connections{0};
@@ -134,7 +135,7 @@ void update_status() {
     int num_active_checks{0};
 
     int num_hosts = 0;
-    for (host *h = host_list; h != nullptr; h = h->next) {
+    for (const host *h = host_list; h != nullptr; h = h->next) {
         num_hosts++;
         any_event_handler_enabled =
             any_event_handler_enabled || (h->event_handler_enabled > 0);
@@ -145,7 +146,7 @@ void update_status() {
     }
 
     int num_services = 0;
-    for (service *s = service_list; s != nullptr; s = s->next) {
+    for (const service *s = service_list; s != nullptr; s = s->next) {
         num_services++;
         any_event_handler_enabled =
             any_event_handler_enabled || (s->event_handler_enabled > 0);
@@ -285,10 +286,7 @@ private:
     void publish(const LogRecord &record) override {
         std::ostringstream os;
         getFormatter()->format(os, record);
-        // Older Nagios headers are not const-correct... :-P
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-        write_to_all_logs(const_cast<char *>(os.str().c_str()),
-                          NSLOG_INFO_MESSAGE);
+        write_to_all_logs_(os);
     }
 };
 
@@ -800,11 +798,40 @@ int broker_downtime(int callback_type, void *data) {
     return 0;
 }
 
+void livestatus_log_alerts() {
+    for (const ::host *hst = host_list; hst != nullptr; hst = hst->next) {
+        if (hst->scheduled_downtime_depth > 0) {
+            std::ostringstream os;
+            os << "HOST DOWNTIME ALERT: " << hst->name
+               << ";STARTED; Host has entered a period of scheduled downtime";
+            write_to_all_logs_(os);
+        }
+    }
+    for (const ::service *svc = service_list; svc != nullptr; svc = svc->next) {
+        if (svc->scheduled_downtime_depth > 0) {
+            std::ostringstream os;
+            os << "SERVICE DOWNTIME ALERT: " << svc->host_name << ";"
+               << svc->description
+               << ";STARTED; Service has entered a period of scheduled downtime";
+            write_to_all_logs_(os);
+        }
+    }
+}
+
+void log_initial_states() {
+    livestatus_log_alerts();
+    g_timeperiods_cache->logCurrentTimeperiods();
+    write_to_all_logs_("logging initial states");
+}
+
 int broker_log(int callback_type, void *data) {
     auto *info = static_cast<nebstruct_log_data *>(data);
     log_callback(callback_type, info->type);
     switch (info->type) {
         case NEBTYPE_LOG_DATA:
+            if (std::string_view{info->data}.starts_with("LOG ROTATION: "sv)) {
+                log_initial_states();
+            }
             // Note that we are called *after* the entry has been written to the
             // Nagios log file.
             counterIncrement(Counter::log_messages);
@@ -822,17 +849,22 @@ int broker_log(int callback_type, void *data) {
     return 0;
 }
 
+// NOTE: We will get called from the main Nagios thread here, so we don't have
+// to care about locking Nagios data structures etc. here.
 int broker_external_command(int callback_type, void *data) {
     auto *info = static_cast<nebstruct_external_command_data *>(data);
     log_callback(callback_type, info->type);
     switch (info->type) {
         case NEBTYPE_EXTERNALCOMMAND_START:
             counterIncrement(Counter::commands);
-            if (info->command_type == CMD_CUSTOM_COMMAND &&
-                info->command_string == "_LOG"s) {
-                write_to_all_logs(info->command_args, -1);
-                counterIncrement(Counter::log_messages);
-                fl_core->triggers().notify_all(Triggers::Kind::log);
+            if (info->command_type == CMD_CUSTOM_COMMAND) {
+                if (info->command_string == "_LOG"s) {
+                    write_to_all_logs_(info->command_args);
+                    counterIncrement(Counter::log_messages);
+                    fl_core->triggers().notify_all(Triggers::Kind::log);
+                } else if (info->command_string == "_ROTATE_LOGFILE"s) {
+                    rotate_log_file(std::time(nullptr));
+                }
             }
             fl_core->triggers().notify_all(Triggers::Kind::command);
             break;
@@ -877,26 +909,6 @@ int broker_adaptive_program(int callback_type, void *data) {
     return 0;
 }
 
-void livestatus_log_initial_states() {
-    // It's a bit unclear if we need to log downtimes of hosts *before*
-    // their corresponding service downtimes, so let's play safe...
-    for (auto *dt = scheduled_downtime_list; dt != nullptr; dt = dt->next) {
-        if (dt->is_in_effect != 0 && dt->type == HOST_DOWNTIME) {
-            Informational(fl_logger_nagios)
-                << "HOST DOWNTIME ALERT: " << dt->host_name << ";STARTED;"
-                << dt->comment;
-        }
-    }
-    for (auto *dt = scheduled_downtime_list; dt != nullptr; dt = dt->next) {
-        if (dt->is_in_effect != 0 && dt->type == SERVICE_DOWNTIME) {
-            Informational(fl_logger_nagios)
-                << "SERVICE DOWNTIME ALERT: " << dt->host_name << ";"
-                << dt->service_description << ";STARTED;" << dt->comment;
-        }
-    }
-    g_timeperiods_cache->logCurrentTimeperiods();
-}
-
 int broker_timed_event(int callback_type, void *data) {
     auto *info = static_cast<nebstruct_timed_event_data *>(data);
     log_callback(callback_type, info->type);
@@ -906,18 +918,11 @@ int broker_timed_event(int callback_type, void *data) {
         case NEBTYPE_TIMEDEVENT_EXECUTE:
         case NEBTYPE_TIMEDEVENT_DELAY:
         case NEBTYPE_TIMEDEVENT_SKIP:
-        case NEBTYPE_TIMEDEVENT_SLEEP:
-            // TODO(sp) Do we really want to do this for all event types above?
-            if (info->event_type == EVENT_LOG_ROTATION) {
-                if (fl_thread_running == 1) {
-                    livestatus_log_initial_states();
-                } else if (log_initial_states == 1) {
-                    // initial info during startup
-                    Informational(fl_logger_nagios) << "logging initial states";
-                }
-            }
+        case NEBTYPE_TIMEDEVENT_SLEEP: {
+            [[maybe_unused]] static auto once{(log_initial_states(), true)};
             g_timeperiods_cache->update(from_timeval(info->timestamp));
             break;
+        }
         default:
             // We should never see other event types here.
             break;
@@ -970,6 +975,7 @@ int broker_process(int callback_type, void *data) {
             // Called right after Nagios successfully "daemonizes"; that is,
             // detaches from the controlling terminal and is running in the
             // background.
+            break;
         case NEBTYPE_PROCESS_EVENTLOOPSTART:
             // Called immediately prior to entering the main event execution.
             g_timeperiods_cache->update(from_timeval(info->timestamp));
@@ -1322,7 +1328,8 @@ void omd_advertize(Logger *logger) {
                    << __TIMESTAMP__ << " with " << BUILD_CXX << ", using "
                    << RegExp::engine() << " regex engine";
     Notice(logger) << "please visit us at https://checkmk.com/";
-    if (char *omd_site = getenv("OMD_SITE")) {  // NOLINT(concurrency-mt-unsafe)
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    if (const char *omd_site = getenv("OMD_SITE")) {
         Informational(logger)
             << "running on Checkmk site " << omd_site << ", cool.";
     } else {

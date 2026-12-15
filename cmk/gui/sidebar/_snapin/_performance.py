@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+from typing import override
+
 from cmk.gui import site_config, sites, user_sites
 from cmk.gui.config import Config
 from cmk.gui.htmllib.generator import HTMLWriter
@@ -11,34 +13,49 @@ from cmk.gui.i18n import _
 from cmk.gui.type_defs import RoleName
 
 from ._base import SidebarSnapin
-from ._helpers import snapin_site_choice
+from ._helpers import snapin_site_choice, snapin_site_choice_variant
 
 
 class Performance(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "performance"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Server performance")
 
     @classmethod
+    @override
     def has_show_more_items(cls) -> bool:
         return True
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("Live monitor of the overall performance of all monitoring servers")
 
     @classmethod
+    @override
     def refresh_regularly(cls) -> bool:
         return True
 
+    @classmethod
+    @override
+    def cache_rendered_content(cls) -> bool:
+        return True
+
+    @override
+    def cache_variant(self) -> str:
+        return snapin_site_choice_variant("performance")
+
+    @override
     def show(self, config: Config) -> None:
         only_sites = snapin_site_choice("performance", user_sites.get_configured_site_choices())
 
-        def write_line(left, right, show_more):
+        def write_line(left: str, right: str, show_more: bool) -> None:
             html.open_tr(class_="show_more_mode" if show_more else "basic")
             html.td(left, class_="left")
             html.td(HTMLWriter.render_strong(right), class_="right")
@@ -94,10 +111,12 @@ class Performance(SidebarSnapin):
         html.close_table()
 
     @classmethod
+    @override
     def refresh_on_restart(cls) -> bool:
         return True
 
     @classmethod
+    @override
     def allowed_roles(cls) -> list[RoleName]:
         return [
             "admin",

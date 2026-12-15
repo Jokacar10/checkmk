@@ -3,7 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-def"
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping
+from typing import override
 
 import pytest
 from apispec import APISpec
@@ -20,6 +24,7 @@ class Movie:
         self.director = director
         self.year = year
 
+    @override
     def __repr__(self) -> str:
         return f"<Movie(title={self.title!r}, director={self.director!r}, year={self.year})>"
 
@@ -28,6 +33,7 @@ class Movie:
             return NotImplemented
         return self.year > other.year
 
+    @override
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, Movie)
@@ -78,7 +84,7 @@ class MovieSchema(Schema):
     year = fields.Integer(required=True)
 
     @post_load
-    def make_movie(self, data, **kwargs):
+    def make_movie(self, data, **kwargs):  # type: ignore[misc]  # noqa: ARG002
         return Movie(**data)
 
 
@@ -141,6 +147,7 @@ def test_apispec_plugin_string_to_schema_dict(spec: APISpec) -> None:
     schemas = spec.to_dict()["components"]["schemas"]
     assert schemas["MovieDict"] == {
         "type": "object",
+        "title": "MovieDict",
         "additionalProperties": {"$ref": "#/components/schemas/Movie"},
     }
 
@@ -151,11 +158,11 @@ def test_apispec_plugin_string_to_string_dict(spec: APISpec) -> None:
     schemas = spec.to_dict()["components"]["schemas"]
     assert schemas["CustomTagDict"] == {
         "type": "object",
+        "title": "CustomTagDict",
         "additionalProperties": {
             "type": "string",
             "description": "Tag value here",
             "pattern": "foo|bar",
-            "required": True,
         },
     }
 

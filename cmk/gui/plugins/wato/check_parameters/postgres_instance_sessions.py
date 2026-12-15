@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_postgres_instance_sessions():
+def _parameter_valuespec_postgres_instance_sessions() -> Dictionary:
     return Dictionary(
         help=_("This check monitors the current number of active and idle sessions on PostgreSQL"),
         elements=[

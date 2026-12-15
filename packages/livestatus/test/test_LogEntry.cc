@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -106,7 +107,7 @@ TEST(LogEntry, InitialHostState) {
             EXPECT_EQ(size_t{42}, e.lineno());
             EXPECT_EQ(tp(1551424305), e.time());
             EXPECT_EQ(LogEntry::Class::state, e.log_class());
-            EXPECT_EQ(LogEntryKind::state_host_initial, e.kind());
+            EXPECT_EQ(LogEntryKind::initial_host_state, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("huey;"s.append(state_name)
                           .append(";")
@@ -136,7 +137,7 @@ TEST(LogEntry, InitialHostStateWithoutLongOutput) {
     EXPECT_EQ(size_t{42}, e.lineno());
     EXPECT_EQ(tp(1551424305), e.time());
     EXPECT_EQ(LogEntry::Class::state, e.log_class());
-    EXPECT_EQ(LogEntryKind::state_host_initial, e.kind());
+    EXPECT_EQ(LogEntryKind::initial_host_state, e.kind());
     EXPECT_EQ(line, e.message());
     EXPECT_EQ("huey;UP;HARD;7;Krasser Output"s, e.options());
     EXPECT_EQ("INITIAL HOST STATE"s, e.type());
@@ -160,7 +161,7 @@ TEST(LogEntry, InitialHostStateWithMultiLine) {
     EXPECT_EQ(size_t{42}, e.lineno());
     EXPECT_EQ(tp(1551424305), e.time());
     EXPECT_EQ(LogEntry::Class::state, e.log_class());
-    EXPECT_EQ(LogEntryKind::state_host_initial, e.kind());
+    EXPECT_EQ(LogEntryKind::initial_host_state, e.kind());
     EXPECT_EQ(line, e.message());
     EXPECT_EQ("huey;UP;HARD;7;Krasser Output;Laaanger\\nLong\\nOutput"s,
               e.options());
@@ -191,7 +192,7 @@ TEST(LogEntry, CurrentHostState) {
             EXPECT_EQ(size_t{43}, e.lineno());
             EXPECT_EQ(tp(1551424315), e.time());
             EXPECT_EQ(LogEntry::Class::state, e.log_class());
-            EXPECT_EQ(LogEntryKind::state_host, e.kind());
+            EXPECT_EQ(LogEntryKind::current_host_state, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("dewey;"s.append(state_name)
                           .append(";")
@@ -226,7 +227,7 @@ TEST(LogEntry, HostAlert) {
             EXPECT_EQ(size_t{123456}, e.lineno());
             EXPECT_EQ(tp(1551424323), e.time());
             EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-            EXPECT_EQ(LogEntryKind::alert_host, e.kind());
+            EXPECT_EQ(LogEntryKind::host_alert, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("huey;"s.append(state_name)
                           .append(";")
@@ -257,7 +258,7 @@ TEST(LogEntry, HostDowntimeAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::downtime_alert_host, e.kind());
+        EXPECT_EQ(LogEntryKind::host_downtime_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;" + state_type + ";Komisch...", e.options());
         EXPECT_EQ("HOST DOWNTIME ALERT"s, e.type());
@@ -283,7 +284,7 @@ TEST(LogEntry, HostAcknowledgeAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::acknowledge_alert_host, e.kind());
+        EXPECT_EQ(LogEntryKind::host_acknowledge_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;" + state_type + ";King Kong;foo bar", e.options());
         EXPECT_EQ("HOST ACKNOWLEDGE ALERT"s, e.type());
@@ -309,7 +310,7 @@ TEST(LogEntry, HostFlappingAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::flapping_host, e.kind());
+        EXPECT_EQ(LogEntryKind::host_flapping_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;" + state_type + ";foo bar", e.options());
         EXPECT_EQ("HOST FLAPPING ALERT"s, e.type());
@@ -340,7 +341,7 @@ TEST(LogEntry, InitialServiceState) {
             EXPECT_EQ(size_t{1234567}, e.lineno());
             EXPECT_EQ(tp(1551424325), e.time());
             EXPECT_EQ(LogEntry::Class::state, e.log_class());
-            EXPECT_EQ(LogEntryKind::state_service_initial, e.kind());
+            EXPECT_EQ(LogEntryKind::initial_service_state, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("louie;servus 1;"s.append(state_name)
                           .append(";")
@@ -376,7 +377,7 @@ TEST(LogEntry, CurrentServiceState) {
             EXPECT_EQ(size_t{1234567}, e.lineno());
             EXPECT_EQ(tp(1551424335), e.time());
             EXPECT_EQ(LogEntry::Class::state, e.log_class());
-            EXPECT_EQ(LogEntryKind::state_service, e.kind());
+            EXPECT_EQ(LogEntryKind::current_service_state, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("donald;gruezi 2;"s.append(state_name)
                           .append(";")
@@ -412,7 +413,7 @@ TEST(LogEntry, ServiceAlert) {
             EXPECT_EQ(size_t{123456}, e.lineno());
             EXPECT_EQ(tp(1551424323), e.time());
             EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-            EXPECT_EQ(LogEntryKind::alert_service, e.kind());
+            EXPECT_EQ(LogEntryKind::service_alert, e.kind());
             EXPECT_EQ(line, e.message());
             EXPECT_EQ("huey;hi!;"s.append(state_name)
                           .append(";")
@@ -443,7 +444,7 @@ TEST(LogEntry, ServiceDowntimeAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::downtime_alert_service, e.kind());
+        EXPECT_EQ(LogEntryKind::service_downtime_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;hi, ho!;" + state_type + ";Komisch...", e.options());
         EXPECT_EQ("SERVICE DOWNTIME ALERT"s, e.type());
@@ -469,7 +470,7 @@ TEST(LogEntry, ServiceAcknowledgeAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::acknowledge_alert_service, e.kind());
+        EXPECT_EQ(LogEntryKind::service_acknowledge_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;hi!;" + state_type + ";King Kong;foo bar", e.options());
         EXPECT_EQ("SERVICE ACKNOWLEDGE ALERT"s, e.type());
@@ -495,7 +496,7 @@ TEST(LogEntry, ServiceFlappingAlert) {
         EXPECT_EQ(size_t{123456}, e.lineno());
         EXPECT_EQ(tp(1551424323), e.time());
         EXPECT_EQ(LogEntry::Class::alert, e.log_class());
-        EXPECT_EQ(LogEntryKind::flapping_service, e.kind());
+        EXPECT_EQ(LogEntryKind::service_flapping_alert, e.kind());
         EXPECT_EQ(line, e.message());
         EXPECT_EQ("huey;hi!;" + state_type + ";foo bar", e.options());
         EXPECT_EQ("SERVICE FLAPPING ALERT"s, e.type());
@@ -903,6 +904,91 @@ TEST(LogEntry, ExternalCommand) {
     EXPECT_EQ("", e.state_info());
 }
 
+class ExternalHostCommand : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(ExternalHostCommand, RefersToTheHost) {
+    const LogEntry e{42, "[1551424305] EXTERNAL COMMAND: " + GetParam()};
+
+    EXPECT_EQ(std::pair("web01"s, ""s),
+              std::pair(e.host_name(), e.service_description()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LogEntry, ExternalHostCommand,
+    ::testing::Values("ADD_HOST_COMMENT;web01;0;alice;secret",
+                      "SCHEDULE_HOST_SVC_CHECKS;web01;1551424305",
+                      "ENABLE_HOST_SVC_NOTIFICATIONS;web01",
+                      "MK_LOGWATCH_ACKNOWLEDGE;web01;/var/log/messages",
+                      "DEL_DOWNTIME_BY_HOST_NAME;web01"));
+
+class ExternalServiceCommand : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(ExternalServiceCommand, RefersToTheService) {
+    const LogEntry e{42, "[1551424305] EXTERNAL COMMAND: " + GetParam()};
+
+    EXPECT_EQ(std::pair("web01"s, "CPU load"s),
+              std::pair(e.host_name(), e.service_description()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LogEntry, ExternalServiceCommand,
+    ::testing::Values(
+        "ADD_SVC_COMMENT;web01;CPU load;0;alice;secret",
+        "PROCESS_SERVICE_CHECK_RESULT;web01;CPU load;0;OK",
+        "DEL_DOWNTIME_BY_HOST_NAME;web01;CPU load;1551424305;secret"));
+
+class ExternalCommandWithoutHost
+    : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(ExternalCommandWithoutHost, RefersToNothing) {
+    const LogEntry e{42, "[1551424305] EXTERNAL COMMAND: " + GetParam()};
+
+    EXPECT_EQ(std::pair(""s, ""s),
+              std::pair(e.host_name(), e.service_description()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LogEntry, ExternalCommandWithoutHost,
+    ::testing::Values(
+        "SAVE_STATE_INFORMATION",
+        "SCHEDULE_HOSTGROUP_HOST_DOWNTIME;linux;1;2;1;0;0;alice;secret",
+        "DEL_HOST_COMMENT;42", "DEL_SVC_COMMENT;42", "DEL_HOST_DOWNTIME;42",
+        "DEL_SVC_DOWNTIME;42",
+        "MODIFY_HOST_DOWNTIME;42;1551424305;+3600;0;0;0;alice;secret",
+        "MODIFY_SVC_DOWNTIME;42;1551424305;+3600;0;0;0;alice;secret",
+        "DISABLE_CONTACT_HOST_NOTIFICATIONS;alice",
+        "CHANGE_GLOBAL_SVC_EVENT_HANDLER;my_handler", "FROBNICATE_HOST;web01",
+        "LOG;HOST NOTIFICATION: alice;web01;DOWN;mail;down",
+        "LOG;SERVICE NOTIFICATION RESULT: alice;web01;CPU load;OK;mail;",
+        "_LOG;HOST NOTIFICATION: alice;web01;DOWN;mail;down",
+        "LOG;something else"));
+
+TEST(LogEntry, UnrecognizedNagiosCommandIsAnExternalCommand) {
+    const LogEntry e{
+        42,
+        "[1551424305] Warning: Unrecognized external command -> "
+        "MODIFY_HOST_DOWNTIME;42;1551424305;+3600;0;0;0;alice;secret"};
+
+    EXPECT_EQ(LogEntry::Class::ext_command, e.log_class());
+}
+
+TEST(LogEntry, UnrecognizedNagiosCommandRefersToItsService) {
+    const LogEntry e{42,
+                     "[1551424305] Warning: Unrecognized external command -> "
+                     "PROCESS_SVC_PERFDATA;web01;CPU load;1551424305;load=1"};
+
+    EXPECT_EQ(std::pair("web01"s, "CPU load"s),
+              std::pair(e.host_name(), e.service_description()));
+}
+
+TEST(LogEntry, OtherNagiosWarningsAreInformational) {
+    const LogEntry e{42,
+                     "[1551424305] Warning: Return code of 127 for check of "
+                     "service 'CPU load' on host 'web01' was out of bounds."};
+
+    EXPECT_EQ(LogEntry::Class::info, e.log_class());
+}
+
 TEST(LogEntry, LogVersion) {
     auto line = "[1551424305] LOG VERSION: 2.0"s;
     const LogEntry e{42, line};
@@ -931,7 +1017,7 @@ TEST(LogEntry, LogInitialStates) {
     EXPECT_EQ(size_t{42}, e.lineno());
     EXPECT_EQ(tp(1551424305), e.time());
     EXPECT_EQ(LogEntry::Class::program, e.log_class());
-    EXPECT_EQ(LogEntryKind::log_initial_states, e.kind());
+    EXPECT_EQ(LogEntryKind::logging_initial_states, e.kind());
     EXPECT_EQ(line, e.message());
     EXPECT_EQ(""s, e.options());
     EXPECT_EQ("logging initial states"s, e.type());
@@ -945,6 +1031,15 @@ TEST(LogEntry, LogInitialStates) {
     EXPECT_EQ("", e.plugin_output());
     EXPECT_EQ("", e.comment());
     EXPECT_EQ("", e.state_info());
+}
+
+TEST(LogEntry, LogInitialStatesMisspelled) {
+    // The Livestatus NEB module wrote this typo until 2013.
+    const LogEntry e{42, "[1551424305] logging intitial states"};
+
+    EXPECT_EQ(std::pair(LogEntry::Class::program,
+                        LogEntryKind::logging_initial_states),
+              std::pair(e.log_class(), e.kind()));
 }
 
 TEST(LogEntry, CoreStarting1) {

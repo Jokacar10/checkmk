@@ -3,14 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Container, Iterable
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Container, Iterable, Sequence
 from typing import Literal, TypeVar
 
 import cmk.utils.paths
 from cmk.ccc.version import Edition, edition
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
-from cmk.gui.utils.urls import DocReference
 from cmk.gui.valuespec import (
     CascadingDropdown,
     Dictionary,
@@ -29,17 +30,22 @@ from cmk.gui.valuespec import (
     ValueSpec,
 )
 from cmk.gui.valuespec.definitions import RegExp
-from cmk.gui.wato import IndividualOrStoredPassword, RulespecGroupVMCloudContainer
+from cmk.gui.wato import IndividualOrStoredPassword
+from cmk.gui.watolib.rulespec_groups import RulespecGroupVMCloudContainer
 from cmk.gui.watolib.rulespecs import HostRulespec, rulespec_registry
-from cmk.plugins.aws.lib import aws_region_to_monitor  # pylint: disable=cmk-module-layer-violation
+from cmk.plugins.aws_deprecated.lib import (  # astrein: disable=module-layers
+    aws_region_to_monitor,
+)
+from cmk.ruleset_matcher.definition import RuleGroup
 from cmk.rulesets.v1.form_specs import migrate_to_password
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.web.utils.doc_references import DocReference
 
 ServicesValueSpec = list[tuple[str, ValueSpec]]
 
 
 def _unmigrate_password(
-    model: tuple[
+    model: tuple[Literal["password", "store"], str]
+    | tuple[
         Literal["cmk_postprocessed"],
         Literal["explicit_password", "stored_password"],
         tuple[str, str],
@@ -56,7 +62,8 @@ def _unmigrate_password(
         case "cmk_postprocessed", "stored_password", (str(password_store_id), str(_password)):
             return "store", password_store_id
 
-    raise TypeError(f"Could not migrate {model!r} to Password.")
+    # The value is not part of the message, since it may contain credentials
+    raise TypeError(f"Could not migrate a value of type {type(model).__name__} to Password.")
 
 
 def _vs_v1_ssc_password(title: str, allow_empty: bool) -> ValueSpec:
@@ -76,7 +83,7 @@ def _vs_v1_ssc_password(title: str, allow_empty: bool) -> ValueSpec:
     )
 
 
-def _validate_aws_tags(value, varprefix):
+def _validate_aws_tags(value: Sequence[tuple[str, Sequence[str]]], varprefix: str) -> None:
     used_keys = []
     # KEY:
     # ve_p_services_p_ec2_p_choice_1_IDX_0
@@ -105,7 +112,7 @@ def _validate_aws_tags(value, varprefix):
                 raise MKUserError(values_field, _("Do not use 'aws:' prefix for the values."))
 
 
-def _vs_aws_tags(title):
+def _vs_aws_tags(title: str) -> ListOf:
     return ListOf(
         valuespec=Tuple(
             help=_(
@@ -125,7 +132,7 @@ def _vs_aws_tags(title):
     )
 
 
-def _vs_element_aws_service_selection():
+def _vs_element_aws_service_selection() -> DictionaryEntry:
     return (
         "selection",
         CascadingDropdown(
@@ -149,7 +156,7 @@ def _vs_element_aws_service_selection():
                 (
                     "tags",
                     _("Use explicit AWS service tags and overrule overall AWS tags"),
-                    _vs_aws_tags(_("AWS Tags")),
+                    _vs_aws_tags(_("AWS tags")),
                 ),
                 (
                     "names",
@@ -161,7 +168,7 @@ def _vs_element_aws_service_selection():
     )
 
 
-def _vs_element_aws_limits():
+def _vs_element_aws_limits() -> DictionaryEntry:
     return (
         "limits",
         FixedValue(
@@ -213,7 +220,7 @@ class AWSSpecialAgentValuespecBuilder:
     # Regional services that should be present just in the CMK cloud edition
     CCE_ONLY_REGIONAL_SERVICES = {"sns", "lambda", "ecs", "elasticache"}
 
-    def __init__(self, cloud_edition: bool):
+    def __init__(self, cloud_edition: bool) -> None:
         self.is_cloud_edition = cloud_edition
 
     def get_global_services(self) -> ServicesValueSpec:
@@ -359,7 +366,7 @@ class AWSSpecialAgentValuespecBuilder:
             (
                 "elb",
                 Dictionary(
-                    title=_("Classic Load Balancing (ELB)"),
+                    title=_("Classic load balancing (ELB)"),
                     elements=[
                         _vs_element_aws_service_selection(),
                         _vs_element_aws_limits(),
@@ -371,7 +378,7 @@ class AWSSpecialAgentValuespecBuilder:
             (
                 "elbv2",
                 Dictionary(
-                    title=_("Application and Network Load Balancing (ELBv2)"),
+                    title=_("Application and network load balancing (ELBv2)"),
                     elements=[
                         _vs_element_aws_service_selection(),
                         _vs_element_aws_limits(),
@@ -395,7 +402,7 @@ class AWSSpecialAgentValuespecBuilder:
             (
                 "cloudwatch_alarms",
                 Dictionary(
-                    title=_("CloudWatch Alarms"),
+                    title=_("CloudWatch alarms"),
                     elements=[
                         (
                             "alarms",
@@ -553,7 +560,7 @@ def _migrate(value: object) -> dict[str, object]:
 
 def _valuespec_special_agents_aws() -> Migrate:
     valuespec_builder = AWSSpecialAgentValuespecBuilder(
-        edition(cmk.utils.paths.omd_root) in (Edition.CME, Edition.CCE, Edition.CSE)
+        edition(cmk.utils.paths.omd_root) in (Edition.ULTIMATEMT, Edition.ULTIMATE, Edition.CLOUD)
     )
     global_services = valuespec_builder.get_global_services()
     regional_services = valuespec_builder.get_regional_services()
@@ -561,7 +568,7 @@ def _valuespec_special_agents_aws() -> Migrate:
 
     return Migrate(
         Dictionary(
-            title=_("Amazon Web Services (AWS)"),
+            title=_("Amazon Web Services (AWS) (deprecated)"),
             optional_keys=[
                 "overall_tags",
                 "proxy_details",
@@ -832,7 +839,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupVMCloudContainer,
         name=RuleGroup.SpecialAgents("aws"),
-        title=lambda: _("Amazon Web Services (AWS)"),
+        title=lambda: _("Amazon Web Services (AWS) (deprecated)"),
         valuespec=_valuespec_special_agents_aws,
         doc_references={DocReference.AWS: _("Monitoring Amazon Web Services (AWS)")},
     )

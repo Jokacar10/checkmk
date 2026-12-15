@@ -3,58 +3,56 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Iterable
+from http import HTTPStatus
 
-from pytest import MonkeyPatch
+import pytest
 
-from cmk.gui.i18n import _l
-from cmk.gui.search import MatchItem
-from cmk.gui.valuespec import TextInput
-from cmk.gui.wato.pages.global_settings import DefaultModeEditGlobals, MatchItemGeneratorSettings
-from cmk.gui.watolib.config_domain_name import ABCConfigDomain, ConfigVariable, ConfigVariableGroup
-from cmk.gui.watolib.config_domains import ConfigDomainCore
+from cmk.ccc import store
+from cmk.gui.watolib.paths import wato_var_dir
+from tests.testlib.unit.gui.web_test_app import WebTestAppForCMK
 
 
-def test_match_item_generator_settings(
-    monkeypatch: MonkeyPatch,
-    request_context: None,
-) -> None:
-    group = ConfigVariableGroup(
-        title=_l("xyz"),
-        sort_index=10,
-    )
-
-    config_variable = ConfigVariable(
-        group=group,
-        domain=ConfigDomainCore,
-        ident="ident",
-        valuespec=lambda: TextInput(title="title"),
-    )
-
-    class SomeSettingsMode(DefaultModeEditGlobals):
-        def iter_all_configuration_variables(
-            self, *, debug: bool
-        ) -> Iterable[tuple[ConfigVariableGroup, Iterable[ConfigVariable]]]:
-            return [
-                (
-                    group,
-                    [config_variable],
-                )
-            ]
-
-    monkeypatch.setattr(ABCConfigDomain, "get_all_default_globals", lambda: {})
-
-    assert list(
-        MatchItemGeneratorSettings(
-            "settings",
-            "Settings",
-            SomeSettingsMode,
-        ).generate_match_items()
-    ) == [
-        MatchItem(
-            title="title",
-            topic="Settings",
-            url="wato.py?mode=edit_configvar&varname=ident",
-            match_texts=["title", "ident"],
+@pytest.mark.usefixtures("frontend_vue_manifest", "patch_theme")
+@pytest.mark.parametrize(
+    ("old_url", "new_url"),
+    [
+        ("wato.py?mode=globalvars", "global_settings.py"),
+        ("wato.py?mode=edit_configvar&varname=debug", "global_settings.py?varname=debug"),
+        ("wato.py?mode=edit_site_globals&site=remote", "site_specific_settings.py?site=remote"),
+        (
+            "wato.py?mode=edit_site_configvar&site=remote&varname=debug",
+            "site_specific_settings.py?site=remote&varname=debug",
         ),
-    ]
+        ("wato.py?mode=mkeventd_config", "event_console_settings.py"),
+        (
+            "wato.py?mode=mkeventd_edit_configvar&varname=debug",
+            "event_console_settings.py?varname=debug",
+        ),
+    ],
+)
+def test_a_retired_mode_redirects_to_its_settings_page(
+    logged_in_admin_wsgi_app: WebTestAppForCMK, old_url: str, new_url: str
+) -> None:
+    response = logged_in_admin_wsgi_app.get(f"/NO_SITE/check_mk/{old_url}", status=HTTPStatus.FOUND)
+
+    assert response.headers["Location"] == new_url
+
+
+def _config_generation() -> int:
+    return int(
+        store.load_object_from_file(wato_var_dir() / "config-generation.mk", default=0, debug=True)
+    )
+
+
+@pytest.mark.usefixtures("frontend_vue_manifest", "patch_theme")
+def test_a_stale_action_url_redirects_without_recording_a_change(
+    logged_in_admin_wsgi_app: WebTestAppForCMK,
+) -> None:
+    generation_before = _config_generation()
+
+    logged_in_admin_wsgi_app.get(
+        "/NO_SITE/check_mk/wato.py?mode=globalvars&_action=toggle&_varname=debug&_transid=stale",
+        status=HTTPStatus.FOUND,
+    )
+
+    assert _config_generation() == generation_before

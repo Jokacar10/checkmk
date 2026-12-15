@@ -39,6 +39,7 @@ pub struct CheckParameters {
     pub header_matchers: Vec<(TextMatcher, TextMatcher)>,
     pub certificate_levels: Option<LowerLevels<u64>>,
     pub disable_certificate_verification: bool,
+    pub content_search_fail_state: State,
 }
 
 pub enum TextMatcher {
@@ -52,10 +53,7 @@ impl TextMatcher {
         match self {
             Self::Contains(string) => text.contains(string),
             Self::Exact(string) => text == string,
-            Self::Regex {
-                regex,
-                expectation: expect_match,
-            } => &regex.is_match(text) == expect_match,
+            Self::Regex { regex, expectation } => &regex.is_match(text) == expectation,
         }
     }
 }
@@ -124,15 +122,26 @@ pub fn collect_response_checks(
         params.disable_certificate_verification,
     ))
     .chain(check_user_agent(request_information.user_agent))
-    .chain(check_headers(&response.headers, params.header_matchers))
-    .chain(check_body_matching(body.as_ref(), params.body_matchers))
+    .chain(check_headers(
+        &response.headers,
+        params.header_matchers,
+        params.content_search_fail_state.clone(),
+    ))
+    .chain(check_body_matching(
+        body.as_ref(),
+        params.body_matchers,
+        params.content_search_fail_state,
+    ))
     .flatten()
     .collect()
 }
 
 fn check_urls(url: Url, final_url: Url, server: Option<String>) -> Vec<Option<CheckResult>> {
-    let url_text = format!("URL to test: {}", url);
-    let mut results = vec![CheckResult::details(State::Ok, &url_text)];
+    let url_to_test = format!("URL to test: {}", url);
+    let mut results = vec![
+        CheckResult::summary(State::Ok, &url_to_test),
+        CheckResult::details(State::Ok, &url_to_test),
+    ];
     // If we end up with a different final_url, we obviously got redirected.
     // Since we didn't run into an error, the redirect must be OK.
 
@@ -281,6 +290,7 @@ fn check_redirect(
 fn check_headers(
     headers: &HeaderMap,
     matchers: Vec<(TextMatcher, TextMatcher)>,
+    fail_state: State,
 ) -> Vec<Option<CheckResult>> {
     if matchers.is_empty() {
         return vec![];
@@ -297,45 +307,56 @@ fn check_headers(
     matchers
         .iter()
         .flat_map(|(name_matcher, value_matcher)| {
-            let (match_text, predicate) = match name_matcher {
-                // We expect name and value matchers to be of the same variant,
-                // so we can match on name_matcher only.
-                TextMatcher::Regex {
-                    regex: _,
-                    expectation,
-                } => (
-                    if *expectation {
-                        "Expected regex in HTTP headers"
-                    } else {
-                        "Not expected regex in HTTP headers"
-                    },
-                    "matched",
-                ),
-                TextMatcher::Contains(_) | TextMatcher::Exact(_) => {
-                    ("Expected HTTP header", "found")
-                }
-            };
+            let (match_text, positive_result_text, negative_result_text, expectation) =
+                match name_matcher {
+                    // We expect name and value matchers to be of the same variant,
+                    // so we can match on name_matcher only.
+                    TextMatcher::Regex {
+                        regex: _,
+                        expectation,
+                    } => {
+                        if *expectation {
+                            (
+                                "Expected regex in HTTP headers",
+                                "match found",
+                                "no match found",
+                                *expectation,
+                            )
+                        } else {
+                            (
+                                "Not expected regex in HTTP headers",
+                                "no match found",
+                                "match found",
+                                *expectation,
+                            )
+                        }
+                    }
+                    TextMatcher::Contains(_) | TextMatcher::Exact(_) => {
+                        ("Expected HTTP header", "found", "not found", true)
+                    }
+                };
 
-            if match_on_headers(&headers_as_strings, name_matcher, value_matcher) {
+            let header_regex = format!("{}:{}", name_matcher.inner(), value_matcher.inner());
+
+            if match_on_headers(
+                &headers_as_strings,
+                name_matcher,
+                value_matcher,
+                expectation,
+            ) {
                 vec![CheckResult::details(
                     State::Ok,
                     &format!(
-                        "{}: {}:{} ({})",
-                        match_text,
-                        name_matcher.inner(),
-                        value_matcher.inner(),
-                        predicate
+                        "{}: {} ({})",
+                        match_text, header_regex, positive_result_text
                     ),
                 )]
             } else {
                 notice(
-                    State::Warn,
+                    fail_state.clone(),
                     &format!(
-                        "{}: {}:{} (not {})",
-                        match_text,
-                        name_matcher.inner(),
-                        value_matcher.inner(),
-                        predicate
+                        "{}: {} ({})",
+                        match_text, header_regex, negative_result_text
                     ),
                 )
             }
@@ -347,12 +368,18 @@ fn match_on_headers(
     string_headers: &[(&str, String)],
     name_matcher: &TextMatcher,
     value_matcher: &TextMatcher,
+    first_match_ok: bool,
 ) -> bool {
-    string_headers.iter().any(|(header_key, header_value)| {
-        name_matcher.match_on(header_key) && value_matcher.match_on(header_value)
-    })
+    if first_match_ok {
+        string_headers.iter().any(|(header_key, header_value)| {
+            name_matcher.match_on(header_key) && value_matcher.match_on(header_value)
+        })
+    } else {
+        string_headers.iter().all(|(header_key, header_value)| {
+            name_matcher.match_on(header_key) && value_matcher.match_on(header_value)
+        })
+    }
 }
-
 fn latin1_to_string(bytes: &[u8]) -> String {
     // latin-1 basically consists of the first two unicode blocks,
     // so it's straighyforward to interpret the u8 values as unicode values.
@@ -378,7 +405,11 @@ fn check_body<T: std::error::Error>(
     (Some(body), vec![])
 }
 
-fn check_body_matching(body: Option<&Body>, matcher: Vec<TextMatcher>) -> Vec<Option<CheckResult>> {
+fn check_body_matching(
+    body: Option<&Body>,
+    matcher: Vec<TextMatcher>,
+    fail_state: State,
+) -> Vec<Option<CheckResult>> {
     let Some(body) = body else {
         return vec![];
     };
@@ -386,15 +417,19 @@ fn check_body_matching(body: Option<&Body>, matcher: Vec<TextMatcher>) -> Vec<Op
     matcher
         .iter()
         .flat_map(|m| {
-            let (match_text, match_predicate, not_match_predicate) = match m {
+            let (match_text, positive_result_text, negative_result_text) = match m {
                 TextMatcher::Regex {
                     regex: _,
                     expectation,
                 } => {
                     if *expectation {
-                        ("Expected regex in body", "matched", "not matched")
+                        ("Expected regex in body", "match found", "no match found")
                     } else {
-                        ("Not expected regex in body", "not matched", "matched")
+                        (
+                            "Not expected regex in body",
+                            "no match found",
+                            "match found",
+                        )
                     }
                 }
                 TextMatcher::Contains(_) | TextMatcher::Exact(_) => {
@@ -405,12 +440,12 @@ fn check_body_matching(body: Option<&Body>, matcher: Vec<TextMatcher>) -> Vec<Op
             if m.match_on(&body.text) {
                 vec![CheckResult::details(
                     State::Ok,
-                    &format!("{}: {} ({})", match_text, m.inner(), match_predicate),
+                    &format!("{}: {} ({})", match_text, m.inner(), positive_result_text),
                 )]
             } else {
                 notice(
-                    State::Warn,
-                    &format!("{}: {} ({})", match_text, m.inner(), not_match_predicate),
+                    fail_state.clone(),
+                    &format!("{}: {} ({})", match_text, m.inner(), negative_result_text),
                 )
             }
         })
@@ -603,10 +638,10 @@ mod test_check_urls {
                 Url::parse("https://foo.bar/").unwrap(),
                 None,
             ),
-            vec![CheckResult::details(
-                State::Ok,
-                "URL to test: https://foo.bar/"
-            ),]
+            vec![
+                CheckResult::summary(State::Ok, "URL to test: https://foo.bar/"),
+                CheckResult::details(State::Ok, "URL to test: https://foo.bar/"),
+            ]
         )
     }
 
@@ -619,6 +654,7 @@ mod test_check_urls {
                 None,
             ),
             vec![
+                CheckResult::summary(State::Ok, "URL to test: https://foo.bar/"),
                 CheckResult::details(State::Ok, "URL to test: https://foo.bar/"),
                 CheckResult::details(State::Ok, "Followed redirect to: https://foo.bar/baz"),
             ]
@@ -895,21 +931,22 @@ mod test_check_headers {
                         TextMatcher::Exact("some_key3".to_string()),
                         TextMatcher::Exact(String::new())
                     ),
-                ]
+                ],
+                State::Crit,
             ),
             vec![
                 CheckResult::summary(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:value1 (not found)"
                 ),
                 CheckResult::details(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:value1 (not found)"
                 ),
-                CheckResult::summary(State::Warn, "Expected HTTP header: :value (not found)"),
-                CheckResult::details(State::Warn, "Expected HTTP header: :value (not found)"),
-                CheckResult::summary(State::Warn, "Expected HTTP header: some_key3: (not found)"),
-                CheckResult::details(State::Warn, "Expected HTTP header: some_key3: (not found)"),
+                CheckResult::summary(State::Crit, "Expected HTTP header: :value (not found)"),
+                CheckResult::details(State::Crit, "Expected HTTP header: :value (not found)"),
+                CheckResult::summary(State::Crit, "Expected HTTP header: some_key3: (not found)"),
+                CheckResult::details(State::Crit, "Expected HTTP header: some_key3: (not found)"),
             ]
         )
     }
@@ -934,15 +971,16 @@ mod test_check_headers {
                         TextMatcher::Exact(String::new()),
                         TextMatcher::Exact("value".to_string())
                     ),
-                ]
+                ],
+                State::Crit,
             ),
             vec![
                 CheckResult::details(
                     State::Ok,
                     "Expected HTTP header: some_key1:some_value1 (found)"
                 ),
-                CheckResult::summary(State::Warn, "Expected HTTP header: :value (not found)"),
-                CheckResult::details(State::Warn, "Expected HTTP header: :value (not found)"),
+                CheckResult::summary(State::Crit, "Expected HTTP header: :value (not found)"),
+                CheckResult::details(State::Crit, "Expected HTTP header: :value (not found)"),
             ]
         )
     }
@@ -967,7 +1005,8 @@ mod test_check_headers {
                         TextMatcher::Exact("some_key3".to_string()),
                         TextMatcher::Exact("some_value3".to_string())
                     ),
-                ]
+                ],
+                State::Crit,
             ),
             vec![
                 CheckResult::details(
@@ -996,15 +1035,16 @@ mod test_check_headers {
                 vec![(
                     TextMatcher::Exact("some_key1".to_string()),
                     TextMatcher::Exact("some_value2".to_string())
-                ),]
+                ),],
+                State::Crit,
             ),
             vec![
                 CheckResult::summary(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:some_value2 (not found)"
                 ),
                 CheckResult::details(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:some_value2 (not found)"
                 ),
             ]
@@ -1021,15 +1061,16 @@ mod test_check_headers {
                 vec![(
                     TextMatcher::Exact("some_key1".to_string()),
                     TextMatcher::Exact("ßome_value1".to_string())
-                ),]
+                ),],
+                State::Crit,
             ),
             vec![
                 CheckResult::summary(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:ßome_value1 (not found)"
                 ),
                 CheckResult::details(
-                    State::Warn,
+                    State::Crit,
                     "Expected HTTP header: some_key1:ßome_value1 (not found)"
                 ),
             ]
@@ -1049,7 +1090,8 @@ mod test_check_headers {
                 vec![(
                     TextMatcher::Exact("some_key".to_string()),
                     TextMatcher::Exact("öäü".to_string())
-                ),]
+                ),],
+                State::Crit,
             ),
             vec![CheckResult::details(
                 State::Ok,
@@ -1078,20 +1120,47 @@ mod test_check_headers {
                         TextMatcher::from_regex(Regex::new("foobar").unwrap(), true),
                         TextMatcher::from_regex(Regex::new("baz").unwrap(), true)
                     ),
-                ]
+                ],
+                State::Crit,
             ),
             vec![
                 CheckResult::details(
                     State::Ok,
-                    "Expected regex in HTTP headers: s.*y[0-9]:s[a-z]+_*value1 (matched)"
+                    "Expected regex in HTTP headers: s.*y[0-9]:s[a-z]+_*value1 (match found)"
                 ),
                 CheckResult::summary(
-                    State::Warn,
-                    "Expected regex in HTTP headers: foobar:baz (not matched)"
+                    State::Crit,
+                    "Expected regex in HTTP headers: foobar:baz (no match found)"
                 ),
                 CheckResult::details(
-                    State::Warn,
-                    "Expected regex in HTTP headers: foobar:baz (not matched)"
+                    State::Crit,
+                    "Expected regex in HTTP headers: foobar:baz (no match found)"
+                ),
+            ]
+        )
+    }
+
+    #[test]
+    fn test_regex_invert() {
+        assert_eq!(
+            check_headers(
+                &(&HashMap::from([("some_key1".to_string(), "some_value1".to_string()),]))
+                    .try_into()
+                    .unwrap(),
+                vec![(
+                    TextMatcher::from_regex(Regex::new("s.*y[0-9]").unwrap(), false),
+                    TextMatcher::from_regex(Regex::new("s[a-z]+_*value1").unwrap(), false)
+                ),],
+                State::Crit,
+            ),
+            vec![
+                CheckResult::summary(
+                    State::Crit,
+                    "Not expected regex in HTTP headers: s.*y[0-9]:s[a-z]+_*value1 (match found)"
+                ),
+                CheckResult::details(
+                    State::Crit,
+                    "Not expected regex in HTTP headers: s.*y[0-9]:s[a-z]+_*value1 (match found)"
                 ),
             ]
         )
@@ -1237,7 +1306,7 @@ mod test_check_body_matching {
 
     #[test]
     fn test_no_matcher() {
-        assert!(check_body_matching(test_body("foobar").as_ref(), vec![]).is_empty());
+        assert!(check_body_matching(test_body("foobar").as_ref(), vec![], State::Crit).is_empty());
     }
 
     #[test]
@@ -1245,7 +1314,8 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("foobar").as_ref(),
-                vec![TextMatcher::Contains("bar".to_string())]
+                vec![TextMatcher::Contains("bar".to_string())],
+                State::Crit,
             ),
             vec![CheckResult::details(
                 State::Ok,
@@ -1259,11 +1329,12 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("foobär").as_ref(),
-                vec![TextMatcher::Contains("bar".to_string())]
+                vec![TextMatcher::Contains("bar".to_string())],
+                State::Crit,
             ),
             vec![
-                CheckResult::summary(State::Warn, "Expected string in body: bar (not found)"),
-                CheckResult::details(State::Warn, "Expected string in body: bar (not found)"),
+                CheckResult::summary(State::Crit, "Expected string in body: bar (not found)"),
+                CheckResult::details(State::Crit, "Expected string in body: bar (not found)"),
             ]
         );
     }
@@ -1276,13 +1347,14 @@ mod test_check_body_matching {
                 vec![
                     TextMatcher::Contains("bar".to_string()),
                     TextMatcher::Contains("baz".to_string())
-                ]
+                ],
+                State::Crit,
             ),
             vec![
-                CheckResult::summary(State::Warn, "Expected string in body: bar (not found)"),
-                CheckResult::details(State::Warn, "Expected string in body: bar (not found)"),
-                CheckResult::summary(State::Warn, "Expected string in body: baz (not found)"),
-                CheckResult::details(State::Warn, "Expected string in body: baz (not found)"),
+                CheckResult::summary(State::Crit, "Expected string in body: bar (not found)"),
+                CheckResult::details(State::Crit, "Expected string in body: bar (not found)"),
+                CheckResult::summary(State::Crit, "Expected string in body: baz (not found)"),
+                CheckResult::details(State::Crit, "Expected string in body: baz (not found)"),
             ]
         );
     }
@@ -1292,11 +1364,12 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("foobar").as_ref(),
-                vec![TextMatcher::from_regex(Regex::new("f.*r").unwrap(), true)]
+                vec![TextMatcher::from_regex(Regex::new("f.*r").unwrap(), true)],
+                State::Crit,
             ),
             vec![CheckResult::details(
                 State::Ok,
-                "Expected regex in body: f.*r (matched)"
+                "Expected regex in body: f.*r (match found)"
             ),]
         );
     }
@@ -1306,11 +1379,12 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("foobar").as_ref(),
-                vec![TextMatcher::from_regex(Regex::new("f.*z").unwrap(), true)]
+                vec![TextMatcher::from_regex(Regex::new("f.*z").unwrap(), true)],
+                State::Crit,
             ),
             vec![
-                CheckResult::summary(State::Warn, "Expected regex in body: f.*z (not matched)"),
-                CheckResult::details(State::Warn, "Expected regex in body: f.*z (not matched)"),
+                CheckResult::summary(State::Crit, "Expected regex in body: f.*z (no match found)"),
+                CheckResult::details(State::Crit, "Expected regex in body: f.*z (no match found)"),
             ]
         );
     }
@@ -1320,11 +1394,12 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("foobar").as_ref(),
-                vec![TextMatcher::from_regex(Regex::new("f.*z").unwrap(), false)]
+                vec![TextMatcher::from_regex(Regex::new("f.*z").unwrap(), false)],
+                State::Crit,
             ),
             vec![CheckResult::details(
                 State::Ok,
-                "Not expected regex in body: f.*z (not matched)"
+                "Not expected regex in body: f.*z (no match found)"
             ),]
         );
     }
@@ -1334,11 +1409,18 @@ mod test_check_body_matching {
         assert_eq!(
             check_body_matching(
                 test_body("argl").as_ref(),
-                vec![TextMatcher::from_regex(Regex::new("argl").unwrap(), false)]
+                vec![TextMatcher::from_regex(Regex::new("argl").unwrap(), false)],
+                State::Crit,
             ),
             vec![
-                CheckResult::summary(State::Warn, "Not expected regex in body: argl (matched)"),
-                CheckResult::details(State::Warn, "Not expected regex in body: argl (matched)")
+                CheckResult::summary(
+                    State::Crit,
+                    "Not expected regex in body: argl (match found)"
+                ),
+                CheckResult::details(
+                    State::Crit,
+                    "Not expected regex in body: argl (match found)"
+                )
             ]
         );
     }
@@ -1351,7 +1433,8 @@ mod test_check_body_matching {
                 vec![
                     TextMatcher::Contains("bar".to_string()),
                     TextMatcher::Contains("foo".to_string())
-                ]
+                ],
+                State::Crit,
             ),
             vec![
                 CheckResult::details(State::Ok, "Expected string in body: bar (found)"),

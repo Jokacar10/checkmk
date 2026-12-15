@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_mbg_lantime_state():
+def _parameter_valuespec_mbg_lantime_state() -> Dictionary:
     return Dictionary(
         title=_("Meinberg Lantime State"),
         elements=[
@@ -35,7 +35,7 @@ def _parameter_valuespec_mbg_lantime_state():
             (
                 "offset",
                 Tuple(
-                    title=_("Warning levels for Time Offset"),
+                    title=_("Warning levels for time offset"),
                     elements=[
                         Integer(
                             title=_("Warning at"),

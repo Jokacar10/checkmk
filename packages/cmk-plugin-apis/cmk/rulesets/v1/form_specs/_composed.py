@@ -13,6 +13,18 @@ from typing import Any
 from .._localize import Help, Label, Message, Title
 from ._base import DefaultValue, FormSpec, InputHint
 
+__all__ = [
+    "CascadingSingleChoiceElement",
+    "CascadingSingleChoice",
+    "DictGroup",
+    "NoGroup",
+    "DictElement",
+    "Dictionary",
+    "List",
+    "MultipleChoiceElement",
+    "MultipleChoice",
+]
+
 
 def _validate_name(name: str) -> None:
     # if we move away from identifiers as strings in the future, we want existing identifiers to
@@ -41,8 +53,8 @@ class CascadingSingleChoiceElement[ModelT]:
         _validate_name(self.name)
 
 
-@dataclass(frozen=True, kw_only=True)  # type: ignore[misc]
-class CascadingSingleChoice(FormSpec[tuple[str, object]]):
+@dataclass(frozen=True, kw_only=True)
+class CascadingSingleChoice(FormSpec[tuple[str, object]]):  # type: ignore[explicit-any]
     """Specification for a single-selection from multiple options.
 
     Every option can have its own configuration form.
@@ -61,7 +73,7 @@ class CascadingSingleChoice(FormSpec[tuple[str, object]]):
     **********
     """
 
-    elements: Sequence[CascadingSingleChoiceElement[Any]]
+    elements: Sequence[CascadingSingleChoiceElement[Any]]  # type: ignore[explicit-any]
     """Elements to choose from."""
     label: Label | None = None
     """Text displayed in front of the input field."""
@@ -71,7 +83,7 @@ class CascadingSingleChoice(FormSpec[tuple[str, object]]):
     select a value."""
 
     def __post_init__(self) -> None:
-        avail_idents = {elem.name for elem in self.elements}  # type: ignore[misc]
+        avail_idents = {elem.name for elem in self.elements}
         if isinstance(self.prefill, DefaultValue) and self.prefill.value not in avail_idents:
             raise ValueError(
                 f"Default element {self.prefill.value!r} is not "
@@ -118,8 +130,8 @@ class DictElement[ModelT]:
     affecting the data model."""
 
 
-@dataclass(frozen=True, kw_only=True)  # type: ignore[misc]
-class Dictionary(FormSpec[Mapping[str, object]]):
+@dataclass(frozen=True, kw_only=True)
+class Dictionary(FormSpec[Mapping[str, object]]):  # type: ignore[explicit-any]
     """
     Specifies a (multi-)selection of configuration options.
 
@@ -133,7 +145,7 @@ class Dictionary(FormSpec[Mapping[str, object]]):
     **********
     """
 
-    elements: Mapping[str, DictElement[Any]]
+    elements: Mapping[str, DictElement[Any]]  # type: ignore[explicit-any]
     """key-value mapping where the key identifies the option and the value specifies how
     the nested form can be configured. The key has to be a valid Python identifier."""
 
@@ -147,7 +159,7 @@ class Dictionary(FormSpec[Mapping[str, object]]):
     """
 
     def __post_init__(self) -> None:
-        current_elements = set(self.elements)  # type: ignore[misc]
+        current_elements = set(self.elements)
         for key in current_elements:
             _validate_name(key)
         if offenders := current_elements.intersection(self.ignored_elements):

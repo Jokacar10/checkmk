@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Tuple
 
 
-def _parameter_valuespec_saprouter_cert_age():
+def _parameter_valuespec_saprouter_cert_age() -> Dictionary:
     return Dictionary(
         elements=[
             (

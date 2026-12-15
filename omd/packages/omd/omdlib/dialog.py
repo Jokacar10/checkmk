@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 """Wrapper functions for interactive dialogs using the dialog cmd tool"""
 
 import os
@@ -12,7 +13,8 @@ import termios
 from re import Pattern
 from tty import setraw
 
-from omdlib.type_defs import ConfigChoiceHasError
+from omdlib.config_api import ConfigChoiceHasError
+from omdlib.type_defs import Skeleton
 
 from cmk.ccc import tty
 from cmk.ccc.exceptions import MKTerminate
@@ -38,7 +40,7 @@ def dialog_menu(
 
 
 def dialog_regex(
-    title: str, text: str, regex: Pattern, value: str, oktext: str, canceltext: str
+    title: str, text: str, regex: Pattern[str], value: str, oktext: str, canceltext: str
 ) -> DialogResult:
     while True:
         args = [
@@ -85,8 +87,8 @@ def dialog_config_choice_has_error(
         if not change:
             return False, value
         validity = pattern(new_value)
-        if validity.is_error():
-            dialog_message(validity.error)
+        if validity is not None:
+            dialog_message(validity)
             value = new_value
         else:
             return True, new_value
@@ -134,7 +136,7 @@ def _run_dialog(args: list[str]) -> DialogResult:
 
 def user_confirms(
     site_home: str,
-    conflict_mode: str,
+    conflict_mode: Skeleton,
     title: str,
     message: str,
     relpath: str,
@@ -144,11 +146,11 @@ def user_confirms(
     no_text: str,
 ) -> bool:
     # Handle non-interactive mode
-    if conflict_mode == "abort":
+    if conflict_mode == Skeleton.ABORT:
         raise MKTerminate("Update aborted.")
-    if conflict_mode == "install":
+    if conflict_mode == Skeleton.INSTALL:
         return False
-    if conflict_mode == "keepold":
+    if conflict_mode == Skeleton.KEEPOLD:
         return True
 
     user_path = site_home + "/" + relpath
@@ -173,7 +175,7 @@ def user_confirms(
 
 # TODO: Use standard textwrap module?
 def _wrap_text(text: str, width: int) -> list[str]:
-    def fillup(line, width):
+    def fillup(line: str, width: int) -> str:
         if len(line) < width:
             line += " " * (width - len(line))
         return line
@@ -227,14 +229,14 @@ def _getch() -> str:
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
     if ord(ch) == 3:
-        raise KeyboardInterrupt()
+        raise KeyboardInterrupt
     return ch
 
 
 def ask_user_choices(title: str, message: str, choices: list[tuple[str, str]]) -> str:
     sys.stdout.write("\n")
 
-    def pl(line):
+    def pl(line: str) -> None:
         sys.stdout.write(" %s %-76s %s\n" % (tty.bgcyan + tty.white, line, tty.normal))
 
     pl("")

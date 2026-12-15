@@ -2,7 +2,17 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from typing import Any, override
+
+from marshmallow import post_load, ValidationError
+from marshmallow.fields import Tuple as TupleField
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from cmk import fields
 from cmk.ccc import version
@@ -12,6 +22,7 @@ from cmk.gui.fields.attributes import HostContactGroup
 from cmk.gui.fields.base import BaseSchema
 from cmk.gui.fields.definitions import CustomHostAttributesAndTagGroups
 from cmk.gui.fields.utils import edition_field_description
+from cmk.gui.openapi.api_endpoints.models.attribute_filter import EditorAttributeFilter
 from cmk.gui.watolib.builtin_attributes import (
     HostAttributeAdditionalIPv4Addresses,
     HostAttributeAdditionalIPv6Addresses,
@@ -35,8 +46,9 @@ from cmk.gui.watolib.builtin_attributes import (
     HostAttributeWaitingForDiscovery,
 )
 from cmk.gui.watolib.groups import HostAttributeContactGroups
+from cmk.licensing.basics.options import get_license_options
+from cmk.ruleset_matcher.tags import BuiltinTagConfig, TagGroupID
 from cmk.utils import paths
-from cmk.utils.tags import BuiltinTagConfig, TagGroupID
 
 built_in_tag_group_config = BuiltinTagConfig()
 
@@ -48,26 +60,38 @@ def _get_valid_tag_ids(built_in_tag_group_id: TagGroupID) -> list[str | None]:
     return [None if tag_id is None else str(tag_id) for tag_id in tag_group.get_tag_ids()]
 
 
+RelayIDValidator = Callable[[str], bool]
+
+
 class RelayField(fields.String):
     """A field representing the relay address."""
 
     default_error_messages = {
-        "edition_not_supported": "Relay field not supported in this edition.",
+        "feature_not_licensed": "The relay feature is not enabled with your current license.",
+        "no_such_relay": "The specified relay does not exist.",
     }
 
     def __init__(self, **kwargs: Any):
-        self._supported_editions = {version.Edition.CME, version.Edition.CCE, version.Edition.CSE}
-        kwargs["description"] = edition_field_description(
-            description=kwargs["description"],
-            supported_editions=self._supported_editions,
+        kwargs["description"] = (
+            f"{kwargs['description']} "
+            "This field requires the relay feature, which must be enabled by your license."
         )
         super().__init__(**kwargs)
 
     @override
     def _validate(self, value: str) -> None:
-        if version.edition(paths.omd_root) not in self._supported_editions:
-            raise self.make_error("edition_not_supported")
+        if not get_license_options(paths.omd_root, version.edition(paths.omd_root)).relay.enabled:
+            raise self.make_error("feature_not_licensed")
         super()._validate(value)
+
+        # FYI: The suppression was chosen to keep the logic of this method clear.
+        # astrein: disable=module-layers
+        from cmk.gui.nonfree.ultimate.relay.watolib.relay_config import (  # type: ignore[import-not-found,unused-ignore]  # ruff: ignore[import-outside-top-level]
+            validate_relay_id,
+        )
+
+        if not validate_relay_id(value):
+            raise self.make_error("no_such_relay")
 
 
 class BaseHostTagGroup(BaseSchema):
@@ -96,6 +120,110 @@ class BaseHostTagGroup(BaseSchema):
     )
 
 
+_ATTRIBUTE_FILTER_ADAPTER: TypeAdapter[EditorAttributeFilter] = TypeAdapter(EditorAttributeFilter)
+
+
+def _validate_attribute_filter(value: object) -> None:
+    try:
+        _ATTRIBUTE_FILTER_ADAPTER.validate_python(value)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            [
+                (
+                    f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                    if error["loc"]
+                    else error["msg"]
+                )
+                for error in exc.errors()
+            ]
+        ) from exc
+
+
+class HostNameLookupRuleSchema(BaseSchema):
+    attribute_filter = fields.Dict(
+        required=True,
+        validate=_validate_attribute_filter,
+        description="Selects the OpenTelemetry data of this rule: an OR of ANDs of optionally "
+        "negated conditions, in the format of the attribute filter of the host_config endpoints. "
+        "An empty AND selects no data.",
+        example={
+            "type": "equals",
+            "key": {"kind": "resource", "name": "service.name"},
+            "value": "frontend",
+        },
+    )
+
+    @post_load
+    def _store_canonical_filter(  # type: ignore[misc]
+        self, data: Mapping[str, object], **_kwargs: object
+    ) -> dict[str, object]:
+        """Store the filter as the host_config endpoints do, without keys the filter ignores."""
+        validated = _ATTRIBUTE_FILTER_ADAPTER.validate_python(data["attribute_filter"])
+        return {**data, "attribute_filter": asdict(validated.to_internal())}
+
+
+class MetricsAssociationConfig(BaseSchema):
+    host_name_lookup_rules = fields.List(
+        fields.Nested(HostNameLookupRuleSchema),
+        required=True,
+        description="One entry per host name lookup rule that produced this host. The host's "
+        "series are the union of all rules. A host always has at least one rule.",
+    )
+
+
+class MetricsAssociationField(TupleField):
+    """
+    A custom field for Metrics Association that handles:
+    1. The Tuple structure [String, Dict|None]
+    2. Edition validation
+    3. OpenAPI description injection
+    """
+
+    default_error_messages = {
+        "edition_not_supported": "Metrics Association is not supported in this edition.",
+    }
+
+    def __init__(self, **kwargs: Any):
+        self._supported_editions = {
+            version.Edition.ULTIMATEMT,
+            version.Edition.ULTIMATE,
+            version.Edition.CLOUD,
+        }
+        updated_desc = edition_field_description(
+            description=kwargs["description"],
+            supported_editions=self._supported_editions,
+        )
+
+        # Ensure metadata dict exists and set the description there
+        kwargs.setdefault("metadata", {})
+        kwargs["metadata"]["description"] = updated_desc
+
+        # Remove direct 'description' arg to avoid the "Multiple values/Deprecated" warning
+        if "description" in kwargs:
+            del kwargs["description"]
+
+        tuple_structure = (
+            fields.String(
+                required=True,
+                enum=["enabled", "disabled"],
+                example="enabled",
+                description="State of the association",
+            ),
+            fields.Nested(
+                MetricsAssociationConfig,
+                allow_none=True,
+                description="Configuration object if enabled, otherwise null",
+            ),
+        )
+        super().__init__(tuple_structure, **kwargs)
+
+    @override
+    def _validate(self, value: Any) -> None:
+        if version.edition(paths.omd_root) not in self._supported_editions:
+            raise self.make_error("edition_not_supported")
+        super()._validate(value)
+
+
 class BaseHostAttribute(BaseSchema):
     """Base class for all host attribute schemas."""
 
@@ -116,11 +244,8 @@ class BaseHostAttribute(BaseSchema):
     bake_agent_package = gui_fields.bake_agent_field()
     cmk_agent_connection = CONNECTION_MODE_FIELD
     snmp_community = HostAttributeSNMPCommunity().openapi_field()
-    # This field is only a placeholder to make the CI happy. It is implemented properly in the new
-    # Rest API framework.
-    # This only covers the case `("disabled", None)` (JSON-serialized as a list).
-    otel_metrics_association = fields.List(
-        fields.String(allow_none=True),
+    metrics_association = MetricsAssociationField(
+        allow_none=True, description="Configuration for metrics association backend"
     )
 
     labels = HostAttributeLabels().openapi_field()
@@ -137,7 +262,7 @@ class BaseHostAttribute(BaseSchema):
     locked_attributes = HostAttributeLockedAttributes().openapi_field()
     inventory_failed = HostAttributeDiscoveryFailed().openapi_field()
     relay = RelayField(
-        description="The name/address of the relay through which this host is monitored, if not empty."
+        description="The relay ID through which this host is monitored, if not empty."
     )
 
 

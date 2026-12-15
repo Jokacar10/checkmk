@@ -6,12 +6,24 @@ conditions defined in the file COPYING, which is part of this source code packag
 <script lang="ts">
 import { type PropType, defineComponent, h } from 'vue'
 
+type HtmlString = string
+
 export default defineComponent({
   props: {
-    title: { type: Object as PropType<string>, required: true }
+    title: { type: String as PropType<HtmlString>, required: true },
+    context: { type: String, required: true }
+  },
+  computed: {
+    processedTitle(): string {
+      // Insert <wbr/> after pipe characters to enable optional wrapping
+      return this.title.replace(/\|/g, '|<wbr/>')
+    }
   },
   render() {
-    return h('span', { innerHTML: this.title })
+    return h('div', [
+      h('span', { innerHTML: this.processedTitle, class: 'title' }),
+      h('span', { class: 'context', title: this.context }, this.context)
+    ])
   }
 })
 </script>
@@ -20,15 +32,34 @@ export default defineComponent({
 /* stylelint-disable checkmk/vue-bem-naming-convention */
 /* stylelint-disable-next-line selector-pseudo-class-no-unknown */
 :deep(.highlight-query) {
-  display: inline-block;
+  display: inline;
   background: transparent;
   color: var(--success);
   line-height: 14px;
 }
 
+div {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  gap: var(--dimension-2);
+}
+
 span {
-  &::first-letter {
-    text-transform: capitalize;
-  }
+  padding: 0;
+}
+
+.title {
+  width: 100%;
+  text-align: left;
+  overflow-wrap: break-word;
+}
+
+.context {
+  width: 100%;
+  font-size: var(--font-size-small);
+  color: var(--font-color-dimmed);
+  overflow-wrap: break-word;
 }
 </style>

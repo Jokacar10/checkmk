@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
 # TODO:
 #
@@ -24,18 +25,21 @@
 #
 # - Unify CSS classes attribute to "class_"
 
-from __future__ import annotations
 
+import dataclasses
 import json
-import typing
+from collections.abc import Mapping
 from typing import Any, assert_never, Final, final
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.gui.i18n import _
-from cmk.gui.utils import escaping
-from cmk.gui.utils.flashed_messages import MsgType
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import OutputFunnel
+from cmk.shared_typing.legacy_frontend_hooks import KnownClickAction, KnownTSFunction
+from cmk.web.htmllib.builder import HtmlBuilder
+from cmk.web.utils import escaping
+from cmk.web.utils.confirm_links import ConfirmLink
+from cmk.web.utils.flashed_messages import MsgType
+from cmk.web.utils.html import HTML
 
 from .tag_rendering import (
     HTMLContent,
@@ -44,25 +48,87 @@ from .tag_rendering import (
     render_end_tag,
     render_start_tag,
 )
+from .type_defs import CSSSpec
 
-FinalJavaScript = typing.Callable[[], str] | str
+TSFunctionArguments = Mapping[str, object]
 
-
-# See packages/cmk-frontend/src/js/index.ts:callable_functions
-KnownTSFunction = typing.Literal[
-    "render_qr_code",
-    "render_stats_table",
-    "insert_before",
-    "lock_and_redirect",
-    "fix_simplebar_scroll_to_id_in_chrome",
-    "confirm_on_form_leave",
-]
+ClickActionArguments = Mapping[str, object]
 
 
-def maybecall(entry: FinalJavaScript) -> str:
-    if callable(entry):
-        return entry()
-    return entry
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ClickAction:
+    """CSP-compatible replacement for inline ``onclick`` handlers
+
+    An enforcing Content Security Policy forbids inline event handlers like
+    ``onclick="..."``. Instead of attaching JavaScript directly to an element,
+    declare a named click action which is consumed by a delegated click
+    listener on the document (see
+    packages/cmk-frontend/src/js/modules/click_action_dispatcher.ts).
+
+    To add a new click action:
+
+    1. Add its name to ``known_click_action`` in
+       packages/cmk-shared-typing/source/legacy_frontend_hooks.json.
+    2. Implement the action under the same name in the ``click_actions``
+       dictionary in packages/cmk-frontend/src/js/modules/click_actions.ts
+       (and in mobile.ts if it is used on mobile pages).
+    3. Pass a ``ClickAction`` to an HTML helper supporting it (e.g.
+       ``html.toggle_switch``) or render the attributes returned by
+       ``data_attributes`` on the clickable element yourself.
+
+    ``arguments`` must be JSON serializable; it is handed to the TypeScript
+    function on each click.
+    """
+
+    action: KnownClickAction
+    arguments: ClickActionArguments | None = None
+
+    def data_attributes(self) -> dict[str, str]:
+        attrs: dict[str, str] = {"data_cmk_on_click": self.action}
+        if self.arguments is not None:
+            attrs["data_cmk_on_click_arguments"] = _dump_standard_compliant_json(
+                dict(self.arguments)
+            )
+        return attrs
+
+    @classmethod
+    def confirm(cls, link: ConfirmLink) -> ClickAction:
+        return cls(action="confirm_link", arguments=link.arguments())
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class TSFunctionCall:
+    """CSP-compatible replacement for inline event handlers other than ``onclick``
+
+    An enforcing Content Security Policy forbids inline event handlers like
+    ``onchange="..."``. Instead, the element calls a named TypeScript function
+    once it is rendered (see
+    packages/cmk-frontend/src/js/modules/ts_function_dispatcher.ts), which
+    registers the event listeners on the element. An element can only call one
+    function.
+
+    To add a new function:
+
+    1. Add its name to ``known_ts_function`` in
+       packages/cmk-shared-typing/source/legacy_frontend_hooks.json.
+    2. Implement the function under the same name in
+       packages/cmk-frontend/src/js/modules/callable_functions.ts.
+    3. Pass a ``TSFunctionCall`` to an HTML helper supporting it or render the
+       attributes returned by ``data_attributes`` on the element yourself.
+    """
+
+    function_name: KnownTSFunction
+    arguments: TSFunctionArguments | None = None
+
+    def data_attributes(self) -> dict[str, str]:
+        return {
+            "data_cmk_call_ts_function": self.function_name,
+            "data_cmk_call_ts_arguments": (
+                "{}"
+                if self.arguments is None
+                else _dump_standard_compliant_json(dict(self.arguments))
+            ),
+        }
 
 
 def _dump_standard_compliant_json(data: object) -> str:
@@ -103,8 +169,9 @@ class HTMLWriter:
 
             'class' attributes will be concatenated using one whitespace
             'style' attributes will be concatenated using the semicolon and one whitespace
-            Behaviorial attributes such as 'onclick', 'onmouseover' will bec concatenated using
-            a semicolon and one whitespace.
+
+      - Inline event handler attributes (on*) are rejected because of the Content Security
+        Policy. Use a ClickAction or a TSFunctionCall instead.
 
       - All attributes will be escaped, i.e. the characters '&', '<', '>', '"' will be replaced by
         non HtML relevant signs '&amp;', '&lt;', '&gt;' and '&quot;'."""
@@ -116,7 +183,6 @@ class HTMLWriter:
         self.render_headfoot = True
         self.link_target: str | None = None
         self.browser_reload = 0.0
-        self._final_javascript: list[FinalJavaScript] = []
 
     def write_text_permissive(self, text: HTMLContent) -> None:
         """Write text. Highlighting tags such as h2|b|tt|i|br|pre|a|sup|p|li|ul|ol are not escaped."""
@@ -171,12 +237,45 @@ class HTMLWriter:
     def render_a(
         content: HTMLContent, href: None | str | str, **attrs: HTMLTagAttributeValue
     ) -> HTML:
-        if href is not None:
-            attrs["href"] = href
-        return render_element("a", content, **attrs)
+        return HtmlBuilder.render_a(content, href, **attrs)
 
     def a(self, content: HTMLContent, href: str, **attrs: HTMLTagAttributeValue) -> None:
         self.write_html(HTMLWriter.render_a(content, href, **attrs))
+
+    @staticmethod
+    def render_action_link(
+        content: HTMLContent,
+        *,
+        click_action: ClickAction | None = None,
+        class_: CSSSpec | None = None,
+        **attrs: HTMLTagAttributeValue,
+    ) -> HTML:
+        """Render a link which triggers an action instead of navigating
+
+        The frontend prevents the default action of links to "#".
+        """
+        return render_element(
+            "a",
+            content,
+            href="#",
+            class_=class_,
+            **attrs,
+            **(click_action.data_attributes() if click_action else {}),
+        )
+
+    def action_link(
+        self,
+        content: HTMLContent,
+        *,
+        click_action: ClickAction | None = None,
+        class_: CSSSpec | None = None,
+        **attrs: HTMLTagAttributeValue,
+    ) -> None:
+        self.write_html(
+            HTMLWriter.render_action_link(
+                content, click_action=click_action, class_=class_, **attrs
+            )
+        )
 
     def stylesheet(self, href: str) -> None:
         self.link(rel="stylesheet", href=href, type_="text/css")
@@ -184,41 +283,19 @@ class HTMLWriter:
     def link(self, *, rel: str, href: str, **attrs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("link", rel=rel, href=href, close_tag=True, **attrs))
 
-    @staticmethod
-    def render_javascript(code: str, **attrs: HTMLTagAttributeValue) -> HTML:
-        # We can not use the regular html.escape since it escapes with HTML entities, which
-        # are not interpreted properly in script. Using the unicode escape sequences seems to
-        # have the desired effect.
-        # In case it turns out that it has unwanted side effects, we may finally have to get rid of
-        # the inline scripts, which would be a great idea anyways, but is quite some effort.
-        def escape_for_script(code: str) -> str:
-            return code.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-
-        return render_element("script", HTML.without_escaping(escape_for_script(code)), **attrs)
-
-    def final_javascript(self, code: FinalJavaScript) -> None:
-        self._final_javascript.append(code)
-
-    def final_javascript_code(self) -> str:
-        return "\n".join(maybecall(entry) for entry in self._final_javascript)
-
-    def write_final_javascript(self) -> None:
-        if not self._final_javascript:
-            return
-        self.javascript(self.final_javascript_code())
-
-    def javascript(self, code: str, **attrs: HTMLTagAttributeValue) -> None:
-        self.write_html(HTMLWriter.render_javascript(code, **attrs))
-
     def js_entrypoint(self, data: str, *, type_: str, **attrs: HTMLTagAttributeValue) -> None:
         """generic way to transport data from the backend to the frontend,
         without the need to directly invoke javascript code"""
         attrs_type: dict[str, HTMLTagAttributeValue] = {"type": type_}
-        self.write_html(HTMLWriter.render_javascript(data, **(attrs_type | attrs)))
+        self.write_html(HtmlBuilder.render_javascript(data, **(attrs_type | attrs)))
 
-    def javascript_file(self, src: str, *, type_: str = "text/javascript") -> None:
+    def javascript_file(
+        self, src: str, *, type_: str = "text/javascript", async_: bool = False
+    ) -> None:
         """<script type="text/javascript" src="%(name)"/>\n"""
-        self.write_html(render_element("script", "", type_=type_, src=src))
+        self.write_html(
+            render_element("script", "", type_=type_, src=src, async_="" if async_ else None)
+        )
 
     def show_message_by_msg_type(
         self,
@@ -237,24 +314,27 @@ class HTMLWriter:
     def show_warning(self, msg: HTML | str) -> None:
         self._write(self._render_message(msg, "warning"))
 
+    def show_info(self, msg: HTML | str) -> None:
+        self._write(self._render_message(msg, "info"))
+
     def render_message(
         self,
         msg: HTML | str,
-        flashed: bool = False,
+        flashed: bool = False,  # noqa: ARG002
     ) -> HTML:
         return self._render_message(msg, "message")
 
     def render_error(
         self,
         msg: HTML | str,
-        flashed: bool = False,
+        flashed: bool = False,  # noqa: ARG002
     ) -> HTML:
         return self._render_message(msg, "error")
 
     def render_warning(
         self,
         msg: HTML | str,
-        flashed: bool = False,
+        flashed: bool = False,  # noqa: ARG002
     ) -> HTML:
         return self._render_message(msg, "warning")
 
@@ -268,12 +348,18 @@ class HTMLWriter:
             case "message":
                 cls = "success"
                 prefix = _("MESSAGE")
+            case "waiting":
+                cls = "waiting"
+                prefix = _("PLEASE WAIT")
             case "warning":
                 cls = "warning"
                 prefix = _("WARNING")
             case "error":
                 cls = "error"
                 prefix = _("ERROR")
+            case "info":
+                cls = "info_msg"
+                prefix = _("INFO")
             case other:
                 assert_never(other)
 
@@ -288,8 +374,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_img(src: str, **attrs: HTMLTagAttributeValue) -> HTML:
-        attrs["src"] = src
-        return render_start_tag("img", close_tag=True, **attrs)
+        return HtmlBuilder.render_img(src, **attrs)
 
     def img(self, src: str, **attrs: HTMLTagAttributeValue) -> None:
         self.write_html(HTMLWriter.render_img(src, **attrs))
@@ -299,8 +384,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_label(content: HTMLContent, for_: str, **attrs: HTMLTagAttributeValue) -> HTML:
-        attrs["for"] = for_
-        return render_element("label", content, **attrs)
+        return HtmlBuilder.render_label(content, for_, **attrs)
 
     def label(self, content: HTMLContent, for_: str, **attrs: HTMLTagAttributeValue) -> None:
         self.write_html(HTMLWriter.render_label(content, for_, **attrs))
@@ -311,21 +395,21 @@ class HTMLWriter:
 
     @staticmethod
     def render_heading(content: HTMLContent) -> HTML:
-        return render_element("h2", content)
+        return HtmlBuilder.render_heading(content)
 
     def heading(self, content: HTMLContent) -> None:
         self.write_html(HTMLWriter.render_heading(content))
 
     @staticmethod
     def render_br() -> HTML:
-        return HTML.without_escaping("<br />")
+        return HtmlBuilder.render_br()
 
     def br(self) -> None:
         self.write_html(HTMLWriter.render_br())
 
     @staticmethod
     def render_hr(**attrs: HTMLTagAttributeValue) -> HTML:
-        return render_start_tag("hr", close_tag=True, **attrs)
+        return HtmlBuilder.render_hr(**attrs)
 
     def hr(self, **attrs: HTMLTagAttributeValue) -> None:
         self.write_html(HTMLWriter.render_hr(**attrs))
@@ -335,7 +419,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_nbsp() -> HTML:
-        return HTML.without_escaping("&nbsp;")
+        return HtmlBuilder.render_nbsp()
 
     def nbsp(self) -> None:
         self.write_html(HTMLWriter.render_nbsp())
@@ -412,14 +496,16 @@ class HTMLWriter:
     def div(self, content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_element("div", content, **kwargs))
 
-    def vue_component(self, component_name: str, data: dict[str, Any]) -> None:
-        self.write_html(
-            render_element(
-                component_name,
-                None,
-                data=_dump_standard_compliant_json(data),
-            )
-        )
+    def vue_component(
+        self, component_name: str, data: dict[str, Any], **kwargs: HTMLTagAttributeValue
+    ) -> None:
+        self.write_html(HtmlBuilder.render_vue_component(component_name, data, **kwargs))
+
+    @staticmethod
+    def render_vue_component(
+        component_name: str, data: dict[str, Any], **kwargs: HTMLTagAttributeValue
+    ) -> HTML:
+        return HtmlBuilder.render_vue_component(component_name, data, **kwargs)
 
     def legend(self, content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_element("legend", content, **kwargs))
@@ -432,7 +518,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_pre(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("pre", content, **kwargs)
+        return HtmlBuilder.render_pre(content, **kwargs)
 
     def open_h2(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("h2", close_tag=False, **kwargs))
@@ -442,7 +528,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_h2(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("h2", content, **kwargs)
+        return HtmlBuilder.render_h2(content, **kwargs)
 
     def open_h3(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("h3", close_tag=False, **kwargs))
@@ -452,7 +538,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_h3(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("h3", content, **kwargs)
+        return HtmlBuilder.render_h3(content, **kwargs)
 
     def open_tag(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("tag", close_tag=False, **kwargs))
@@ -462,7 +548,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_tag(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("tag", content, **kwargs)
+        return HtmlBuilder.render_tag(content, **kwargs)
 
     def open_table(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("table", close_tag=False, **kwargs))
@@ -472,7 +558,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_table(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("table", content, **kwargs)
+        return HtmlBuilder.render_table(content, **kwargs)
 
     def open_select(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("select", close_tag=False, **kwargs))
@@ -494,7 +580,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_span(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("span", content, **kwargs)
+        return HtmlBuilder.render_span(content, **kwargs)
 
     def open_tt(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("tt", close_tag=False, **kwargs))
@@ -504,7 +590,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_tt(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("tt", content, **kwargs)
+        return HtmlBuilder.render_tt(content, **kwargs)
 
     def open_tr(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("tr", close_tag=False, **kwargs))
@@ -514,7 +600,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_tr(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("tr", content, **kwargs)
+        return HtmlBuilder.render_tr(content, **kwargs)
 
     def open_tbody(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("tbody", close_tag=False, **kwargs))
@@ -530,10 +616,10 @@ class HTMLWriter:
 
     @staticmethod
     def render_li(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("li", content, **kwargs)
+        return HtmlBuilder.render_li(content, **kwargs)
 
-    def open_html(self, **kwargs: HTMLTagAttributeValue) -> None:
-        self.write_html(render_start_tag("html", close_tag=False, **kwargs))
+    def open_html(self, lang: str, **kwargs: HTMLTagAttributeValue) -> None:
+        self.write_html(render_start_tag("html", close_tag=False, lang=lang, **kwargs))
 
     def close_html(self) -> None:
         self.write_html(render_end_tag("html"))
@@ -546,11 +632,11 @@ class HTMLWriter:
 
     @staticmethod
     def render_th(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("th", content, **kwargs)
+        return HtmlBuilder.render_th(content, **kwargs)
 
     @staticmethod
     def render_sup(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("sup", content, **kwargs)
+        return HtmlBuilder.render_sup(content, **kwargs)
 
     def open_td(self, colspan: int | None = None, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(
@@ -569,9 +655,7 @@ class HTMLWriter:
     def render_td(
         content: HTMLContent, colspan: int | None = None, **kwargs: HTMLTagAttributeValue
     ) -> HTML:
-        return render_element(
-            "td", content, colspan=str(colspan) if colspan is not None else None, **kwargs
-        )
+        return HtmlBuilder.render_td(content, colspan, **kwargs)
 
     def open_thead(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("thead", close_tag=False, **kwargs))
@@ -605,11 +689,11 @@ class HTMLWriter:
 
     @staticmethod
     def render_form(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("form", content, **kwargs)
+        return HtmlBuilder.render_form(content, **kwargs)
 
     @staticmethod
     def render_tags(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("tags", content, **kwargs)
+        return HtmlBuilder.render_tags(content, **kwargs)
 
     def open_nobr(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("nobr", close_tag=False, **kwargs))
@@ -619,11 +703,11 @@ class HTMLWriter:
 
     @staticmethod
     def render_nobr(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("nobr", content, **kwargs)
+        return HtmlBuilder.render_nobr(content, **kwargs)
 
     @staticmethod
     def render_strong(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("strong", content, **kwargs)
+        return HtmlBuilder.render_strong(content, **kwargs)
 
     def close_a(self) -> None:
         self.write_html(render_end_tag("a"))
@@ -636,7 +720,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_b(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("b", content, **kwargs)
+        return HtmlBuilder.render_b(content, **kwargs)
 
     def open_center(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("center", close_tag=False, **kwargs))
@@ -646,15 +730,15 @@ class HTMLWriter:
 
     @staticmethod
     def render_center(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("center", content, **kwargs)
+        return HtmlBuilder.render_center(content, **kwargs)
 
     @staticmethod
     def render_i(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("i", content, **kwargs)
+        return HtmlBuilder.render_i(content, **kwargs)
 
     @staticmethod
     def render_title(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("title", content, **kwargs)
+        return HtmlBuilder.render_title(content, **kwargs)
 
     def open_p(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("p", close_tag=False, **kwargs))
@@ -664,11 +748,11 @@ class HTMLWriter:
 
     @staticmethod
     def render_p(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("p", content, **kwargs)
+        return HtmlBuilder.render_p(content, **kwargs)
 
     @staticmethod
     def render_iframe(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("iframe", content, **kwargs)
+        return HtmlBuilder.render_iframe(content, **kwargs)
 
     def open_x(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("x", close_tag=False, **kwargs))
@@ -678,15 +762,17 @@ class HTMLWriter:
 
     @staticmethod
     def render_x(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("x", content, **kwargs)
+        return HtmlBuilder.render_x(content, **kwargs)
 
     def call_ts_function(
         self,
         *,
-        container: str,
+        container: str = "div",
         function_name: KnownTSFunction,
-        arguments: dict[str, str] | None = None,
+        arguments: TSFunctionArguments | None = None,
     ) -> None:
+        """CSP-compatible replacement for an inline script, dispatched by
+        packages/cmk-frontend/src/js/modules/ts_function_dispatcher.ts"""
         self.open_ts_container(
             container=container, function_name=function_name, arguments=arguments
         )
@@ -697,19 +783,16 @@ class HTMLWriter:
         *,
         container: str,
         function_name: KnownTSFunction,
-        arguments: dict[str, str] | None = None,
+        arguments: TSFunctionArguments | None = None,
         **kwargs: Any,
     ) -> None:
-        json_arguments: str
-        if arguments is None:
-            json_arguments = "{}"
-        else:
-            json_arguments = _dump_standard_compliant_json(arguments)
         self.write_html(
             render_start_tag(
                 container,
-                data_cmk_call_ts_function=function_name,
-                data_cmk_call_ts_arguments=json_arguments,
+                close_tag=False,
+                **TSFunctionCall(
+                    function_name=function_name, arguments=arguments
+                ).data_attributes(),
                 **kwargs,
             )
         )
@@ -722,7 +805,7 @@ class HTMLWriter:
 
     @staticmethod
     def render_div(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("div", content, **kwargs)
+        return HtmlBuilder.render_div(content, **kwargs)
 
     def open_ul(self, **kwargs: HTMLTagAttributeValue) -> None:
         self.write_html(render_start_tag("ul", close_tag=False, **kwargs))
@@ -732,14 +815,12 @@ class HTMLWriter:
 
     @staticmethod
     def render_ul(content: HTMLContent, **kwargs: HTMLTagAttributeValue) -> HTML:
-        return render_element("ul", content, **kwargs)
+        return HtmlBuilder.render_ul(content, **kwargs)
 
     def begin_page_content(self, enable_scrollbar: bool = True) -> None:
         content_id = "main_page_content"
         css_classes = [] if enable_scrollbar else ["vue-scrolling"]
         self.open_div(id_=content_id, class_=css_classes or None)
-        if enable_scrollbar:
-            self.final_javascript("cmk.utils.content_scrollbar(%s)" % json.dumps(content_id))
 
     def end_page_content(self) -> None:
         self.close_div()

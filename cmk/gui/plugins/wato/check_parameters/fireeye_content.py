@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Tuple
 
 
-def _parameter_valuespec_fireeye_content():
+def _parameter_valuespec_fireeye_content() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -35,6 +35,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fireeye_content,
-        title=lambda: _("Fireeye Security Content"),
+        title=lambda: _("FireEye security content"),
     )
 )

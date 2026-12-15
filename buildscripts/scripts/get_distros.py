@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: T201  # It's OK for scripts to print()
+
+# mypy: disable-error-code="type-arg"
+
 import sys
 from argparse import ArgumentParser
 from argparse import Namespace as Args
@@ -39,12 +43,11 @@ def print_internal_build_artifacts(args: Args, loaded_yaml: dict) -> None:
 def distros_for_use_case(edition_distros: dict, edition: str, use_case: str) -> Iterable[str]:
     return sorted(
         {
-            distro
+            *flatten(distros)
             for _edition, use_cases in edition_distros.items()
             if edition in (_edition, "all")
             for _use_case, distros in use_cases.items()
             if use_case in (_use_case, "all")
-            for distro in flatten(distros)
         }
     )
 
@@ -60,32 +63,33 @@ def print_editions(_args: Args, loaded_yaml: dict) -> None:
     print(" ".join(sorted(loaded_yaml["editions"].keys())))
 
 
-def test_distro_lists():
+def test_distro_lists() -> None:
     edition_distros = load_editions_file(Path(__file__).parent.parent.parent / "editions.yml")[
         "editions"
     ]
 
     # fmt: off
-    assert distros_for_use_case(edition_distros, "enterprise", "release") == [
-        "almalinux-9",
+    assert distros_for_use_case(edition_distros, "pro", "release") == [
+        "almalinux-10", "almalinux-8", "almalinux-9",
         "cma-4",
         "debian-12",
-        "sles-15sp5", "sles-15sp6",
-        "ubuntu-22.04", "ubuntu-24.04",
+        "debian-13",
+        "sles-15sp7", "sles-16.1",
+        "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04",
     ]
-    assert distros_for_use_case(edition_distros, "enterprise", "daily") == [
-        "almalinux-9",
-        "cma-4",
-        "debian-12",
-        "sles-15sp5", "sles-15sp6",
-        "ubuntu-22.04", "ubuntu-23.10", "ubuntu-24.04",
+    assert distros_for_use_case(edition_distros, "pro", "daily") == [
+        "almalinux-10",
+        "debian-13",
+        "sles-16.1",
+        "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04",
     ]
     assert distros_for_use_case(edition_distros, "all", "all") == [
-        "almalinux-9",
+        "almalinux-10", "almalinux-8", "almalinux-9",
         "cma-4",
         "debian-12",
-        "sles-15sp5", "sles-15sp6",
-        "ubuntu-22.04", "ubuntu-23.10", "ubuntu-24.04"
+        "debian-13",
+        "sles-15sp7", "sles-16.1",
+        "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04",
     ]
     # fmt: on
 

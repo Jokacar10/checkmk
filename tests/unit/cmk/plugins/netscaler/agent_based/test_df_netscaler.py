@@ -9,6 +9,13 @@ import cmk.plugins.netscaler.agent_based.df_netscaler as dfn
 from cmk.agent_based.v2 import Metric, Result, Service, State
 from cmk.plugins.lib.df import FILESYSTEM_DEFAULT_PARAMS, FSBlocks
 
+
+@pytest.fixture
+def empty_value_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = dict[str, object]()
+    monkeypatch.setattr(dfn, "get_value_store", lambda: store)
+
+
 STRING_TABLE = [
     ["/var", "96133", "87418"],
     ["/flash", "7976", "7256"],
@@ -27,13 +34,20 @@ def test_discovery(section: FSBlocks) -> None:
     ]
 
 
-@pytest.mark.usefixtures("initialised_item_state")
+@pytest.mark.usefixtures("empty_value_store")
 def test_check_no_item(section: FSBlocks) -> None:
     assert not list(dfn.check_df_netscaler("knut", {}, section))
 
 
 def test_check_grouped(section: FSBlocks, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dfn, "get_value_store", lambda: {"knut.delta": (0, 9435.0)})
+    monkeypatch.setattr(
+        dfn,
+        "get_value_store",
+        lambda: {
+            "knut.delta": (0, 9435.0),
+            "knut.trend": (0, 86400, 0.0),
+        },
+    )
     assert list(
         dfn.check_df_netscaler(
             "knut", {**FILESYSTEM_DEFAULT_PARAMS, "patterns": (["*"], [])}, section
@@ -63,7 +77,14 @@ def test_check_grouped(section: FSBlocks, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_check_single_item(section: FSBlocks, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dfn, "get_value_store", lambda: {"/flash.delta": (0, 720)})
+    monkeypatch.setattr(
+        dfn,
+        "get_value_store",
+        lambda: {
+            "/flash.delta": (0, 720),
+            "/flash.trend": (0, 86400, 0.0),
+        },
+    )
     assert list(dfn.check_df_netscaler("/flash", FILESYSTEM_DEFAULT_PARAMS, section)) == [
         Metric(
             "fs_used", 720.0, levels=(6380.799999237061, 7178.39999961853), boundaries=(0.0, 7976.0)

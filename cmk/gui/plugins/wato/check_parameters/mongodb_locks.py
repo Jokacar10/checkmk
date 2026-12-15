@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -12,13 +13,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_mongodb_locks():
+def _parameter_valuespec_mongodb_locks() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "%s_locks" % what,
                 Tuple(
-                    title=_("%s Locks") % what.title().replace("_", " "),
+                    title=_("%(what)s Locks") % {"what": what.title().replace("_", " ")},
                     elements=[
                         Integer(title=_("Warning at"), minvalue=0),
                         Integer(title=_("Critical at"), minvalue=0),
@@ -43,6 +44,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersStorage,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mongodb_locks,
-        title=lambda: _("MongoDB Locks"),
+        title=lambda: _("MongoDB locks"),
     )
 )

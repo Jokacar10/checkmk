@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_openhardwaremonitor_smart():
+def _item_spec_openhardwaremonitor_smart() -> TextInput:
     return TextInput(
-        title=_("Device Name"),
-        help=_("Name of the Hard Disk as reported by OHM: hdd0, hdd1, ..."),
+        title=_("Device name"),
+        help=_("Name of the hard disk as reported by OHM: hdd0, hdd1, ..."),
     )
 
 
-def _parameter_valuespec_openhardwaremonitor_smart():
+def _parameter_valuespec_openhardwaremonitor_smart() -> Dictionary:
     return Dictionary(
         elements=[
             (

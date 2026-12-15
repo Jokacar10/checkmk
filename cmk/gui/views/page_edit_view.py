@@ -3,34 +3,54 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """Provides the view editor dialog"""
 
-from __future__ import annotations
-
 import ast
+import dataclasses
+import datetime as dt
 import string
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, Literal, NamedTuple, overload, TypedDict
+from functools import partial
+from typing import (
+    Any,
+    cast,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    overload,
+    override,
+    TypedDict,
+    TypeIs,
+)
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.ccc.user import UserId
 from cmk.gui import visuals
 from cmk.gui.config import active_config, Config
+from cmk.gui.dashboard.type_defs import ViewDashletConfig
 from cmk.gui.data_source import ABCDataSource, data_source_registry
 from cmk.gui.display_options import display_options
 from cmk.gui.exceptions import MKInternalError, MKUserError
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
-from cmk.gui.pages import AjaxPage, PageResult
-from cmk.gui.painter.v0 import all_painters, Cell, Painter
-from cmk.gui.painter.v0.helpers import RenderLink
+from cmk.gui.pages import AjaxPage, PageContext, PageResult
+from cmk.gui.painter import all_painters, Cell, InternalPainter, PainterConfig, PainterContext
+from cmk.gui.painter.helpers import RenderLink
 from cmk.gui.painter_options import PainterOptions
-from cmk.gui.permissions import permission_registry
+from cmk.gui.permissions import all_permissions
 from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import (
+    ColumnHoverMenu,
     ColumnName,
     ColumnSpec,
     ColumnTypes,
+    ContextFilterConfig,
+    ContextualLinkEntryConfig,
+    ContextualLinkTargetType,
+    FilterName,
+    InventoryJoinMacrosSpec,
     PainterName,
     PainterParameters,
     SingleInfos,
@@ -43,9 +63,12 @@ from cmk.gui.type_defs import (
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.valuespec import (
+    AjaxDropdownChoice,
     CascadingDropdown,
     CascadingDropdownChoice,
+    Checkbox,
     Dictionary,
+    DictionaryModel,
     DropdownChoice,
     DropdownChoiceEntries,
     DropdownChoiceEntry,
@@ -53,6 +76,8 @@ from cmk.gui.valuespec import (
     Integer,
     ListChoice,
     ListOf,
+    Migrate,
+    OptionalDropdownChoice,
     TextInput,
     TextOrRegExp,
     Transform,
@@ -64,17 +89,31 @@ from cmk.gui.views.inventory import (
     OrderedColumnDisplayHintsOfView,
     TableWithView,
 )
+from cmk.gui.visuals.filter import filter_registry
+from cmk.gui.visuals.filter.drilldowns import AuxTagKey, FilterKey, LabelKey, TagGroupKey
 from cmk.gui.visuals.info import visual_info_registry
 from cmk.gui.visuals.type import visual_type_registry
-from cmk.inventory.structured_data import SDPath
+from cmk.inventory.trees import SDPath
+from cmk.ruleset_matcher.tags import TagConfig
+from cmk.web.utils.autocompleter_config import AutocompleterConfig, AutocompleterParams
 
+from .drilldown_filters import (
+    drilldown_filters,
+    exceeded_aux_tag_limits,
+    filter_key,
+)
 from .layout import layout_registry
 from .sorter import all_sorters, ParameterizedSorter, Sorter
 from .store import get_all_views
 from .view_choices import view_choices
 
+# Inherited: carries the clicked row's object; custom: the filters the user picks.
+# Distinct from the legacy links' "views" and "dashboards".
+type _DrilldownMode = Literal["drilldown_inherited", "drilldown_custom"]
+_DRILLDOWN_MODES: frozenset[str] = frozenset({"drilldown_inherited", "drilldown_custom"})
 
-def page_edit_view(config: Config) -> None:
+
+def page_edit_view(ctx: PageContext) -> None:
     def get_view_infos(view: ViewSpec) -> SingleInfos:
         """Return list of available datasources (used to render filters)"""
         # In create mode "datasource" is mandatory, in other mode it's not
@@ -82,21 +121,34 @@ def page_edit_view(config: Config) -> None:
         try:
             return data_source_registry[ds_name]().infos
         except KeyError:
-            raise MKUserError("datasource", _("Invalid data source: %s") % ds_name)
+            raise MKUserError(
+                "datasource", _("Invalid data source: %(ds_name)s") % {"ds_name": ds_name}
+            )
 
     visuals.page_edit_visual(
         "views",
         get_all_views(),
-        UserPermissions.from_config(config, permission_registry),
-        custom_field_handler=render_view_config,
-        create_handler=create_view_from_valuespec,
+        ctx.user_permissions,
+        ctx.config,
+        custom_field_handler=partial(_render_editable_view_config, config=ctx.config),
+        create_handler=partial(_create_editable_view, config=ctx.config),
         info_handler=get_view_infos,
     )
 
 
-def view_editor_options():
+def _render_editable_view_config(view_spec: ViewSpec, *, config: Config) -> None:
+    render_view_config(view_spec, allow_browser_reload=True, config=config)
+
+
+def _create_editable_view(old_view: ViewSpec, view: ViewSpec, *, config: Config) -> ViewSpec:
+    return create_view_from_valuespec(old_view, view, allow_browser_reload=True, config=config)
+
+
+def view_editor_options() -> list[
+    tuple[Literal["mobile", "mustsearch", "force_checkboxes", "user_sortable", "play_sounds"], str]
+]:
     return [
-        ("mobile", _("Show this view in the Mobile GUI")),
+        ("mobile", _("Show this view in the mobile GUI")),
         ("mustsearch", _("Show data only on search")),
         ("force_checkboxes", _("Always show the checkboxes")),
         ("user_sortable", _("Make view sortable by user")),
@@ -104,9 +156,9 @@ def view_editor_options():
     ]
 
 
-def view_editor_general_properties(ds_name: str) -> Dictionary:
+def view_editor_general_properties(ds_name: str, *, allow_browser_reload: bool) -> Dictionary:
     return Dictionary(
-        title=_("View Properties"),
+        title=_("View properties"),
         render="form",
         optional_keys=False,
         elements=[
@@ -114,9 +166,9 @@ def view_editor_general_properties(ds_name: str) -> Dictionary:
                 "datasource",
                 FixedValue(
                     value=ds_name,
-                    title=_("Datasource"),
+                    title=_("Data source"),
                     totext=data_source_registry[ds_name]().title,
-                    help=_("The datasource of a view cannot be changed."),
+                    help=_("The data source of a view cannot be changed."),
                 ),
             ),
             (
@@ -127,13 +179,35 @@ def view_editor_general_properties(ds_name: str) -> Dictionary:
                     default_value=["user_sortable"],
                 ),
             ),
+            *(
+                [
+                    (
+                        "browser_reload",
+                        Integer(
+                            title=_("Automatic page reload"),
+                            unit=_("seconds"),
+                            minvalue=0,
+                            help=_('Set to "0" to disable the automatic reload.'),
+                        ),
+                    )
+                ]
+                if allow_browser_reload
+                else []
+            ),
             (
-                "browser_reload",
-                Integer(
-                    title=_("Automatic page reload"),
-                    unit=_("seconds"),
-                    minvalue=0,
-                    help=_('Set to "0" to disable the automatic reload.'),
+                "row_limit",
+                OptionalDropdownChoice(
+                    title=_("Row limit"),
+                    choices=[
+                        (0, _("Use global hard/soft limit behavior")),
+                    ],
+                    explicit=Integer(
+                        default_value=10,
+                        minvalue=1,
+                        maxvalue=1000,
+                    ),
+                    otherlabel=_("Set custom row limit"),
+                    default_value=0,
                 ),
             ),
             (
@@ -148,7 +222,7 @@ def view_editor_general_properties(ds_name: str) -> Dictionary:
             (
                 "num_columns",
                 Integer(
-                    title=_("Number of Columns"),
+                    title=_("Number of columns"),
                     default_value=1,
                     minvalue=1,
                     maxvalue=50,
@@ -156,22 +230,34 @@ def view_editor_general_properties(ds_name: str) -> Dictionary:
             ),
             (
                 "column_headers",
-                DropdownChoice(
-                    title=_("Column Headers"),
-                    choices=[
-                        ("off", _("off")),
-                        ("pergroup", _("once per group")),
-                        ("repeat", _("repeat every 20'th row")),
-                    ],
-                    default_value="pergroup",
+                Migrate(
+                    DropdownChoice(
+                        title=_("Column headers"),
+                        choices=[
+                            ("off", _("off")),
+                            ("pergroup", _("once per group")),
+                        ],
+                        default_value="pergroup",
+                    ),
+                    migrate=_migrate_column_headers_repeat_to_pergroup,
                 ),
             ),
         ],
     )
 
 
+def _migrate_column_headers_repeat_to_pergroup(setting: str) -> str:
+    """In 2.5 we removed the 'repeat' option for column headers
+    because we don't need it now that we have sticky headers.
+    This function ensures previous settings are migrated properly. Can be removed in 2.6."""
+    if setting == "repeat":
+        return "pergroup"
+    return setting
+
+
 def view_inventory_join_macros(
-    ds_name: str, all_column_display_hints: Sequence[OrderedColumnDisplayHintsOfView]
+    ds_name: str,  # noqa: ARG001
+    all_column_display_hints: Sequence[OrderedColumnDisplayHintsOfView],
 ) -> Dictionary:
     def _validate_macro_of_datasource(macro: str, varprefix: str) -> None:
         allowed_macros_chars = string.ascii_uppercase + string.digits + "_"
@@ -196,7 +282,7 @@ def view_inventory_join_macros(
             (
                 "macros",
                 ListOf(
-                    Tuple(
+                    valuespec=Tuple(
                         elements=[
                             DropdownChoice(
                                 title=_("Use value from"),
@@ -223,15 +309,32 @@ def view_inventory_join_macros(
 
 
 def view_editor_column_spec(
-    ident: str, ds_name: str, user_permissions: UserPermissions
+    ident: str, ds_name: str, painter_context: PainterContext, *, with_drilldown: bool = False
 ) -> Dictionary:
+    """The columns of the view editor."""
+    drilldown_choices = (
+        _drilldown_link_choices(
+            ds_name, painter_context.user_permissions, painter_context.config.tags
+        )
+        if with_drilldown
+        else None
+    )
     choices = [
-        _get_common_vs_column_choice(ds_name, user_permissions, add_custom_column_title=True)
+        _get_common_vs_column_choice(
+            ds_name,
+            painter_context,
+            add_custom_column_title=True,
+            drilldown_choices=drilldown_choices,
+        )
     ]
-    if join_vs_column_choice := _get_join_vs_column_choice(ds_name, user_permissions):
+    if join_vs_column_choice := _get_join_vs_column_choice(
+        ds_name, painter_context, drilldown_choices=drilldown_choices
+    ):
         choices.append(join_vs_column_choice)
 
-    if join_inv_vs_column_choice := _get_join_inv_vs_column_choice(ds_name, user_permissions):
+    if join_inv_vs_column_choice := _get_join_inv_vs_column_choice(
+        ds_name, painter_context, drilldown_choices=drilldown_choices
+    ):
         choices.append(join_inv_vs_column_choice)
 
     return _view_editor_spec(
@@ -241,11 +344,12 @@ def view_editor_column_spec(
         vs_column=CascadingDropdown(choices=choices),
         allow_empty=False,
         empty_text=_("Please add at least one column to your view."),
+        with_drilldown=with_drilldown,
     )
 
 
 def view_editor_grouping_spec(
-    ident: str, ds_name: str, user_permissions: UserPermissions
+    ident: str, ds_name: str, painter_context: PainterContext
 ) -> Dictionary:
     return _view_editor_spec(
         ds_name=ds_name,
@@ -254,7 +358,10 @@ def view_editor_grouping_spec(
         vs_column=CascadingDropdown(
             choices=[
                 _get_common_vs_column_choice(
-                    ds_name, user_permissions, add_custom_column_title=False
+                    ds_name,
+                    painter_context,
+                    add_custom_column_title=False,
+                    drilldown_choices=None,
                 )
             ]
         ),
@@ -271,22 +378,24 @@ class _VSColumnChoice(NamedTuple):
 
 def _get_common_vs_column_choice(
     ds_name: str,
-    user_permissions: UserPermissions,
+    painter_context: PainterContext,
     add_custom_column_title: bool,
+    drilldown_choices: Sequence[CascadingDropdownChoice] | None,
 ) -> _VSColumnChoice:
-    painters = painters_of_datasource(ds_name, user_permissions)
+    painters = painters_of_datasource(ds_name)
 
-    elements = [_get_vs_column_dropdown(ds_name, "painter", painters, user_permissions)]
+    elements = [_get_vs_column_dropdown(ds_name, "painter", painters, painter_context)]
     if add_custom_column_title:
         elements.append(_get_vs_column_title())
-    elements.extend(_get_vs_link_or_tooltip_elements(painters, user_permissions))
+    elements.extend(_get_vs_link_or_tooltip_elements(painters, painter_context, drilldown_choices))
 
     return _VSColumnChoice(
         column_type="column",
         title=_("Column"),
         vs=Dictionary(
             elements=elements,
-            optional_keys=["link_spec", "tooltip"],
+            optional_keys=["link_spec", "tooltip", "hover"],
+            default_keys=["hover"],
         ),
     )
 
@@ -296,9 +405,11 @@ def _get_vs_column_title() -> tuple[str, TextInput]:
 
 
 def _get_join_vs_column_choice(
-    ds_name: str, user_permissions: UserPermissions
+    ds_name: str,
+    painter_context: PainterContext,
+    drilldown_choices: Sequence[CascadingDropdownChoice] | None,
 ) -> None | _VSColumnChoice:
-    if not (join_painters := join_painters_of_datasource(ds_name, user_permissions)):
+    if not (join_painters := join_painters_of_datasource(ds_name)):
         return None
 
     return _VSColumnChoice(
@@ -308,10 +419,10 @@ def _get_join_vs_column_choice(
             help=_(
                 "A joined column can display information about specific services for "
                 "host objects in a view showing host objects. You need to specify the "
-                "service name of the service you like to show the data for."
+                "service name of the service you want to show the data for."
             ),
             elements=[
-                _get_vs_column_dropdown(ds_name, "join_painter", join_painters, user_permissions),
+                _get_vs_column_dropdown(ds_name, "join_painter", join_painters, painter_context),
                 (
                     "join_value",
                     TextOrRegExp(
@@ -322,23 +433,26 @@ def _get_join_vs_column_choice(
                             " is used. If you use macros within inventory based views these"
                             " macros are replaced <tt>before</tt> the regex evaluation."
                             "<br>Note: If a service name contains special characters like"
-                            " <tt>%s</tt> you have to escape them in order to get reliable"
+                            " <tt>%(special_chars)s</tt> you have to escape them in order to get reliable"
                             " results. Macros don't need to be escaped. If a macro could not be"
                             " found then it stays as it is."
                         )
-                        % ", ".join([f"'{c}'" for c in "[]\\().?{}|*^$+"]),
+                        % {"special_chars": ", ".join([f"'{c}'" for c in "[]\\().?{}|*^$+"])},
                     ),
                 ),
                 _get_vs_column_title(),
             ]
-            + _get_vs_link_or_tooltip_elements(join_painters, user_permissions),
-            optional_keys=["link_spec", "tooltip"],
+            + _get_vs_link_or_tooltip_elements(join_painters, painter_context, drilldown_choices),
+            optional_keys=["link_spec", "tooltip", "hover"],
+            default_keys=["hover"],
         ),
     )
 
 
 def _get_join_inv_vs_column_choice(
-    ds_name: str, user_permissions: UserPermissions
+    ds_name: str,
+    painter_context: PainterContext,
+    drilldown_choices: Sequence[CascadingDropdownChoice] | None,
 ) -> _VSColumnChoice | None:
     if not _is_inventory_datasource(ds_name):
         return None
@@ -365,7 +479,7 @@ def _get_join_inv_vs_column_choice(
                                 (
                                     "columns_to_match",
                                     ListOf(
-                                        Tuple(
+                                        valuespec=Tuple(
                                             elements=[
                                                 DropdownChoice(
                                                     title=_("The column"),
@@ -378,7 +492,7 @@ def _get_join_inv_vs_column_choice(
                                             ],
                                             orientation="horizontal",
                                             help=_(
-                                                "Here you have to use macros which are defined"
+                                                "Here, you have to use macros which are defined"
                                                 " above below <tt>Macros for joining service data"
                                                 " or inventory tables</tt>. The joining of"
                                                 " different inventory tables is based on these"
@@ -407,8 +521,10 @@ def _get_join_inv_vs_column_choice(
         column_type="join_inv_column",
         title=_("Joined inventory column"),
         vs=Dictionary(
-            elements=elements + _get_vs_link_or_tooltip_elements({}, user_permissions),
-            optional_keys=["link_spec", "tooltip"],
+            elements=elements
+            + _get_vs_link_or_tooltip_elements({}, painter_context, drilldown_choices),
+            optional_keys=["link_spec", "tooltip", "hover"],
+            default_keys=["hover"],
         ),
     )
 
@@ -463,14 +579,14 @@ def _get_inventory_column_infos(
 def _get_vs_column_dropdown(
     ds_name: str,
     painter_type: str,
-    painters: Mapping[str, Painter],
-    user_permissions: UserPermissions,
+    painters: Mapping[str, InternalPainter],
+    painter_context: PainterContext,
 ) -> tuple[str, ValueSpec]:
     return (
         "painter_spec",
         CascadingDropdown(
             title=_("Column"),
-            choices=_painter_choices_with_params(painters, user_permissions),
+            choices=_painter_choices_with_params(painters, painter_context),
             no_preselect_title="",
             render_sub_vs_page_name="ajax_cascading_render_painer_parameters",
             render_sub_vs_request_vars={
@@ -482,35 +598,211 @@ def _get_vs_column_dropdown(
 
 
 def _get_vs_link_or_tooltip_elements(
-    painters: Mapping[str, Painter],
-    user_permissions: UserPermissions,
+    painters: Mapping[str, InternalPainter],
+    painter_context: PainterContext,
+    drilldown_choices: Sequence[CascadingDropdownChoice] | None,
 ) -> list[tuple[str, ValueSpec]]:
+    """Without drill-down choices, the column offers the legacy links."""
     return [
         (
             "link_spec",
             CascadingDropdown(
                 title=_("Link"),
-                choices=_column_link_choices(),
+                choices=_column_link_choices(painter_context.user_permissions),
                 orientation="horizontal",
+            )
+            if drilldown_choices is None
+            else CascadingDropdown(
+                title=_("Contextual drilldown"),
+                choices=drilldown_choices,
+                sorted=False,
+                show_title_of_choices=True,
             ),
         ),
         (
-            "tooltip",
-            DropdownChoice(
-                title=_("Tooltip"),
-                choices=_painter_choices(painters, user_permissions),
-            ),
+            (
+                "tooltip",
+                DropdownChoice(
+                    title=_("Tooltip"),
+                    choices=_painter_choices(painters, painter_context),
+                ),
+            )
+            if drilldown_choices is None
+            else ("hover", _hover_valuespec(painters, painter_context))
         ),
     ]
 
 
+def _hover_valuespec(
+    painters: Mapping[str, InternalPainter], painter_context: PainterContext
+) -> CascadingDropdown:
+    return CascadingDropdown(
+        title=_("Show on hover"),
+        label=_("Type"),
+        choices=[
+            (
+                "menu",
+                _("Menu"),
+                Dictionary(
+                    title=_("Shows the target pages of the hovered item."),
+                    elements=[
+                        (
+                            "show_filters_and_time_range",
+                            Checkbox(
+                                label=_("Show filters and time range per target page"),
+                                default_value=True,
+                            ),
+                        )
+                    ],
+                    optional_keys=[],
+                ),
+            ),
+            (
+                "tooltip",
+                _("Tooltip"),
+                Dictionary(
+                    title=_("Shows another value of the hovered item."),
+                    elements=[
+                        (
+                            "value",
+                            DropdownChoice(
+                                title=_("Value"),
+                                choices=_painter_choices(painters, painter_context),
+                            ),
+                        )
+                    ],
+                    optional_keys=[],
+                ),
+            ),
+        ],
+        sorted=False,
+        show_title_of_choices=True,
+    )
+
+
+type _RawVSDrilldownFilter = FilterName | tuple[FilterName, str]
+
+
+def _raw_filter_name(raw: _RawVSDrilldownFilter) -> FilterName:
+    return raw if isinstance(raw, str) else raw[0]
+
+
+class _RawVSPassOn(TypedDict):
+    # Only a custom drill-down has them; without them, it saves as an inherited one.
+    filters: NotRequired[list[_RawVSDrilldownFilter]]
+    include_context: bool
+    include_time_range: bool
+
+
+class _RawVSDrilldown(TypedDict):
+    target: tuple[ContextualLinkTargetType, VisualName]
+    pass_on: _RawVSPassOn
+
+
+type _RawVSLinkSpec = tuple[VisualTypeName, VisualName] | tuple[_DrilldownMode, _RawVSDrilldown]
+
+
+class _RawVSHoverMenu(TypedDict):
+    show_filters_and_time_range: bool
+
+
+class _RawVSHoverTooltip(TypedDict):
+    value: ColumnName
+
+
+type _RawVSHover = (
+    tuple[Literal["menu"], _RawVSHoverMenu] | tuple[Literal["tooltip"], _RawVSHoverTooltip]
+)
+
+
 class _RawVSColumnSpecOptional(TypedDict, total=False):
-    link_spec: tuple[VisualTypeName, VisualName]
+    link_spec: _RawVSLinkSpec
     tooltip: ColumnName
+    hover: _RawVSHover
+
+
+def _is_drilldown(link_spec: _RawVSLinkSpec) -> TypeIs[tuple[_DrilldownMode, _RawVSDrilldown]]:
+    return link_spec[0] in _DRILLDOWN_MODES
+
+
+def _has_emptied_filters(link_spec: _RawVSLinkSpec | None) -> bool:
+    """A custom drill-down's filters checked but left empty."""
+    return (
+        link_spec is not None
+        and _is_drilldown(link_spec)
+        and link_spec[1]["pass_on"].get("filters") == []
+    )
+
+
+def _drilldown_link(link_spec: _RawVSLinkSpec | None) -> ContextualLinkEntryConfig | None:
+    if link_spec is None or not _is_drilldown(link_spec):
+        return None
+    target_type, name = link_spec[1]["target"]
+    pass_on = link_spec[1]["pass_on"]
+    # The editor offers no filter form.
+    return ContextualLinkEntryConfig(
+        location=(target_type, name),
+        filters=[
+            ContextFilterConfig(filter_id=raw)
+            if isinstance(raw, str)
+            else ContextFilterConfig(filter_id=raw[0], key=raw[1])
+            for raw in pass_on.get("filters", [])
+        ],
+        include_context=pass_on["include_context"],
+        include_time_range=pass_on["include_time_range"],
+        show_filter_form=False,
+    )
+
+
+def _drilldown_link_spec(link: ContextualLinkEntryConfig) -> _RawVSLinkSpec:
+    target_type, name, *_owner = link["location"]
+    pass_on = _RawVSPassOn(
+        include_context=link["include_context"],
+        include_time_range=link["include_time_range"],
+    )
+    drilldown = _RawVSDrilldown(target=(target_type, name), pass_on=pass_on)
+    if not link["filters"]:
+        return "drilldown_inherited", drilldown
+    pass_on["filters"] = [
+        (config["filter_id"], config["key"]) if "key" in config else config["filter_id"]
+        for config in link["filters"]
+    ]
+    return "drilldown_custom", drilldown
+
+
+def _hover_tooltip(hover: _RawVSHover | None) -> ColumnName | None:
+    match hover:
+        case ("tooltip", tooltip):
+            return tooltip["value"]
+        case _:
+            return None
+
+
+def _hover_menu(hover: _RawVSHover | None) -> ColumnHoverMenu | None:
+    match hover:
+        case ("menu", {"show_filters_and_time_range": True}):
+            return None
+        case ("menu", _):
+            return "target_only"
+        case ("tooltip", _):
+            return None
+        case None:
+            return "off"
+
+
+def _raw_hover(column_spec: ColumnSpec) -> _RawVSHover | None:
+    if column_spec.tooltip:
+        return "tooltip", _RawVSHoverTooltip(value=column_spec.tooltip)
+    if column_spec.hover_menu == "off":
+        return None
+    return "menu", _RawVSHoverMenu(
+        show_filters_and_time_range=column_spec.hover_menu != "target_only"
+    )
 
 
 class _RawVSColumnSpec(_RawVSColumnSpecOptional):
-    painter_spec: PainterName | tuple[PainterName, PainterParameters]
+    # None until a column is chosen, e.g. in the ListOf template for "Add column"
+    painter_spec: PainterName | tuple[PainterName, PainterParameters] | None
     column_title: str
 
 
@@ -523,52 +815,60 @@ class _RawVSJoinInvColumnSpec(_RawVSColumnSpecOptional):
     column_title: str
 
 
+type _RawVSColumn = (
+    tuple[Literal["column"], _RawVSColumnSpec]
+    | tuple[Literal["join_column"], _RawVSJoinColumnSpec]
+    | tuple[Literal["join_inv_column"], _RawVSJoinInvColumnSpec]
+)
+
+
 def _view_editor_spec(
     *,
     ident: str,
-    ds_name: str,
+    ds_name: str,  # noqa: ARG001
     title: str,
     vs_column: ValueSpec,
     allow_empty: bool,
     empty_text: str | None,
+    with_drilldown: bool = False,
 ) -> Dictionary:
     # Note: for ident == "grouping" we always have "column" type,
     # ie. there aren't any "join_column"s.
 
-    def _from_vs(
-        value: (
-            tuple[Literal["column"], _RawVSColumnSpec]
-            | tuple[Literal["join_column"], _RawVSJoinColumnSpec]
-            | tuple[Literal["join_inv_column"], _RawVSJoinInvColumnSpec]
-        ),
-    ) -> ColumnSpec:
+    def _from_vs(value: _RawVSColumn) -> ColumnSpec | _RawVSColumn:
         if value[0] == "column":
-            column_type, inner_value = value
-            return ColumnSpec(
-                _column_type=column_type,
-                name=_get_name(inner_value),
-                parameters=_get_params(inner_value),
-                column_title=inner_value.get("column_title", ""),
-                link_spec=_get_link_spec(inner_value),
-                tooltip=inner_value.get("tooltip"),
-            )
+            return _from_vs_column(value, join_value=None)
 
         if value[0] == "join_column":
-            join_column_type, inner_value = value
-            return ColumnSpec(
-                _column_type=join_column_type,
-                name=_get_name(inner_value),
-                parameters=_get_params(inner_value),
-                join_value=inner_value["join_value"],
-                column_title=inner_value["column_title"],
-                link_spec=_get_link_spec(inner_value),
-                tooltip=inner_value.get("tooltip"),
-            )
+            return _from_vs_column(value, join_value=value[1]["join_value"])
 
         if value[0] == "join_inv_column":
             return _from_vs_join_inv_column(*value)
 
-        raise ValueError()
+        raise ValueError
+
+    def _from_vs_column(
+        value: (
+            tuple[Literal["column"], _RawVSColumnSpec]
+            | tuple[Literal["join_column"], _RawVSJoinColumnSpec]
+        ),
+        *,
+        join_value: ColumnName | None,
+    ) -> ColumnSpec | _RawVSColumn:
+        column_type, inner_value = value
+        # An unchosen painter stays raw, so that validation reports it at its dropdown
+        if (painter_spec := inner_value["painter_spec"]) is None:
+            return value
+        name, parameters = _split_painter_spec(painter_spec)
+        return ColumnSpec(
+            _column_type=column_type,
+            name=name,
+            parameters=parameters,
+            join_value=join_value,
+            column_title=inner_value.get("column_title", ""),
+            link_spec=_get_link_spec(inner_value),
+            tooltip=inner_value.get("tooltip"),
+        )
 
     def _from_vs_join_inv_column(
         column_type: Literal["join_inv_column"],
@@ -592,25 +892,21 @@ def _view_editor_spec(
             tooltip=inner_value.get("tooltip"),
         )
 
-    def _get_name(value: _RawVSColumnSpec) -> PainterName:
-        return ps[0] if isinstance((ps := value["painter_spec"]), tuple) else ps
-
-    def _get_params(value: _RawVSColumnSpec) -> PainterParameters:
-        return ps[1] if isinstance((ps := value["painter_spec"]), tuple) else PainterParameters()
+    def _split_painter_spec(
+        painter_spec: PainterName | tuple[PainterName, PainterParameters],
+    ) -> tuple[PainterName, PainterParameters]:
+        if isinstance(painter_spec, tuple):
+            return painter_spec
+        return painter_spec, PainterParameters()
 
     def _get_link_spec(value: _RawVSColumnSpec | _RawVSJoinInvColumnSpec) -> VisualLinkSpec | None:
-        return None if (ls := value.get("link_spec")) is None else VisualLinkSpec.from_raw(ls)
-
-    def _to_vs(
-        column_spec: ColumnSpec | None,
-    ) -> (
-        tuple[Literal["column"], _RawVSColumnSpec]
-        | tuple[Literal["join_column"], _RawVSJoinColumnSpec]
-        | tuple[Literal["join_inv_column"], _RawVSJoinInvColumnSpec]
-        | None
-    ):
-        if column_spec is None:
+        if (ls := value.get("link_spec")) is None or _is_drilldown(ls):
             return None
+        return VisualLinkSpec.from_raw(ls)
+
+    def _to_vs(column_spec: ColumnSpec | _RawVSColumn | None) -> _RawVSColumn | None:
+        if column_spec is None or isinstance(column_spec, tuple):
+            return column_spec
 
         if (column_type := column_spec.column_type) == "column":
             raw_vs = _RawVSColumnSpec(
@@ -623,10 +919,10 @@ def _view_editor_spec(
                 raw_vs["tooltip"] = column_spec.tooltip
             return column_type, raw_vs
 
-        if column_type == "join_column" and column_spec.join_value:
+        if column_type == "join_column":
             raw_vs = _RawVSJoinColumnSpec(
                 painter_spec=_get_painter_spec(column_spec),
-                join_value=column_spec.join_value,
+                join_value=column_spec.join_value or "",
                 column_title=column_spec.column_title or "",
             )
             if column_spec.link_spec:
@@ -656,19 +952,49 @@ def _view_editor_spec(
                 raw_inv_vs["tooltip"] = column_spec.tooltip
             return column_type, raw_inv_vs
 
-        raise ValueError()
+        raise ValueError
 
     def _get_painter_spec(
         column_spec: ColumnSpec,
-    ) -> PainterName | tuple[PainterName, PainterParameters]:
-        if column_spec.parameters is None:
-            return column_spec.name
+    ) -> tuple[PainterName, PainterParameters]:
         return (column_spec.name, column_spec.parameters)
 
-    vs_column = Transform(
-        valuespec=vs_column,
-        from_valuespec=_from_vs,
-        to_valuespec=_to_vs,
+    def _from_vs_with_drilldown(value: _RawVSColumn) -> ColumnSpec | _RawVSColumn:
+        link_spec = value[1].get("link_spec")
+        # Emptied filters stay raw as well, so that validation reports them at their list
+        if isinstance(column_spec := _from_vs(value), tuple) or _has_emptied_filters(link_spec):
+            return value
+        hover = value[1].get("hover")
+        return dataclasses.replace(
+            column_spec,
+            tooltip=_hover_tooltip(hover),
+            column_link=_drilldown_link(link_spec),
+            hover_menu=_hover_menu(hover),
+        )
+
+    def _to_vs_with_drilldown(column_spec: ColumnSpec | _RawVSColumn | None) -> _RawVSColumn | None:
+        raw = _to_vs(column_spec)
+        if raw is None or not isinstance(column_spec, ColumnSpec):
+            return raw
+        if column_spec.column_link:
+            raw[1]["link_spec"] = _drilldown_link_spec(column_spec.column_link)
+        raw[1].pop("tooltip", None)
+        if (hover := _raw_hover(column_spec)) is not None:
+            raw[1]["hover"] = hover
+        return raw
+
+    vs_column = (
+        Transform(
+            valuespec=vs_column,
+            from_valuespec=_from_vs_with_drilldown,
+            to_valuespec=_to_vs_with_drilldown,
+        )
+        if with_drilldown
+        else Transform(
+            valuespec=vs_column,
+            from_valuespec=_from_vs,
+            to_valuespec=_to_vs,
+        )
     )
 
     return Dictionary(
@@ -690,7 +1016,8 @@ def _view_editor_spec(
     )
 
 
-def _column_link_choices() -> list[CascadingDropdownChoice]:
+def _column_link_choices(user_permissions: UserPermissions) -> list[CascadingDropdownChoice]:
+    visual_type = visual_type_registry["dashboards"]()
     return [
         (
             "views",
@@ -704,15 +1031,210 @@ def _column_link_choices() -> list[CascadingDropdownChoice]:
             "dashboards",
             _("Link to dashboard") + ":",
             DropdownChoice(
-                choices=visual_type_registry["dashboards"]().choices,
+                choices=visual_type.choices(visual_type.visuals(), user_permissions),
                 sorted=True,
             ),
         ),
     ]
 
 
+def _drilldown_link_choices(
+    ds_name: str, user_permissions: UserPermissions, tags: TagConfig
+) -> list[CascadingDropdownChoice]:
+    """Custom drill-downs need a filter the row can value."""
+    data_source = data_source_registry[ds_name]()
+    choices: list[CascadingDropdownChoice] = [
+        (
+            "drilldown_inherited",
+            _("Inherited"),
+            Dictionary(
+                title=_("Always filtered by the clicked item."),
+                elements=[_drilldown_target(user_permissions), ("pass_on", _drilldown_pass_on())],
+                optional_keys=[],
+            ),
+        )
+    ]
+    if filters := drilldown_filters(data_source, "views"):
+        choices.append(
+            (
+                "drilldown_custom",
+                _("Custom"),
+                Dictionary(
+                    title=_("Matching selected attributes of the clicked item."),
+                    elements=[
+                        _drilldown_target(user_permissions),
+                        (
+                            "pass_on",
+                            _drilldown_pass_on(_drilldown_filters_valuespec(filters, tags)),
+                        ),
+                    ],
+                    optional_keys=[],
+                    validate=partial(
+                        _validate_filters_reach_target,
+                        drilldown_filters(data_source, "dashboards"),
+                    ),
+                ),
+            )
+        )
+    return choices
+
+
+def _drilldown_targets(
+    target_type: ContextualLinkTargetType, user_permissions: UserPermissions
+) -> DropdownChoiceEntries:
+    if target_type == "views":
+        return view_choices(allow_empty=False)
+    dashboard_type = visual_type_registry["dashboards"]()
+    return [
+        (name, f"{title} ({name})")
+        for name, title in dashboard_type.choices(dashboard_type.visuals(), user_permissions)
+    ]
+
+
+def _drilldown_target(user_permissions: UserPermissions) -> tuple[str, ValueSpec]:
+    return (
+        "target",
+        CascadingDropdown(
+            title=_("Target page"),
+            choices=[
+                (
+                    "views",
+                    _("Link to view"),
+                    DropdownChoice(
+                        choices=_drilldown_targets("views", user_permissions), sorted=True
+                    ),
+                ),
+                (
+                    "dashboards",
+                    _("Link to dashboard"),
+                    DropdownChoice(
+                        choices=_drilldown_targets("dashboards", user_permissions), sorted=True
+                    ),
+                ),
+            ],
+        ),
+    )
+
+
+def _drilldown_pass_on(filters: ListOf | None = None) -> Dictionary:
+    """Without its filters checked, a custom drill-down saves as an inherited one."""
+    return Dictionary(
+        title=f"<b>{_('Pass on to target page')}</b>",
+        elements=[
+            *([] if filters is None else [("filters", filters)]),
+            (
+                "include_context",
+                Checkbox(label=_("Dashboard & widget filters"), default_value=True),
+            ),
+            (
+                "include_time_range",
+                Checkbox(label=_("Time range"), default_value=True),
+            ),
+        ],
+        optional_keys=["filters"],
+        default_keys=["filters"],
+    )
+
+
+def _drilldown_filters_valuespec(filters: Sequence[FilterName], tags: TagConfig) -> ListOf:
+    return ListOf(
+        valuespec=CascadingDropdown(
+            choices=[
+                (
+                    filter_name,
+                    _filter_title(filter_name),
+                    _filter_key_valuespec(filter_key(filter_name), tags),
+                )
+                for filter_name in filters
+            ],
+            orientation="horizontal",
+        ),
+        title=_("Filters from the clicked item"),
+        add_label=_("Add filter"),
+        # Distinct from the default placeholder of the enclosing column list.
+        magic="@!!",
+        allow_empty=False,
+        empty_text=_("Please add at least one filter."),
+        validate=_validate_filters,
+    )
+
+
+def _validate_filters_reach_target(
+    dashboard_filters: Sequence[FilterName], value: DictionaryModel, varprefix: str
+) -> None:
+    drilldown = cast(_RawVSDrilldown, value)
+    if drilldown["target"][0] != "dashboards":
+        return
+    for raw in drilldown["pass_on"].get("filters", []):
+        if (filter_name := _raw_filter_name(raw)) not in dashboard_filters:
+            raise MKUserError(
+                f"{varprefix}_p_pass_on_p_filters",
+                _("The filter %(filter)s works only with a view as the target page.")
+                % {"filter": _filter_title(filter_name)},
+            )
+
+
+def _filter_title(filter_name: FilterName) -> str:
+    """Prefixed with its info's title, as in the filter menu."""
+    filter_ = filter_registry[filter_name]
+    return f"{visual_info_registry[filter_.info]().title}: {str(filter_.title).strip()}"
+
+
+class _LabelKeyAutocompleterConfig(AutocompleterConfig):
+    def __init__(self, *, object_type: Literal["host", "service"]) -> None:
+        super().__init__(ident="label_key")
+        self._object_type = object_type
+
+    @property
+    @override
+    def params(self) -> AutocompleterParams:
+        return {"object_type": self._object_type, **super().params}
+
+
+def _filter_key_valuespec(key: FilterKey | None, tags: TagConfig) -> ValueSpec | None:
+    """The label key, tag group or auxiliary tag a filter needs, if any."""
+    match key:
+        case LabelKey(object_type=object_type):
+            return AjaxDropdownChoice(
+                title=_("Label key"),
+                autocompleter=_LabelKeyAutocompleterConfig(object_type=object_type),
+                validate=_validate_label_key,
+            )
+        case TagGroupKey():
+            return DropdownChoice(title=_("Tag group"), choices=tags.get_tag_group_choices())
+        case AuxTagKey():
+            return DropdownChoice(title=_("Auxiliary tag"), choices=tags.aux_tag_list.get_choices())
+        case None:
+            return None
+
+
+def _validate_label_key(value: str | None, varprefix: str) -> None:
+    if not value:
+        raise MKUserError(varprefix, _("Please enter a label key."))
+    # A label is parsed as key:value, so a colon would end the key early.
+    if ":" in value:
+        raise MKUserError(varprefix, _("A label key must not contain a colon."))
+
+
+def _validate_filters(value: Sequence[object], varprefix: str) -> None:
+    if len(set(value)) != len(value):
+        raise MKUserError(
+            varprefix,
+            _("Add each filter only once, and a label or tag filter only once per key."),
+        )
+    for max_count in exceeded_aux_tag_limits(
+        _raw_filter_name(raw) for raw in value if isinstance(raw, str | tuple)
+    ):
+        raise MKUserError(
+            varprefix, _("Add up to %(count)d auxiliary tags.") % {"count": max_count}
+        )
+
+
 def view_editor_sorter_specs(
-    ident: str, ds_name: str, painters: Sequence[ColumnSpec], user_permissions: UserPermissions
+    ident: str,  # noqa: ARG001
+    ds_name: str,
+    painters: Sequence[ColumnSpec],
+    painter_context: PainterContext,
 ) -> Dictionary:
     def _sorter_choices(
         ds_name: str, painters: Sequence[ColumnSpec]
@@ -730,13 +1252,13 @@ def view_editor_sorter_specs(
             if isinstance(p, ParameterizedSorter):
                 yield (
                     name,
-                    get_sorter_plugin_title_for_choices(p, registered_painters, user_permissions),
+                    get_sorter_plugin_title_for_choices(p, registered_painters, painter_context),
                     p.vs_parameters(active_config, painters),
                 )
             else:
                 yield (
                     name,
-                    get_sorter_plugin_title_for_choices(p, registered_painters, user_permissions),
+                    get_sorter_plugin_title_for_choices(p, registered_painters, painter_context),
                 )
 
     return Dictionary(
@@ -771,18 +1293,26 @@ def view_editor_sorter_specs(
 
 
 class PageAjaxCascadingRenderPainterParameters(AjaxPage):
-    def page(self, config: Config) -> PageResult:
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
         api_request = request.get_request()
 
-        user_permissions = UserPermissions.from_config(config, permission_registry)
+        painter_context = PainterContext(
+            config=PainterConfig.from_config(ctx.config),
+            request=ctx.request,
+            painter_options=PainterOptions.get_instance(),
+            theme=theme,
+            url_renderer=RenderLink(ctx.request, response, display_options),
+            user_permissions=ctx.user_permissions,
+        )
         if api_request["painter_type"] == "painter":
             painters = painters_of_datasource(api_request["ds_name"], user_permissions)
         elif api_request["painter_type"] == "join_painter":
             painters = join_painters_of_datasource(api_request["ds_name"], user_permissions)
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
-        vs = CascadingDropdown(choices=_painter_choices_with_params(painters, user_permissions))
+        vs = CascadingDropdown(choices=_painter_choices_with_params(painters, painter_context))
         sub_vs = self._get_sub_vs(vs, ast.literal_eval(api_request["choice_id"]))
         value = ast.literal_eval(api_request["encoded_value"])
 
@@ -799,20 +1329,42 @@ class PageAjaxCascadingRenderPainterParameters(AjaxPage):
         raise MKGeneralException("Invaild choice")
 
 
-def render_view_config(view_spec: ViewSpec, general_properties: bool = True) -> None:
+def _link_with_offered_filters(
+    link: ContextualLinkEntryConfig | None, data_source: ABCDataSource
+) -> ContextualLinkEntryConfig | None:
+    """Without the filters no longer offered, None if none is left: the editor can't show them."""
+    if link is None or not link["filters"]:
+        return link
+    offered = drilldown_filters(data_source, link["location"][0])
+    if not (filters := [f for f in link["filters"] if f["filter_id"] in offered]):
+        return None
+    return {**link, "filters": filters}
+
+
+def render_view_config(
+    view_spec: ViewSpec,
+    general_properties: bool = True,
+    *,
+    allow_browser_reload: bool,
+    config: Config,
+    with_drilldown: bool = False,
+) -> None:
+    """Render the view editor's fields; with_drilldown lets each column also drill down."""
     value = _transform_view_to_valuespec_value(view_spec)
 
     # TODO: This and the modification of the view_spec should not be here. Find a better place
     ds_name: str = view_spec.get("datasource", request.get_ascii_input_mandatory("datasource", ""))
     if not ds_name:
-        raise MKInternalError(_("No datasource defined."))
+        raise MKInternalError(_("No data source defined."))
     if ds_name not in data_source_registry:
-        raise MKInternalError(_("The given datasource is not supported."))
+        raise MKInternalError(_("The given data source is not supported."))
 
     value["datasource"] = ds_name
 
     if general_properties:
-        view_editor_general_properties(ds_name).render_input("view", value.get("view"))
+        view_editor_general_properties(
+            ds_name, allow_browser_reload=allow_browser_reload
+        ).render_input("view", value.get("view"))
 
     if _is_inventory_datasource(ds_name):
         view_inventory_join_macros(
@@ -820,16 +1372,41 @@ def render_view_config(view_spec: ViewSpec, general_properties: bool = True) -> 
             [h.table.columns for h in inv_display_hints if isinstance(h.table, TableWithView)],
         ).render_input("macros", value.get("inventory_join_macros"))
 
-    user_permissions = UserPermissions.from_config(active_config, permission_registry)
-    vs_columns = view_editor_column_spec("columns", ds_name, user_permissions)
-    vs_columns.render_input("columns", value["columns"])
+    painter_context = PainterContext(
+        config=PainterConfig.from_config(config),
+        request=request,
+        painter_options=PainterOptions.get_instance(),
+        theme=theme,
+        url_renderer=RenderLink(request, response, display_options),
+        user_permissions=UserPermissions.from_config(config, all_permissions()),
+    )
+    if not with_drilldown:
+        vs_columns = view_editor_column_spec("columns", ds_name, painter_context)
+        vs_columns.render_input("columns", value["columns"])
+    else:
+        vs_columns = view_editor_column_spec(
+            "columns", ds_name, painter_context, with_drilldown=True
+        )
+        data_source = data_source_registry[ds_name]()
+        vs_columns.render_input(
+            "columns",
+            {
+                "columns": [
+                    dataclasses.replace(
+                        column,
+                        column_link=_link_with_offered_filters(column.column_link, data_source),
+                    )
+                    for column in value["columns"]["columns"]
+                ]
+            },
+        )
 
     vs_sorting = view_editor_sorter_specs(
-        "sorting", ds_name, value["columns"]["columns"], user_permissions
+        "sorting", ds_name, value["columns"]["columns"], painter_context
     )
     vs_sorting.render_input("sorting", value["sorting"])
 
-    vs_grouping = view_editor_grouping_spec("grouping", ds_name, user_permissions)
+    vs_grouping = view_editor_grouping_spec("grouping", ds_name, painter_context)
     vs_grouping.render_input("grouping", value["grouping"])
 
 
@@ -841,7 +1418,14 @@ def _transform_view_to_valuespec_value(view: ViewSpec) -> dict[str, Any]:
     value: dict[str, Any] = {**view}
     value["view"] = {}  # Several global variables are put into a sub-dict
     # Only copy our known keys. Reporting element, etc. might have their own keys as well
-    for key in ["datasource", "browser_reload", "layout", "num_columns", "column_headers"]:
+    for key in [
+        "datasource",
+        "browser_reload",
+        "layout",
+        "num_columns",
+        "column_headers",
+        "row_limit",
+    ]:
         if key in value:
             value["view"][key] = value[key]
 
@@ -869,31 +1453,28 @@ def _transform_view_to_valuespec_value(view: ViewSpec) -> dict[str, Any]:
     return value
 
 
-def _transform_valuespec_value_to_view(ident, attrs):
-    # Transform some valuespec specific options to legacy view format.
-    # We do not want to change the view data structure at the moment.
-
+def _update_view_with_valuespec_values(
+    view: ViewSpec | ViewDashletConfig, ident: str, attrs: dict[str, Any]
+) -> None:
+    """Transform valuespec values into view structure"""
     if ident == "view":
         options = attrs.pop("options", [])
         if options:
             for option, _title in view_editor_options():
-                attrs[option] = option in options
-
-        return attrs
+                view[option] = option in options
+        view.update(attrs)  # type: ignore[typeddict-item]
 
     if ident == "sorting":
-        return {"sorters": [SorterSpec(*s) for s in attrs["sorters"]]}
+        view["sorters"] = [SorterSpec(*s) for s in attrs["sorters"]]
 
     if ident == "grouping":
-        return {"group_painters": attrs["grouping"]}
+        view["group_painters"] = attrs["grouping"]
 
     if ident == "columns":
-        return {"painters": attrs["columns"]}
+        view["painters"] = attrs["columns"]
 
     if ident == "macros":
-        return {"inventory_join_macros": {"macros": attrs["macros"]}}
-
-    return {ident: attrs}
+        view["inventory_join_macros"] = InventoryJoinMacrosSpec({"macros": attrs["macros"]})
 
 
 # Extract properties of view from HTML variables and construct
@@ -901,21 +1482,64 @@ def _transform_valuespec_value_to_view(ident, attrs):
 #
 # old_view is the old view dict which might be loaded from storage.
 # view is the new dict object to be updated.
-def create_view_from_valuespec(old_view, view):
-    ds_name = old_view.get("datasource", request.var("datasource"))
+def create_view_from_valuespec[T: (ViewSpec, ViewDashletConfig)](
+    old_view: T, view: T, *, allow_browser_reload: bool, config: Config
+) -> T:
+    return _create_view_from_valuespec(
+        old_view,
+        view,
+        allow_browser_reload=allow_browser_reload,
+        config=config,
+        with_drilldown=False,
+    )
+
+
+def create_embedded_view_from_valuespec(
+    old_view: ViewSpec, view: ViewSpec, *, allow_browser_reload: bool, config: Config
+) -> ViewSpec:
+    """Like create_view_from_valuespec, where a column may also drill down."""
+    return _create_view_from_valuespec(
+        old_view,
+        view,
+        allow_browser_reload=allow_browser_reload,
+        config=config,
+        with_drilldown=True,
+    )
+
+
+def _create_view_from_valuespec[T: (ViewSpec, ViewDashletConfig)](
+    old_view: T, view: T, *, allow_browser_reload: bool, config: Config, with_drilldown: bool
+) -> T:
+    ds_name = old_view.get("datasource") or request.get_ascii_input_mandatory("datasource")
     view["datasource"] = ds_name
 
-    def update_view(ident, vs):
+    def update_view(ident: str, vs: Dictionary) -> None:
         attrs = vs.from_html_vars(ident)
         vs.validate_value(attrs, ident)
-        view.update(_transform_valuespec_value_to_view(ident, attrs))
+        _update_view_with_valuespec_values(view, ident, attrs)
 
-    user_permissions = UserPermissions.from_config(active_config, permission_registry)
-    update_view("view", view_editor_general_properties(ds_name))
-    update_view("columns", view_editor_column_spec("columns", ds_name, user_permissions))
-    update_view("grouping", view_editor_grouping_spec("grouping", ds_name, user_permissions))
+    painter_context = PainterContext(
+        config=PainterConfig.from_config(config),
+        request=request,
+        painter_options=PainterOptions.get_instance(),
+        theme=theme,
+        url_renderer=RenderLink(request, response, display_options),
+        user_permissions=UserPermissions.from_config(config, all_permissions()),
+    )
     update_view(
-        "sorting", view_editor_sorter_specs("sorting", ds_name, view["painters"], user_permissions)
+        "view", view_editor_general_properties(ds_name, allow_browser_reload=allow_browser_reload)
+    )
+
+    vs_columns = view_editor_column_spec(
+        "columns", ds_name, painter_context, with_drilldown=with_drilldown
+    )
+    columns = vs_columns.from_html_vars("columns")
+    vs_columns.validate_value(columns, "columns")
+    _update_view_with_valuespec_values(view, "columns", columns)
+
+    update_view("grouping", view_editor_grouping_spec("grouping", ds_name, painter_context))
+    update_view(
+        "sorting", view_editor_sorter_specs("sorting", ds_name, view["painters"], painter_context)
     )
 
     if _is_inventory_datasource(ds_name):
@@ -927,17 +1551,19 @@ def create_view_from_valuespec(old_view, view):
             ),
         )
 
+    view["modified_at"] = dt.datetime.now(dt.UTC).isoformat()
+
     return view
 
 
 def _painter_choices(
-    painters: Mapping[str, Painter], user_permissions: UserPermissions
+    painters: Mapping[str, InternalPainter], painter_context: PainterContext
 ) -> DropdownChoiceEntries:
-    return [(c[0], c[1]) for c in _painter_choices_with_params(painters, user_permissions)]
+    return [(c[0], c[1]) for c in _painter_choices_with_params(painters, painter_context)]
 
 
 def _painter_choices_with_params(
-    painters: Mapping[str, Painter], user_permissions: UserPermissions
+    painters: Mapping[str, InternalPainter], painter_context: PainterContext
 ) -> list[CascadingDropdownChoice]:
     registered_painters = all_painters(active_config.tags.tag_groups)
     return sorted(
@@ -945,9 +1571,9 @@ def _painter_choices_with_params(
             (
                 name,
                 _get_painter_plugin_title_for_choices(
-                    painter, registered_painters, user_permissions
+                    painter, registered_painters, painter_context
                 ),
-                painter.parameters if painter.parameters else None,
+                painter.parameters(painter_context),
             )
             for name, painter in painters.items()
         ),
@@ -956,65 +1582,28 @@ def _painter_choices_with_params(
 
 
 def _get_painter_plugin_title_for_choices(
-    plugin: Painter,
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    plugin: InternalPainter,
+    registered_painters: Mapping[str, InternalPainter],
+    painter_context: PainterContext,
 ) -> str:
-    dummy_cell = Cell(ColumnSpec(plugin.ident), None, registered_painters, user_permissions)
-    return f"{_get_info_title(plugin)}: {plugin.list_title(dummy_cell)}"
+    dummy_cell = Cell(ColumnSpec(plugin.ident), None, registered_painters, painter_context, None)
+    return (
+        f"{_get_info_title(plugin)}: {plugin.list_title(dummy_cell, dummy_cell.painter_context())}"
+    )
 
 
 def get_sorter_plugin_title_for_choices(
     plugin: Sorter,
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    registered_painters: Mapping[str, InternalPainter],
+    painter_context: PainterContext,
 ) -> str:
-    dummy_cell = Cell(ColumnSpec(plugin.ident), None, registered_painters, user_permissions)
+    dummy_cell = Cell(ColumnSpec(plugin.ident), None, registered_painters, painter_context, None)
     title: str
-    if callable(plugin.title):
-        title = plugin.title(dummy_cell)
-    else:
-        title = plugin.title
+    title = plugin.title(dummy_cell) if callable(plugin.title) else plugin.title
     return f"{_get_info_title(plugin)}: {title}"
 
 
-def _dummy_view_spec() -> ViewSpec:
-    # Just some dummy view to make the query() method callable. We'll review this for a cleanup.
-    return ViewSpec(
-        {
-            "browser_reload": 30,
-            "column_headers": "pergroup",
-            "datasource": "hosts",
-            "description": "",
-            "group_painters": [],
-            "hidden": False,
-            "hidebutton": False,
-            "layout": "table",
-            "mustsearch": False,
-            "name": "allhosts",
-            "num_columns": 3,
-            "owner": UserId.builtin(),
-            "painters": [],
-            "play_sounds": False,
-            "public": True,
-            "sorters": [],
-            "title": "",
-            "topic": "overview",
-            "sort_index": 20,
-            "icon": "folder",
-            "user_sortable": True,
-            "single_infos": [],
-            "context": {},
-            "link_from": {},
-            "add_context_to_title": True,
-            "is_show_more": False,
-            "packaged": False,
-            "main_menu_search_terms": [],
-        }
-    )
-
-
-def _get_info_title(plugin: Painter | Sorter) -> str:
+def _get_info_title(plugin: InternalPainter | Sorter) -> str:
     # TODO: Cleanup the special case for sites. How? Add an info for it?
     if plugin.columns == ["site"]:
         return _("Site")
@@ -1027,28 +1616,24 @@ def _get_info_title(plugin: Painter | Sorter) -> str:
     )
 
 
-def infos_needed_by_plugin(plugin: Painter | Sorter, add_columns: list | None = None) -> set[str]:
+def infos_needed_by_plugin(
+    plugin: InternalPainter | Sorter, add_columns: list | None = None
+) -> set[str]:
     if add_columns is None:
         add_columns = []
 
     return {c.split("_", 1)[0] for c in plugin.columns if c != "site" and c not in add_columns}
 
 
-def sorters_of_datasource(ds_name: str, user_permissions: UserPermissions) -> Mapping[str, Sorter]:
-    return _allowed_for_datasource(all_sorters(active_config), ds_name, user_permissions)
+def sorters_of_datasource(ds_name: str) -> Mapping[str, Sorter]:
+    return _allowed_for_datasource(all_sorters(active_config.tags.tag_groups), ds_name)
 
 
-def painters_of_datasource(
-    ds_name: str, user_permissions: UserPermissions
-) -> Mapping[str, Painter]:
-    return _allowed_for_datasource(
-        all_painters(active_config.tags.tag_groups), ds_name, user_permissions
-    )
+def painters_of_datasource(ds_name: str) -> Mapping[str, InternalPainter]:
+    return _allowed_for_datasource(all_painters(active_config.tags.tag_groups), ds_name)
 
 
-def join_painters_of_datasource(
-    ds_name: str, user_permissions: UserPermissions
-) -> Mapping[str, Painter]:
+def join_painters_of_datasource(ds_name: str) -> Mapping[str, InternalPainter]:
     datasource = data_source_registry[ds_name]()
     if datasource.join is None:
         return {}  # no joining with this datasource
@@ -1060,7 +1645,7 @@ def join_painters_of_datasource(
     )
 
     # Filter out painters associated with the "join source" datasource
-    join_painters: dict[str, Painter] = {}
+    join_painters: dict[str, InternalPainter] = {}
     for key, val in join_painters_unfiltered.items():
         if key not in painters:
             join_painters[key] = val
@@ -1070,8 +1655,8 @@ def join_painters_of_datasource(
 
 @overload
 def _allowed_for_datasource(
-    collection: Mapping[str, type[Painter]], ds_name: str, user_permissions: UserPermissions
-) -> Mapping[str, Painter]: ...
+    collection: Mapping[str, InternalPainter], ds_name: str
+) -> Mapping[str, InternalPainter]: ...
 
 
 @overload
@@ -1083,32 +1668,16 @@ def _allowed_for_datasource(
 # Filters a list of sorters or painters and decides which of
 # those are available for a certain data source
 def _allowed_for_datasource(
-    collection: Mapping[str, type[Painter]] | Mapping[str, Sorter],
+    collection: Mapping[str, InternalPainter] | Mapping[str, Sorter],
     ds_name: str,
-    user_permissions: UserPermissions,
-) -> Mapping[str, Sorter | Painter]:
+) -> Mapping[str, Sorter | InternalPainter]:
     datasource: ABCDataSource = data_source_registry[ds_name]()
     infos_available: set[str] = set(datasource.infos)
     add_columns: list[ColumnName] = datasource.add_columns
     unsupported_columns: list[ColumnName] = datasource.unsupported_columns
 
-    allowed: dict[str, Sorter | Painter] = {}
-    plugin: Sorter | Painter
-    for name, instance in collection.items():
-        if isinstance(instance, Sorter):
-            plugin = instance
-        elif issubclass(instance, Painter):
-            plugin = instance(
-                config=active_config,
-                request=request,
-                painter_options=PainterOptions.get_instance(),
-                theme=theme,
-                url_renderer=RenderLink(request, response, display_options),
-                user_permissions=user_permissions,
-            )
-        else:
-            raise TypeError(f"Unexpected instance type ({type(instance)}): {instance}")
-
+    allowed: dict[str, Sorter | InternalPainter] = {}
+    for name, plugin in collection.items():
         if any(column in plugin.columns for column in unsupported_columns):
             continue
         infos_needed = infos_needed_by_plugin(plugin, add_columns)

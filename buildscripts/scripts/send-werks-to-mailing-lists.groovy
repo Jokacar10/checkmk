@@ -2,14 +2,14 @@
 
 /// file: send-werks-to-mailing-lists.groovy
 
-def validate_parameters(send_werk_mails, add_werk_git_notes) {
+void validate_parameters(send_werk_mails, add_werk_git_notes) {
     if (send_werk_mails && !add_werk_git_notes) {
         error("Sending the werk mails but not adding the git notes is dangerous: " +
             "We may re-send already published werks again.");
     }
 }
 
-def build_cmd_options_from_params(send_werk_mails, add_werk_git_notes, assume_no_mails_sent_except, werks_mail_address) {
+String build_cmd_options_from_params(send_werk_mails, add_werk_git_notes, assume_no_mails_sent_except, werks_mail_address) {
     // We let the python code fetch the git notes (and not via JJB/groovy) as this may also push the notes.
     def cmd_line = "--do-fetch-git-notes";
 
@@ -32,20 +32,21 @@ def build_cmd_options_from_params(send_werk_mails, add_werk_git_notes, assume_no
     return cmd_line;
 }
 
-def was_timer_triggered() {
-    return currentBuild.rawBuild.getCauses()[0].toString().contains('TimerTriggerCause');
+Boolean was_timer_triggered() {
+    def causes = currentBuild.getBuildCauses();
+    return causes && causes[0]._class.contains('TimerTriggerCause');
 }
 
-def main() {
+void main() {
     if (params.CUSTOM_GIT_REF != "") {
-       raise("The werk jobs are not meant to be triggered with a custom git ref to no miss any werks.");
+        raise("The werk jobs are not meant to be triggered with a custom git ref to no miss any werks.");
     }
 
     check_job_parameters([
-        "SEND_WERK_MAILS_OF_BRANCHES",
-        "SEND_WERK_MAILS",
         "ADD_WERK_GIT_NOTES",
         "ASSUME_NO_MAILS_SENT_EXCEPT",
+        "SEND_WERK_MAILS_OF_BRANCHES",
+        "SEND_WERK_MAILS",
         "WERKS_MAIL_ADDRESS",
     ]);
 
@@ -62,7 +63,7 @@ def main() {
 
     if (was_timer_triggered()) {
         println("Current job was triggered by Timer, so we need to use the production parameters.");
-        send_werk_mails_of_branches = ["master", "2.4.0", "2.3.0", "2.2.0", "2.1.0", "2.0.0"];
+        send_werk_mails_of_branches = ["master", "2.5.0", "2.4.0", "2.3.0", "2.2.0", "2.1.0", "2.0.0"];
         send_werk_mails = true;
         add_werk_git_notes = true;
         assume_no_mails_sent_except = "";
@@ -98,20 +99,14 @@ def main() {
 
     stage("Send mails") {
         inside_container(args: docker_args) {
-            withCredentials([
-                sshUserPrivateKey(
-                    credentialsId: "jenkins-gerrit-fips-compliant-ssh-key",
-                    keyFileVariable: 'keyfile',
-                    usernameVariable: 'user'
-                )
-            ]) {
-                withEnv(["GIT_SSH_COMMAND=ssh -o \"StrictHostKeyChecking no\" -i ${keyfile} -l ${user}"]) {
+            withGerritSshKey {
+                withEnv(["GIT_SSH_COMMAND=ssh -o \"StrictHostKeyChecking no\" -i ${GERRIT_SSH_KEY} -l ${GERRIT_USER}"]) {
                     dir("${checkout_dir}") {
-                        send_werk_mails_of_branches.each{branch ->
+                        send_werk_mails_of_branches.each { branch ->
                             sh("""
-                                git config --add user.name ${user};
+                                git config --add user.name ${GERRIT_USER};
                                 git config --add user.email ${JENKINS_MAIL};
-                                scripts/run-uvenv python3 -m cmk.utils.werks mail \
+                                bazel run //cmk/utils:werks_bin -- mail \
                                 ${WORKSPACE}/check_mk origin/${branch} werk_mail ${cmd_line};
                             """);
                         }

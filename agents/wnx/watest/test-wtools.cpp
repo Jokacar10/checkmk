@@ -8,6 +8,7 @@
 #include <fmt/xchar.h>
 
 #include <chrono>
+#include <cwctype>
 #include <string_view>
 #include <unordered_set>
 
@@ -218,8 +219,7 @@ protected:
 
         ScanProcessList([&](const PROCESSENTRY32 &entry) {
             names.emplace_back(ToUtf8(entry.szExeFile));
-            if (names.back() == "watest32.exe" ||
-                names.back() == "watest64.exe") {
+            if (names.back() == "watest.exe") {
                 XLOG::l.w(
                     "Suspicious '{}' pid: [{}] parent pid: [{}] current pid [{}]",
                     names.back(), entry.th32ProcessID,
@@ -233,10 +233,7 @@ protected:
         }
 
         // check that we do not have own process
-        EXPECT_TRUE(std::ranges::find(names, tgt::Is64bit()
-                                                 ? "watest64.exe"s
-                                                 : "watest32.exe"s) ==
-                    names.end());
+        EXPECT_TRUE(std::ranges::find(names, "watest.exe"s) == names.end());
         EXPECT_TRUE(std::ranges::find(names, std::string("svchost.exe")) !=
                     names.end());
     }
@@ -250,12 +247,15 @@ protected:
         tst::CreateTextFile(exe_b, "@echo start\n@call " + ToStr(exe_c));
         tst::CreateTextFile(exe_c,
                             "@echo start\n@powershell Start-Sleep 10000");
+
         return cma::tools::RunStdCommand(exe_a.wstring(),
                                          cma::tools::WaitForEnd::no)
-            .value_or(0);
+            .value_or(
+                cma::tools::ProcessInfo{.pid = 0, .exit_code = std::nullopt})
+            .pid;
     }
 
-    static [[nodiscard]] bool findProcessByPid(uint32_t pid) {
+    [[nodiscard]] static bool findProcessByPid(uint32_t pid) {
         bool found = false;
         ScanProcessList([&](const PROCESSENTRY32 &entry) {
             if (entry.th32ProcessID == pid) {
@@ -267,7 +267,7 @@ protected:
         return found;
     }
 
-    static [[nodiscard]] bool findProcessByParentPid(uint32_t pid) {
+    [[nodiscard]] static bool findProcessByParentPid(uint32_t pid) {
         bool found = false;
         ScanProcessList([&](const PROCESSENTRY32 &entry) {
             if (entry.th32ParentProcessID == pid) {
@@ -461,19 +461,13 @@ TEST(Wtools, PerfDiskCounter) {
 }
 
 TEST(Wtools, PerfTs) {
-    // Instance less Check
-    // 8154 is "Terminal Services" perf counter without instances
-    // 2066 is "Terminal Services" perf counter without instances
-    auto pos = tst::g_terminal_services_indexes.cbegin();
-    auto index = *pos;
+    // Instance less Check: "Terminal Services" is a perf object without
+    // instances. Its index differs per machine and another machine's index
+    // can be a different object here, so look it up by name.
+    const auto ts_index = FindPerfIndexInRegistry(L"Terminal Services");
+    ASSERT_TRUE(ts_index.has_value());
+    const auto index = *ts_index;
     auto perf_data = ReadPerformanceDataFromRegistry(std::to_wstring(index));
-    while (perf_data.data_ == nullptr || !FindPerfObject(perf_data, index)) {
-        // no data or data is not valid:
-        ++pos;
-        ASSERT_TRUE(pos != tst::g_terminal_services_indexes.cend());
-        index = *pos;
-        perf_data = ReadPerformanceDataFromRegistry(std::to_wstring(index));
-    }
     ASSERT_TRUE(perf_data.data_);
     EXPECT_TRUE(perf_data.len_ > 30) << "Data should be big enough";
 
@@ -556,9 +550,6 @@ TEST(Wtools, FindPerfIndexInRegistry) {
     index = perf::FindPerfIndexInRegistry(L"Terminal Services");
     ASSERT_TRUE(index.has_value());
 
-    EXPECT_NE(std::ranges::find(tst::g_terminal_services_indexes, *index),
-              tst::g_terminal_services_indexes.end());
-
     index = perf::FindPerfIndexInRegistry(L"Memory");
     ASSERT_TRUE(index.has_value());
     EXPECT_EQ(index, 4);
@@ -617,6 +608,35 @@ TEST(Wtools, UserGroupName) {
 
     cma::details::SetModus(cma::Modus::app);
     EXPECT_TRUE(GenerateCmaUserNameInGroup(L"XX").empty());
+}
+
+TEST(Wtools, GeneratePasswordHasEveryCategory) {
+    constexpr size_t length{20};
+    const auto pwd = GeneratePassword(length);
+
+    ASSERT_EQ(pwd.size(), length);
+    EXPECT_TRUE(rs::any_of(pwd, [](wchar_t c) { return ::iswupper(c) != 0; }));
+    EXPECT_TRUE(rs::any_of(pwd, [](wchar_t c) { return ::iswlower(c) != 0; }));
+    EXPECT_TRUE(rs::any_of(pwd, [](wchar_t c) { return ::iswdigit(c) != 0; }));
+    EXPECT_TRUE(rs::any_of(pwd, [](wchar_t c) { return ::iswpunct(c) != 0; }));
+}
+
+TEST(Wtools, GeneratePasswordDiffersPerCall) {
+    EXPECT_NE(GeneratePassword(20), GeneratePassword(20));
+}
+
+TEST(Wtools, CmaPasswordLength) {
+    EXPECT_EQ(CmaPasswordLength(0), 20U) << "the policy could not be read";
+    EXPECT_EQ(CmaPasswordLength(1), 20U);
+    EXPECT_EQ(CmaPasswordLength(16), 20U) << "the floor still wins";
+    EXPECT_EQ(CmaPasswordLength(20), 24U) << "the policy plus the margin";
+    EXPECT_EQ(CmaPasswordLength(252), 256U);
+    EXPECT_EQ(CmaPasswordLength(256), 256U) << "capped at PWLEN";
+}
+
+TEST(Wtools, GenerateCmaUserPasswordUsesTheLength) {
+    EXPECT_EQ(GenerateCmaUserPassword(0).size(), CmaPasswordLength(0));
+    EXPECT_EQ(GenerateCmaUserPassword(40).size(), CmaPasswordLength(40));
 }
 
 TEST(Wtools, Registry) {
@@ -756,6 +776,15 @@ TEST(Wtools, GetMultiSz) {
     EXPECT_EQ(GetMultiSzEntry(pos, end), nullptr);
 }
 
+TEST(Wtools, oemToUtf8) {
+    EXPECT_EQ(wtools::oemToUtf8("abc"), "abc");
+    EXPECT_EQ(wtools::oemToUtf8(""), "");
+    EXPECT_EQ(wtools::oemToUtf8("\x84\x94\x81 \x8E\x99\x9A \xE1", 850),
+              "äöü ÄÖÜ ß");
+    EXPECT_NE(wtools::oemToUtf8("\x84\x94\x81 \x8E\x99\x9A \xE1", 1252),
+              "äöü ÄÖÜ ß");
+}
+
 TEST(Wtools, ExecuteCommandsAsync) {
     namespace fs = std::filesystem;
     using namespace std::chrono_literals;
@@ -850,16 +879,487 @@ TEST(Wtools, MangleNameForPerfCounter) {
 }
 
 TEST(Wtools, OsInfo) {
-    const auto obtained = *GetOsInfo();
+    const auto info = GetOsInfo();
+    ASSERT_TRUE(info.has_value());
+    const auto &obtained = *info;
     EXPECT_TRUE(obtained.name.starts_with(L"Microsoft Windows"));
-    EXPECT_TRUE(obtained.name.ends_with(L"Pro") ||      // local
-                obtained.name.ends_with(L"Standard"));  // CI
+    // Any edition: only that the name is the product name alone, without
+    // the "|<windows dir>|<device>" part of WMI's Win32_OperatingSystem.Name.
+    EXPECT_GT(obtained.name.size(),
+              std::wstring_view{L"Microsoft Windows "}.size());
+    EXPECT_EQ(obtained.name.find(L'|'), std::wstring::npos);
 
     const auto num_strings = cma::tools::SplitString(obtained.version, L".");
     // 10.0.14559
+    ASSERT_GE(num_strings.size(), 3U);
     EXPECT_GE(std::stoi(num_strings[0]), 10);
     EXPECT_GE(std::stoi(num_strings[1]), 0);
     EXPECT_GE(std::stoi(num_strings[2]), 20);
+}
+
+TEST(Wtools, GetTimeAsTmBasic) {
+    const auto now = std::chrono::system_clock::now();
+    const auto result = GetTimeAsTm(now);
+
+    ASSERT_TRUE(result.has_value());
+    const auto &tm = result.value();
+
+    // Basic validation - year should be reasonable
+    EXPECT_GE(tm.tm_year, 124);  // 2024 = 124 (years since 1900)
+    EXPECT_LT(tm.tm_year, 200);  // Should be less than 2100
+
+    // Month should be in valid range (0-11)
+    EXPECT_GE(tm.tm_mon, 0);
+    EXPECT_LE(tm.tm_mon, 11);
+
+    // Day should be in valid range (1-31)
+    EXPECT_GE(tm.tm_mday, 1);
+    EXPECT_LE(tm.tm_mday, 31);
+
+    // Hour should be in valid range (0-23)
+    EXPECT_GE(tm.tm_hour, 0);
+    EXPECT_LE(tm.tm_hour, 23);
+
+    // Minute should be in valid range (0-59)
+    EXPECT_GE(tm.tm_min, 0);
+    EXPECT_LE(tm.tm_min, 59);
+
+    // Second should be in valid range (0-60, allowing for leap seconds)
+    EXPECT_GE(tm.tm_sec, 0);
+    EXPECT_LE(tm.tm_sec, 60);
+}
+
+TEST(Wtools, GetTimeAsTmEpoch) {
+    // Test with Unix epoch (January 1, 1970 00:00:00 UTC)
+    const auto epoch = std::chrono::system_clock::time_point{};
+    const auto result = GetTimeAsTm(epoch);
+
+    ASSERT_TRUE(result.has_value());
+    const auto &tm = result.value();
+
+    // Should be 1970 in local time (accounting for timezone)
+    EXPECT_EQ(tm.tm_year, 70);  // 1970 = 70 (years since 1900)
+    EXPECT_EQ(tm.tm_mon, 0);    // January = 0
+    EXPECT_EQ(tm.tm_mday, 1);   // 1st day of month
+
+    EXPECT_GE(tm.tm_hour, 0);
+    EXPECT_LE(tm.tm_hour, 23);
+}
+
+TEST(Wtools, Adapter) {
+    auto store = GetAdapterInfoStore();
+    for (const auto &entry : store) {
+        XLOG::l.i("{}: \t{}", wtools::ToUtf8(entry.first),
+                  entry.second.mac_address);
+        auto arr = cma::tools::SplitString(entry.second.mac_address, ":");
+        if (arr.size() == 8) {
+            EXPECT_TRUE(
+                rs::any_of(arr, [](const auto &e) { return e == "00"; }))
+                << entry.first << "mac is wrong" << entry.second.mac_address;
+        } else if (arr.size() == 6) {
+            EXPECT_TRUE(
+                rs::any_of(arr, [](const auto &e) { return e != "0)"; }))
+                << entry.first << "mac is wrong" << entry.second.mac_address;
+        } else {
+            FAIL() << entry.first << "mac is wrong" << entry.second.mac_address;
+        }
+    }
+    EXPECT_FALSE(store.empty());
+}
+
+static void ExpectEq(std::string const &in, std::string_view sep,
+                     std::string const &expected) {
+    EXPECT_EQ(ReplaceBlankLineWithSeparator(in, sep), expected)
+        << "Input: [" << in << "] Separator: [" << sep << "]";
+}
+
+TEST(ReplaceBlankLineWithSeparator, EmptyInput) { ExpectEq("", "---", ""); }
+
+TEST(ReplaceBlankLineWithSeparator, OnlyNewlineSingleBlankLine) {
+    // One blank line with trailing newline -> separator + newline
+    ExpectEq("\n", "---", "---\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, OnlySpacesNoTrailingNewline) {
+    // No trailing newline -> output must not end with newline
+    ExpectEq("   ", "---", "---");
+}
+
+TEST(ReplaceBlankLineWithSeparator, SpacesAndTabBlankLine) {
+    ExpectEq(" \t  \n", "...", "...\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, VerticalTabAndFormFeedAreBlank) {
+    // \v and \f are classified as space by isspace()
+    ExpectEq("\v\f\n", "***", "***\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, CarriageReturnOnlyBeforeSplit) {
+    // Line containing only '\r' (from a CRLF normalization scenario) is blank
+    ExpectEq("\r\nX\n", "---", "---\nX\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, MixedContentNoBlankLines) {
+    ExpectEq("a\nb\nc", "---", "a\nb\nc");
+}
+
+TEST(ReplaceBlankLineWithSeparator, MixedWithInternalBlankLines) {
+    ExpectEq("a\n \n\t\nb\n", "---", "a\n---\n---\nb\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, NoTrailingNewlinePreserved) {
+    ExpectEq("a\n\nb", "---", "a\n---\nb");
+}
+
+TEST(ReplaceBlankLineWithSeparator, TrailingBlankLinePreserved) {
+    ExpectEq("a\n\n", "---", "a\n---\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, MultipleConsecutiveBlankLines) {
+    ExpectEq("a\n\n\nb\n", "---", "a\n---\n---\nb\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, SeparatorCustomMultiChar) {
+    ExpectEq("X\n \nY\n", "<<<BLANK>>>", "X\n<<<BLANK>>>\nY\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, EmptySeparatorRemovesMarker) {
+    // Behavior: blank lines become empty lines (just newline retained)
+    ExpectEq("A\n \n\nB", "", "A\n\n\nB");
+}
+
+TEST(ReplaceBlankLineWithSeparator, AllBlankLinesInput) {
+    ExpectEq("\n \n\t\n", "---", "---\n---\n---\n");
+}
+
+TEST(ReplaceBlankLineWithSeparator, LastLineNonBlankNoFinalNewline) {
+    ExpectEq("A\n \nB", "---", "A\n---\nB");
+}
+
+TEST(ReplaceBlankLineWithSeparator, LastLineBlankNoFinalNewlineInInput) {
+    // Input ends with blank line without newline -> newline stripped at end
+    ExpectEq("A\n  ", "---", "A\n---");
+}
+
+TEST(ReplaceBlankLineWithSeparator, MultiPeerBlankLinesAreReplaced) {
+    const std::string input = R"(#Peers: 10
+
+Peer: time.facebook.com
+State: Active
+Time Remaining: 26301.0890449s
+Mode: 3 (Client)
+Stratum: 1 (primary reference - syncd by radio clock)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 10:17:07 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+
+Peer: time.google.com
+State: Active
+Time Remaining: 26301.2923728s
+Mode: 3 (Client)
+Stratum: 1 (primary reference - syncd by radio clock)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 10:17:07 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+
+Peer: de.pool.ntp.org
+State: Active
+Time Remaining: 21063.2289556s
+Mode: 3 (Client)
+Stratum: 2 (secondary reference - syncd by (S)NTP)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 8:49:49 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+
+Peer: time.cloudflare.com
+State: Active
+Time Remaining: 25164.9380930s
+Mode: 3 (Client)
+Stratum: 3 (secondary reference - syncd by (S)NTP)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 9:58:11 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+
+Peer: example.com
+State: Active
+Time Remaining: 31328.6701628s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+
+Peer: example.com
+State: Active
+Time Remaining: 31328.7829018s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+
+Peer: example.com
+State: Active
+Time Remaining: 31328.9080142s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+
+Peer: example.com
+State: Active
+Time Remaining: 31329.0328789s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+
+Peer: example.com
+State: Active
+Time Remaining: 31329.1577069s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+
+Peer: example.com
+State: Active
+Time Remaining: 31329.2822485s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2)";
+
+    // Expected: each blank line replaced by '---'
+    const std::string expected = R"(#Peers: 10
+---
+Peer: time.facebook.com
+State: Active
+Time Remaining: 26301.0890449s
+Mode: 3 (Client)
+Stratum: 1 (primary reference - syncd by radio clock)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 10:17:07 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+---
+Peer: time.google.com
+State: Active
+Time Remaining: 26301.2923728s
+Mode: 3 (Client)
+Stratum: 1 (primary reference - syncd by radio clock)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 10:17:07 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+---
+Peer: de.pool.ntp.org
+State: Active
+Time Remaining: 21063.2289556s
+Mode: 3 (Client)
+Stratum: 2 (secondary reference - syncd by (S)NTP)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 8:49:49 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+---
+Peer: time.cloudflare.com
+State: Active
+Time Remaining: 25164.9380930s
+Mode: 3 (Client)
+Stratum: 3 (secondary reference - syncd by (S)NTP)
+PeerPoll Interval: 15 (32768s)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: 9/30/2025 9:58:11 PM
+LastSyncError: 0x00000000 (Succeeded)
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 0
+ValidDataCounter: 8
+Reachability: 255
+---
+Peer: example.com
+State: Active
+Time Remaining: 31328.6701628s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+---
+Peer: example.com
+State: Active
+Time Remaining: 31328.7829018s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+---
+Peer: example.com
+State: Active
+Time Remaining: 31328.9080142s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+---
+Peer: example.com
+State: Active
+Time Remaining: 31329.0328789s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+---
+Peer: example.com
+State: Active
+Time Remaining: 31329.1577069s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2
+---
+Peer: example.com
+State: Active
+Time Remaining: 31329.2822485s
+Mode: 3 (Client)
+Stratum: 0 (unspecified)
+PeerPoll Interval: 0 (unspecified)
+HostPoll Interval: 15 (32768s)
+Last Successful Sync Time: (null)
+LastSyncError: 0x800705B4 (This operation returned because the timeout period expired. )
+LastSyncErrorMsgId: 0x00000000 (Succeeded)
+AuthTypeMsgId: 0x0000005A (NoAuth )
+Resolve Attempts: 7
+ValidDataCounter: 1
+Reachability: 2)";
+
+    auto output = ReplaceBlankLineWithSeparator(input, "---");
+
+    EXPECT_EQ(output, expected);
+
+    // 10 separators expected (one for each peer block)
+    size_t count = 0;
+    for (size_t pos = output.find("---"); pos != std::string::npos;
+         pos = output.find("---", pos + 3)) {
+        ++count;
+    }
+    EXPECT_EQ(count, 10u);
+
+    EXPECT_EQ(output.find("\n\n"), std::string::npos);
 }
 
 }  // namespace wtools

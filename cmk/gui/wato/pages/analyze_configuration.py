@@ -2,23 +2,28 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 """
 Provides the user with hints about his setup. Performs different
 checks and tells the user what could be improved.
 """
 
-from __future__ import annotations
-
 import dataclasses
 import time
 from collections.abc import Collection
+from typing import override
 
 import cmk.utils.paths
 from cmk.ccc import store
 from cmk.ccc.site import SiteId
+from cmk.ccc.version import Edition
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
@@ -31,12 +36,11 @@ from cmk.gui.page_menu import (
     PageMenuEntry,
     PageMenuTopic,
 )
+from cmk.gui.pages import PageContext
 from cmk.gui.table import Table, table_element
-from cmk.gui.type_defs import ActionResult, PermissionName
+from cmk.gui.type_defs import ActionResult
 from cmk.gui.user_sites import activation_sites
-from cmk.gui.utils import escaping
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import DocReference, makeactionuri
 from cmk.gui.watolib.analyze_configuration import (
     ACResultState,
     ACTestCategories,
@@ -45,6 +49,11 @@ from cmk.gui.watolib.analyze_configuration import (
     perform_tests,
 )
 from cmk.gui.watolib.mode import ModeRegistry, WatoMode
+from cmk.web.utils import escaping
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeactionuri
 
 
 def register(mode_registry: ModeRegistry) -> None:
@@ -55,26 +64,31 @@ class ModeAnalyzeConfig(WatoMode):
     _ack_path = cmk.utils.paths.var_dir / "acknowledged_bp_tests.mk"
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "analyze_config"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
-        return []
+        return ["analyze_config"]
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._logger = logger.getChild("analyze-config")
         self._acks = self._load_acknowledgements()
 
+    @override
     def _from_vars(self) -> None:
         self._show_ok = request.has_var("show_ok")
         self._show_failed = not request.has_var("hide_failed")
         self._show_ack = request.has_var("show_ack")
 
+    @override
     def title(self) -> str:
         return _("Analyze configuration")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = PageMenu(
             dropdowns=[
@@ -87,7 +101,7 @@ class ModeAnalyzeConfig(WatoMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Support diagnostics"),
-                                    icon_name="diagnostics",
+                                    icon_name=StaticIcon(IconNames.diagnostics),
                                     item=make_simple_link("wato.py?mode=diagnostics"),
                                 ),
                             ],
@@ -102,8 +116,9 @@ class ModeAnalyzeConfig(WatoMode):
         )
         return menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         test_id = request.get_str_input_mandatory("_test_id")
@@ -128,10 +143,11 @@ class ModeAnalyzeConfig(WatoMode):
             self._enable_test(test_id)
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
         return None
 
+    @override
     def page(self, config: Config) -> None:
         analyze_sites = activation_sites(config.sites)
         if not analyze_sites:
@@ -177,6 +193,7 @@ class ModeAnalyzeConfig(WatoMode):
                 css="data analyze_config",
                 sortable=False,
                 searchable=False,
+                limit=config.table_row_limit,
             ) as table:
                 for test_id, row_data in sorted(results_by_test.items(), key=lambda x: x[1].title):
                     self._show_test_row(table, test_id, row_data, site_ids)
@@ -194,8 +211,10 @@ class ModeAnalyzeConfig(WatoMode):
         html.icon_button(
             None,
             _("Toggle result details"),
-            "toggle_details",
-            onclick="cmk.wato.toggle_container('test_result_details_%s')" % test_id,
+            StaticIcon(IconNames.toggle_details),
+            click_action=ClickAction(
+                action="wato_toggle_container", arguments={"id": "test_result_details_%s" % test_id}
+            ),
         )
 
         # Disabling of test in total
@@ -204,27 +223,27 @@ class ModeAnalyzeConfig(WatoMode):
             html.icon_button(
                 makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     [
                         ("_do", "enable"),
                         ("_test_id", test_id),
                     ],
                 ),
                 _("Reenable this test"),
-                "enable_test",
+                StaticIcon(IconNames.enable_test),
             )
         else:
             html.icon_button(
                 makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     [
                         ("_do", "disable"),
                         ("_test_id", test_id),
                     ],
                 ),
                 _("Disable this test"),
-                "disable_test",
+                StaticIcon(IconNames.disable_test),
             )
 
         # assume all have the same test meta information (title, help, ...)
@@ -261,7 +280,7 @@ class ModeAnalyzeConfig(WatoMode):
                     html.icon_button(
                         makeactionuri(
                             request,
-                            transactions,
+                            transactions.get(),
                             [
                                 ("_do", "unack"),
                                 ("_site_id", result.site_id),
@@ -269,14 +288,15 @@ class ModeAnalyzeConfig(WatoMode):
                                 ("_test_id", result.test_id),
                             ],
                         ),
-                        _("Unacknowledge this test result for site %s") % site_id,
-                        "unacknowledge_test",
+                        _("Unacknowledge this test result for site %(site_id)s")
+                        % {"site_id": site_id},
+                        StaticIcon(IconNames.unacknowledge_test),
                     )
                 else:
                     html.icon_button(
                         makeactionuri(
                             request,
-                            transactions,
+                            transactions.get(),
                             [
                                 ("_do", "ack"),
                                 ("_site_id", result.site_id),
@@ -284,8 +304,9 @@ class ModeAnalyzeConfig(WatoMode):
                                 ("_test_id", result.test_id),
                             ],
                         ),
-                        _("Acknowledge this test result for site %s") % site_id,
-                        "acknowledge_test",
+                        _("Acknowledge this test result for site %(site_id)s")
+                        % {"site_id": site_id},
+                        StaticIcon(IconNames.acknowledge_test),
                     )
             else:
                 html.write_text_permissive("")
@@ -346,7 +367,7 @@ class ModeAnalyzeConfig(WatoMode):
         store.save_object_to_file(self._ack_path, acknowledgements)
 
     def _load_acknowledgements(self, lock: bool = False) -> dict[object, object]:
-        return store.load_object_from_file(self._ack_path, default={}, lock=lock)
+        return store.load_object_from_file(self._ack_path, default={}, lock=lock, debug=False)
 
 
 @dataclasses.dataclass(frozen=True)

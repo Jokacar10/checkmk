@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import hashlib
 import re
 from collections.abc import Mapping
@@ -29,7 +32,7 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     PropertyFormat,
     ResultType,
 )
-from cmk.gui.openapi.utils import EXT, ProblemException
+from cmk.gui.openapi.utils import ProblemException
 
 ETagHash = NewType("ETagHash", str)
 
@@ -39,6 +42,15 @@ def absolute_url(href: str) -> str:
         href = href.lstrip("/")
 
     return f"{request.host_url}{omd_site()}/check_mk/api/1.0/{href}"
+
+
+def versioned_absolute_url(href: str, *, host_url: str, version: str) -> str:
+    """Absolute URL for ``href`` at the given API ``version``.
+
+    Used to build followable HATEOAS link hrefs that point at the same API version the client is
+    using (e.g. ``https://host/site/check_mk/api/v1/objects/...``).
+    """
+    return f"{host_url}{omd_site()}/check_mk/api/{version}/{href.lstrip('/')}"
 
 
 def link_rel(
@@ -139,19 +151,12 @@ def expand_rel(
     return rel
 
 
-def require_etag(
-    etag: ETagHash,
-    error_details: EXT | None = None,
-) -> None:
+def require_etag(etag: ETagHash) -> None:
     """Ensure current request 'If-Match' header matches the expected ETag or is a *
 
 
     Args:
         etag: An Werkzeug ETag instance to compare the global request instance to.
-
-        error_details:
-            An optional dict, which will be communicated to the client whenever there is an
-            etag mismatch.
 
     Raises:
         ProblemException: When If-Match missing or ETag doesn't match.
@@ -164,7 +169,6 @@ def require_etag(
             HTTPStatus.PRECONDITION_REQUIRED,
             "Precondition required",
             "If-Match header required for this operation. See documentation.",
-            ext=error_details,
         )
 
     if request.if_match.contains(etag):
@@ -173,8 +177,7 @@ def require_etag(
     raise ProblemException(
         HTTPStatus.PRECONDITION_FAILED,
         "Precondition failed",
-        f"ETag didn't match. Expected {etag}. Probable cause: Object changed by another user.",
-        ext=error_details,
+        "ETag didn't match. Probable cause: Object changed by another user.",
     )
 
 
@@ -783,7 +786,13 @@ def collection_item(
     )
 
 
-def action_parameter(action, parameter, friendly_name, optional, pattern):
+def action_parameter(
+    action: str,
+    parameter: str,
+    friendly_name: str,
+    optional: bool,
+    pattern: str,
+) -> tuple[str, dict[str, str | bool]]:
     return (
         action,
         {
@@ -813,7 +822,7 @@ def hash_of_dict(dict_: Mapping[str, Any]) -> ETagHash:
 
     """
 
-    def _update(_hash_obj, _d):
+    def _update(_hash_obj: hashlib._Hash, _d: Any) -> None:
         if isinstance(_d, list | tuple):
             for value in _d:
                 _update(_hash_obj, value)

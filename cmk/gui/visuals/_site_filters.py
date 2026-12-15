@@ -3,20 +3,25 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Callable, Iterable
 from functools import partial
+from typing import override
 
 from cmk.ccc.site import SiteId
 from cmk.gui import query_filters
-from cmk.gui.config import active_config, Config
-from cmk.gui.i18n import _l
-from cmk.gui.type_defs import Choices, FilterHTTPVariables, Row
-from cmk.gui.utils.autocompleter_config import AutocompleterConfig
-from cmk.gui.utils.speaklater import LazyString
-from cmk.gui.valuespec import AutocompleterRegistry
+from cmk.gui.autocompleters import AutocompleterRegistry
+from cmk.gui.config import active_config, Config, RequestCacheConfig
+from cmk.gui.i18n import _, _l
+from cmk.gui.type_defs import FilterHTTPVariables, Row
+from cmk.web.utils.autocompleter_config import AutocompleterConfig
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.speaklater import LazyString
 
-from .filter import Filter, FilterRegistry
-from .filter.components import DualList, DynamicDropdown, FilterComponent
+from .filter import drilldowns, Filter, FilterGroup, FilterRegistry
+from .filter.components import DualList, DynamicDropdown, FilterComponent, StaticText
 
 
 def register(
@@ -35,6 +40,7 @@ def register(
             ),
             description=_l("Optional selection of a site"),
             heading_info=site_filter_heading_info,
+            drilldown=drilldowns.text("site", "site"),
         )
     )
 
@@ -46,6 +52,7 @@ def register(
             description=_l("Selection of site is enforced, use this filter for joining"),
             is_show_more=True,
             heading_info=site_filter_heading_info,
+            drilldown=drilldowns.text("site", "site"),
         )
     )
 
@@ -66,6 +73,7 @@ class SiteFilter(Filter):
         description: None | str | LazyString = None,
         is_show_more: bool = False,
         heading_info: Callable[[FilterHTTPVariables], str | None],
+        drilldown: drilldowns.Drilldown | None = None,
     ) -> None:
         super().__init__(
             ident=query_filter.ident,
@@ -76,11 +84,16 @@ class SiteFilter(Filter):
             link_columns=[],
             description=description,
             is_show_more=is_show_more,
+            group=FilterGroup.SITE,
+            drilldown=drilldown,
         )
         self.query_filter = query_filter
         self._heading_info = heading_info
 
-    def components(self) -> Iterable[FilterComponent]:
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
         yield DynamicDropdown(
             id=self.query_filter.request_vars[0],
             autocompleter=AutocompleterConfig(
@@ -89,11 +102,19 @@ class SiteFilter(Filter):
             ),
         )
 
-    def heading_info(self, value: FilterHTTPVariables) -> str | None:
+    @override
+    def heading_info(
+        self, value: FilterHTTPVariables, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> str | None:
         return self._heading_info(value)
 
+    @override
     def request_vars_from_row(self, row: Row) -> dict[str, str]:
         return {"site": row["site"]}
+
+
+def _site(row: drilldowns.RowValues) -> list[str]:
+    return [] if (site := drilldowns.value(row, "site")) is None else [site]
 
 
 def default_site_filter_heading_info(value: FilterHTTPVariables) -> str | None:
@@ -116,17 +137,24 @@ class MultipleSitesFilter(SiteFilter):
             query_filter=query_filters.Query(ident="sites", request_vars=["sites"]),
             description=_l("Associative selection of multiple sites"),
             heading_info=heading_info,
+            drilldown=drilldowns.multi_value("sites", ["site"], _site),
         )
         self._site_choices = site_choices
 
     def get_request_sites(self, value: FilterHTTPVariables) -> list[str]:
         return [x for x in value.get(self.htmlvars[0], "").strip().split("|") if x]
 
-    def components(self) -> Iterable[FilterComponent]:
-        yield DualList(
-            id=self.query_filter.request_vars[0],
-            choices=dict(self._site_choices(active_config)),
-        )
+    @override
+    def components(
+        self, _request_cache: RequestCache[RequestCacheConfig]
+    ) -> Iterable[FilterComponent]:
+        if choices := dict(self._site_choices(active_config)):
+            yield DualList(
+                id=self.query_filter.request_vars[0],
+                choices=choices,
+            )
+        else:
+            yield StaticText(text=_("There are no elements for selection."))
 
 
 def sites_autocompleter(
@@ -134,16 +162,16 @@ def sites_autocompleter(
     value: str,
     params: dict,
     sites_options: Callable[[Config], list[tuple[str, str]]],
-) -> Choices:
+) -> list[Choice]:
     """Return the matching list of dropdown choices
     Called by the webservice with the current input field value and the completions_params to get the list of choices
     """
 
-    choices: Choices = [v for v in sites_options(config) if _matches_id_or_title(value, v)]
+    choices: list[Choice] = [v for v in sites_options(config) if _matches_id_or_title(value, v)]
 
     # This part should not exists as the optional(not enforce) would better be not having the filter at all
     if not params.get("strict"):
-        empty_choice: Choices = [("", "All Sites")]
+        empty_choice: list[Choice] = [("", "All Sites")]
         choices = empty_choice + choices
     return choices
 

@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_skype_edgeauth():
+def _parameter_valuespec_skype_edgeauth() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "bad_requests",
                 Dictionary(
-                    title=_("Bad Requests Received"),
+                    title=_("Bad requests received"),
                     elements=[
                         (
                             "upper",

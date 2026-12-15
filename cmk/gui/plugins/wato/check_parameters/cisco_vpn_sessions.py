@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_cisco_vpn_sessions():
+def _item_spec_cisco_vpn_sessions() -> TextInput:
     return TextInput(
         title=_("Session type"),
         help=_(
@@ -24,7 +24,7 @@ def _item_spec_cisco_vpn_sessions():
     )
 
 
-def _parameter_valuespec_asa_svc_sessions():
+def _parameter_valuespec_asa_svc_sessions() -> Dictionary:
     return Dictionary(
         title=_("Number of active sessions"),
         elements=[
@@ -54,6 +54,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         item_spec=_item_spec_cisco_vpn_sessions,
         parameter_valuespec=_parameter_valuespec_asa_svc_sessions,
-        title=lambda: _("Cisco VPN Sessions"),
+        title=lambda: _("Cisco VPN sessions"),
     )
 )

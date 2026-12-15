@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Tuple
 
 
-def _parameter_valuespec_vm_snapshots():
+def _parameter_valuespec_vm_snapshots() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -45,6 +45,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_vm_snapshots,
-        title=lambda: _("Virtual Machine Snapshots"),
+        title=lambda: _("Virtual machine snapshots"),
     )
 )

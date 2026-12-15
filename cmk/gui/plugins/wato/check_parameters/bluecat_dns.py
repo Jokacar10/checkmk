@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.bluecat_ntp import bluecat_operstates
 from cmk.gui.plugins.wato.utils import (
@@ -13,18 +14,18 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, ListChoice
 
 
-def _parameter_valuespec_bluecat_dns():
+def _parameter_valuespec_bluecat_dns() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "oper_states",
                 Dictionary(
-                    title=_("Operations States"),
+                    title=_("Operations states"),
                     elements=[
                         (
                             "warning",
                             ListChoice(
-                                title=_("States treated as warning"),
+                                title=_("States treated as WARNING"),
                                 choices=bluecat_operstates,
                                 default_value=[2, 3, 4],
                             ),
@@ -52,6 +53,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_bluecat_dns,
-        title=lambda: _("Bluecat DNS Settings"),
+        title=lambda: _("BlueCat DNS settings"),
     )
 )

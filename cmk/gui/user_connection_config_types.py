@@ -112,6 +112,7 @@ class ActivePlugins(TypedDict, total=True):
     pager: NotRequired[SyncAttribute]
     show_mode: NotRequired[SyncAttribute]
     ui_sidebar_position: NotRequired[SyncAttribute]
+    navbar_changes_action: NotRequired[SyncAttribute]
     start_url: NotRequired[SyncAttribute]
     temperature_unit: NotRequired[SyncAttribute]
     ui_theme: NotRequired[SyncAttribute]
@@ -212,7 +213,7 @@ class SAMLUserConnectionConfig(TypedDict, total=True):
     contactgroups_mapping: ContactGroupMappingSpec
     role_membership_mapping: ROLE_MAPPING
     version: Literal["1.0.0"]
-    owned_by_site: str
+    # Edition-specific (ultimatemt): which customer's sites receive this connection.
     customer: NotRequired[str]
 
 

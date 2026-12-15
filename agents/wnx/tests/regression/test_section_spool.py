@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
+import contextlib
 import os
 import platform
 import re
@@ -44,17 +48,15 @@ def expected_output_engine():
     return expected
 
 
-@pytest.fixture(params=["yes", "no"], ids=["outdated", "not_outdated"], autouse=True)
+@pytest.fixture(params=["yes", "no"], ids=["outdated", "not_outdated"])
 def manage_spoolfile(request):
     Globals.outdated = request.param == "yes"
     testfile = "0testfile" if request.param == "yes" else "testfile"
     filename = os.path.join(user_dir, "spool", testfile)
     if platform.system() == "Windows":
         spooldir = os.path.join(user_dir, "spool")
-        try:
+        with contextlib.suppress(OSError):  # Directory may already exist.
             os.mkdir(spooldir)
-        except OSError:
-            pass  # Directory may already exist.
         with open(filename, "w") as f:
             f.write("%s" % Globals.test_message)
         # Hack the modification time 2 s back in time
@@ -68,8 +70,9 @@ def manage_spoolfile(request):
         os.unlink(filename)
 
 
-def test_section_spool(  # type: ignore[no-untyped-def]
-    request, testconfig, expected_output, actual_output, testfile
-) -> None:
+# An outdated spool file alone makes the agent send nothing at all.
+@pytest.mark.agent_output_may_be_empty
+@pytest.mark.usefixtures("testconfig", "manage_spoolfile")
+def test_section_spool(request, expected_output, actual_output, testfile) -> None:  # type: ignore[misc]
     # request.node.name gives test name
     local_test(expected_output, actual_output, testfile, request.node.name)

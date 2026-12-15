@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_jira_workflow():
+def _parameter_valuespec_jira_workflow() -> Dictionary:
     return Dictionary(
         elements=[
             (

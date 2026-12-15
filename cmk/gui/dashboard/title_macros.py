@@ -3,14 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Iterable
-from itertools import chain
+from collections.abc import Iterable, Mapping
 
 from cmk.ccc.site import SiteId
 from cmk.gui.i18n import _, _u
 from cmk.gui.sites import get_alias_of_host
 from cmk.gui.type_defs import SingleInfos, VisualContext
-from cmk.utils.macros import MacroMapping, replace_macros_in_str
+from cmk.utils.macros import replace_macros_in_str
 
 
 def macro_mapping_from_context(
@@ -19,7 +18,7 @@ def macro_mapping_from_context(
     title: str,
     default_title: str,
     **additional_macros: str,
-) -> MacroMapping:
+) -> Mapping[str, str]:
     macro_mapping = {"$DEFAULT_TITLE$": default_title}
     macro_mapping.update(
         {
@@ -62,24 +61,32 @@ def render_title_with_macros_string(
     )
 
 
+def get_title_macros(
+    single_infos: SingleInfos, additional_title_macros: Iterable[str] = ()
+) -> list[str]:
+    return [
+        "$DEFAULT_TITLE$ " + _u("(default title of the element)"),
+        *_get_title_macros_from_single_infos(single_infos),
+        *additional_title_macros,
+    ]
+
+
 def title_help_text_for_macros(
     single_infos: SingleInfos, additional_title_macros: Iterable[str]
 ) -> str:
-    available_macros = chain(
-        ["$DEFAULT_TITLE$ " + _u("(default title of the element)")],
-        _get_title_macros_from_single_infos(single_infos),
-        additional_title_macros,
-    )
+    available_macros = get_title_macros(single_infos, additional_title_macros)
     macros_as_list = (
         f"<ul>{''.join(f'<li><tt>{macro}</tt></li>' for macro in available_macros)}</ul>"
     )
-    return _("You can use the following macros to fill in the corresponding information:%s%s") % (
-        macros_as_list,
-        _(
+    return _(
+        "You can use the following macros to fill in the corresponding information:%(macros_list)s%(combine_hint)s"
+    ) % {
+        "macros_list": macros_as_list,
+        "combine_hint": _(
             'These macros can be combined with arbitrary text elements, e.g. "some text '
             '<tt>$MACRO1$</tt> -- <tt>$MACRO2$</tt>".'
         ),
-    )
+    }
 
 
 def _get_title_macros_from_single_infos(single_infos: SingleInfos) -> Iterable[str]:

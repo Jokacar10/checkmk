@@ -12,12 +12,12 @@ from itertools import chain
 from pathlib import Path
 from types import ModuleType
 
-PluginFailures = Generator[tuple[str, BaseException], None, None]
+PluginFailures = Generator[tuple[str, BaseException]]
 
 
 def load_plugins(
     package_name: str,
-) -> Generator[tuple[str, ModuleType | BaseException], None, None]:
+) -> Generator[tuple[str, ModuleType | BaseException]]:
     """Load all specified packages
 
     This function accepts a package name in Pythons dotted syntax (e.g. requests.exceptions).
@@ -122,32 +122,3 @@ def _discover_path_importables(
                 onerror=onerror,
             )
         )
-
-
-def import_plugins(
-    init_file_path: str,
-    package_name: str,
-) -> None:
-    """Import all submodules of a module, recursively
-
-    This works reliably even with relative imports happening along the chain.
-
-    Args:
-        init_file_path: Package name
-        package_name: The name of the package.
-
-    Returns:
-        Nothing.
-
-    """
-    # This is duplicated because it somehow obscures the exceptions being raised by
-    # errors while compiling modules. This implemention explicitly doesn't catch any exceptions
-    # occurring while compiling.
-    __import__(package_name)
-    package = sys.modules[package_name]
-    if module_path := getattr(package, "__path__"):
-        for _loader, plugin_name, _is_pkg in pkgutil.walk_packages(module_path):
-            importlib.import_module(f"{package_name}.{plugin_name}")
-
-    for _loader, plugin_name, _is_pkg in pkgutil.walk_packages([init_file_path]):
-        importlib.import_module(f"{package_name}.{plugin_name}")

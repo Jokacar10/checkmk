@@ -2,16 +2,16 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from __future__ import annotations
+
+# mypy: disable-error-code="type-arg"
+
 
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast, Literal, NotRequired, Required, TypedDict
+from typing import cast, Literal, NotRequired, Required, Self, TypedDict
 
-import cmk.ec.export as ec  # pylint: disable=cmk-module-layer-violation
-from cmk.gui.watolib.tags import load_all_tag_config_read_only
-from cmk.utils import password_store
-from cmk.utils.notify_types import (
+import cmk.ec.export as ec  # astrein: disable=module-layers
+from cmk.events.notify_types import (
     AckState,
     AlwaysBulkParameters,
     AsciiMailPluginName,
@@ -27,6 +27,8 @@ from cmk.utils.notify_types import (
     EmailBodyElementsType,
     EmailFromOrTo,
     EventConsoleOption,
+    ExplicitProxyAuthSpec,
+    ExplicitProxySpec,
     GroupbyType,
     HostEventType,
     IlertPluginName,
@@ -36,6 +38,8 @@ from cmk.utils.notify_types import (
     is_always_bulk,
     is_timeperiod_bulk,
     JiraPluginName,
+    JsmOperationsPluginName,
+    JsmResponder,
     MailPluginName,
     MatchRegex,
     MgmntPriorityType,
@@ -50,13 +54,13 @@ from cmk.utils.notify_types import (
     OpsGeniePriorityPValueType,
     OpsGeniePriorityStrType,
     PagerdutyPluginName,
+    PagerDutyWebhookURL,
     PluginOptions,
     ProxyUrl,
     PushoverPluginName,
     PushOverPriorityStringType,
     PushOverPriorityType,
     RegexModes,
-    RoutingKeyType,
     ServiceEventType,
     ServiceNowPluginName,
     Signl4PluginName,
@@ -68,6 +72,7 @@ from cmk.utils.notify_types import (
     SoundType,
     SpectrumPluginName,
     SplunkPluginName,
+    StructuredExplicitProxy,
     SyncDeliverySMTP,
     SysLogFacilityIntType,
     SysLogFacilityStrType,
@@ -78,9 +83,10 @@ from cmk.utils.notify_types import (
     TokenAuthCredentials,
     URLPrefix,
     UseSiteIDType,
-    WebHookUrl,
+    WebhookURL,
 )
-from cmk.utils.rulesets.ruleset_matcher import (
+from cmk.gui.watolib.tag_config_file import load_all_tag_config_read_only
+from cmk.ruleset_matcher.matcher import (
     is_tag_condition_ne,
     is_tag_condition_nor,
     is_tag_condition_or,
@@ -90,7 +96,9 @@ from cmk.utils.rulesets.ruleset_matcher import (
     TagConditionNOR,
     TagConditionOR,
 )
-from cmk.utils.tags import TagGroupID, TagID
+from cmk.ruleset_matcher.tags import TagGroupID, TagID
+from cmk.rulesets.internal.form_specs import parse_proxy_url
+from cmk.utils import password_store
 
 CheckboxState = Literal["enabled", "disabled"]
 
@@ -523,8 +531,14 @@ class CheckboxPushoverSound:
 # ----------------------------------------------------------------
 
 
+class API_SMTPAuth(TypedDict):
+    method: Literal["plaintext"]
+    user: str
+    password: API_Password
+
+
 class API_AuthValueType(CheckboxStateType, total=False):
-    value: SMTPAuthAttrs
+    value: API_SMTPAuth
 
 
 class API_EnableSyncViaSMTPAttrs(TypedDict):
@@ -563,7 +577,14 @@ class EnableSyncDeliveryViaSMTP:
         )
 
         if v["auth"]["state"] == "enabled":
-            value["auth"] = v["auth"]["value"]
+            auth = v["auth"]["value"]
+            password = APICheckmkPassword_FromPassword.from_api_request(auth["password"])
+            assert password.checkmk_password is not None
+            value["auth"] = SMTPAuthAttrs(
+                method=auth["method"],
+                user=auth["user"],
+                password=password.checkmk_password,
+            )
 
         if (encryption := v.get("encryption")) is not None:
             value["encryption"] = encryption
@@ -582,7 +603,16 @@ class EnableSyncDeliveryViaSMTP:
             }
 
             if (auth := self.value.get("auth")) is not None:
-                r["value"]["auth"] = {"state": "enabled", "value": auth}
+                r["value"]["auth"] = {
+                    "state": "enabled",
+                    "value": {
+                        "method": auth["method"],
+                        "user": auth["user"],
+                        "password": APICheckmkPassword_FromPassword.from_mk_file_format(
+                            migrated_password(auth["password"])
+                        ).api_response(),
+                    },
+                }
 
             if (encryption := self.value.get("encryption")) is not None:
                 r["value"]["encryption"] = encryption
@@ -1318,12 +1348,12 @@ class CheckboxURLPrefix:
             case None:
                 return CheckboxURLPrefixAPIValueType(state="disabled")
 
-            case ("automatic_http", None):
+            case ("automatic_http", _):
                 return CheckboxURLPrefixAPIValueType(
                     state="enabled",
                     value={"option": "automatic", "schema": "http"},
                 )
-            case ("automatic_https", None):
+            case ("automatic_https", _):
                 return CheckboxURLPrefixAPIValueType(
                     state="enabled",
                     value={"option": "automatic", "schema": "https"},
@@ -1365,8 +1395,82 @@ class HttpProxyAPIGlobal(TypedDict):
     global_proxy_id: str
 
 
+class HttpProxyAPIAuth(TypedDict):
+    user: str
+    password: API_Password
+
+
+class HttpProxyAPIManual(TypedDict):
+    option: Literal["manual"]
+    scheme: str
+    proxy_server_name: str
+    port: int
+    auth: NotRequired[HttpProxyAPIAuth]
+
+
 class HttpProxyAPIValueType(CheckboxStateType, total=False):
-    value: HttpProxyAPINoProxy | HttpProxyAPIEnvironment | HttpProxyAPIUrl | HttpProxyAPIGlobal
+    value: (
+        HttpProxyAPINoProxy
+        | HttpProxyAPIEnvironment
+        | HttpProxyAPIUrl
+        | HttpProxyAPIGlobal
+        | HttpProxyAPIManual
+    )
+
+
+def _explicit_proxy_from_url(url: str) -> StructuredExplicitProxy:
+    if (parsed := parse_proxy_url(url)) is None:
+        # The request schema rejects such URLs
+        raise ValueError("The proxy URL cannot be converted into a manual proxy configuration")
+
+    proxy_config = ExplicitProxySpec(
+        scheme=parsed.proxy["scheme"],
+        proxy_server_name=parsed.proxy["proxy_server_name"],
+        port=parsed.proxy["port"],
+    )
+    if parsed.credentials is not None:
+        user, password = parsed.credentials
+        proxy_config["auth"] = ExplicitProxyAuthSpec(
+            user=user,
+            password=(
+                "cmk_postprocessed",
+                "explicit_password",
+                (password_store.ad_hoc_password_id(), password),
+            ),
+        )
+    return "cmk_postprocessed", "explicit_proxy", proxy_config
+
+
+def _explicit_proxy_from_manual(manual: HttpProxyAPIManual) -> StructuredExplicitProxy:
+    proxy_config = ExplicitProxySpec(
+        scheme=manual["scheme"],
+        proxy_server_name=manual["proxy_server_name"],
+        port=manual["port"],
+    )
+    if (auth := manual.get("auth")) is not None:
+        password = APICheckmkPassword_FromPassword.from_api_request(auth["password"])
+        assert password.checkmk_password is not None
+        proxy_config["auth"] = ExplicitProxyAuthSpec(
+            user=auth["user"], password=password.checkmk_password
+        )
+    return "cmk_postprocessed", "explicit_proxy", proxy_config
+
+
+def _manual_from_explicit_proxy(proxy_config: ExplicitProxySpec) -> HttpProxyAPIManual:
+    manual = HttpProxyAPIManual(
+        option="manual",
+        scheme=proxy_config["scheme"],
+        proxy_server_name=proxy_config["proxy_server_name"],
+        port=proxy_config["port"],
+    )
+    if (auth := proxy_config.get("auth")) is not None:
+        manual["auth"] = HttpProxyAPIAuth(
+            user=auth["user"],
+            password=APICheckmkPassword_FromPassword.from_mk_file_format(
+                auth["password"]
+            ).api_response(),
+        )
+    return manual
 
 
 @dataclass
@@ -1380,11 +1484,17 @@ class CheckboxHttpProxy:
     @classmethod
     def from_api_request(cls, data: HttpProxyAPIValueType) -> CheckboxHttpProxy:
         match data:
+            case {"state": "disabled"}:
+                return cls()
+
             case {"state": "enabled", "value": {"option": "no_proxy"}}:
                 return cls(value=("cmk_postprocessed", "no_proxy", ""))
 
             case {"state": "enabled", "value": {"option": "url", "url": str() as url}}:
-                return cls(value=("cmk_postprocessed", "explicit_proxy", url))
+                return cls(value=_explicit_proxy_from_url(url))
+
+            case {"state": "enabled", "value": {"option": "manual"} as manual}:
+                return cls(value=_explicit_proxy_from_manual(cast(HttpProxyAPIManual, manual)))
 
             case {
                 "state": "enabled",
@@ -1396,7 +1506,7 @@ class CheckboxHttpProxy:
                 return cls(value=("cmk_postprocessed", "environment_proxy", ""))
 
             case _:
-                return cls()
+                raise ValueError("Invalid HttpProxyAPIValueType")
 
     def api_response(self) -> HttpProxyAPIValueType:
         state: CheckboxState = "disabled" if self.value is None else "enabled"
@@ -1404,18 +1514,19 @@ class CheckboxHttpProxy:
         if self.value is None:
             return r
 
-        _, option, value = self.value
-        if option == "no_proxy":
-            r["value"] = {"option": "no_proxy"}
-
-        if option == "environment_proxy":
-            r["value"] = {"option": "environment"}
-
-        if option == "explicit_proxy":
-            r["value"] = {"option": "url", "url": value}
-
-        if option == "stored_proxy":
-            r["value"] = {"option": "global", "global_proxy_id": value}
+        match self.value:
+            case (_, "no_proxy", _):
+                r["value"] = {"option": "no_proxy"}
+            case (_, "environment_proxy", _):
+                r["value"] = {"option": "environment"}
+            case (_, "explicit_proxy", str()):
+                # The endpoints convert a proxy URL before it gets here, its credentials
+                # must not be returned
+                raise TypeError("Proxy URL that is not converted")
+            case (_, "explicit_proxy", proxy_config):
+                r["value"] = _manual_from_explicit_proxy(proxy_config)
+            case (_, "stored_proxy", global_proxy_id):
+                r["value"] = {"option": "global", "global_proxy_id": global_proxy_id}
 
         return r
 
@@ -1458,7 +1569,7 @@ class AcknowledgeState:
     def api_response(self) -> AckStateAPI:
         state: CheckboxState = "disabled" if not self.value else "enabled"
         r: AckStateAPI = {"state": state}
-        if self.value is None:
+        if not self.value:
             return r
 
         if self.value["start"][0] == "integer":
@@ -1508,7 +1619,7 @@ class RecoveryStateIncident:
     def api_response(self) -> RecoveryStateIncidentAPI:
         state: CheckboxState = "disabled" if not self.value else "enabled"
         r: RecoveryStateIncidentAPI = {"state": state}
-        if self.value is None:
+        if not self.value:
             return r
 
         if self.value["start"][0] == "integer":
@@ -1560,7 +1671,7 @@ class RecoveryStateCase:
     def api_response(self) -> RecoveryStateCaseAPI:
         state: CheckboxState = "disabled" if not self.value else "enabled"
         r: RecoveryStateCaseAPI = {"state": state}
-        if self.value is None:
+        if not self.value:
             return r
 
         if self.value["start"][0] == "integer":
@@ -1624,14 +1735,15 @@ class DowntimeState:
     def api_response(self) -> DowntimeStateAPI:
         state: CheckboxState = "disabled" if not self.value else "enabled"
         r: DowntimeStateAPI = {"state": state}
-        if self.value is None:
+        if not self.value:
             return r
 
         v: DowntimeStateValue = {}
-        if self.value["start"][0] == "integer":
-            v["start_integer"] = self.value["start"][1]
-        else:
-            v["start_predefined"] = self.value["start"][1]
+        if "start" in self.value:
+            if self.value["start"][0] == "integer":
+                v["start_integer"] = self.value["start"][1]
+            else:
+                v["start_predefined"] = self.value["start"][1]
 
         if "end" in self.value:
             if self.value["end"][0] == "integer":
@@ -1878,9 +1990,6 @@ class ManagementType:
         return MgmtTypeIncidentAPI(option="incident", params=incident_params)
 
     def to_mk_file_format(self) -> MgmtTypeCaseType | MgmtTypeIncidentType | None:
-        if self.mgmt_type is None:
-            return None
-
         if self.mgmt_type == "case":
             r_case = {
                 "host_short_desc": self.host_short_desc.to_mk_file_format(),
@@ -2144,7 +2253,10 @@ class BulkOutsideTimePeriod:
 
         return r
 
-    def to_mk_file_format(self) -> AlwaysBulkParameters:
+    def to_mk_file_format(self) -> AlwaysBulkParameters | None:
+        if self.state == "disabled":
+            return None
+
         r = AlwaysBulkParameters(
             count=self.max_bulk_size,
             groupby=self.notification_bulks_based_on,
@@ -2159,7 +2271,7 @@ class BulkOutsideTimePeriod:
         return r
 
     @classmethod
-    def disabled(cls):
+    def disabled(cls) -> Self:
         return cls(
             state="disabled",
             subject_for_bulk_notifications=CheckboxWithStrValue(),
@@ -2210,6 +2322,9 @@ class CheckboxNotificationBulking:
     def from_mk_file_format(cls, data: NotifyBulkType | None) -> CheckboxNotificationBulking:
         if data is None:
             return cls()
+
+        if isinstance(data, dict):
+            data = ("always", data)  # type: ignore[unreachable]
 
         when_to_bulk, bulk_params = data
         subject_for_bulk_notifications = CheckboxWithStrValue.from_mk_file_format(
@@ -2310,12 +2425,10 @@ class CheckboxNotificationBulking:
             always_bulk_params = cast(AlwaysBulkParameters, r)
             return ("always", always_bulk_params)
 
-        r.update(
-            {
-                "timeperiod": self.bulk.time_period,
-                "bulk_outside": self.bulk.bulk_outside_timeperiod.to_mk_file_format(),
-            }
-        )
+        r["timeperiod"] = self.bulk.time_period
+        if (bulk_outside := self.bulk.bulk_outside_timeperiod.to_mk_file_format()) is not None:
+            r["bulk_outside"] = bulk_outside
+
         timeperiod_bulk_params = cast(TimeperiodBulkParameters, r)
         return ("timeperiod", timeperiod_bulk_params)
 
@@ -2328,6 +2441,23 @@ class API_ExplicitOrStore(TypedDict, total=False):
 
 class API_Password(API_ExplicitOrStore, total=False):
     password: str
+
+
+class SecretInUnknownFormat(Exception):
+    """A saved secret has a format that cannot be converted to a password"""
+
+
+def migrated_password(value: object) -> CheckmkPassword:
+    """The saved secret, which the endpoints have migrated to the password format
+
+    Raises:
+        SecretInUnknownFormat: if the secret is not in the password format
+    """
+    match value:
+        case ("cmk_postprocessed", "explicit_password" | "stored_password", (str(), str())):
+            return cast(CheckmkPassword, value)
+        case _:
+            raise SecretInUnknownFormat
 
 
 @dataclass
@@ -2369,7 +2499,11 @@ class APICheckmkPassword_FromPassword:
 
     @classmethod
     def from_mk_file_format(cls, data: CheckmkPassword | None) -> APICheckmkPassword_FromPassword:
-        return cls(checkmk_password=data)
+        """
+        Raises:
+            SecretInUnknownFormat: if the secret is not in the password format
+        """
+        return cls(checkmk_password=None if data is None else migrated_password(data))
 
     def to_mk_file_format(self) -> CheckmkPassword | None:
         return self.checkmk_password
@@ -2419,7 +2553,11 @@ class APICheckmkPassword_FromSecret:
 
     @classmethod
     def from_mk_file_format(cls, data: CheckmkPassword | None) -> APICheckmkPassword_FromSecret:
-        return cls(checkmk_password=data)
+        """
+        Raises:
+            SecretInUnknownFormat: if the secret is not in the password format
+        """
+        return cls(checkmk_password=None if data is None else migrated_password(data))
 
     def to_mk_file_format(self) -> CheckmkPassword | None:
         return self.checkmk_password
@@ -2477,51 +2615,14 @@ class APICheckmkPassword_FromKey:
 
     @classmethod
     def from_mk_file_format(cls, data: CheckmkPassword | None) -> APICheckmkPassword_FromKey:
-        return cls(checkmk_password=data)
+        """
+        Raises:
+            SecretInUnknownFormat: if the secret is not in the password format
+        """
+        return cls(checkmk_password=None if data is None else migrated_password(data))
 
     def to_mk_file_format(self) -> CheckmkPassword | None:
         return self.checkmk_password
-
-
-@dataclass
-class APIPagerDutyKeyOption:
-    option: Literal["explicit", "store"] | None = None
-    store_id: str = ""
-    key: str = ""
-
-    @classmethod
-    def from_api_request(cls, incoming: APIKey) -> APIPagerDutyKeyOption:
-        if "key" in incoming:
-            return cls(option="explicit", key=incoming["key"])
-        return cls(option="store", store_id=incoming["store_id"])
-
-    def api_response(self) -> APIKey:
-        if self.option is None:
-            return {}
-
-        r: APIKey = {"option": self.option}
-        if self.option == "explicit":
-            r["key"] = self.key
-            return r
-        r["store_id"] = self.store_id
-        return r
-
-    @classmethod
-    def from_mk_file_format(cls, data: RoutingKeyType | None) -> APIPagerDutyKeyOption:
-        if data is None:
-            return cls()
-
-        if "routing_key" in data:
-            return cls(option="explicit", key=data[1])
-        return cls(option="store", key=data[1])
-
-    def to_mk_file_format(self) -> RoutingKeyType | None:
-        if self.option is None:
-            return None
-
-        if self.option == "explicit":
-            return "routing_key", self.key
-        return "store", self.store_id
 
 
 # ----------------------------------------------------------------
@@ -2536,13 +2637,20 @@ class WebhookURLOption:
     url: str = ""
 
     @classmethod
-    def from_mk_file_format(cls, data: WebHookUrl | None) -> WebhookURLOption:
-        if data is None:
-            return cls()
-
-        if "webhook_url" in data:
-            return cls(option="explicit", url=data[1])
-        return cls(option="store", store_id=data[1])
+    def from_mk_file_format(cls, data: WebhookURL | None) -> WebhookURLOption:
+        """
+        Raises:
+            SecretInUnknownFormat: if the webhook URL is not in the password format
+        """
+        match data:
+            case None:
+                return cls()
+            case ("cmk_postprocessed", "explicit_password", (_, str() as url)):
+                return cls(option="explicit", url=url)
+            case ("cmk_postprocessed", "stored_password", (str() as store_id, _)):
+                return cls(option="store", store_id=store_id)
+            case _:
+                raise SecretInUnknownFormat
 
     @classmethod
     def from_api_request(cls, incoming: API_WebhookURL) -> WebhookURLOption:
@@ -2561,13 +2669,67 @@ class WebhookURLOption:
         r["store_id"] = self.store_id
         return r
 
-    def to_mk_file_format(self) -> WebHookUrl | None:
+    def to_mk_file_format(self) -> CheckmkPassword | None:
         if self.option is None:
             return None
 
         if self.option == "explicit":
-            return "webhook_url", self.url
-        return "store", self.store_id
+            return (
+                "cmk_postprocessed",
+                "explicit_password",
+                (password_store.ad_hoc_password_id(), self.url),
+            )
+        return "cmk_postprocessed", "stored_password", (self.store_id, "")
+
+
+# ----------------------------------------------------------------
+JsmResponderTypeAPI = Literal["user", "schedule", "escalation"]
+
+
+class API_JsmTypedResponder(TypedDict):
+    type: JsmResponderTypeAPI
+    name: str
+
+
+class CheckboxListOfTypedRespondersAPIType(CheckboxStateType, total=False):
+    value: list[API_JsmTypedResponder]
+
+
+@dataclass
+class CheckboxWithListOfTypedRespondersValues:
+    value: list[API_JsmTypedResponder] | None = None
+
+    @classmethod
+    def from_mk_file_format(
+        cls,
+        data: list[JsmResponder] | None,
+    ) -> CheckboxWithListOfTypedRespondersValues:
+        if data is None:
+            return cls()
+        return cls(
+            value=[{"type": t, "name": n} for t, n in data],
+        )
+
+    @classmethod
+    def from_api_request(
+        cls,
+        data: CheckboxListOfTypedRespondersAPIType,
+    ) -> CheckboxWithListOfTypedRespondersValues:
+        if data["state"] == "disabled":
+            return cls()
+        return cls(value=data["value"])
+
+    def api_response(self) -> CheckboxListOfTypedRespondersAPIType:
+        state: CheckboxState = "disabled" if self.value is None else "enabled"
+        r: CheckboxListOfTypedRespondersAPIType = {"state": state}
+        if self.value is not None:
+            r["value"] = self.value
+        return r
+
+    def to_mk_file_format(self) -> list[tuple[str, str]] | None:
+        if self.value is None:
+            return None
+        return [(r["type"], r["name"]) for r in self.value]
 
 
 # ----------------------------------------------------------------
@@ -2633,9 +2795,28 @@ class BasicOrTokenAuth:
 
     @classmethod
     def from_mk_file_format(cls, data: BasicAuth | TokenAuth | None) -> BasicOrTokenAuth:
-        if data is None:
-            return cls()
-        return cls(auth=data)
+        """
+        Raises:
+            SecretInUnknownFormat: if the password or token is not in the password format
+        """
+        match data:
+            case None:
+                return cls()
+            case ("auth_basic", {"username": str() as username, "password": password}):
+                return cls(
+                    auth=(
+                        "auth_basic",
+                        BasicAuthCredentials(
+                            username=username, password=migrated_password(password)
+                        ),
+                    )
+                )
+            case ("auth_token", {"token": token}):
+                return cls(
+                    auth=("auth_token", TokenAuthCredentials(token=migrated_password(token)))
+                )
+            case _:
+                raise SecretInUnknownFormat
 
     @classmethod
     def from_api_request(
@@ -2873,17 +3054,40 @@ class API_OpsGenieIssueData(TypedDict, total=False):
     extra_properties: CheckboxListOfExtraPropertiesAPIType
 
 
+class API_JsmOperationsData(TypedDict, total=False):
+    plugin_name: Required[JsmOperationsPluginName]
+    api_key: APIKey
+    disable_ssl_cert_verification: CheckboxStateType
+    http_proxy: HttpProxyAPIValueType
+    owner: CheckboxStrAPIType
+    source: CheckboxStrAPIType
+    priority: OpsGeniePriorityAPIType
+    note_while_creating: CheckboxStrAPIType
+    note_while_closing: CheckboxStrAPIType
+    desc_for_host_alerts: CheckboxStrAPIType
+    desc_for_service_alerts: CheckboxStrAPIType
+    message_for_host_alerts: CheckboxStrAPIType
+    message_for_service_alerts: CheckboxStrAPIType
+    responsible_teams: CheckboxListOfStrAPIType
+    additional_responders: CheckboxListOfTypedRespondersAPIType
+    actions: CheckboxListOfStrAPIType
+    tags: CheckboxListOfStrAPIType
+    entity: CheckboxStrAPIType
+    extra_properties: CheckboxListOfExtraPropertiesAPIType
+
+
 class API_PagerDutyData(TypedDict, total=False):
     plugin_name: Required[PagerdutyPluginName]
     integration_key: APIKey
     disable_ssl_cert_verification: CheckboxStateType
     http_proxy: HttpProxyAPIValueType
     url_prefix_for_links_to_checkmk: CheckboxURLPrefixAPIValueType
+    webhook_url: PagerDutyWebhookURL
 
 
 class API_PushOverData(TypedDict, total=False):
     plugin_name: Required[PushoverPluginName]
-    api_key: str
+    api_key: APIKey
     user_group_key: str
     url_prefix_for_links_to_checkmk: CheckboxURLPrefixAPIValueType
     http_proxy: HttpProxyAPIValueType
@@ -2983,6 +3187,7 @@ PluginType = (
     | API_IlertData
     | API_JiraData
     | API_OpsGenieIssueData
+    | API_JsmOperationsData
     | API_PagerDutyData
     | API_PushOverData
     | API_ServiceNowData

@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 from collections.abc import Callable, Sequence
 
@@ -13,8 +14,8 @@ from cmk.gui.sidebar._snapin._registry import SnapinRegistry
 from cmk.gui.type_defs import Users
 from cmk.gui.userdb import UserRolesConfigFile
 from cmk.gui.utils.roles import UserPermissions
-from cmk.gui.watolib.global_settings import load_configuration_settings
-from cmk.gui.watolib.groups import (
+from cmk.gui.watolib.config_domains import ConfigDomainGUI
+from cmk.gui.watolib.groups_io import (
     ContactGroupUsageFinderRegistry as ContactGroupUsageFinderRegistry,
 )
 
@@ -36,12 +37,10 @@ def _make_user_permissions(users: Users) -> UserPermissions:
     return UserPermissions(
         UserRolesConfigFile().load_for_reading(),
         permission_registry,
-        user_roles={
-            UserId(user_id): user["roles"] for user_id, user in userdb.load_users().items()
-        },
-        default_user_profile_roles=load_configuration_settings().get(
-            "default_user_profile", {"roles": ["user"]}
-        )["roles"],
+        user_roles={UserId(user_id): user["roles"] for user_id, user in users.items()},
+        default_user_profile_roles=ConfigDomainGUI()
+        .load()
+        .get("default_user_profile", {"roles": ["user"]})["roles"],
     )
 
 
@@ -50,35 +49,37 @@ def _register_hooks() -> None:
     args: Sequence[tuple[str, Callable]] = (
         (
             "userdb-job",
-            lambda: _auth_php._on_userdb_job(
+            lambda: _auth_php.on_userdb_job(
                 (users := userdb.load_users()), _make_user_permissions(users)
             ),
         ),
         (
             "users-saved",
-            lambda users: _auth_php._create_auth_file(
+            lambda users: _auth_php._create_auth_file(  # noqa: SLF001
                 "users-saved", users, _make_user_permissions(users)
             ),
         ),
         (
             "roles-saved",
-            lambda x: _auth_php._create_auth_file(
+            lambda x: _auth_php._create_auth_file(  # noqa: ARG005, SLF001
                 "roles-saved", (users := userdb.load_users()), _make_user_permissions(users)
             ),
         ),
         (
             "contactgroups-saved",
-            lambda x: _auth_php._create_auth_file(
+            lambda x: _auth_php._create_auth_file(  # noqa: ARG005, SLF001
                 "contactgroups-saved", (users := userdb.load_users()), _make_user_permissions(users)
             ),
         ),
         (
             "activate-changes",
-            lambda x: _auth_php._create_auth_file(
+            lambda x: _auth_php._create_auth_file(  # noqa: ARG005, SLF001
                 "activate-changes", (users := userdb.load_users()), _make_user_permissions(users)
             ),
         ),
-        ("tags-saved", lambda x: _hosttags._export_hosttags_to_php(x)),
+        # FIXME: We do some funky monkeypatching in test_tag_config_save(),
+        # so the evaluation needs to be delayed. :-/
+        ("tags-saved", lambda x: _hosttags.export_hosttags_to_php(x)),  # noqa: PLW0108
     )
     for name, func in args:
         hooks.register_builtin(name, func)

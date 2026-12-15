@@ -53,14 +53,10 @@ cfg::EventLevels LabelToEventLevel(std::string_view required_level) {
     return EventLevels::kOff;
 }
 
-void LogWatchEntry::init(std::string_view name, std::string_view level_value,
-                         cfg::EventContext context) {
-    name_ = name;
-    context_ = context;
-    level_ = LabelToEventLevel(level_value);
-
-    loaded_ = true;
-}
+LogWatchEntry::LogWatchEntry(std::string_view name,
+                             std::string_view level_value,
+                             cfg::EventContext context)
+    : name_(name), context_(context), level_(LabelToEventLevel(level_value)) {}
 
 namespace {
 std::pair<std::string, std::string> ParseLine(std::string_view line) {
@@ -96,38 +92,201 @@ std::pair<std::string, std::string> ParseLine(std::string_view line) {
     tools::AllTrim(body);
     return {name, body};
 }
-}  // namespace
 
-bool LogWatchEntry::loadFromMapNode(const YAML::Node &node) {
-    if (node.IsNull() || !node.IsDefined() || !node.IsMap()) {
-        return false;
+/// Trim leading & trailing double quotes from a std::string_view.
+/// Return none if malformed string
+/// Motivation: ymal is parsed a string with quotes, we need to remove them
+std::optional<std::string_view> TrimSurroundingQuotes(std::string_view s) {
+    if (s.empty() || s.front() != '"') {
+        return s;
     }
+    if (s.back() != '"') {
+        return std::nullopt;  // something is wrong
+    }
+    s.remove_prefix(1);
+    s.remove_suffix(1);
+    return s;
+}
+
+std::pair<std::string, std::string> ParseRegexLine(std::string_view inp) {
+    const auto line = TrimSurroundingQuotes(inp);
+    if (!line.has_value()) {
+        XLOG::l("String is malformed '{}'", inp);
+        return {};
+    }
+
+    auto name_body = tools::SplitString(std::string(*line), ":");
+    if (name_body.empty()) {
+        XLOG::l("Bad entry '{}' in logwatch section ", line);
+        return {};
+    }
+
+    auto name = name_body[0];
+    tools::AllTrim(name);
+    if (name.empty()) {
+        return {};
+    }
+
+    if (name.empty()) {
+        return {};
+    }
+
+    if (name.empty()) {
+        XLOG::d("Skipping empty entry '{}'", line);
+        return {};
+    }
+
+    auto body = name_body.size() > 1 ? name_body[1] : "";
+    tools::AllTrim(body);
+    return {name, body};
+}
+
+std::optional<std::string> ObtainString(const YAML::Node &node) {
+    if (node.IsNull() || !node.IsDefined()) {
+        return std::nullopt;
+    }
+
     try {
         YAML::Emitter emit;
         emit << node;
-        return loadFrom(emit.c_str());
+        return emit.c_str();
     } catch (const std::exception &e) {
         XLOG::l(
             "Failed to load logwatch entry from Node exception: '{}' in file '{}'",
             e.what(), wtools::ToUtf8(cfg::GetPathOfLoadedConfig()));
-        return false;
+        return std::nullopt;
+    }
+}
+
+std::optional<Interval<uint64_t>> ParseIdRange(std::string_view range) {
+    auto pair = tools::SplitString(std::string(range), "-");
+    if (pair.size() > 1) {
+        auto lo = tools::ConvertToUint64(pair[0]);
+        auto hi = tools::ConvertToUint64(pair[1]);
+        if (lo.has_value() && hi.has_value()) {
+            return Interval<uint64_t>{*lo, *hi + 1};
+        }
+    } else {
+        auto val = tools::ConvertToUint64(pair[0]);
+        if (val.has_value()) {
+            return Interval<uint64_t>{*val, *val + 1};
+        }
+    }
+
+    return std::nullopt;
+}
+}  // namespace
+
+IdsFilter::IdsFilter(std::string_view line) {
+    if (line.data() == nullptr || line.empty()) {
+        XLOG::t("Skipping logwatch filter with empty name");
+        return;
+    }
+
+    try {
+        auto [name, body] = ParseLine(line);
+        if (name.empty() || !body.contains(";;")) {
+            return;
+        }
+        name_ = name;
+        tools::StringLower(name_);
+
+        IntervalSetBuilder<uint64_t> includes_builder;
+        IntervalSetBuilder<uint64_t> excludes_builder;
+        auto table = tools::SplitString(std::string(body), ";;", 2);
+        auto includes = tools::SplitString(table[0], ";");
+        for (const auto &i : includes) {
+            const auto range = ParseIdRange(i);
+            includes_builder.add(range->lo, range->hi);
+        }
+        if (table.size() > 1) {
+            auto excludes = tools::SplitString(table[1], ";");
+            for (const auto &i : excludes) {
+                const auto range = ParseIdRange(i);
+                excludes_builder.add(range->lo, range->hi);
+            }
+        }
+        intervals_ = EventIdIntervals(includes_builder.build(),
+                                      excludes_builder.build());
+
+    } catch (const std::exception &e) {
+        XLOG::l(
+            "Failed to load logwatch ids entry '{}' exception: '{}' in file '{}'",
+            std::string(line), e.what(),
+            wtools::ToUtf8(cfg::GetPathOfLoadedConfig()));
+    }
+}
+
+TagsFilter::TagsFilter(std::string_view line) {
+    if (line.data() == nullptr || line.empty()) {
+        XLOG::t("Skipping logwatch filter with empty name");
+        return;
+    }
+
+    try {
+        const auto [name, body] = ParseLine(line);
+        if (name.empty() || !body.contains(";;")) {
+            return;
+        }
+        name_ = name;
+        tools::StringLower(name_);
+
+        auto table = tools::SplitString(std::string(body), ";;", 2);
+        auto i = tools::SplitString(table[0], ";");
+        TagDualCollection::TagCollection includes =
+            i.empty() ? std::nullopt : std::optional{i};
+        auto e = table.size() > 1 ? tools::SplitString(table[1], ";")
+                                  : std::vector<std::string>{};
+        TagDualCollection::TagCollection excludes =
+            e.empty() ? std::nullopt : std::optional{e};
+        tag_dual_collection_ = TagDualCollection(includes, excludes);
+
+    } catch (const std::exception &e) {
+        XLOG::l(
+            "Failed to load logwatch tags entry '{}' exception: '{}' in file '{}'",
+            std::string(line), e.what(),
+            wtools::ToUtf8(cfg::GetPathOfLoadedConfig()));
+    }
+}
+
+PatternFilter::PatternFilter(std::string_view line) {
+    if (line.data() == nullptr || line.empty()) {
+        XLOG::t("Skipping logwatch filter with empty name");
+        return;
+    }
+
+    try {
+        const auto [name, body] = ParseRegexLine(line);
+
+        name_ = name;
+        tools::StringLower(name_);
+        pattern_ = std::regex(
+            body, std::regex_constants::optimize | std::regex_constants::icase);
+
+    } catch (const std::exception &e) {
+        XLOG::l(
+            "Failed to load logwatch tags entry '{}' exception: '{}' in file '{}'",
+            std::string(line), e.what(),
+            wtools::ToUtf8(cfg::GetPathOfLoadedConfig()));
+        name_.clear();
+        pattern_ = std::regex();
     }
 }
 
 // For one-line encoding, example:
 // - 'Application' : crit context
-bool LogWatchEntry::loadFrom(std::string_view line) {
+std::optional<LogWatchEntry> LoadFromString(std::string_view line) {
     using cfg::EventLevels;
     if (line.data() == nullptr || line.empty()) {
         XLOG::t("Skipping logwatch entry with empty name");
-        return false;
+        return std::nullopt;
     }
 
     try {
         auto context = cfg::EventContext::hide;
         auto [name, body] = ParseLine(line);
         if (name.empty()) {
-            return false;
+            return std::nullopt;
         }
 
         auto table = tools::SplitString(std::string(body), " ");
@@ -147,29 +306,113 @@ bool LogWatchEntry::loadFrom(std::string_view line) {
                     name);
         }
 
-        init(name, level_string, context);
-        return true;
+        return LogWatchEntry(name, level_string, context);
     } catch (const std::exception &e) {
         XLOG::l(
             "Failed to load logwatch entry '{}' exception: '{}' in file '{}'",
             std::string(line), e.what(),
             wtools::ToUtf8(cfg::GetPathOfLoadedConfig()));
-        return false;
+        return std::nullopt;
     }
 }
+namespace {
+std::vector<IdsFilter> ProcessIdsLines(
+    const std::optional<YAML::Node> &log_ids) {
+    if (!log_ids.has_value()) {
+        return {};
+    }
+    std::vector<IdsFilter> filters;
+    for (const auto &l : *log_ids) {
+        const auto line = ObtainString(l);
+        if (line.has_value()) {
+            auto id = IdsFilter(*line);
+            filters.emplace_back(std::move(id));
+        }
+    }
+    return filters;
+}
+
+std::vector<TagsFilter> ProcessTagsLines(
+    const std::optional<YAML::Node> &log_tags) {
+    if (!log_tags.has_value()) {
+        return {};
+    }
+    std::vector<TagsFilter> filters;
+    for (const auto &l : *log_tags) {
+        const auto line = ObtainString(l);
+        if (line.has_value()) {
+            auto tag = TagsFilter(*line);
+            filters.emplace_back(std::move(tag));
+        }
+    }
+    return filters;
+}
+
+std::vector<PatternFilter> ProcessPatternLines(
+    const std::optional<YAML::Node> &log_patterns) {
+    if (!log_patterns.has_value()) {
+        return {};
+    }
+    std::vector<PatternFilter> patterns;
+    for (const auto &l : *log_patterns) {
+        const auto line = ObtainString(l);
+        if (line.has_value()) {
+            auto tag = PatternFilter(*line);
+            patterns.emplace_back(std::move(tag));
+        }
+    }
+    return patterns;
+}
+
+auto obtainTags(const std::optional<YAML::Node> &tags_lines) {
+    std::unordered_map<std::string, TagsFilter> tags;
+    const auto lines = ProcessTagsLines(tags_lines);
+    for (const auto &line : lines) {
+        tags.insert_or_assign(line.name(), line);
+    }
+    return tags;
+}
+
+}  // namespace
 
 void LogWatchEvent::loadConfig() {
     loadSectionParameters();
+    initLogwatchClustersMap();
     size_t count = 0;
     try {
-        auto log_array = readLogEntryArray();
+        auto log_array = readLogEntryArray(cfg::vars::kLogWatchEventLogFile);
         if (!log_array.has_value()) {
             return;
         }
         count = processLogEntryArray(*log_array);
         setupDefaultEntry();
         XLOG::d.t("Loaded [{}] entries in LogWatch", count);
+        event_filters_.id.clear();
+        {
+            auto filter_ids =
+                readLogEntryArray(cfg::vars::kLogWatchEventFilterIds);
+            auto ids = ProcessIdsLines(filter_ids);
+            for (const auto &i : ids) {
+                event_filters_.id.insert_or_assign(i.name(), i);
+            }
+        }
 
+        event_filters_.source = obtainTags(
+            readLogEntryArray(cfg::vars::kLogWatchEventFilterSources));
+        event_filters_.user =
+            obtainTags(readLogEntryArray(cfg::vars::kLogWatchEventFilterUsers));
+
+        event_filters_.pattern.clear();
+        auto pattern_lines =
+            readLogEntryArray(cfg::vars::kLogWatchEventFilterTextPattern);
+
+        if (pattern_lines.has_value()) {
+            XLOG::d("{}", YAML::Dump(*pattern_lines));
+        }
+        auto patterns = ProcessPatternLines(pattern_lines);
+        for (const auto &p : patterns) {
+            event_filters_.pattern.insert_or_assign(p.name(), p);
+        }
     } catch (const std::exception &e) {
         XLOG::l(
             "CONFIG for '{}.{}' is seriously not valid, skipping. Exception {}. Loaded {} entries",
@@ -212,32 +455,27 @@ void LogWatchEvent::loadSectionParameters() {
     }
 }
 
-std::optional<YAML::Node> LogWatchEvent::readLogEntryArray() {
-    const auto cfg = cfg::GetLoadedConfig();
-    const auto section = cfg[cfg::groups::kLogWatchEvent];
-
-    // sanity checks:
-    if (!section) {
-        XLOG::t("'{}' section absent", cfg::groups::kLogWatchEvent);
+std::optional<YAML::Node> LogWatchEvent::readLogEntryArray(
+    std::string_view name) {
+    const auto section_opt = getLogwatchSection();
+    if (!section_opt.has_value()) {
         return {};
     }
-
-    if (!section.IsMap()) {
-        XLOG::l("'{}' is not correct", cfg::groups::kLogWatchEvent);
-        return {};
-    }
+    const auto &logwatch_section = *section_opt;
 
     // get array, on success, return it
-    const auto log_array = section[cfg::vars::kLogWatchEventLogFile];
+    const auto log_array = logwatch_section[name];
     if (!log_array) {
         XLOG::t("'{}' section has no '{}' member", cfg::groups::kLogWatchEvent,
-                cfg::vars::kLogWatchEventLogFile);
+                name);
         return {};
     }
 
     if (!log_array.IsSequence()) {
-        XLOG::t("'{}' section has no '{}' member", cfg::groups::kLogWatchEvent,
-                cfg::vars::kLogWatchEventLogFile);
+        XLOG::t("'{}' section has no '{}' member {}",
+                cfg::groups::kLogWatchEvent, name,
+                YAML::Dump(logwatch_section));
+
         return {};
     }
     return log_array;
@@ -247,19 +485,102 @@ size_t LogWatchEvent::processLogEntryArray(const YAML::Node &log_array) {
     size_t count{0U};
     entries_.clear();
     for (const auto &l : log_array) {
-        LogWatchEntry lwe;
-        lwe.loadFromMapNode(l);
-        if (lwe.loaded()) {
-            ++count;
-            entries_.emplace_back(lwe);
+        const auto line = ObtainString(l);
+        if (line.has_value()) {
+            auto lwe = LoadFromString(*line);
+            if (lwe) {
+                ++count;
+                entries_.emplace_back(std::move(*lwe));
+            }
         }
     }
 
     return count;
 }
 
+std::optional<YAML::Node> LogWatchEvent::getLogwatchSection() {
+    const auto cfg = cfg::GetLoadedConfig();
+    const auto section = cfg[cfg::groups::kLogWatchEvent];
+    if (!section || !section.IsDefined() || !section.IsMap()) {
+        XLOG::t("getLogwatchSection: '{}' section is absent or not correct",
+                cfg::groups::kLogWatchEvent);
+        return {};
+    }
+    return section;
+}
+
+LogwatchClusterMap LogWatchEvent::parseClustersMap(
+    const YAML::Node &clusters_node) {
+    if (!clusters_node || !clusters_node.IsMap()) {
+        return {};
+    }
+
+    LogwatchClusterMap clusters_map;
+    clusters_map.reserve(clusters_node.size());
+
+    // Not possible to use range-based loop with structured binding as
+    // YAML::Node doesn't support it yet.
+    // Update in case YAML::Node starts providing such interface.
+    for (const auto &cluster : clusters_node) {
+        auto cluster_name = cluster.first.as<std::string>();
+        const auto &ip_list_node = cluster.second;
+
+        // Add cluster to the map even if it has no IPs
+        if (!ip_list_node || !ip_list_node.IsSequence()) {
+            clusters_map.try_emplace(cluster_name);
+            continue;
+        }
+
+        std::vector<std::string> ip_addresses;
+        ip_addresses.reserve(ip_list_node.size());
+
+        std::ranges::transform(ip_list_node, std::back_inserter(ip_addresses),
+                               [](const YAML::Node &ip_node) {
+                                   return ip_node.as<std::string>();
+                               });
+
+        clusters_map.try_emplace(std::move(cluster_name),
+                                 std::move(ip_addresses));
+    }
+
+    return clusters_map;
+}
+
+void LogWatchEvent::initLogwatchClustersMap() {
+    const auto section_opt = getLogwatchSection();
+    if (!section_opt.has_value()) {
+        return;
+    }
+    const auto &logwatch_section = *section_opt;
+
+    const auto clusters = logwatch_section[cfg::vars::kLogWatchClusters];
+    if (!clusters || !clusters.IsMap()) {
+        XLOG::t(
+            "initLogwatchClustersMap: '{}' section has no '{}' member or is not a valid map",
+            cfg::groups::kLogWatchEvent, cfg::vars::kLogWatchClusters);
+        return;
+    }
+
+    clusters_ = parseClustersMap(clusters);
+}
+
+bool LogWatchEvent::isCurrentIpInCluster(
+    const std::string &cluster_name) const {
+    const auto it = clusters_.find(cluster_name);
+    if (it == clusters_.end()) {
+        return false;
+    }
+
+    const auto &current_ip = ip();
+    if (current_ip.empty()) {
+        return false;
+    }
+
+    return std::ranges::contains(it->second, current_ip);
+}
+
 namespace {
-std::optional<size_t> FindLastEntryWithName(const LogWatchEntryVector &entries,
+std::optional<size_t> FindLastEntryWithName(const LogWatchEntries &entries,
                                             std::string_view name) {
     auto found = rs::find_if(entries.rbegin(), entries.rend(),
                              [name](auto e) { return e.name() == name; });
@@ -275,8 +596,7 @@ void LogWatchEvent::setupDefaultEntry() {
 }
 
 size_t LogWatchEvent::addDefaultEntry() {
-    entries_.emplace_back(LogWatchEntry());
-    entries_.back().init("*", "off", cfg::EventContext::hide);
+    entries_.emplace_back(LogWatchEntry("*", "off", cfg::EventContext::hide));
     return entries_.size() - 1;
 }
 
@@ -455,48 +775,107 @@ std::optional<uint64_t> GetLastPos(EvlType type, std::string_view name) {
     return {};
 }
 
+namespace {
+void PrintEvent(LogWatchLimits lwl, std::string &out,
+                const std::string_view str) {
+    if (lwl.max_line_length > 0 &&
+        static_cast<int64_t>(str.length()) >= lwl.max_line_length) {
+        out += str.substr(0, static_cast<size_t>(lwl.max_line_length));
+        out += '\n';
+    } else {
+        out += str;
+    }
+}
+
+bool TooMuch(LogWatchLimits lwl, const std::string &out, int64_t &count) {
+    if (lwl.max_size > 0 &&
+        static_cast<int64_t>(out.length()) >= lwl.max_size) {
+        return true;
+    }
+    ++count;
+    if (lwl.max_entries > 0 && count >= lwl.max_entries) {
+        return true;
+    }
+    return false;
+}
+
+bool TooLong(LogWatchLimits lwl,
+             std::chrono::time_point<std::chrono::steady_clock> start) {
+    if (lwl.timeout > 0) {
+        auto p = std::chrono::steady_clock::now();
+        auto span = std::chrono::duration_cast<std::chrono::seconds>(p - start);
+        if (span.count() > lwl.timeout) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+std::optional<T> findWithDefault(const std::unordered_map<std::string, T> &m,
+                                 std::string_view key) {
+    auto it = m.find(std::string{key});
+    if (it != m.end()) {
+        return it->second;
+    }
+    return key == "*" ? std::nullopt : findWithDefault(m, "*");
+}
+
+bool RecordAllowed(const std::string_view log_file_name,
+                   const evl::EventLogRecordBase *record,
+                   const EventFilters &filters) {
+    std::string name{log_file_name};
+    tools::StringLower(name);
+
+    if (auto ret = findWithDefault(filters.id, name); ret.has_value()) {
+        if (!ret->checkId(record->eventId())) {
+            return false;
+        }
+    }
+
+    if (auto ret = findWithDefault(filters.source, name); ret.has_value()) {
+        if (!ret->checkTag(record->source())) {
+            return false;
+        }
+    }
+
+    if (auto ret = findWithDefault(filters.user, name); ret.has_value()) {
+        auto rec_user =
+            wtools::FindUserName(record->sid()).value_or(std::wstring{});
+        return ret->checkTag(rec_user);
+    }
+
+    if (auto ret = findWithDefault(filters.pattern, name); ret.has_value()) {
+        return ret->checkTag(record->makeMessage());
+    }
+
+    return true;
+}
+}  // namespace
+
 std::pair<uint64_t, std::string> DumpEventLog(evl::EventLogBase &log,
                                               const State &state,
-                                              LogWatchLimits lwl) {
+                                              LogWatchLimits lwl,
+                                              const EventFilters &filters) {
     std::string out;
     int64_t count = 0;
     auto start = std::chrono::steady_clock::now();
     auto pos = evl::PrintEventLog(
         log, state.pos_, state.level_, state.context_, lwl.skip,
         [&out, lwl, &count, start](const std::string &str) {
-            if (lwl.max_line_length > 0 &&
-                static_cast<int64_t>(str.length()) >= lwl.max_line_length) {
-                out += str.substr(0, static_cast<size_t>(lwl.max_line_length));
-                out += '\n';
-            } else {
-                out += str;
-            }
-            if (lwl.max_size > 0 &&
-                static_cast<int64_t>(out.length()) >= lwl.max_size) {
-                return false;
-            }
-            ++count;
-            if (lwl.max_entries > 0 && count >= lwl.max_entries) {
-                return false;
-            }
-            if (lwl.timeout > 0) {
-                auto p = std::chrono::steady_clock::now();
-                auto span =
-                    std::chrono::duration_cast<std::chrono::seconds>(p - start);
-                if (span.count() > lwl.timeout) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-    );
+            PrintEvent(lwl, out, str);
+            return !TooMuch(lwl, out, count) && !TooLong(lwl, start);
+        },
+        [&filters, &state](const evl::EventLogRecordBase *record) {
+            return RecordAllowed(state.name_, record, filters);
+        });
 
     return {pos, out};
 }
 
 std::optional<std::string> ReadDataFromLog(EvlType type, State &state,
-                                           LogWatchLimits lwl) {
+                                           LogWatchLimits lwl,
+                                           const EventFilters &filters) {
     if (type == EvlType::classic && !IsEventLogInRegistry(state.name_)) {
         // we have to check registry, Windows always return success for
         // OpenLog for any even not existent log, but opens Application
@@ -528,7 +907,7 @@ std::optional<std::string> ReadDataFromLog(EvlType type, State &state,
         return "";
     }
 
-    auto [pos, out] = DumpEventLog(*log, state, lwl);
+    auto [pos, out] = DumpEventLog(*log, state, lwl, filters);
 
     if (provider::config::g_set_logwatch_pos_to_end && last_pos > pos) {
         XLOG::d.t("Skipping logwatch pos from [{}] to [{}]", pos, last_pos);
@@ -539,9 +918,11 @@ std::optional<std::string> ReadDataFromLog(EvlType type, State &state,
     return out;
 }
 
-LogWatchEntry GenerateDefaultValue() { return LogWatchEntry().withDefault(); }
+LogWatchEntry GenerateDefaultValue() {
+    return LogWatchEntry::makeDefaultEntry();
+}
 
-bool UpdateState(State &state, const LogWatchEntryVector &entries) noexcept {
+bool UpdateState(State &state, const LogWatchEntries &entries) noexcept {
     for (const auto &config_entry : entries) {
         if (tools::IsEqual(state.name_, config_entry.name())) {
             state.context_ = config_entry.context();
@@ -554,7 +935,7 @@ bool UpdateState(State &state, const LogWatchEntryVector &entries) noexcept {
     return false;
 }
 
-void UpdateStates(StateVector &states, const LogWatchEntryVector &entries,
+void UpdateStates(StateVector &states, const LogWatchEntries &entries,
                   const LogWatchEntry *dflt) {
     LogWatchEntry default_entry =
         dflt != nullptr ? *dflt : GenerateDefaultValue();
@@ -585,29 +966,67 @@ LogWatchLimits LogWatchEvent::getLogWatchLimits() const noexcept {
 }
 
 std::vector<fs::path> LogWatchEvent::makeStateFilesTable() const {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> statefiles;
-    fs::path state_dir = cfg::GetStateDir();
-    auto ip_addr = ip();
-    if (!ip_addr.empty()) {
-        auto ip_fname = MakeStateFileName(kLogWatchEventStateFileName,
-                                          kLogWatchEventStateFileExt, ip_addr);
-        if (!ip_fname.empty()) {
-            statefiles.push_back(state_dir / ip_fname);
+    const fs::path state_dir = cfg::GetStateDir();
+    std::vector<fs::path> state_files;
+
+    const auto create_state_file = [&state_dir](std::string_view identifier =
+                                                    "") {
+        auto filename = identifier.empty()
+                            ? MakeStateFileName(kLogWatchEventStateFileName,
+                                                kLogWatchEventStateFileExt)
+                            : MakeStateFileName(kLogWatchEventStateFileName,
+                                                kLogWatchEventStateFileExt,
+                                                std::string_view{identifier});
+
+        return filename.empty() ? std::nullopt
+                                : std::make_optional(state_dir / filename);
+    };
+
+    // Priority 1: Check for cluster-specific state file
+    if (const auto cluster_file =
+            rs::find_if(clusters_,
+                        [this](const auto &cluster) {
+                            return isCurrentIpInCluster(cluster.first);
+                        });
+        cluster_file != clusters_.end()) {
+        if (auto cluster_file_path = create_state_file(cluster_file->first)) {
+            state_files.push_back(cluster_file_path.value());
         }
     }
 
-    auto normal_fname = MakeStateFileName(kLogWatchEventStateFileName,
-                                          kLogWatchEventStateFileExt);
+    // Priority 2: Check for IP-specific state file
+    if (auto ip_addr = ip(); !ip_addr.empty()) {
+        if (auto single_ip_file_path = create_state_file(ip_addr)) {
+            state_files.push_back(single_ip_file_path.value());
+        }
+    }
 
-    statefiles.push_back(state_dir / normal_fname);
-    return statefiles;
+    // Priority 3: Default state file
+    if (auto default_file_path = create_state_file()) {
+        state_files.push_back(default_file_path.value());
+    }
+
+    return state_files;
+}
+
+std::optional<IdsFilter> FindIds(std ::string_view name,
+                                 std::vector<IdsFilter> &ids) {
+    if (auto it = rs::find_if(
+            ids, [name](const IdsFilter &f) { return f.name() == name; });
+        it != ids.end()) {
+        return *it;  // copy
+    }
+    return std::nullopt;
 }
 
 std::string GenerateOutputFromStates(EvlType type, StateVector &states,
-                                     LogWatchLimits lwl) {
+                                     LogWatchLimits lwl,
+                                     const EventFilters &filters) {
     std::string out;
     for (auto &state : states) {
+        if (state.name_ == "*") {
+            continue;
+        }
         switch (state.level_) {
             case cfg::EventLevels::kOff:
                 // updates position in state file for disabled log too
@@ -621,7 +1040,7 @@ std::string GenerateOutputFromStates(EvlType type, StateVector &states,
             case cfg::EventLevels::kWarn:
             case cfg::EventLevels::kCrit:
                 if (state.in_config_) {
-                    auto log_data = ReadDataFromLog(type, state, lwl);
+                    auto log_data = ReadDataFromLog(type, state, lwl, filters);
                     if (log_data.has_value()) {
                         out += "[[[" + state.name_ + "]]]\n" + *log_data;
                     } else
@@ -670,11 +1089,14 @@ std::string LogWatchEvent::makeBody() {
     UpdateStates(states, entries_, defaultEntry());
 
     // make string
-    auto out = GenerateOutputFromStates(evl_type_, states, getLogWatchLimits());
+    auto out = GenerateOutputFromStates(evl_type_, states, getLogWatchLimits(),
+                                        event_filters_);
 
     // The offsets are persisted in a statefile.
-    // Always use the first available statefile name. In case of a
-    // TCP/IP connection, this is the host-IP-specific statefile, and in
+    // Always use the first available statefile name. In case of a cluster -
+    // it is state file with cluster name,
+    // in case of single-IP address connection over TCP/IP connection,
+    // this is the host-IP-specific statefile, and in
     // case of non-TCP (test / debug run etc.) the general
     // eventstate.txt.
     const auto &statefile = statefiles.front();

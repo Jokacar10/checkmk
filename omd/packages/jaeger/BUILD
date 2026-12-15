@@ -1,7 +1,7 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mklink", "strip_prefix")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
-JAEGER_VERSION = "2.3.0"
+JAEGER_VERSION = "2.18.0"
 
 exports_files(["skel.permissions"])
 
@@ -26,6 +26,8 @@ genrule(
 	    -C $${target_path} \
 	    -f $(SRCS) \
 	    jaeger-%s-linux-amd64/jaeger
+        strip -s $@ -o $@.tmp
+        mv $@.tmp $@
     """ % JAEGER_VERSION,
     tags = ["manual"],
 )
@@ -33,11 +35,11 @@ genrule(
 genrule(
     name = "hooks",
     srcs = [
-        "@omd_packages//omd/packages/jaeger:TRACE_RECEIVE",
-        "@omd_packages//omd/packages/jaeger:TRACE_RECEIVE_ADDRESS",
-        "@omd_packages//omd/packages/jaeger:TRACE_RECEIVE_PORT",
-        "@omd_packages//omd/packages/jaeger:TRACE_JAEGER_ADMIN_PORT",
-        "@omd_packages//omd/packages/jaeger:TRACE_JAEGER_UI_PORT",
+        "//omd/packages/jaeger:TRACE_RECEIVE",
+        "//omd/packages/jaeger:TRACE_RECEIVE_ADDRESS",
+        "//omd/packages/jaeger:TRACE_RECEIVE_PORT",
+        "//omd/packages/jaeger:TRACE_JAEGER_ADMIN_PORT",
+        "//omd/packages/jaeger:TRACE_JAEGER_UI_PORT",
     ],
     outs = [
         "lib/omd/hooks/TRACE_RECEIVE",
@@ -49,11 +51,11 @@ genrule(
     cmd = """
         mkdir -p $$(realpath $(RULEDIR))/lib/omd/hooks
         cp \
-            $(execpath @omd_packages//omd/packages/jaeger:TRACE_RECEIVE) \
-            $(execpath @omd_packages//omd/packages/jaeger:TRACE_RECEIVE_ADDRESS) \
-            $(execpath @omd_packages//omd/packages/jaeger:TRACE_RECEIVE_PORT) \
-            $(execpath @omd_packages//omd/packages/jaeger:TRACE_JAEGER_ADMIN_PORT) \
-            $(execpath @omd_packages//omd/packages/jaeger:TRACE_JAEGER_UI_PORT) \
+            $(execpath //omd/packages/jaeger:TRACE_RECEIVE) \
+            $(execpath //omd/packages/jaeger:TRACE_RECEIVE_ADDRESS) \
+            $(execpath //omd/packages/jaeger:TRACE_RECEIVE_PORT) \
+            $(execpath //omd/packages/jaeger:TRACE_JAEGER_ADMIN_PORT) \
+            $(execpath //omd/packages/jaeger:TRACE_JAEGER_UI_PORT) \
             $$(realpath $(RULEDIR))/lib/omd/hooks/
     """,
     tags = ["manual"],
@@ -79,7 +81,7 @@ pkg_files(
         ":lib/omd/hooks/TRACE_RECEIVE_PORT",
     ],
     attributes = pkg_attributes(
-        mode = "0755",
+        mode = "0644",
     ),
     strip_prefix = strip_prefix.from_pkg(""),
     tags = ["manual"],
@@ -123,6 +125,14 @@ pkg_tar(
         ":skel",
         ":skel_755",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//omd:__pkg__"],
+)
+
+sh_library(
+    name = "omd_packages_jaeger_sh",
+    srcs = [
+        "skel/etc/init.d/jaeger",
+    ],
 )

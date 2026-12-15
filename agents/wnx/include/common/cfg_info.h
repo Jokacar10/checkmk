@@ -13,6 +13,7 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 #include "common/cfg_yaml.h"
 #include "common/yaml.h"
@@ -91,6 +92,16 @@ constexpr int kDefaultWinPerfTimeout = 10;  // seconds
 constexpr bool kDefaultWinPerfFork = true;
 constexpr bool kDefaultWinPerfTrace = false;
 
+/// The value that removes an entry of a merged sequence
+///
+/// Sequences of named entries, such as the winperf counters, are merged
+/// across the configuration files instead of being overridden, so a later
+/// file cannot drop what an earlier one set. It gives the name this value
+/// instead, and the marker takes the place of the entry of that name. The
+/// consumer of the sequence leaves the marker out. A file read later still
+/// wins: an entry of that name takes the marker back.
+constexpr std::string_view kDisableMarker{"$DISABLE"};
+
 // #TODO Probably deprecated
 constexpr int kDefaultAgentMaxWait = 15;  // max time agent waits for a sections
 
@@ -111,8 +122,11 @@ constexpr wchar_t kAppDataCompanyName[] = L"checkmk";
 // defines default behavior of the main thread
 constexpr bool IsOneShotMode() { return true; }
 
-constexpr const KNOWNFOLDERID &kPublicFolderId = FOLDERID_Public;
-constexpr const KNOWNFOLDERID &kWindowsFolderId = FOLDERID_Windows;
+// inline: namespace-scope constexpr references have external linkage (the
+// const-implies-internal rule doesn't apply to references), so without it
+// every including translation unit emits a duplicate definition.
+inline constexpr const KNOWNFOLDERID &kPublicFolderId = FOLDERID_Public;
+inline constexpr const KNOWNFOLDERID &kWindowsFolderId = FOLDERID_Windows;
 
 std::string GetCurrentLogFileName();
 int GetCurrentDebugLevel();

@@ -4,8 +4,6 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 """Classes used by the API for check plug-ins"""
 
-from __future__ import annotations
-
 import enum
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -131,7 +129,9 @@ class Service(_ServiceTuple):
         raise TypeError(f"'item' must be a non empty string or ommited entirely, got {item!r}")
 
     @staticmethod
-    def _parse_parameters(parameters: Mapping[str, object] | None) -> Mapping[str, object]:
+    def _parse_parameters(
+        parameters: Mapping[str, object] | None,
+    ) -> Mapping[str, object]:
         if parameters is None:
             return {}
         if isinstance(parameters, dict) and all(isinstance(k, str) for k in parameters):
@@ -207,12 +207,10 @@ class State(enum.Enum):
                     return 3
 
         # we are nice and handle ints
-        best = min(
+        return min(
             (cls(int(s)) for s in args),
             key=_sort_key,
         )
-
-        return best
 
     @classmethod
     def worst(cls, *args: State | int) -> State:
@@ -310,7 +308,8 @@ class Metric(_MetricTuple):
     def _sanitize_optionals(
         cls,
         field: str,
-        values: _OptionalPair,
+        # We're expecting _OptionalPair here, but we also deal with 3rd party bugs
+        values: _OptionalPair | object,
     ) -> tuple[_EvalableFloat | None, _EvalableFloat | None]:
         if values is None:
             return None, None
@@ -408,7 +407,7 @@ class Result(_ResultTuple):
         cls,
         **kwargs,
     ) -> Result:
-        state, summary, details = _create_result_fields(**kwargs)  # type: ignore[misc]
+        state, summary, details = _create_result_fields(**kwargs)
         return super().__new__(
             cls,
             state=state,
@@ -435,7 +434,7 @@ def _create_result_fields(
     details: str | None = None,
 ) -> tuple[State, str, str]:
     if not isinstance(state, State):
-        raise TypeError(f"'state' must be a checkmk State constant, got {state}")
+        raise TypeError(f"'state' must be a checkmk State constant, got {state!r}")
 
     for var, name in (
         (summary, "summary"),
@@ -445,9 +444,9 @@ def _create_result_fields(
         if var is None:
             continue
         if not isinstance(var, str):
-            raise TypeError(f"'{name}' must be non-empty str or None, got {var}")
+            raise TypeError(f"'{name}' must be non-empty str or None, got {var!r}")
         if not var:
-            raise ValueError(f"'{name}' must be non-empty str or None, got {var}")
+            raise ValueError(f"'{name}' must be non-empty str or None, got {var!r}")
 
     if summary:
         if notice:
@@ -509,7 +508,9 @@ class IgnoreResults:
 
     @override
     def __str__(self) -> str:
-        return self._value if isinstance(self._value, str) else repr(self._value)
+        # We're expecting self._value to be a str here, but we also deal with 3rd party bugs
+        v: object = self._value
+        return v if isinstance(v, str) else repr(v)
 
     @override
     def __eq__(self, other: object) -> bool:

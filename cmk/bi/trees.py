@@ -3,16 +3,22 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
 
-from collections.abc import Sequence
+
+from collections.abc import Mapping, Sequence
+from functools import cached_property
 from typing import Any, Literal, NamedTuple, NotRequired, override, TypedDict
 
 from marshmallow import pre_dump
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
 from cmk.bi.aggregation_functions import BIAggregationFunctionSchema
+from cmk.bi.fields import ReqConstant, ReqList, ReqNested, ReqString
 from cmk.bi.lib import (
     ABCBIAggregationFunction,
     ABCBICompiledNode,
@@ -23,17 +29,13 @@ from cmk.bi.lib import (
     BIHostSpec,
     BIHostStatusInfoRow,
     BIServiceWithFullState,
-    BIStates,
+    BIState,
     CompiledNodeKind,
     create_nested_schema_for_class,
     FrozenMarker,
     NodeComputeResult,
     NodeIdentifierInfo,
     NodeResultBundle,
-    ReqConstant,
-    ReqList,
-    ReqNested,
-    ReqString,
     RequiredBIElement,
 )
 from cmk.bi.node_vis import (
@@ -43,11 +45,10 @@ from cmk.bi.node_vis import (
 )
 from cmk.bi.rule_interface import BIRuleProperties
 from cmk.bi.schema import Schema
-from cmk.bi.type_defs import HostState
+from cmk.bi.type_defs import HostState, ServiceState
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
-from cmk.checkengine.submitters import ServiceState  # pylint: disable=cmk-module-layer-violation
-from cmk.utils.caching import instance_method_lru_cache
 from cmk.utils.servicename import ServiceName
 from cmk.utils.statename import host_state_name, service_state_name
 
@@ -104,6 +105,7 @@ class CompiledAggrTree(TypedDict):
 class BICompiledLeaf(ABCBICompiledNode):
     @override
     @classmethod
+    @override
     def kind(cls) -> CompiledNodeKind:
         return "leaf"
 
@@ -112,7 +114,7 @@ class BICompiledLeaf(ABCBICompiledNode):
         host_name: HostName,
         site_id: str,
         service_description: ServiceName | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ARG002
     ) -> None:
         super().__init__()
         self.site_id = SiteId(site_id)
@@ -153,17 +155,23 @@ class BICompiledLeaf(ABCBICompiledNode):
     ) -> list[ABCBICompiledNode]:
         return [self]
 
+    @cached_property
     @override
-    @instance_method_lru_cache()
     def required_elements(self) -> set[RequiredBIElement]:
-        return {RequiredBIElement(self.site_id, self.host_name, self.service_description)}
+        return {
+            RequiredBIElement(
+                site_id=self.site_id,
+                host_name=self.host_name,
+                service_description=self.service_description,
+            )
+        }
 
     @override
     def __str__(self) -> str:
         return f"BICompiledLeaf[Site {self.site_id}, Host: {self.host_name}, Service {self.service_description}]"
 
     @override
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"{self} / frozen: {self.frozen_marker}"
 
     @override
@@ -174,6 +182,12 @@ class BICompiledLeaf(ABCBICompiledNode):
         use_assumed: bool = False,
     ) -> NodeResultBundle | None:
         host_downtime_depth, entity = self._get_entity(bi_status_fetcher)
+        required_bi_element = RequiredBIElement(
+            site_id=self.site_id,
+            host_name=self.host_name,
+            service_description=self.service_description,
+        )
+
         if (
             entity is None
             or host_downtime_depth is None
@@ -184,20 +198,22 @@ class BICompiledLeaf(ABCBICompiledNode):
             #       There might be service information, but no host information available
             #       A state of None will be treated as "missing" - the leaf does not exist
             #       For frozen aggregations the leaf remains, but reports the state CRIT
-            if computation_options.freeze_aggregations:
+            if computation_options.freeze_aggregations and not bi_status_fetcher.entity_exists(
+                required_bi_element
+            ):
                 return NodeResultBundle(
-                    NodeComputeResult(
-                        2,
-                        False,
-                        False,
-                        f"{'Host ' if self.service_description is None else 'Service'} not found",
-                        True,
-                        {},
-                        {},
+                    actual_result=NodeComputeResult(
+                        state=BIState.CRIT,
+                        in_downtime=False,
+                        acknowledged=False,
+                        output=f"{'Host ' if self.service_description is None else 'Service'} not found",
+                        in_service_period=True,
+                        state_messages={},
+                        custom_infos={},
                     ),
-                    None,
-                    [],
-                    self,
+                    assumed_result=None,
+                    nested_results=[],
+                    instance=self,
                 )
             return None
 
@@ -211,50 +227,49 @@ class BICompiledLeaf(ABCBICompiledNode):
             if self.service_description is None:
                 state = self._map_hoststate_to_bistate(state)
         else:
-            state = BIStates.PENDING
+            state = BIState.PENDING
 
         # Assumed
         assumed_result = None
         if use_assumed:
-            assumed_state = bi_status_fetcher.assumed_states.get(
-                RequiredBIElement(self.site_id, self.host_name, self.service_description)
-            )
+            assumed_state = bi_status_fetcher.assumed_states.get(required_bi_element)
             if assumed_state is not None:
                 # Make the i18n call explicit for our tooling
                 _ = bi_status_fetcher.sites_callback.translate
                 assumed_result = NodeComputeResult(
-                    int(assumed_state),
-                    in_downtime,
-                    bool(entity.acknowledged),
-                    _("Assumed to be %s") % self._get_state_name(assumed_state),
-                    entity.in_service_period,
-                    {},
-                    {},
+                    state=int(assumed_state),
+                    in_downtime=in_downtime,
+                    acknowledged=bool(entity.acknowledged),
+                    output=_("Assumed to be %(state_name)s")
+                    % {"state_name": self._get_state_name(assumed_state)},
+                    in_service_period=entity.in_service_period,
+                    state_messages={},
+                    custom_infos={},
                 )
 
         return NodeResultBundle(
-            NodeComputeResult(
-                state,
-                in_downtime,
-                bool(entity.acknowledged),
-                entity.plugin_output,
-                bool(entity.in_service_period),
-                {},
-                {},
+            actual_result=NodeComputeResult(
+                state=state,
+                in_downtime=in_downtime,
+                acknowledged=bool(entity.acknowledged),
+                output=entity.plugin_output,
+                in_service_period=bool(entity.in_service_period),
+                state_messages={},
+                custom_infos={},
             ),
-            assumed_result,
-            [],
-            self,
+            assumed_result=assumed_result,
+            nested_results=[],
+            instance=self,
         )
 
     def _map_hoststate_to_bistate(self, host_state: HostState) -> int:
         match host_state:
-            case BIStates.HOST_UP:
-                return BIStates.OK
-            case BIStates.HOST_DOWN:
-                return BIStates.CRIT
+            case BIState.HOST_UP:
+                return BIState.OK
+            case BIState.HOST_DOWN:
+                return BIState.CRIT
             case _:  # also BIStates.HOST_UNREACHABLE:
-                return BIStates.UNKNOWN
+                return BIState.UNKNOWN
 
     def _get_state_name(self, state: HostState | ServiceState) -> str:
         return service_state_name(state) if self.service_description else host_state_name(state)
@@ -264,7 +279,9 @@ class BICompiledLeaf(ABCBICompiledNode):
     ) -> tuple[int | None, BIHostStatusInfoRow | BIServiceWithFullState | None]:
         assert self.site_id is not None
 
-        if entity := bi_status_fetcher.states.get(BIHostSpec(self.site_id, self.host_name)):
+        if entity := bi_status_fetcher.states.get(
+            BIHostSpec(site_id=self.site_id, host_name=self.host_name)
+        ):
             if self.service_description is None:
                 return entity.scheduled_downtime_depth, entity
             return entity.scheduled_downtime_depth, entity.services_with_fullstate.get(
@@ -278,12 +295,10 @@ class BICompiledLeaf(ABCBICompiledNode):
         return BICompiledLeafSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "type": self.kind(),
-            "required_hosts": list(
-                map(lambda x: {"site_id": x[0], "host_name": x[1]}, self.required_hosts)
-            ),
+            "required_hosts": [{"site_id": x[0], "host_name": x[1]} for x in self.required_hosts],
             "site_id": self.site_id,
             "host_name": self.host_name,
             "service_description": self.service_description,
@@ -295,7 +310,7 @@ class BISiteHostPairSchema(Schema):
     host_name = ReqString(description="Host name.")
 
     @pre_dump
-    def pre_dumper(self, obj: tuple, many: bool = False) -> dict:
+    def pre_dumper(self, obj: tuple, many: bool = False) -> dict:  # type: ignore[misc]  # noqa: ARG002
         # Convert aggregations and rules to list
         return {"site_id": obj[0], "host_name": obj[1]}
 
@@ -321,6 +336,7 @@ class BICompiledLeafSchema(Schema):
 class BICompiledRule(ABCBICompiledNode):
     @override
     @classmethod
+    @override
     def kind(cls) -> CompiledNodeKind:
         return "rule"
 
@@ -347,13 +363,13 @@ class BICompiledRule(ABCBICompiledNode):
     def __str__(self) -> str:
         return "BICompiledRule[%s, %d rules, %d leaves %d remaining]" % (
             self.properties.title,
-            len([x for x in self.nodes if x.kind() == "rule"]),
-            len([x for x in self.nodes if x.kind() == "leaf"]),
-            len([x for x in self.nodes if x.kind() == "remaining"]),
+            len([node for node in self.nodes if node.kind() == "rule"]),
+            len([node for node in self.nodes if node.kind() == "leaf"]),
+            len([node for node in self.nodes if node.kind() == "remaining"]),
         )
 
     @override
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"repr(self) / frozen: {self.frozen_marker}"
 
     @override
@@ -380,27 +396,28 @@ class BICompiledRule(ABCBICompiledNode):
         bi_searcher: ABCBISearcher,
     ) -> list[ABCBICompiledNode]:
         self.nodes = [
-            res
+            *node.compile_postprocess(bi_branch_root, services_of_host, bi_searcher)
             for node in self.nodes
-            for res in node.compile_postprocess(bi_branch_root, services_of_host, bi_searcher)
         ]
-        # Clear required elements cache, since the number of nodes might have changed
-        # NOTE: We need this suppression because of the instance_method_lru_cache hack, which magically adds things to its wrapped method. :-/
-        self.required_elements.cache_clear()  # type: ignore[attr-defined]
+        # Clear required elements cache, since the number of nodes might have changed.
+        # This raises AttributeError if required_elements was never accessed on this
+        # instance, i.e. we rely on it having been accessed before postprocessing.
+        del self.required_elements
         return [self]
 
+    @cached_property
     @override
-    @instance_method_lru_cache()
     def required_elements(self) -> set[RequiredBIElement]:
-        return {result for node in self.nodes for result in node.required_elements()}
+        return {*node.required_elements for node in self.nodes}
 
     @override
     def services_of_host(self, host_name: HostName) -> set[ServiceName]:
-        return {result for node in self.nodes for result in node.services_of_host(host_name)}
+        return {*node.services_of_host(host_name) for node in self.nodes}
 
     def get_required_hosts(self) -> set[BIHostSpec]:
         return {
-            BIHostSpec(element.site_id, element.host_name) for element in self.required_elements()
+            BIHostSpec(site_id=element.site_id, host_name=element.host_name)
+            for element in self.required_elements
         }
 
     @override
@@ -421,11 +438,16 @@ class BICompiledRule(ABCBICompiledNode):
         if not bundled_results:
             return None
         actual_result = self._process_node_compute_result(
-            [x.actual_result for x in bundled_results], computation_options
+            [result.actual_result for result in bundled_results], computation_options
         )
 
         if not use_assumed:
-            return NodeResultBundle(actual_result, None, bundled_results, self)
+            return NodeResultBundle(
+                actual_result=actual_result,
+                assumed_result=None,
+                nested_results=bundled_results,
+                instance=self,
+            )
 
         assumed_result_items = [
             bundle.assumed_result if bundle.assumed_result is not None else bundle.actual_result
@@ -434,59 +456,117 @@ class BICompiledRule(ABCBICompiledNode):
         assumed_result = self._process_node_compute_result(
             assumed_result_items, computation_options
         )
-        return NodeResultBundle(actual_result, assumed_result, bundled_results, self)
+        return NodeResultBundle(
+            actual_result=actual_result,
+            assumed_result=assumed_result,
+            nested_results=bundled_results,
+            instance=self,
+        )
 
     def _process_node_compute_result(
         self, results: list[NodeComputeResult], computation_options: BIAggregationComputationOptions
     ) -> NodeComputeResult:
         state = self.aggregation_function.aggregate([result.state for result in results])
 
-        downtime_state = self.aggregation_function.aggregate(
-            [2 if result.in_downtime else 0 for result in results]
+        if computation_options.downtime_only_on_full_problem_coverage:
+            in_downtime = self._flags_cover_problem(
+                state, results, [result.in_downtime for result in results]
+            )
+        else:
+            in_downtime = self._flag_propagates(
+                [result.in_downtime for result in results],
+                min_state=(
+                    BIState.WARN if computation_options.escalate_downtimes_as_warn else BIState.CRIT
+                ),
+            )
+
+        is_acknowledged = self._flags_cover_problem(
+            state, results, [result.acknowledged for result in results]
         )
-        minimum_downtime_state = 1 if computation_options.escalate_downtimes_as_warn else 2
-        in_downtime = downtime_state >= minimum_downtime_state
 
-        is_acknowledged = False
-        if state != 0:
-            is_acknowledged = (
-                self.aggregation_function.aggregate(
-                    [0 if result.acknowledged else result.state for result in results]
-                )
-                == 0
-            )
-
-        in_service_period = (
-            self.aggregation_function.aggregate(
-                [0 if result.in_service_period else 2 for result in results]
-            )
-            == 0
+        out_of_service_period = self._flag_propagates(
+            [not result.in_service_period for result in results], min_state=BIState.WARN
         )
 
         return NodeComputeResult(
-            state,
-            in_downtime,
-            is_acknowledged,
+            state=state,
+            in_downtime=in_downtime,
+            acknowledged=is_acknowledged,
             # TODO: fix str casting in later commit
-            self.properties.state_messages.get(str(state), ""),
-            in_service_period,
-            self.properties.state_messages,
-            {},
+            output=self.properties.state_messages.get(str(state), ""),
+            in_service_period=not out_of_service_period,
+            state_messages=self.properties.state_messages,
+            custom_infos={},
         )
+
+    def _flags_cover_problem(
+        self, state: int, results: Sequence[NodeComputeResult], flags: Sequence[bool]
+    ) -> bool:
+        """Whether this rule's problem is caused only by flagged children.
+
+        Flagged children are treated as OK, all others keep their state. The problem
+        is covered if that brings the rule back to its baseline (all children OK).
+        See below for rules that are never OK, e.g. count_ok requiring more OK nodes
+        than there are children.
+        """
+        baseline = self.aggregation_function.aggregate([BIState.OK] * len(flags))
+
+        if self._never_ok_regardless_of_children(baseline, len(flags)):
+            return all(flags)
+
+        # The rule is no worse than with all children OK: either it is OK, or its
+        # problem stems from the rule itself (e.g. at best WARN), so there is
+        # nothing the flagged children could cover
+        if state == baseline:
+            return False
+
+        covered_state = self.aggregation_function.aggregate(
+            [BIState.OK if flag else result.state for result, flag in zip(results, flags)]
+        )
+        return covered_state == baseline
+
+    def _flag_propagates(self, flags: Sequence[bool], min_state: BIState) -> bool:
+        """Whether the flagged children make this rule worse than it already is.
+
+        Aggregation functions only operate on states, so flags are encoded as
+        states (flagged as CRIT, all others as OK) and fed through this rule's
+        own aggregation function. Flags thus propagate with the same semantics
+        as states: e.g. for "worst" a single flagged child suffices, for "best"
+        a single unflagged child prevents propagation.
+
+        The flag propagates if that state is worse than the baseline (all
+        children OK) and at least min_state. See below for rules that are never
+        OK, e.g. count_ok requiring more OK nodes than there are children.
+        """
+        baseline = self.aggregation_function.aggregate([BIState.OK] * len(flags))
+
+        if self._never_ok_regardless_of_children(baseline, len(flags)):
+            return all(flags)
+
+        flagged_state = self.aggregation_function.aggregate(
+            [BIState.CRIT if flag else BIState.OK for flag in flags]
+        )
+        return flagged_state > baseline and flagged_state >= min_state
+
+    def _never_ok_regardless_of_children(self, baseline: int, num_children: int) -> bool:
+        """Whether the rule can't be satisfied and its children make no difference.
+
+        baseline is the rule's state with all children OK.
+        """
+        all_crit = self.aggregation_function.aggregate([BIState.CRIT] * num_children)
+        return baseline != BIState.OK and all_crit == baseline
 
     @classmethod
     def schema(cls) -> type[BICompiledRuleSchema]:
         return BICompiledRuleSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "pack_id": self.pack_id,
             "type": self.kind(),
-            "required_hosts": list(
-                map(lambda x: {"site_id": x[0], "host_name": x[1]}, self.required_hosts)
-            ),
+            "required_hosts": [{"site_id": x[0], "host_name": x[1]} for x in self.required_hosts],
             "nodes": [node.serialize() for node in self.nodes],
             "aggregation_function": self.aggregation_function.serialize(),
             "node_visualization": self.node_visualization,
@@ -528,6 +608,7 @@ class BIRemainingResult(ABCBICompiledNode):
     # BICompiledLeaf(s) during the compilation
     @override
     @classmethod
+    @override
     def kind(cls) -> CompiledNodeKind:
         return "remaining"
 
@@ -561,8 +642,8 @@ class BIRemainingResult(ABCBICompiledNode):
         postprocessed_nodes.sort()
         return postprocessed_nodes
 
+    @cached_property
     @override
-    @instance_method_lru_cache()
     def required_elements(self) -> set[RequiredBIElement]:
         return set()
 
@@ -607,6 +688,7 @@ class BICompiledAggregation:
         computation_options: BIAggregationComputationOptions,
         aggregation_visualization: dict[str, Any],
         groups: BIAggregationGroups,
+        customer: str | None = None,
     ):
         self.id = aggregation_id
         self.frozen_info: FrozenBIInfo | None = None
@@ -614,6 +696,7 @@ class BICompiledAggregation:
         self.computation_options = computation_options
         self.aggregation_visualization = aggregation_visualization
         self.groups = groups
+        self.customer = customer
 
     def compute_branches(
         self, branches: list[BICompiledRule], bi_status_fetcher: ABCBIStatusFetcher
@@ -621,7 +704,7 @@ class BICompiledAggregation:
         assumed_state_ids = set(bi_status_fetcher.assumed_states)
         aggregation_results = []
         for bi_compiled_branch in branches:
-            required_elements = bi_compiled_branch.required_elements()
+            required_elements = bi_compiled_branch.required_elements
             compute_assumed_state = any(assumed_state_ids.intersection(required_elements))
             result = bi_compiled_branch.compute(
                 self.computation_options, bi_status_fetcher, use_assumed=compute_assumed_state
@@ -631,7 +714,7 @@ class BICompiledAggregation:
         return aggregation_results
 
     def convert_result_to_legacy_format(self, node_result_bundle: NodeResultBundle) -> dict:
-        def generate_state(item):
+        def generate_state(item: NodeComputeResult | None) -> dict[str, Any] | None:
             if not item:
                 return None
             return {
@@ -642,8 +725,10 @@ class BICompiledAggregation:
                 "output": item.output,
             }
 
-        def create_tree_state(bundle: NodeResultBundle, is_toplevel: bool = False) -> tuple:
-            response = []
+        def create_tree_state(
+            bundle: NodeResultBundle, is_toplevel: bool = False
+        ) -> tuple[Any, ...]:
+            response: list[Any] = []
             response.append(generate_state(bundle.actual_result))
             response.append(generate_state(bundle.assumed_result))
             if is_toplevel:
@@ -669,6 +754,7 @@ class BICompiledAggregation:
             "aggr_output": node_result_bundle.actual_result.output,
             "aggr_hosts": bi_compiled_branch.required_hosts,
             "aggr_type": "multi",
+            "customer_id": self.customer,
             "aggr_group": "dummy",  # dummy, will be set later on within the old bi madness
             # Required in availability
             "aggr_compiled_aggregation": self,
@@ -689,7 +775,8 @@ class BICompiledAggregation:
                 "reqhosts": list(bi_compiled_branch.required_hosts),
                 "nodes": list(map(self.eval_result_node, bi_compiled_branch.nodes)),
                 "rule_layout_style": bi_compiled_branch.node_visualization,
-                "aggr_group_tree": self.groups.names + ["/".join(x) for x in self.groups.paths],
+                "aggr_group_tree": self.groups.names
+                + ["/".join(path) for path in self.groups.paths],
                 "aggr_type": "multi",
                 "aggregation_id": self.id,
                 "downtime_aggr_warn": self.computation_options.escalate_downtimes_as_warn,
@@ -743,21 +830,22 @@ class BICompiledAggregation:
     def schema(cls) -> type[BICompiledAggregationSchema]:
         return BICompiledAggregationSchema
 
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "branches": [branch.serialize() for branch in self.branches],
             "aggregation_visualization": self.aggregation_visualization,
             "computation_options": self.computation_options.serialize(),
             "groups": self.groups.serialize(),
+            "customer": self.customer,
         }
 
     @override
-    def __str__(self):
+    def __str__(self) -> str:
         return f"Aggregation: {self.id}, NumBranches: {len(self.branches)}"
 
     @override
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Aggregation: {self.id}, NumBranches: {len(self.branches)}"
 
 
@@ -777,12 +865,17 @@ class BICompiledAggregationSchema(Schema):
         example_config={"names": ["groupA", "groupB"], "paths": [["path", "group", "a"]]},
         description="Groups.",
     )
+    customer = fields.String(
+        allow_none=True,
+        load_default=None,
+        description="[Only in editions: Ultimate with multi-tenancy] The customer id for this aggregation.",
+    )
 
 
 class BIResultSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "leaf": BICompiledLeafSchema,
         "rule": BICompiledRuleSchema,
     }
@@ -790,3 +883,14 @@ class BIResultSchema(OneOfSchema):
     @override
     def get_obj_type(self, obj: ABCBICompiledNode) -> str:
         return obj.kind()
+
+
+def get_compiled_aggregation_and_branch_by_name(
+    compiled_aggregations: Mapping[str, BICompiledAggregation], aggr_name: str
+) -> tuple[BICompiledAggregation, BICompiledRule]:
+    for compiled_aggregation in compiled_aggregations.values():
+        for branch in compiled_aggregation.branches:
+            if branch.properties.title == aggr_name:
+                return compiled_aggregation, branch
+
+    raise MKGeneralException(f"Unknown aggregation {aggr_name}")

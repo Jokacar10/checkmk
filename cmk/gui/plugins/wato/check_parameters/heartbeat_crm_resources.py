@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Alternative, Dictionary, FixedValue, MonitoringState, TextInput
 
 
-def _item_spec_heartbeat_crm_resources():
+def _item_spec_heartbeat_crm_resources() -> TextInput:
     return TextInput(
         title=_("Resource Name"),
         help=_("The name of the cluster resource as shown in the service name."),

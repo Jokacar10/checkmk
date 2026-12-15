@@ -2,15 +2,17 @@
 # Copyright (C) 2020 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 import pytest
 from marshmallow import Schema, ValidationError
 
 from cmk.gui import fields
-from cmk.utils.livestatus_helpers.tables import Hosts
+from cmk.livestatus_client.tables import Hosts
 
 
 @pytest.fixture(name="schema", scope="module")
-def _schema():
+def _schema() -> Schema:
     class QuerySchema(Schema):
         q = fields.query_field(Hosts, required=True)
 

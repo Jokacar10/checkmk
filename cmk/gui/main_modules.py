@@ -3,193 +3,169 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import importlib
-import sys
-import traceback
-from collections.abc import Iterator
-from pathlib import Path
-from types import ModuleType
+from collections.abc import Iterable, Mapping, Sequence
 from typing import assert_never
 
-import cmk.ccc.version as cmk_version
-
-# The following imports trigger loading of built-in main modules.
-# Note: They are loaded once more in `_import_main_module_plugins()` and
-# possibly a third time over the plug-in discovery mechanism.
-import cmk.gui.plugins.main_modules  # pylint: disable=cmk-module-layer-violation
-from cmk import trace
 from cmk.ccc.version import Edition
-from cmk.gui import utils
-from cmk.gui.log import logger
+from cmk.discover_plugins import discover_plugins_from_modules
+from cmk.gui.autocompleters import autocompleter_registry
+from cmk.gui.cron import cron_job_registry
+from cmk.gui.dashboard import (
+    builtin_dashboards,
+    dashlet_registry,
+    declare_builtin_dashboard_permissions,
+)
+from cmk.gui.legacy_plugins import get_failed_plugins as get_failed_plugins
+from cmk.gui.main_menu_pages import main_menu_page_registry
+from cmk.gui.main_navigation import main_navigation_renderer_registry, MainNavigation
+from cmk.gui.openapi import endpoint_family_registry, versioned_endpoint_registry
+from cmk.gui.pages import page_registry
+from cmk.gui.pagetypes import builtin_pagetype_topic_registry
+from cmk.gui.permissions import permission_registry, permission_section_registry
+from cmk.gui.sidebar import SidebarRenderer, snapin_registry
+from cmk.gui.visuals.filter import filter_registry
+from cmk.gui.watolib.config_domain_name import (
+    config_domain_registry,
+    config_variable_group_registry,
+    config_variable_registry,
+)
+from cmk.gui.watolib.config_sync import replication_path_registry
+from cmk.gui.watolib.mode import mode_registry
+from cmk.gui.watolib.sample_config import sample_config_generator_registry
+from cmk.gui.watolib.snapshot_artifacts import snapshot_artifact_registry
+from cmk.gui_plugins.internal.feature_registration import GuiFeaturePlugin, RegistrationContext
+from cmk.licensing.basics.options import get_license_options, LicenseOptions
 from cmk.utils import paths
-from cmk.utils.plugin_loader import load_plugins_with_exceptions
-
-match edition := cmk_version.edition(paths.omd_root):
-    case Edition.CEE:
-        import cmk.gui.cee.registration  # type: ignore[import-not-found, import-untyped, unused-ignore] # pylint: disable=cmk-module-layer-violation
-
-        cmk.gui.cee.registration.register(edition)
-
-    case Edition.CME:
-        import cmk.gui.cme.registration  # type: ignore[import-not-found, import-untyped, unused-ignore] # pylint: disable=cmk-module-layer-violation
-
-        cmk.gui.cme.registration.register(edition)
-
-    case Edition.CCE:
-        import cmk.gui.cce.registration  # type: ignore[import-not-found, import-untyped, unused-ignore] # pylint: disable=cmk-module-layer-violation
-
-        cmk.gui.cce.registration.register(edition)
-
-    case Edition.CSE:
-        import cmk.gui.cse.registration  # type: ignore[import-not-found, import-untyped, unused-ignore]
-
-        cmk.gui.cse.registration.register(edition)
-
-    case Edition.CRE:
-        import cmk.gui.cre.registration
-
-        cmk.gui.cre.registration.register(edition)
-
-    case _ as unreachable:
-        assert_never(unreachable)
 
 
-tracer = trace.get_tracer()
+def _render_main_navigation(nav: MainNavigation) -> None:
+    SidebarRenderer().render_main_navigation_with_open_content_area(nav=nav)
 
 
-def _imports() -> Iterator[str]:
-    """Returns a list of names of all currently imported python modules"""
-    for val in globals().values():
-        if isinstance(val, ModuleType):
-            yield val.__name__
+main_navigation_renderer_registry.register(_render_main_navigation)
 
 
-@tracer.instrument("main_modules.load_plugins")
-def load_plugins() -> None:
-    """Loads and initializes main modules and plug-ins into the application
-    Only built-in main modules are already imported."""
-    local_main_modules = _import_local_main_modules()
-    main_modules = _cmk_gui_top_level_modules() + local_main_modules
-    _import_main_module_plugins(main_modules)
-    _call_load_plugins_hooks(main_modules)
+def _build_context(
+    edition: Edition, features: LicenseOptions, *, debug: bool
+) -> RegistrationContext:
+    return RegistrationContext(
+        edition=edition,
+        features=features,
+        autocompleter_registry=autocompleter_registry,
+        builtin_dashboards=builtin_dashboards,
+        builtin_pagetype_topic_registry=builtin_pagetype_topic_registry,
+        config_domain_registry=config_domain_registry,
+        config_variable_group_registry=config_variable_group_registry,
+        config_variable_registry=config_variable_registry,
+        cron_job_registry=cron_job_registry,
+        dashlet_registry=dashlet_registry,
+        endpoint_family_registry=endpoint_family_registry,
+        filter_registry=filter_registry,
+        main_menu_page_registry=main_menu_page_registry,
+        mode_registry=mode_registry,
+        page_registry=page_registry,
+        permission_registry=permission_registry,
+        permission_section_registry=permission_section_registry,
+        replication_path_registry=replication_path_registry,
+        sample_config_generator_registry=sample_config_generator_registry,
+        snapin_registry=snapin_registry,
+        snapshot_artifact_registry=snapshot_artifact_registry,
+        versioned_endpoint_registry=versioned_endpoint_registry,
+        debug=debug,
+    )
 
 
-def _import_local_main_modules() -> list[ModuleType]:
-    """Imports all site local main modules
-
-    We essentially load the site local pages plug-ins (`local/share/check_mk/web/plugins/pages`)
-    which are expected to contain the actual imports of the main modules.
-
-    Please note that the built-in main modules are already loaded by the imports of
-    `cmk.gui.plugins.main_modules` above.
-
-    Note: Once we have PEP 420 namespace support, we can deprecate this and leave it to the imports
-    above. Until then we'll have to live with it.
-    """
-    module_names_prev = set(_imports())
-
-    # Load all multisite pages which will also perform imports of the needed modules
-    utils.load_web_plugins("pages", globals())
-
-    return [sys.modules[m] for m in set(_imports()).difference(module_names_prev)]
+def load_feature_plugins(module_paths: Iterable[str], ctx: RegistrationContext) -> None:
+    for plugin in discover_plugins_from_modules(
+        {GuiFeaturePlugin: "feature_plugin_"},
+        module_paths,
+        skip_wrong_types=False,
+        raise_errors=True,
+    ).plugins.values():
+        if plugin.enabled(ctx):
+            plugin.register(ctx)
 
 
-def _import_main_module_plugins(main_modules: list[ModuleType]) -> None:
-    logger.debug("Importing main module plugins")
+# Available in every edition, so they are listed for every one of them.
+_FEATURE_FLAGS_REGISTRATION = "cmk.flags.gui.registration"
+_MAPS_REGISTRATION = "cmk.maps.registration"
 
-    for module in main_modules:
-        main_module_name = module.__name__.split(".")[-1]
-
-        for plugin_package_name in _plugin_package_names(main_module_name):
-            if not _is_plugin_namespace(plugin_package_name):
-                continue
-
-            logger.debug("  Importing plug-ins from %s", plugin_package_name)
-            for plugin_name, exc in load_plugins_with_exceptions(plugin_package_name):
-                logger.error(
-                    "  Error in %s plug-in '%s'\n", main_module_name, plugin_name, exc_info=exc
-                )
-                utils.add_failed_plugin(
-                    Path(traceback.extract_tb(exc.__traceback__)[-1].filename),
-                    main_module_name,
-                    plugin_name,
-                    exc,
-                )
-
-    logger.debug("Main module plug-ins imported")
-
-
-# Note: One day, when we have migrated all main module plug-ins to PEP 420 namespaces, we
-# have no cmk.gui.cee namespaces anymore and can remove them.
-def _plugin_package_names(main_module_name: str) -> Iterator[str]:
-    yield f"cmk.gui.plugins.{main_module_name}"
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        yield f"cmk.gui.cee.plugins.{main_module_name}"
-
-    if (
-        cmk_version.edition(paths.omd_root) is cmk_version.Edition.CCE
-        or cmk_version.edition(paths.omd_root) is cmk_version.Edition.CSE
-        or cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME
-    ):
-        yield f"cmk.gui.cce.plugins.{main_module_name}"
+# TODO: flatten this into Sequence[str]. For this we need to block the imports first
+_FEATURE_PLUGIN_MODULES: Mapping[Edition, Sequence[str]] = {
+    Edition.COMMUNITY: [_FEATURE_FLAGS_REGISTRATION, _MAPS_REGISTRATION],
+    Edition.PRO: [
+        _FEATURE_FLAGS_REGISTRATION,
+        _MAPS_REGISTRATION,
+        "cmk.mcp.gui.registration",
+    ],
+    Edition.ULTIMATE: [
+        "cmk.data_backend.telemetry_metrics.gui._registration_ultimate",
+        _FEATURE_FLAGS_REGISTRATION,
+        _MAPS_REGISTRATION,
+        "cmk.mcp.gui.registration",
+    ],
+    Edition.ULTIMATEMT: [
+        "cmk.data_backend.telemetry_metrics.gui._registration_ultimate",
+        _FEATURE_FLAGS_REGISTRATION,
+        _MAPS_REGISTRATION,
+        "cmk.mcp.gui.registration",
+    ],
+    Edition.CLOUD: [
+        "cmk.data_backend.telemetry_metrics.gui._registration_cloud",
+        _FEATURE_FLAGS_REGISTRATION,
+        _MAPS_REGISTRATION,
+        "cmk.mcp.gui.registration",
+    ],
+}
+_registered_edition: Edition | None = None
 
 
-def _is_plugin_namespace(plugin_package_name: str) -> bool:
-    # TODO: We should know this somehow by declarations without need to try this out
-    try:
-        importlib.import_module(plugin_package_name)
-        return True
-    except ModuleNotFoundError:
-        return False
+def register(edition: Edition, *, debug: bool) -> None:
+    global _registered_edition
+    if _registered_edition is not None:
+        if _registered_edition is not edition:
+            raise RuntimeError(
+                f"main_modules.register() called with {edition!r}, "
+                f"but was already registered with {_registered_edition!r}"
+            )
+        return
+    _registered_edition = edition
 
+    features = get_license_options(paths.omd_root, edition)
+    ctx = _build_context(edition, features, debug=debug)
 
-def _call_load_plugins_hooks(main_modules: list[ModuleType]) -> None:
-    """Call the load_plugins() function in all main modules
+    match edition:
+        case Edition.PRO:
+            import cmk.gui.nonfree.pro.registration  # type: ignore[import-not-found, import-untyped, unused-ignore]  # ruff: ignore[import-outside-top-level]
 
-    Have a look at our Wiki: /books/concepts/page/how-cmkgui-is-organised
+            cmk.gui.nonfree.pro.registration.register(ctx)
 
-    Each main module has the option to declare a `load_plugins` hook function to realize it's own
-    logic that should be executed when initializing the main module.
+        case Edition.ULTIMATEMT:
+            import cmk.gui.nonfree.ultimatemt.registration  # type: ignore[import-not-found, import-untyped, unused-ignore]  # ruff: ignore[import-outside-top-level]
 
-    In previous versions this was executed with loaded configuration and localized during request
-    processing, which resulted in several problems. Now this is executed during application
-    initialization (at import time).
+            cmk.gui.nonfree.ultimatemt.registration.register(ctx)
 
-    1. During import of the application (e.g. web/app/index.wsgi) `init_modules` cares for the
-       import of all main modules
-    2. Then this function calls the function `load_plugins` hook of all main modules.
-    3. The main module is doing it's initialization logic.
-    """
-    logger.debug("Executing load_plugin hooks")
+        case Edition.ULTIMATE:
+            import cmk.gui.nonfree.ultimate.registration  # type: ignore[import-not-found, import-untyped, unused-ignore]  # ruff: ignore[import-outside-top-level]
 
-    for module in main_modules:
-        name = module.__name__
+            cmk.gui.nonfree.ultimate.registration.register(ctx)
 
-        if name == "cmk.gui.main_modules":
-            continue  # Do not call ourselfs
+        case Edition.CLOUD:
+            import cmk.gui.nonfree.cloud.registration  # type: ignore[import-not-found, import-untyped, unused-ignore]  # ruff: ignore[import-outside-top-level]
 
-        if not hasattr(module, "load_plugins"):
-            continue  # has no load_plugins hook, nothing to do
+            cmk.gui.nonfree.cloud.registration.register(ctx)
 
-        logger.debug("Executing load_plugins hook for %s", name)
-        module.load_plugins()
+        case Edition.COMMUNITY:
+            import cmk.gui.community_registration  # ruff: ignore[import-outside-top-level]
 
-    logger.debug("Finished executing load_plugin hooks")
+            cmk.gui.community_registration.register(ctx)
 
+        case _ as unreachable:
+            assert_never(unreachable)
 
-def _cmk_gui_top_level_modules() -> list[ModuleType]:
-    return [
-        module  #
-        for name, module in sys.modules.items()
-        # None entries are only an import optimization of cPython and can be removed:
-        # https://www.python.org/dev/peps/pep-0328/#relative-imports-and-indirection-entries-in-sys-modules
-        if module is not None
-        # top level modules only, please...
-        if (
-            name.startswith("cmk.gui.")
-            and len(name.split(".")) == 3
-            or name.startswith("cmk.gui.cee.")
-            and len(name.split(".")) == 4
-        )
-    ]
+    load_feature_plugins(_FEATURE_PLUGIN_MODULES.get(edition, []), ctx)
+
+    # Must run after load_feature_plugins(): GuiFeaturePlugins can still add
+    # builtin dashboards at this point, and every one of them needs its
+    # dashboard.<name> permission declared before any page checks it.
+    declare_builtin_dashboard_permissions()

@@ -14,8 +14,26 @@ using namespace std::chrono_literals;
 
 TimeperiodsCache::TimeperiodsCache(Logger *logger) : _logger(logger) {}
 
+void write_to_all_logs_(const char *buffer) {
+    // Older Nagios headers are not const-correct... :-P
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    write_to_all_logs(const_cast<char *>(buffer), -1);
+}
+
+void write_to_all_logs_(const std::ostringstream &os) {
+    write_to_all_logs_(os.str().c_str());
+}
+
+namespace {
+void logTransition(char *name, int from, int to) {
+    std::ostringstream os;
+    os << "TIMEPERIOD TRANSITION: " << name << ";" << from << ";" << to;
+    write_to_all_logs_(os);
+}
+}  // namespace
+
 void TimeperiodsCache::logCurrentTimeperiods() {
-    const std::lock_guard<std::mutex> lg(_mutex);
+    const std::scoped_lock sl{_mutex};
     // Loop over all timeperiods and compute if we are currently in. Detect the
     // case where no time periods are known (yet!). This might be the case when
     // a timed event broker message arrives *before* the start of the event
@@ -29,13 +47,14 @@ void TimeperiodsCache::logCurrentTimeperiods() {
         if (it == _cache.end()) {  // first entry
             logTransition(tp->name, -1, is_in ? 1 : 0);
             _cache.emplace(tp, is_in);
+        } else {
+            logTransition(tp->name, it->second ? 1 : 0, is_in ? 1 : 0);
         }
-        logTransition(tp->name, it->second ? 1 : 0, is_in ? 1 : 0);
     }
 }
 
 void TimeperiodsCache::update(std::chrono::system_clock::time_point now) {
-    const std::lock_guard<std::mutex> lg(_mutex);
+    const std::scoped_lock sl{_mutex};
     // Update cache only once a minute. The timeperiod definitions have a
     // 1-minute granularity, so a 1-second resolution is not needed.
     if (now < _last_update + 1min) {
@@ -68,7 +87,7 @@ void TimeperiodsCache::update(std::chrono::system_clock::time_point now) {
 }
 
 bool TimeperiodsCache::inTimeperiod(const std::string &tpname) const {
-    for (timeperiod *tp = timeperiod_list; tp != nullptr; tp = tp->next) {
+    for (const timeperiod *tp = timeperiod_list; tp != nullptr; tp = tp->next) {
         if (tpname == tp->name) {
             return inTimeperiod(tp);
         }
@@ -80,7 +99,7 @@ bool TimeperiodsCache::inTimeperiod(const timeperiod *tp) const {
     if (tp == nullptr) {
         return true;  // unknown timeperiod is assumed to be 24X7
     }
-    const std::lock_guard<std::mutex> lg(_mutex);
+    const std::scoped_lock sl{_mutex};
     auto it = _cache.find(tp);
     if (it == _cache.end()) {
         // Problem: check_time_against_period is not thread safe, so we can't
@@ -90,9 +109,4 @@ bool TimeperiodsCache::inTimeperiod(const timeperiod *tp) const {
         return false;
     }
     return it->second;
-}
-
-void TimeperiodsCache::logTransition(char *name, int from, int to) const {
-    Informational(_logger) << "TIMEPERIOD TRANSITION: " << name << ";" << from
-                           << ";" << to;
 }

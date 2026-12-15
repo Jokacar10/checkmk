@@ -3,48 +3,52 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 
 import uuid
-from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any, Literal, NamedTuple, NewType, NotRequired, override, TypedDict
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    NewType,
+    NotRequired,
+    override,
+    TypedDict,
+    TypeVar,
+)
 
-from pydantic import BaseModel, PlainValidator, WithJsonSchema
+from pydantic import PlainValidator, WithJsonSchema
 
 from cmk.ccc.cpu_tracking import Snapshot
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.crypto.certificate import Certificate, CertificatePEM, CertificateWithPrivateKey
-from cmk.crypto.hash import HashAlgorithm
-from cmk.crypto.keys import EncryptedPrivateKeyPEM, PrivateKey
-from cmk.crypto.password import Password
 from cmk.crypto.password_hashing import PasswordHash
 from cmk.crypto.secrets import Secret
+from cmk.events.notify_types import DisabledNotificationsOptions, EventRule
 from cmk.gui.exceptions import FinalizeRequest
-from cmk.gui.http import Request
-from cmk.gui.utils.speaklater import LazyString
-from cmk.inventory.structured_data import SDPath
-from cmk.utils.labels import Labels
-from cmk.utils.metrics import MetricName
-from cmk.utils.notify_types import DisabledNotificationsOptions, EventRule
+from cmk.inventory.trees import SDPath
+from cmk.ruleset_matcher.labels import Labels
+from cmk.utils.password_store import PasswordId
+from cmk.web.utils.choices import Choice, ChoiceText
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName
+from cmk.web.utils.speaklater import LazyString
 
 _ContactgroupName = str
 SizePT = NewType("SizePT", float)
 SizeMM = float
-HTTPVariables = list[tuple[str, int | str | None]]
+type VerticalAxisWidth = Literal["fixed"] | tuple[Literal["explicit"], SizePT]
 LivestatusQuery = str
-PermissionName = str
 RoleName = str
-CSSSpec = list[str]
-ChoiceText = str
-ChoiceId = str | None
-Choice = tuple[ChoiceId, ChoiceText]
-Choices = list[Choice]  # TODO: Change to Sequence, perhaps DropdownChoiceEntries[str]
 ChoiceMapping = Mapping[str, ChoiceText]
+
+
 GraphPresentation = Literal["lines", "stacked", "sum", "average", "min", "max"]
 
 
@@ -55,7 +59,7 @@ class TrustedCertificateAuthorities(TypedDict):
 
 class ChoiceGroup(NamedTuple):
     title: str
-    choices: Choices
+    choices: list[Choice]
 
 
 GroupedChoices = list[ChoiceGroup]
@@ -96,12 +100,115 @@ AuthType = Literal[
     "http_header",
     "internal_token",
     "login_form",
+    "oauth",
     "remote_site",
     "saml",
     "web_server",
 ]
 
-DismissableWarning = Literal["notification_fallback", "immediate_slideout_change", "changes-info"]
+# Also declared as `dismissal.key` in packages/cmk-shared-typing/source/dialog.json,
+# which the frontend uses. Nothing generates one list from the other, so add a
+# warning to both. tests/unit/cmk/gui/test_type_defs.py guards against drift.
+DismissableWarning = Literal[
+    "notification_fallback",
+    "immediate_slideout_change",
+    "changes-info",
+    "agent_slideout",
+    "automatic_crash_report_upload",
+]
+
+
+SessionState = Literal[
+    "credentials_needed",
+    "second_factor_auth_needed",
+    "second_factor_setup_needed",
+    "password_change_needed",
+    "logged_in",
+]
+
+
+class SessionStateMachine:
+    """A state machine for the login process.
+
+    config = 2fa enabled
+    auth_needed = enforcement
+
+    Valid transitions:
+        credentials_needed          -> (any)
+        second_factor_auth_needed   -> password_change_needed, logged_in
+        second_factor_setup_needed  -> password_change_needed, logged_in
+        password_change_needed      -> logged_in
+        (any)                       -> credentials_needed
+    """
+
+    def __init__(self, initial_state: SessionState = "credentials_needed") -> None:
+        self.state = initial_state
+
+    def transition(
+        self,
+        *,
+        check_if_2fa_auth_is_needed: Callable[[], bool],
+        check_if_2fa_setup_is_needed: Callable[[], bool],
+        check_if_pw_change_is_needed: Callable[[], bool],
+    ) -> SessionState:
+        # note those checks can be expensive operations, e.g. loading user info from disk; that's
+        # why they are callbacks
+        match self.state:
+            case "credentials_needed":
+                self.credentials_verified(
+                    check_if_2fa_auth_is_needed=check_if_2fa_auth_is_needed,
+                    check_if_2fa_setup_is_needed=check_if_2fa_setup_is_needed,
+                    check_if_pw_change_is_needed=check_if_pw_change_is_needed,
+                )
+            case "second_factor_auth_needed":
+                self.second_factor_authenticated(check_if_pw_change_is_needed)
+            case "second_factor_setup_needed":
+                self.second_factor_configured(check_if_pw_change_is_needed)
+            case "password_change_needed":
+                self.password_changed()
+            case "logged_in":
+                return self.state
+            case _:
+                raise ValueError(f"Invalid state to transition: {self.state}")
+
+        return self.state
+
+    def credentials_verified(
+        self,
+        *,
+        check_if_2fa_auth_is_needed: Callable[[], bool],
+        check_if_2fa_setup_is_needed: Callable[[], bool],
+        check_if_pw_change_is_needed: Callable[[], bool],
+    ) -> None:
+        # NOTE: order matters here
+        if check_if_2fa_auth_is_needed():
+            self.state = "second_factor_auth_needed"
+            return
+
+        if check_if_2fa_setup_is_needed():
+            self.state = "second_factor_setup_needed"
+            return
+
+        if check_if_pw_change_is_needed():
+            self.state = "password_change_needed"
+            return
+
+        self.state = "logged_in"
+
+    def second_factor_configured(self, check_if_pw_change_is_needed: Callable[[], bool]) -> None:
+        if check_if_pw_change_is_needed():
+            self.state = "password_change_needed"
+        else:
+            self.state = "logged_in"
+
+    def second_factor_authenticated(self, check_if_pw_change_is_needed: Callable[[], bool]) -> None:
+        if check_if_pw_change_is_needed():
+            self.state = "password_change_needed"
+        else:
+            self.state = "logged_in"
+
+    def password_changed(self) -> None:
+        self.state = "logged_in"
 
 
 @dataclass
@@ -112,44 +219,38 @@ class SessionInfo:
     csrf_token: str = field(default_factory=lambda: str(uuid.uuid4()))
     flashes: list[tuple[str, str]] = field(default_factory=list)
     encrypter_secret: str = field(default_factory=lambda: Secret.generate(32).b64_str)
-    # In case it is enabled: Was it already authenticated?
-    two_factor_completed: bool = False
     # Enable a 'login' state for enforcing two factor
     two_factor_required: bool = False
     # We don't care about the specific object, because it's internal to the fido2 library
     webauthn_action_state: WebAuthnActionState | None = None
 
-    logged_out: bool = field(default=False)
+    # The credential that authenticated the current request, not how the session was established:
+    # a session created by an interactive login carries None until it is resumed from its cookie.
     auth_type: AuthType | None = None
 
-    def invalidate(self) -> None:
+    session_state: SessionState = field(default="credentials_needed")
+
+    @property
+    def is_logged_out(self) -> bool:
+        return self.session_state == "credentials_needed"
+
+    def logout(self) -> None:
         """Called when a user logged out"""
-        self.auth_type = None
-        self.logged_out = True
-
-    def refresh(self, now: datetime | None = None) -> None:
-        """Called on any user activity.
-
-        >>> now = datetime(2022, 1, 1, 0, 0, 0)
-        >>> info = SessionInfo(session_id="", started_at=0, last_activity=0)
-        >>> info.refresh(now)
-        >>> assert info.last_activity == int(now.timestamp())
-
-        Args:
-            now:
-
-        Returns:
-
-        """
-        if now is None:
-            now = datetime.now()
-        self.last_activity = int(now.timestamp())
+        self.session_state = "credentials_needed"
 
 
 class LastLoginInfo(TypedDict, total=False):
     auth_type: AuthType
     timestamp: int
     remote_address: str
+
+
+class QuarantineInfo(TypedDict):
+    quarantined_on: int
+    connection_id: str
+    # The user was already locked (by an administrator) when the quarantine started,
+    # so reactivation must not unlock it. Absent in records written before CMK-40515.
+    locked_before_quarantine: NotRequired[bool]
 
 
 # TODO: verify if the 'idea' is the same as notify_types.DisabledNotificationsOptions
@@ -173,12 +274,18 @@ class UserContactDetails(TypedDict):
     customer: NotRequired[str | None]
 
 
+StartOfWeek = Literal["browser_locale", "saturday", "sunday", "monday"]
+
+
 class UserDetails(TypedDict):
     alias: str
     connector: NotRequired[str | None]
     locked: NotRequired[bool]
     roles: NotRequired[list[str]]
     temperature_unit: NotRequired[Literal["celsius", "fahrenheit"] | None]
+    start_of_week: NotRequired[StartOfWeek | None]
+    graph_default_time_range: NotRequired[int | None]
+    graph_default_refresh_time: NotRequired[int | None]
     force_authuser: NotRequired[bool]
     nav_hide_icons_title: NotRequired[Literal["hide"] | None]
     icons_per_item: NotRequired[Literal["entry"] | None]
@@ -192,8 +299,7 @@ class UserDetails(TypedDict):
 # TODO: UserSpec gets composed from UserContactDetails and UserDetails so ideally the definition
 #  should highlight this fact. For now, we leave it as is and improve the individual fields
 class UserSpec(TypedDict, total=False):
-    """This is not complete, but they don't yet...  Also we have a
-    user_attribute_registry (cmk/gui/plugins/userdb/utils.py)
+    """This is not complete, but they don't yet...  Also we have a user_attribute_registry
 
     I ignored two mypy findings in cmk/gui/userdb.py grep for ignore[misc]
     """
@@ -236,15 +342,24 @@ class UserSpec(TypedDict, total=False):
     start_url: str | None
     two_factor_credentials: TwoFactorCredentials
     ui_sidebar_position: Literal["left"] | None
-    ui_saas_onboarding_button_toggle: Literal["invisible"] | None
     ui_theme: Literal["modern-dark", "facelift"] | None
     user_id: AnnotatedUserId
     user_scheme_serial: int
     nav_hide_icons_title: NotRequired[Literal["hide"] | None]
     icons_per_item: NotRequired[Literal["entry"] | None]
     temperature_unit: NotRequired[Literal["celsius", "fahrenheit"] | None]
+    start_of_week: NotRequired[StartOfWeek | None]
+    graph_default_time_range: NotRequired[int | None]
+    graph_default_refresh_time: NotRequired[int | None]
     contextual_help_icon: NotRequired[Literal["hide_icon"] | None]
     ldap_pw_last_changed: NotRequired[str]  # On attribute sync, this is added, then removed.
+    # The AD "authentication expiration" plug-in locked the user because the account is
+    # disabled in the directory; only such a lock is lifted again when the account is enabled.
+    ldap_locked_in_ad: NotRequired[bool]
+    ldap_quarantine: NotRequired[QuarantineInfo | None]
+    navbar_changes_action: NotRequired[Literal["full_page", "slideout"] | None]
+    created_on_version: NotRequired[str]  # The Checkmk version string when the user was created
+    ntop_alias: NotRequired[str]
 
 
 AnnotatedUserId = Annotated[
@@ -262,6 +377,19 @@ FilterHTTPVariables = Mapping[str, str]
 VisualName = str
 VisualTypeName = Literal["dashboards", "views", "reports"]
 VisualContext = Mapping[FilterName, FilterHTTPVariables]
+
+# Every graph type that has a storable form, i.e. the kinds that offer an add-to action at all.
+# One list because every add-to gate has to agree on it. An individual target may still refuse
+# one - see CustomGraphPage.may_contain.
+ADD_TO_GRAPH_TYPES: Final = (
+    "pnpgraph",
+    "custom_graph",
+    "embedded_custom_graph",
+    "combined_graph",
+    "single_timeseries",
+    "problem_percentage",
+)
+VisualPublic = bool | tuple[Literal["contact_groups", "sites"], Sequence[str]]
 InfoName = str
 SingleInfos = Sequence[InfoName]
 
@@ -284,10 +412,10 @@ class Visual(TypedDict):
     topic: str
     sort_index: int
     is_show_more: bool
-    icon: Icon | None
+    icon: DynamicIcon | None
     hidden: bool
     hidebutton: bool
-    public: bool | tuple[Literal["contact_groups", "sites"], Sequence[str]]
+    public: VisualPublic
     packaged: bool
     link_from: LinkFromSpec
     main_menu_search_terms: Sequence[str]
@@ -320,11 +448,17 @@ ViewName = str
 ColumnName = str
 
 
+type MetricHistoryAggregation = Literal["min", "max", "avg"] | tuple[Literal["percentile"], float]
+type MetricForecastAggregation = tuple[
+    Literal["linear", "prophettrend"], Literal["day", "week", "month"]
+]
+
+
 class PainterParameters(TypedDict, total=False):
     # TODO Improve:
     # First step was: make painter's param a typed dict with all obvious keys
     # but some possible keys are still missing
-    aggregation: Literal["min", "max", "avg"] | tuple[str, str]
+    aggregation: MetricHistoryAggregation | MetricForecastAggregation
     color_choices: list[str]
     column_title: str
     ident: str
@@ -337,7 +471,12 @@ class PainterParameters(TypedDict, total=False):
     path_to_table: SDPath
     column_to_display: str
     columns_to_match: list[tuple[str, str]]
-    color_levels: tuple[Literal["abs_vals"], tuple[MetricName, tuple[float, float]]]
+    # "rel_pop" levels are relative to the column maximum. Their choice is no longer offered,
+    # but views stored before it was withdrawn still carry them.
+    color_levels: (
+        tuple[Literal["abs_vals"], tuple[str, tuple[float, float]]]
+        | tuple[Literal["rel_pop"], tuple[float, float]]
+    )
     # From historic metric painters
     rrd_consolidation: Literal["average", "min", "max"]
     time_range: tuple[str | int, int] | Literal["report"]
@@ -360,6 +499,8 @@ class _RawCommonColumnSpec(TypedDict):
     tooltip: ColumnName | None
     column_title: str | None
     column_type: ColumnTypes | None
+    column_link: NotRequired[ContextualLinkEntryConfig]
+    hover_menu: NotRequired[ColumnHoverMenu]
 
 
 class _RawLegacyColumnSpec(_RawCommonColumnSpec):
@@ -379,6 +520,8 @@ class ColumnSpec:
     join_value: ColumnName | None = None
     column_title: str | None = None
     _column_type: ColumnTypes | None = None
+    column_link: ContextualLinkEntryConfig | None = None
+    hover_menu: ColumnHoverMenu | None = None
 
     @property
     def column_type(self) -> ColumnTypes:
@@ -430,6 +573,8 @@ class ColumnSpec:
                 join_value=_get_join_value(value),
                 column_title=value["column_title"],
                 _column_type=value.get("column_type"),
+                column_link=value.get("column_link"),
+                hover_menu=value.get("hover_menu"),
             )
 
         # Some legacy views have optional fields like "tooltip" set to "" instead of None
@@ -460,7 +605,7 @@ class ColumnSpec:
         return "column" if join_value is None else "join_column"
 
     def to_raw(self) -> _RawColumnSpec:
-        return {
+        raw: _RawColumnSpec = {
             "name": self.name,
             "parameters": self.parameters,
             "link_spec": None if self.link_spec is None else self.link_spec.to_raw(),
@@ -469,6 +614,11 @@ class ColumnSpec:
             "column_title": self.column_title,
             "column_type": self.column_type,
         }
+        if self.column_link is not None:
+            raw["column_link"] = self.column_link
+        if self.hover_menu is not None:
+            raw["hover_menu"] = self.hover_menu
+        return raw
 
     @override
     def __repr__(self) -> str:
@@ -514,9 +664,10 @@ class ViewSpec(Visual):
     painters: Sequence[ColumnSpec]
     browser_reload: int
     num_columns: int
-    column_headers: Literal["off", "pergroup", "repeat"]
+    column_headers: Literal["off", "pergroup"]
     sorters: Sequence[SorterSpec]
     add_headers: NotRequired[str]
+    row_limit: NotRequired[int]  # Custom row limit for this view (overrides soft/hard limits)
     # View editor only adds them in case they are truish. In our built-in specs these flags are also
     # partially set in case they are falsy
     mobile: NotRequired[bool]
@@ -525,6 +676,62 @@ class ViewSpec(Visual):
     user_sortable: NotRequired[bool]
     play_sounds: NotRequired[bool]
     inventory_join_macros: NotRequired[InventoryJoinMacrosSpec]
+    modified_at: NotRequired[str]  # timestamp in ISO format
+
+
+type ContextualLinkTargetType = Literal["views", "dashboards"]
+
+
+# The name resolves for each viewer. An older link also holds an owner, which is ignored.
+type ContextualLinkLocationConfig = (
+    tuple[ContextualLinkTargetType, VisualName]
+    | tuple[ContextualLinkTargetType, VisualName, UserId]
+)
+
+
+class ContextFilterConfig(TypedDict):
+    filter_id: FilterName
+    # The label key, tag group or auxiliary tag of a filter that needs one.
+    key: NotRequired[str]
+
+
+class ContextualLinkEntryConfig(TypedDict):
+    description: NotRequired[str]
+    location: ContextualLinkLocationConfig
+    filters: list[ContextFilterConfig]
+    include_context: bool
+    include_time_range: bool
+    show_filter_form: bool
+
+
+type ColumnHoverMenu = Literal["off", "target_only"]
+
+
+# NOTE: keep in sync with `ViewSpec`
+# Trimmed down version of `ViewSpec` for embedded views in dashboards
+class DashboardEmbeddedViewSpec(TypedDict):
+    # from Visual
+    single_infos: SingleInfos
+    # from ViewSpec
+    datasource: str
+    layout: str
+    group_painters: Sequence[ColumnSpec]
+    painters: Sequence[ColumnSpec]
+    browser_reload: int
+    num_columns: int
+    column_headers: Literal["off", "pergroup"]
+    sorters: Sequence[SorterSpec]
+    add_headers: NotRequired[str]
+    row_limit: NotRequired[int]  # Custom row limit for this view (overrides soft/hard limits)
+    # View editor only adds them in case they are truish. In our built-in specs these flags are also
+    # partially set in case they are falsy
+    mobile: NotRequired[bool]
+    mustsearch: NotRequired[bool]
+    force_checkboxes: NotRequired[bool]
+    user_sortable: NotRequired[bool]
+    play_sounds: NotRequired[bool]
+    inventory_join_macros: NotRequired[InventoryJoinMacrosSpec]
+    modified_at: NotRequired[str]  # timestamp in ISO format
 
 
 # NOTE: keep in sync with `ViewSpec`
@@ -565,7 +772,11 @@ class GroupSpec(TypedDict):
     min_items: int
 
 
-class SetOnceDict(dict):
+K = TypeVar("K", bound=Hashable)
+V = TypeVar("V")
+
+
+class SetOnceDict(dict[K, V]):
     """A subclass of `dict` on which every key can only ever be set once.
 
     Apart from preventing keys to be set again, and the fact that keys can't be removed it works
@@ -583,101 +794,14 @@ class SetOnceDict(dict):
     """
 
     @override
-    def __setitem__(self, key, value):  # type: ignore[no-untyped-def]
+    def __setitem__(self, key: K, value: V) -> None:
         if key in self:
             raise ValueError(f"key {key!r} already set")
         dict.__setitem__(self, key, value)
 
     @override
-    def __delitem__(self, key):  # type: ignore[no-untyped-def]
+    def __delitem__(self, key: K) -> None:
         raise NotImplementedError("Deleting items are not supported.")
-
-
-class ABCMainMenuSearch(ABC):
-    """Abstract base class for search fields in main menus"""
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def onopen(self) -> str:
-        return 'cmk.popup_menu.focus_search_field("mk_side_search_field_%s");' % self.name
-
-    @abstractmethod
-    def show_search_field(self) -> None: ...
-
-
-class _Icon(TypedDict):
-    icon: str
-    emblem: str | None
-
-
-Icon = str | _Icon
-
-
-@dataclass(kw_only=True, slots=True)
-class _MainMenuEntry:
-    name: str
-    title: str
-    sort_index: int
-    is_show_more: bool = False
-    icon: Icon | None = None
-
-
-@dataclass(kw_only=True, slots=True)
-class MainMenuItem(_MainMenuEntry):
-    url: str
-    target: str = "main"
-    button_title: str | None = None
-    main_menu_search_terms: Sequence[str] = ()
-
-
-@dataclass(kw_only=True, slots=True)
-class MainMenuTopicSegment(_MainMenuEntry):
-    mode: Literal["multilevel", "indented"]
-    entries: list[MainMenuItem | MainMenuTopicSegment]
-    max_entries: int = 10
-    hide: bool = False
-
-
-MainMenuTopicEntries = list[MainMenuItem | MainMenuTopicSegment]
-
-
-class MainMenuTopic(NamedTuple):
-    name: str
-    title: str
-    entries: MainMenuTopicEntries
-    max_entries: int = 10
-    icon: Icon | None = None
-    hide: bool = False
-
-
-@dataclass()
-class MainMenuData: ...
-
-
-@dataclass
-class MainMenuVueApp:
-    name: str
-    data: Callable[[Request], MainMenuData]
-
-
-class MainMenu(NamedTuple):
-    name: str
-    title: str | LazyString
-    icon: Icon
-    sort_index: int
-    topics: Callable[[], list[MainMenuTopic]] | None
-    search: ABCMainMenuSearch | None = None
-    info_line: Callable[[], str] | None = None
-    hide: Callable[[], bool] = lambda: False
-    vue_app: MainMenuVueApp | None = None
-    onopen: str | None = None
-    hint: str | None = None
 
 
 SearchQuery = str
@@ -690,6 +814,7 @@ class SearchResult:
     title: str
     url: str
     context: str = ""
+    loading_transition: str | None = None
 
 
 SearchResultsByTopic = Iterable[tuple[str, Iterable[SearchResult]]]
@@ -698,16 +823,18 @@ SearchResultsByTopic = Iterable[tuple[str, Iterable[SearchResult]]]
 # Metric & graph specific
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class PerfDataTuple:
-    metric_name: MetricName
-    lookup_metric_name: MetricName
+    metric_name: str
+    lookup_metric_name: str
     value: float | int
     unit_name: str
-    warn: float | None
-    crit: float | None
-    min: float | None
-    max: float | None
+    warn: float | None = None
+    crit: float | None = None
+    warn_lower: float | None = None
+    crit_lower: float | None = None
+    min_: float | None = None
+    max_: float | None = None
 
 
 Perfdata = list[PerfDataTuple]
@@ -725,13 +852,8 @@ GraphTitleFormatVS = Literal["plain", "add_host_name", "add_host_alias", "add_se
 
 
 class GraphRenderOptionsVS(TypedDict, total=False):
-    border_width: SizeMM
-    color_gradient: float
-    editing: bool
     fixed_timerange: bool
     font_size: SizePT
-    interaction: bool
-    preview: bool
     resizable: bool
     show_controls: bool
     show_graph_time: bool
@@ -743,7 +865,7 @@ class GraphRenderOptionsVS(TypedDict, total=False):
     show_title: bool | Literal["inline"]
     show_vertical_axis: bool
     size: tuple[int, int]
-    vertical_axis_width: Literal["fixed"] | tuple[Literal["explicit"], SizePT]
+    vertical_axis_width: VerticalAxisWidth
     title_format: Sequence[GraphTitleFormatVS]
 
 
@@ -760,43 +882,11 @@ class ViewProcessTracking:
     duration_view_render: Snapshot = Snapshot.null()
 
 
-class Key(BaseModel):
-    certificate: str
-    private_key: str
-    alias: str
-    owner: AnnotatedUserId
-    date: float
-    # Before 2.2 this field was only used for Setup backup keys. Now we add it to all key, because it
-    # won't hurt for other types of keys (e.g. the bakery signing keys). We set a default of False
-    # to initialize it for all existing keys assuming it was already downloaded. It is still only
-    # used in the context of the backup keys.
-    not_downloaded: bool = False
-
-    def to_certificate_with_private_key(self, passphrase: Password) -> CertificateWithPrivateKey:
-        return CertificateWithPrivateKey(
-            certificate=self.to_certificate(),
-            private_key=PrivateKey.load_pem(EncryptedPrivateKeyPEM(self.private_key), passphrase),
-        )
-
-    def to_certificate(self) -> Certificate:
-        """convert the string certificate to Certificate object"""
-        return Certificate.load_pem(CertificatePEM(self.certificate))
-
-    def fingerprint(self, algorithm: HashAlgorithm) -> str:
-        """return the fingerprint aka hash of the certificate as a hey string"""
-        return (
-            Certificate.load_pem(CertificatePEM(self.certificate))
-            .fingerprint(algorithm)
-            .hex(":")
-            .upper()
-        )
-
-
 GlobalSettings = Mapping[str, Any]
 
 
 class IconSpec(TypedDict):
-    icon: str
+    icon: DynamicIconName
     title: NotRequired[str]
     url: NotRequired[tuple[str, str]]
     toplevel: NotRequired[bool]
@@ -838,7 +928,6 @@ class VirtualHostTreeSpec(TypedDict):
 class RenderMode(Enum):
     BACKEND = "backend"
     FRONTEND = "frontend"
-    BACKEND_AND_FRONTEND = "backend_and_frontend"
 
 
 class ReadOnlySpec(TypedDict):
@@ -855,8 +944,27 @@ class PasswordPolicy(TypedDict):
     min_length: NotRequired[int]
     num_groups: NotRequired[int]
     max_age: NotRequired[int]
+    wordlist_check: NotRequired[bool]
 
 
 class GraphTimerange(TypedDict):
     title: str
     duration: int
+
+
+# Need to use functional syntax because of the no-cert-check attribute
+NtopConnectionSpec = TypedDict(
+    "NtopConnectionSpec",
+    {
+        "is_activated": bool,
+        # Was introduced later
+        "is_host_filter_activated": NotRequired[bool],
+        "hostaddress": str,
+        "port": int,
+        "protocol": Literal["https", "http"],
+        "no-cert-check": bool,
+        "admin_username": str,
+        "admin_password": PasswordId,
+        "use_custom_attribute_as_ntop_username": Literal[False, "ntop_alias"],
+    },
+)

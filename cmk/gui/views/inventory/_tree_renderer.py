@@ -3,19 +3,18 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import abc
+
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import total_ordering
-from typing import Literal
+from typing import Literal, override
 
 import cmk.utils.paths
 import cmk.utils.render
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
 from cmk.gui import inventory
-from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.foldable_container import foldable_container
 from cmk.gui.htmllib.generator import HTMLWriter
@@ -23,38 +22,93 @@ from cmk.gui.htmllib.html import html
 from cmk.gui.http import Request
 from cmk.gui.http import request as http_request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
+from cmk.gui.pages import PageContext
 from cmk.gui.theme import Theme
 from cmk.gui.theme.current_theme import theme as gui_theme
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.urls import makeuri_contextless
 from cmk.gui.utils.user_errors import user_errors
-from cmk.inventory.structured_data import (
-    HistoryStore,
-    ImmutableAttributes,
+from cmk.inventory.archive_store import ArchiveStore
+from cmk.inventory.delta import (
     ImmutableDeltaAttributes,
     ImmutableDeltaTable,
     ImmutableDeltaTree,
+    SDDeltaValue,
+)
+from cmk.inventory.delta_cache_store import DeltaCacheStore
+from cmk.inventory.history_store import HistoryStore
+from cmk.inventory.raw_paths import parse_internal_raw_path
+from cmk.inventory.tree_store import TreeStore
+from cmk.inventory.trees import (
+    ImmutableAttributes,
     ImmutableTable,
     ImmutableTree,
     RetentionInterval,
-    SDDeltaValue,
     SDKey,
     SDPath,
     SDRowIdent,
     SDValue,
 )
+from cmk.web.utils.html import HTML
+from cmk.web.utils.urls import makeuri_contextless
 
 from ._display_hints import (
     DisplayHints,
     inv_display_hints,
     NodeDisplayHint,
+    PaintedChangeFromAPI,
+    PaintFunctionFromAPI,
+    PaintResultFromAPI,
     TableWithView,
 )
-from .registry import PaintFunction
 
 
 def make_table_view_name_of_host(view_name: str) -> str:
     return f"{view_name}_of_host"
+
+
+@dataclass(frozen=True, kw_only=True)
+class TDSpec:
+    css_classes: Sequence[str]
+    text_align: str
+    background_color: str
+    color: str
+    prevent_line_break: bool
+    html_values: Sequence[HTML]
+    html_values_separator: str = ""
+
+
+def compute_cell_spec(td_spec: TDSpec, text_align: Literal["", "left"]) -> tuple[str, HTML]:
+    css_classes = list(td_spec.css_classes)
+    styles = ["white-space: nowrap;"] if td_spec.prevent_line_break else []
+    if text_align:
+        styles.append(f"text-align: {text_align};")
+    elif td_spec.text_align:
+        styles.append(f"text-align: {td_spec.text_align};")
+    if td_spec.color:
+        styles.append(f"color: {td_spec.color};")
+    if td_spec.background_color:
+        css_classes.append("inv_cell_no_padding")
+        styles.extend(
+            [
+                f"background-color: {td_spec.background_color};",
+                "height: 100%;",
+                "display: flex;",
+                "align-items: center;",
+                "justify-content: center;",
+            ]
+        )
+    return (
+        " ".join(css_classes),
+        HTML(td_spec.html_values_separator, escape=False).join(
+            HTMLWriter.render_div(v, style=" ".join(styles)) if styles else v
+            for v in td_spec.html_values
+        ),
+    )
+
+
+def _render_td(td_spec: TDSpec, text_align: Literal["", "left"]) -> HTML:
+    css_class, html_value = compute_cell_spec(td_spec, text_align)
+    return HTMLWriter.render_td(html_value, class_=css_class or None)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -63,52 +117,121 @@ class SDItem:
     title: str
     value: SDValue
     retention_interval: RetentionInterval | None
-    paint_function: PaintFunction
+    paint_function: PaintFunctionFromAPI
     icon_path_svc_problems: str
 
-    def compute_cell_spec(self) -> tuple[str, Literal["", "inactive_cell"], HTML]:
-        # Returns a tuple of two css classes (alignment and coloring) and the HTML value
-        # We keep alignment and coloring classes separate as we only need the coloring within
-        # tables
-        css_class, code = self.paint_function(self.value)
-        html_value = HTML.with_escaping(code)
+    def compute_td_spec(self, now: float) -> TDSpec:
+        td_styles, rendered_value = self.paint_function(now, self.value)
+        html_value = HTML.with_escaping(rendered_value)
         if (
             not html_value
             or self.retention_interval is None
             or self.retention_interval.source == "current"
         ):
-            return css_class, "", html_value
+            return TDSpec(
+                css_classes=[td_styles.css_class] if td_styles.css_class else [],
+                text_align=td_styles.text_align,
+                background_color=td_styles.background_color,
+                color=td_styles.color,
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[html_value],
+            )
 
-        now = int(time.time())
-        valid_until = self.retention_interval.cached_at + self.retention_interval.cache_interval
-        keep_until = valid_until + self.retention_interval.retention_interval
-        if now > keep_until:
-            return (
-                css_class,
-                "inactive_cell",
-                HTMLWriter.render_span(
-                    html_value
-                    + HTMLWriter.render_nbsp()
-                    + HTMLWriter.render_img(self.icon_path_svc_problems, class_=["icon"]),
-                    title=_("Data is outdated and will be removed with the next check execution"),
-                    css=["muted_text"],
+        if now > self.retention_interval.keep_until:
+            return TDSpec(
+                css_classes=(
+                    [td_styles.css_class, "inactive_cell"]
+                    if td_styles.css_class
+                    else ["inactive_cell"]
                 ),
+                text_align=td_styles.text_align,
+                background_color=td_styles.background_color,
+                color=td_styles.color,
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[
+                    HTMLWriter.render_span(
+                        html_value
+                        + HTMLWriter.render_nbsp()
+                        + HTMLWriter.render_img(self.icon_path_svc_problems, class_=["icon"]),
+                        title=_(
+                            "Data is outdated and will be removed with the next check execution"
+                        ),
+                        css=["muted_text"],
+                    )
+                ],
             )
-        if now > valid_until:
-            return (
-                css_class,
-                "inactive_cell",
-                HTMLWriter.render_span(
-                    html_value,
-                    title=_("Data was provided at %s and is considered valid until %s")
-                    % (
-                        cmk.utils.render.date_and_time(self.retention_interval.cached_at),
-                        cmk.utils.render.date_and_time(keep_until),
-                    ),
-                    css=["muted_text"],
+
+        if now > self.retention_interval.valid_until:
+            return TDSpec(
+                css_classes=(
+                    [td_styles.css_class, "inactive_cell"]
+                    if td_styles.css_class
+                    else ["inactive_cell"]
                 ),
+                text_align=td_styles.text_align,
+                background_color=td_styles.background_color,
+                color=td_styles.color,
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[
+                    HTMLWriter.render_span(
+                        html_value,
+                        title=_(
+                            "Data was provided at %(provided_at)s and is considered valid until %(valid_until)s"
+                        )
+                        % {
+                            "provided_at": cmk.utils.render.date_and_time(
+                                self.retention_interval.cached_at
+                            ),
+                            "valid_until": cmk.utils.render.date_and_time(
+                                self.retention_interval.valid_until
+                            ),
+                        },
+                        css=["muted_text"],
+                    )
+                ],
             )
-        return css_class, "", html_value
+
+        return TDSpec(
+            css_classes=[td_styles.css_class] if td_styles.css_class else [],
+            text_align=td_styles.text_align,
+            background_color=td_styles.background_color,
+            color=td_styles.color,
+            prevent_line_break=td_styles.prevent_line_break,
+            html_values=[html_value],
+        )
+
+
+def _paint_value(paint_function: PaintFunctionFromAPI) -> PaintFunctionFromAPI:
+    return paint_function
+
+
+def _with_raw_value(rendered_value: str | HTML, value: SDValue) -> str | HTML:
+    if not rendered_value:
+        return rendered_value
+    return (
+        HTML.with_escaping(rendered_value)
+        + " "
+        + HTMLWriter.render_span(f"({value})", css="muted_text")
+    )
+
+
+class _PaintValueAndRawValue:
+    def __init__(self, paint_function: PaintFunctionFromAPI) -> None:
+        self._paint_function = paint_function
+
+    def __call__(self, now: float, value: SDValue) -> PaintResultFromAPI:
+        td_styles, rendered_value = self._paint_function(now, value)
+        return td_styles, _with_raw_value(rendered_value, value)
+
+    def paint_change(self, now: float, old: SDValue, new: SDValue) -> PaintedChangeFromAPI:
+        td_styles, rendered_old_value, rendered_new_value = self._paint_function.paint_change(
+            now, old, new
+        )
+        return (
+            td_styles,
+            _with_raw_value(rendered_old_value, old),
+            _with_raw_value(rendered_new_value, new),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -117,47 +240,67 @@ class _SDDeltaItem:
     title: str
     old: SDValue
     new: SDValue
-    paint_function: PaintFunction
+    paint_function: PaintFunctionFromAPI
 
-    def compute_cell_spec(self) -> tuple[str, Literal["", "inactive_cell"], HTML]:
-        # Returns a tuple of two css classes (alignment and coloring) and the HTML value
-        # The coloring class is always an empty string but was added for a consistent fct signature
-        # between _SDDeltaItem and SDItem
+    def compute_td_spec(self, now: float) -> TDSpec:
         if self.old is None and self.new is not None:
-            css_class, rendered_value = self.paint_function(self.new)
-            return (
-                css_class,
-                "",
-                HTMLWriter.render_span(rendered_value, css="invnew"),
+            td_styles, rendered_value = self.paint_function(now, self.new)
+            return TDSpec(
+                css_classes=[td_styles.css_class] if td_styles.css_class else [],
+                text_align="",
+                background_color="",
+                color="",
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[HTMLWriter.render_span(rendered_value, css="invnew")],
             )
+
         if self.old is not None and self.new is None:
-            css_class, rendered_value = self.paint_function(self.old)
-            return (
-                css_class,
-                "",
-                HTMLWriter.render_span(rendered_value, css="invold"),
+            td_styles, rendered_value = self.paint_function(now, self.old)
+            return TDSpec(
+                css_classes=[td_styles.css_class] if td_styles.css_class else [],
+                text_align="",
+                background_color="",
+                color="",
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[HTMLWriter.render_span(rendered_value, css="invold")],
             )
+
         if self.old == self.new:
-            css_class, rendered_value = self.paint_function(self.old)
-            return css_class, "", HTML.with_escaping(rendered_value)
-        if self.old is not None and self.new is not None:
-            _, rendered_old_value = self.paint_function(self.old)
-            css_class, rendered_new_value = self.paint_function(self.new)
-            return (
-                css_class,
-                "",
-                HTMLWriter.render_span(rendered_old_value, css="invold")
-                + " → "
-                + HTMLWriter.render_span(rendered_new_value, css="invnew"),
+            td_styles, rendered_value = self.paint_function(now, self.old)
+            return TDSpec(
+                css_classes=[td_styles.css_class] if td_styles.css_class else [],
+                text_align="",
+                background_color="",
+                color="",
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[HTML.with_escaping(rendered_value)],
             )
-        raise NotImplementedError()
+
+        if self.old is not None and self.new is not None:
+            td_styles, rendered_old_value, rendered_new_value = self.paint_function.paint_change(
+                now, self.old, self.new
+            )
+            return TDSpec(
+                css_classes=[td_styles.css_class] if td_styles.css_class else [],
+                text_align="",
+                background_color="",
+                color="",
+                prevent_line_break=td_styles.prevent_line_break,
+                html_values=[
+                    HTMLWriter.render_span(rendered_old_value, css="invold"),
+                    HTMLWriter.render_span(rendered_new_value, css="invnew"),
+                ],
+                html_values_separator=" → ",
+            )
+
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, kw_only=True)
 class _Column:
     key: SDKey
     title: str
-    paint_function: PaintFunction
+    paint_function: PaintFunctionFromAPI
     key_info: str
 
 
@@ -166,36 +309,35 @@ class _MinType:
     def __le__(self, other: object) -> bool:
         return True
 
+    @override
     def __eq__(self, other: object) -> bool:
         return self is other
 
 
+def _make_columns(
+    hint: NodeDisplayHint,
+    decorate_paint_function: Callable[[PaintFunctionFromAPI], PaintFunctionFromAPI],
+    keys: Iterable[SDKey],
+    key_columns: Sequence[SDKey],
+) -> Sequence[_Column]:
+    needed_keys = set(keys).union(key_columns)
+    return [
+        _Column(
+            key=c,
+            title=h.title,
+            paint_function=decorate_paint_function(h.paint_function),
+            key_info=f"{c}*" if c in key_columns else c,
+        )
+        for c in (list(hint.table.columns) + sorted(needed_keys - set(hint.table.columns)))
+        if c in needed_keys
+        for h in (hint.get_column_hint(c),)
+    ]
+
+
 @dataclass(frozen=True)
-class _ABCItemsSorter(abc.ABC):
+class _SDItemsSorter:
     hint: NodeDisplayHint
-
-    def _make_columns(
-        self, keys: Iterable[SDKey], key_columns: Sequence[SDKey]
-    ) -> Sequence[_Column]:
-        # Always take key columns into account because they identify a row
-        needed_keys = set(keys).union(key_columns)
-        return [
-            _Column(
-                key=c,
-                title=h.title,
-                paint_function=h.paint_function,
-                key_info=f"{c}*" if c in key_columns else c,
-            )
-            for c in (
-                list(self.hint.table.columns) + sorted(needed_keys - set(self.hint.table.columns))
-            )
-            if c in needed_keys
-            for h in (self.hint.get_column_hint(c),)
-        ]
-
-
-@dataclass(frozen=True)
-class _SDItemsSorter(_ABCItemsSorter):
+    decorate_paint_function: Callable[[PaintFunctionFromAPI], PaintFunctionFromAPI]
     icon_path_svc_problems: str
     attributes: ImmutableAttributes
     table: ImmutableTable
@@ -210,7 +352,7 @@ class _SDItemsSorter(_ABCItemsSorter):
                 title=h.title,
                 value=self.attributes.pairs[k],
                 retention_interval=self.attributes.retentions.get(k),
-                paint_function=h.paint_function,
+                paint_function=self.decorate_paint_function(h.paint_function),
                 icon_path_svc_problems=self.icon_path_svc_problems,
             )
             for k in sorted_keys
@@ -225,7 +367,12 @@ class _SDItemsSorter(_ABCItemsSorter):
                     yield key
 
     def sort_rows(self) -> tuple[Sequence[_Column], Sequence[Sequence[SDItem]]]:
-        columns = self._make_columns(self._filter_row_keys(), self.table.key_columns)
+        columns = _make_columns(
+            self.hint,
+            self.decorate_paint_function,
+            self._filter_row_keys(),
+            self.table.key_columns,
+        )
 
         def _sort_row(ident: SDRowIdent, row: Mapping[SDKey, SDValue]) -> Sequence[SDItem]:
             return [
@@ -255,15 +402,10 @@ class _SDItemsSorter(_ABCItemsSorter):
         )
 
 
-def _delta_value_has_change(delta_value: SDDeltaValue) -> bool:
-    return (
-        not (delta_value.old is None and delta_value.new is None)
-        and delta_value.old != delta_value.new
-    )
-
-
 @dataclass(frozen=True)
-class _SDDeltaItemsSorter(_ABCItemsSorter):
+class _SDDeltaItemsSorter:
+    hint: NodeDisplayHint
+    decorate_paint_function: Callable[[PaintFunctionFromAPI], PaintFunctionFromAPI]
     attributes: ImmutableDeltaAttributes
     table: ImmutableDeltaTable
 
@@ -277,20 +419,25 @@ class _SDDeltaItemsSorter(_ABCItemsSorter):
                 title=h.title,
                 old=self.attributes.pairs[k].old,
                 new=self.attributes.pairs[k].new,
-                paint_function=h.paint_function,
+                paint_function=self.decorate_paint_function(h.paint_function),
             )
             for k in sorted_keys
-            if (v := self.attributes.pairs.get(k)) is not None and _delta_value_has_change(v)
+            if (v := self.attributes.pairs.get(k)) is not None and v.old != v.new
             for h in (self.hint.get_attribute_hint(k),)
         ]
 
     def _filter_delta_row_keys(self) -> Iterator[SDKey]:
         for row in self.table.rows:
-            if any(_delta_value_has_change(delta_value) for delta_value in row.values()):
+            if any(v.old != v.new for v in row.values()):
                 yield from row
 
     def sort_rows(self) -> tuple[Sequence[_Column], Sequence[Sequence[_SDDeltaItem]]]:
-        columns = self._make_columns(self._filter_delta_row_keys(), self.table.key_columns)
+        columns = _make_columns(
+            self.hint,
+            self.decorate_paint_function,
+            self._filter_delta_row_keys(),
+            self.table.key_columns,
+        )
 
         def _sort_row(row: Mapping[SDKey, SDDeltaValue]) -> Sequence[_SDDeltaItem]:
             return [
@@ -322,24 +469,23 @@ class _SDDeltaItemsSorter(_ABCItemsSorter):
                         _sanitize(r.get(c.key) or SDDeltaValue(old=None, new=None)) for c in columns
                     ),
                 )
-                if any(_delta_value_has_change(delta_value) for delta_value in row.values())
+                if any(v.old != v.new for v in row.values())
             ],
         )
 
 
-# Ajax call for fetching parts of the tree
-def ajax_inv_render_tree(config: Config) -> None:
-    site_id = SiteId(http_request.get_ascii_input_mandatory("site"))
-    host_name = http_request.get_validated_type_input_mandatory(HostName, "host")
-    inventory.verify_permission(site_id, host_name)
-
-    raw_path = http_request.get_ascii_input_mandatory("raw_path", "")
-    show_internal_tree_paths = bool(http_request.var("show_internal_tree_paths"))
-
-    tree: ImmutableTree | ImmutableDeltaTree
-    if tree_id := http_request.get_ascii_input_mandatory("tree_id", ""):
+def _load_tree_to_render(
+    site_id: SiteId, host_name: HostName, tree_id: str, debug: bool
+) -> ImmutableTree | ImmutableDeltaTree | None:
+    if tree_id:
+        omd_root = cmk.utils.paths.omd_root
         tree, corrupted_history_files = inventory.load_delta_tree(
-            HistoryStore(cmk.utils.paths.omd_root),
+            HistoryStore(
+                omd_root,
+                archive_store=ArchiveStore(omd_root),
+                delta_cache_store=DeltaCacheStore(omd_root),
+                tree_store=TreeStore(omd_root),
+            ),
             host_name,
             int(tree_id),
         )
@@ -348,32 +494,40 @@ def ajax_inv_render_tree(config: Config) -> None:
                 MKUserError(
                     "load_inventory_delta_tree",
                     _(
-                        "Cannot load HW/SW Inventory history of %s. Please remove the corrupted files %s."
+                        "Cannot load HW/SW inventory history of %(host_name)s. Please remove the corrupted files %(corrupted_files)s."
                     )
-                    % (host_name, ", ".join(corrupted_history_files)),
+                    % {
+                        "host_name": host_name,
+                        "corrupted_files": ", ".join(corrupted_history_files),
+                    },
                 )
             )
-            return
-    else:
-        raw_status_data_tree = inventory.get_raw_status_data_via_livestatus(site_id, host_name)
-        try:
-            tree = inventory.load_tree(
-                host_name=host_name,
-                raw_status_data_tree=raw_status_data_tree,
-            )
-        except Exception as e:
-            if config.debug:
-                html.show_warning("%s" % e)
-            user_errors.add(
-                MKUserError(
-                    "load_inventory_tree",
-                    _(
-                        "Cannot load HW/SW Inventory of %s. Please remove corrupted inventory or status data tree files."
-                    )
-                    % host_name,
-                )
-            )
-            return
+            return None
+        return tree
+
+    if (
+        loaded_tree := inventory.load_tree_of_host(
+            raw_host_name=host_name,
+            raw_status_data_tree=inventory.get_raw_status_data_via_livestatus(site_id, host_name),
+            debug=debug,
+        )
+    ) is None:
+        inventory.report_corrupted_trees([host_name])
+    return loaded_tree
+
+
+# Ajax call for fetching parts of the tree
+def ajax_inv_render_tree(ctx: PageContext) -> None:
+    site_id = SiteId(http_request.get_ascii_input_mandatory("site"))
+    host_name = http_request.get_validated_type_input_mandatory(HostName, "host")
+    inventory.verify_permission(site_id, host_name)
+
+    raw_path = http_request.get_ascii_input_mandatory("raw_path", "")
+    show_internal_tree_paths = bool(http_request.var("show_internal_tree_paths"))
+
+    tree_id = http_request.get_ascii_input_mandatory("tree_id", "")
+    if (tree := _load_tree_to_render(site_id, host_name, tree_id, ctx.config.debug)) is None:
+        return
 
     TreeRenderer(
         site_id=site_id,
@@ -382,7 +536,7 @@ def ajax_inv_render_tree(config: Config) -> None:
         theme=gui_theme,
         request=http_request,
         show_internal_tree_paths=show_internal_tree_paths,
-    ).show(tree.get_tree(inventory.parse_internal_raw_path(raw_path).path), tree_id)
+    ).show(time.time(), tree.get_tree(parse_internal_raw_path(raw_path).path), tree_id)
 
 
 def _replace_title_placeholders(hint: NodeDisplayHint, path: SDPath) -> str:
@@ -410,6 +564,9 @@ class TreeRenderer:
         self._theme = theme
         self._request = request
         self._show_internal_tree_paths = show_internal_tree_paths
+        self._decorate_paint_function = (
+            _PaintValueAndRawValue if show_internal_tree_paths else _paint_value
+        )
 
     def _get_header(self, title: str, key_info: str) -> HTML:
         header = HTML.with_escaping(title)
@@ -417,22 +574,24 @@ class TreeRenderer:
             header += " " + HTMLWriter.render_span(f"({key_info})", css="muted_text")
         return header
 
-    def _show_attributes(self, sorted_pairs: Sequence[SDItem] | Sequence[_SDDeltaItem]) -> None:
-        html.open_table()
-        for item in sorted_pairs:
-            html.open_tr()
-            html.th(self._get_header(item.title, item.key))
-
-            # TODO separate css_class and coloring_class from rendered value
-            _css_class, coloring_class, rendered_value = item.compute_cell_spec()
-            html.open_td(class_=coloring_class)
-            html.write_html(rendered_value)
-            html.close_td()
-            html.close_tr()
-        html.close_table()
+    def _show_attributes(
+        self, now: float, sorted_pairs: Sequence[SDItem] | Sequence[_SDDeltaItem]
+    ) -> None:
+        html.write_html(
+            HTMLWriter.render_table(
+                HTML.empty().join(
+                    HTMLWriter.render_tr(
+                        HTMLWriter.render_th(self._get_header(item.title, item.key))
+                        + _render_td(item.compute_td_spec(now), text_align="left")
+                    )
+                    for item in sorted_pairs
+                )
+            )
+        )
 
     def _show_table(
         self,
+        now: float,
         table_view_name: str,
         columns: Sequence[_Column],
         sorted_rows: Sequence[Sequence[SDItem]] | Sequence[Sequence[_SDDeltaItem]],
@@ -457,25 +616,26 @@ class TreeRenderer:
                 class_="invtablelink",
             )
 
-        # TODO: Use table.open_table() below.
-        html.open_table(class_="data")
-        html.open_tr()
-        for column in columns:
-            html.th(self._get_header(column.title, column.key_info))
-        html.close_tr()
+        header = HTMLWriter.render_tr(
+            HTML.empty().join(
+                HTMLWriter.render_th(self._get_header(column.title, column.key_info))
+                for column in columns
+            )
+        )
+        body = HTML.empty().join(
+            HTMLWriter.render_tr(
+                HTML.empty().join(
+                    _render_td(item.compute_td_spec(now), text_align="") for item in row
+                ),
+                class_="even0",
+            )
+            for row in sorted_rows
+        )
+        html.write_html(HTMLWriter.render_table(header + body, class_="data"))
 
-        for row in sorted_rows:
-            html.open_tr(class_="even0")
-            for item in row:
-                # TODO separate css_class and coloring_class from rendered value
-                css_class, coloring_class, rendered_value = item.compute_cell_spec()
-                html.open_td(class_=" ".join([css_class, coloring_class]))
-                html.write_html(rendered_value)
-                html.close_td()
-            html.close_tr()
-        html.close_table()
-
-    def _show_node(self, node: ImmutableTree | ImmutableDeltaTree, tree_id: str) -> None:
+    def _show_node(
+        self, now: float, node: ImmutableTree | ImmutableDeltaTree, tree_id: str
+    ) -> None:
         hint = self._hints.get_node_hint(node.path)
         title = self._get_header(
             _replace_title_placeholders(hint, node.path),
@@ -490,7 +650,7 @@ class TreeRenderer:
         with foldable_container(
             treename=f"inv_{self._host_name}{tree_id}",
             id_=raw_path,
-            isopen=False,
+            isopen=user.get_tree_state(f"inv_{self._host_name}{tree_id}", raw_path, False),
             title=title,
             fetch_url=makeuri_contextless(
                 self._request,
@@ -508,17 +668,19 @@ class TreeRenderer:
             ),
         ) as is_open:
             if is_open:
-                self.show(node)
+                self.show(now, node)
 
-    def show(self, tree: ImmutableTree | ImmutableDeltaTree, tree_id: str = "") -> None:
+    def show(self, now: float, tree: ImmutableTree | ImmutableDeltaTree, tree_id: str = "") -> None:
         hint = self._hints.get_node_hint(tree.path)
 
         sorted_pairs: Sequence[SDItem] | Sequence[_SDDeltaItem]
         sorted_rows: Sequence[Sequence[SDItem]] | Sequence[Sequence[_SDDeltaItem]]
+        columns: Sequence[_Column]
         match tree:
             case ImmutableTree():
                 items_sorter = _SDItemsSorter(
                     hint,
+                    self._decorate_paint_function,
                     self._theme.detect_icon_path("svc_problems", "icon_"),
                     tree.attributes,
                     tree.table,
@@ -528,6 +690,7 @@ class TreeRenderer:
             case ImmutableDeltaTree():
                 delta_items_sorter = _SDDeltaItemsSorter(
                     hint,
+                    self._decorate_paint_function,
                     tree.attributes,
                     tree.table,
                 )
@@ -535,12 +698,13 @@ class TreeRenderer:
                 columns, sorted_rows = delta_items_sorter.sort_rows()
 
         if sorted_pairs:
-            self._show_attributes(sorted_pairs)
+            self._show_attributes(now, sorted_pairs)
         if sorted_rows:
             self._show_table(
+                now,
                 hint.table.name if isinstance(hint.table, TableWithView) else "",
                 columns,
                 sorted_rows,
             )
         for name in sorted(tree.nodes_by_name):
-            self._show_node(tree.nodes_by_name[name], tree_id)
+            self._show_node(now, tree.nodes_by_name[name], tree_id)

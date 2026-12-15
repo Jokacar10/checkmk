@@ -3,24 +3,45 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
     rulespec_registry,
     RulespecGroupCheckParametersEnvironment,
 )
-from cmk.gui.valuespec import Dictionary, Float, Integer, ListOf, MonitoringState, TextInput, Tuple
+from cmk.gui.valuespec import (
+    Dictionary,
+    DictionaryEntry,
+    Float,
+    Integer,
+    ListOf,
+    MonitoringState,
+    TextInput,
+    Tuple,
+)
 
 
-def _phase_elements():
+def _phase_elements() -> list[DictionaryEntry]:
     return [
         (
             "voltage",
             Tuple(
-                title=_("Voltage"),
+                title=_("Lower voltage levels"),
                 elements=[
                     Integer(title=_("warning if below"), unit="V", default_value=210),
                     Integer(title=_("critical if below"), unit="V", default_value=200),
+                ],
+            ),
+        ),
+        (
+            "voltage_upper",
+            Tuple(
+                title=_("Upper voltage levels"),
+                help=_("Leave unset on installations where over-voltage is not a concern."),
+                elements=[
+                    Integer(title=_("warning if above"), unit="V", default_value=245),
+                    Integer(title=_("critical if above"), unit="V", default_value=250),
                 ],
             ),
         ),
@@ -37,7 +58,7 @@ def _phase_elements():
         (
             "appower",
             Tuple(
-                title=_("Apparent Power"),
+                title=_("Apparent power"),
                 elements=[
                     Integer(title=_("warning at"), unit="VA", default_value=1100),
                     Integer(title=_("critical at"), unit="VA", default_value=1300),
@@ -89,11 +110,11 @@ def _phase_elements():
     ]
 
 
-def _item_spec_el_inphase():
-    return TextInput(title=_("Input Name"), help=_("The name of the input, e.g. <tt>Phase 1</tt>"))
+def _item_spec_el_inphase() -> TextInput:
+    return TextInput(title=_("Input name"), help=_("The name of the input, e.g. <tt>Phase 1</tt>"))
 
 
-def _parameter_valuespec_el_inphase():
+def _parameter_valuespec_el_inphase() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule allows you to specify levels for the voltage, current, power "
@@ -103,12 +124,22 @@ def _parameter_valuespec_el_inphase():
         elements=_phase_elements()
         + [
             (
+                "output_load",
+                Tuple(
+                    title=_("Load"),
+                    elements=[
+                        Integer(title=_("warning at"), unit="%", default_value=80),
+                        Integer(title=_("critical at"), unit="%", default_value=90),
+                    ],
+                ),
+            ),
+            (
                 "map_device_states",
                 ListOf(
                     valuespec=Tuple(elements=[TextInput(size=10), MonitoringState()]),
                     title=_("Map device state"),
                     help=_(
-                        "Here you can enter either device state number (e.g. from SNMP devices) "
+                        "Here, you can enter either device state number (e.g. from SNMP devices) "
                         "or exact device state name and the related monitoring state."
                     ),
                 ),
@@ -130,7 +161,7 @@ rulespec_registry.register(
 )
 
 
-def _item_spec_ups_outphase():
+def _item_spec_ups_outphase() -> TextInput:
     return TextInput(
         title=_("Output Name"),
         help=_("The name of the output, e.g. <tt>Phase 1</tt>/<tt>PDU 1</tt>"),
@@ -162,7 +193,7 @@ def _parameter_valuespec_ups_outphase() -> Dictionary:
                     valuespec=Tuple(elements=[TextInput(size=10), MonitoringState()]),
                     title=_("Map device state"),
                     help=_(
-                        "Here you can enter either device state number (e.g. from SNMP devices) "
+                        "Here, you can enter either device state number (e.g. from SNMP devices) "
                         "or exact device state name and the related monitoring state."
                     ),
                 ),

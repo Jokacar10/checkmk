@@ -1,123 +1,23 @@
+"""Build variables including upstream mirror URL for external dependencies."""
+
 UPSTREAM_MIRROR_URL = "https://artifacts.lan.tribe29.com/repository/upstream-archives/"
-RUFF_VERSION = "0.12.8"
 
-# TODO: Re-work this with edition_deps + check for duplicate in cmk/BUILD
-edition_python_deps = {
-    "cre": [],
-    "cce": [
-        "//non-free/packages/cmk-mknotifyd",
-        "//non-free/packages/cmk-otel-collector",
-        "//non-free/packages/cmk-update-agent",
-    ],
-    "cee": [
-        "//non-free/packages/cmk-mknotifyd",
-        "//non-free/packages/cmk-update-agent",
-    ],
-    "cme": [
-        "//non-free/packages/cmk-mknotifyd",
-        "//non-free/packages/cmk-update-agent",
-        "//non-free/packages/cmk-otel-collector",
-    ],
-    "cse": [
-        "//non-free/packages/cmk-mknotifyd",
-        "//non-free/packages/cmk-update-agent",
-        "//non-free/packages/cmk-otel-collector",
-    ],
-}
+# Artifacts built and published by our own CI jobs, laid out like so:
+# <publisher>/<name>/<version>/<platform>/<arch>/<variant>/<file>
+CI_BINARY_ARTIFACTS_URL = "https://ci-binary-artifacts-710145618630-eu-central-1-an.s3.eu-central-1.amazonaws.com/dl/"
 
-edition_deps = {
-    # NOTES:
-    # * jaeger should be added to all editions EXCEPT saas - saas has its own tracing collector
-    # * nagvis should be added to all editions EXCEPT saas - see CMK-14926
-    "cre": [
-        "//omd/packages/jaeger:pkg_tar",
-        "//omd/packages/nagvis:pkg_tar",
-    ],
-    "cce": [
-        "//non-free/packages/cmk-mknotifyd:pkg_tar",
-        "//non-free/packages/cmc-protocols:pkg_tar",
-        "//non-free/packages/cmk-otel-collector:pkg_tar",
-        "//non-free/packages/cmk-update-agent:pkg_tar",
-        "//non-free/packages/cmk-relay-engine:pkg_tar",
-        "//omd/packages/jaeger:pkg_tar",
-        "//omd/packages/nagvis:pkg_tar",
-    ],
-    "cee": [
-        "//non-free/packages/cmk-mknotifyd:pkg_tar",
-        "//non-free/packages/cmc-protocols:pkg_tar",
-        "//non-free/packages/cmk-update-agent:pkg_tar",
-        "//omd/packages/jaeger:pkg_tar",
-        "//omd/packages/nagvis:pkg_tar",
-    ],
-    "cme": [
-        "//non-free/packages/cmk-mknotifyd:pkg_tar",
-        "//non-free/packages/cmc-protocols:pkg_tar",
-        "//non-free/packages/cmk-otel-collector:pkg_tar",
-        "//non-free/packages/cmk-update-agent:pkg_tar",
-        "//non-free/packages/cmk-relay-engine:pkg_tar",
-        "//omd/packages/jaeger:pkg_tar",
-        "//omd/packages/nagvis:pkg_tar",
-    ],
-    "cse": [
-        "//non-free/packages/cmk-mknotifyd:pkg_tar",
-        "//non-free/packages/cmc-protocols:pkg_tar",
-        "//non-free/packages/cmk-relay-engine:pkg_tar",
-        "//non-free/packages/cmk-otel-collector:pkg_tar",
-        "//non-free/packages/cmk-update-agent:pkg_tar",
-    ],
-}
+# The Nexus PyPI proxy, only reachable from inside the company network. CI sets
+# //:pip_index_url to it (see bazel/rc/ci.rc), which //:pypi_proxy_enabled matches.
+PYPI_PROXY_INDEX_URL = "https://artifacts.lan.tribe29.com/repository/pypi-proxy/simple"
 
-edition_skel_permissions = {
-    "cre": [
-        "//omd/packages/maintenance:skel.permissions",
-        "//omd/packages/pnp4nagios:skel.permissions",
-        "//omd/packages/redis:skel.permissions",
-        "//omd/packages/stunnel:skel.permissions",
-        "//omd/packages/jaeger:skel.permissions",
-        "//omd/packages/nagios:skel.permissions",
-        "//omd/packages/rabbitmq:skel.permissions",
-        "//omd/packages/nagvis:skel.permissions",
-    ],
-    "cce": [
-        "//omd/packages/maintenance:skel.permissions",
-        "//omd/packages/pnp4nagios:skel.permissions",
-        "//omd/packages/redis:skel.permissions",
-        "//omd/packages/stunnel:skel.permissions",
-        "//omd/packages/jaeger:skel.permissions",
-        "//non-free/packages/cmk-mknotifyd:skel.permissions",
-        "//omd/packages/nagios:skel.permissions",
-        "//omd/packages/rabbitmq:skel.permissions",
-        "//omd/packages/nagvis:skel.permissions",
-    ],
-    "cee": [
-        "//omd/packages/maintenance:skel.permissions",
-        "//omd/packages/pnp4nagios:skel.permissions",
-        "//omd/packages/redis:skel.permissions",
-        "//omd/packages/stunnel:skel.permissions",
-        "//omd/packages/jaeger:skel.permissions",
-        "//non-free/packages/cmk-mknotifyd:skel.permissions",
-        "//omd/packages/nagios:skel.permissions",
-        "//omd/packages/rabbitmq:skel.permissions",
-        "//omd/packages/nagvis:skel.permissions",
-    ],
-    "cme": [
-        "//omd/packages/maintenance:skel.permissions",
-        "//omd/packages/pnp4nagios:skel.permissions",
-        "//omd/packages/redis:skel.permissions",
-        "//omd/packages/stunnel:skel.permissions",
-        "//omd/packages/jaeger:skel.permissions",
-        "//non-free/packages/cmk-mknotifyd:skel.permissions",
-        "//omd/packages/nagios:skel.permissions",
-        "//omd/packages/rabbitmq:skel.permissions",
-        "//omd/packages/nagvis:skel.permissions",
-    ],
-    "cse": [
-        "//omd/packages/maintenance:skel.permissions",
-        "//omd/packages/pnp4nagios:skel.permissions",
-        "//omd/packages/redis:skel.permissions",
-        "//omd/packages/stunnel:skel.permissions",
-        "//non-free/packages/cmk-mknotifyd:skel.permissions",
-        "//omd/packages/nagios:skel.permissions",
-        "//omd/packages/rabbitmq:skel.permissions",
-    ],
-}
+# uv pip compile arguments for the requirement locks: the defaults of rules_uv without
+# --emit-index-url, so the locks stay the same whichever index they are resolved against,
+# and resolved through the Nexus PyPI proxy in CI, so pypi.org outages do not fail the
+# lock checks there.
+UV_PIP_COMPILE_ARGS = [
+    "--generate-hashes",
+    "--no-strip-extras",
+] + select({
+    "//:pypi_proxy_enabled": ["--default-index=" + PYPI_PROXY_INDEX_URL],
+    "//conditions:default": [],
+})

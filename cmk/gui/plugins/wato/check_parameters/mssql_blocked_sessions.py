@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -59,6 +60,9 @@ mssql_waittypes = [
     "CXCONSUMER",
     "CXPACKET",
     "CXROWSET_SYNC",
+    "CXSYNC_PORT",
+    "CXSYNC_CONSUMER",
+    "CXSYNC_REMOVED",
     "DAC_INIT",
     "DBMIRROR_DBM_EVENT",
     "DBMIRROR_DBM_MUTEX",
@@ -421,7 +425,7 @@ mssql_waittypes = [
 ]
 
 
-def _parameter_valuespec_mssql_blocked_sessions():
+def _parameter_valuespec_mssql_blocked_sessions() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -472,6 +476,6 @@ rulespec_registry.register(
         is_deprecated=True,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_blocked_sessions,
-        title=lambda: _("MSSQL Blocked Sessions"),
+        title=lambda: _("MSSQL blocked sessions"),
     )
 )

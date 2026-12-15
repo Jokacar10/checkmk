@@ -4,19 +4,23 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
+import contextlib
 from collections.abc import Container, Iterable, Iterator
 from itertools import chain
 
+from cmk.gui.config import RequestCacheConfig
 from cmk.gui.hooks import request_memoize
 from cmk.gui.http import request
 from cmk.gui.type_defs import (
+    FilterHTTPVariables,
     FilterName,
-    HTTPVariables,
     InfoName,
     SingleInfos,
     Visual,
     VisualContext,
 )
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.urls import HTTPVariable
 
 from ._filter_valuespecs import VisualFilterListWithAddPopup
 from .filter import Filter, filter_registry
@@ -67,10 +71,8 @@ def filters_of_visual(
 
         for key, val in visual["context"].items():
             if isinstance(val, dict):  # this is a real filter
-                try:
+                with contextlib.suppress(KeyError):  # Silently ignore not existing filters
                     filters[key] = get_filter(key)
-                except KeyError:
-                    pass  # Silently ignore not existing filters
 
     # See get_link_filter_names() comment for details
     for key, dst_key in get_link_filter_names(visual["single_infos"], info_keys, link_filters):
@@ -110,9 +112,13 @@ def visible_filters_of_visual(visual: Visual, use_filters: list[Filter]) -> list
     return show_filters
 
 
-def context_to_uri_vars(context: VisualContext) -> HTTPVariables:
+def context_to_uri_vars(context: VisualContext) -> list[HTTPVariable]:
     """Produce key/value tuples for HTTP variables from the visual context"""
-    return list(chain.from_iterable(filter_vars.items() for filter_vars in context.values()))
+    return list(
+        chain.from_iterable(
+            filter_vars.items() for filter_vars in context.values() if isinstance(filter_vars, dict)
+        )
+    )
 
 
 # Vice versa: find all filters that belong to the current URI variables
@@ -153,8 +159,10 @@ def get_merged_context(*contexts: VisualContext) -> VisualContext:
     return {key: value for context in contexts for key, value in context.items()}
 
 
-def active_context_from_request(infos: SingleInfos, context: VisualContext) -> VisualContext:
-    vs_filterlist = VisualFilterListWithAddPopup(info_list=infos)
+def active_context_from_request(
+    infos: SingleInfos, context: VisualContext, request_cache: RequestCache[RequestCacheConfig]
+) -> VisualContext:
+    vs_filterlist = VisualFilterListWithAddPopup(info_list=infos, request_cache=request_cache)
     if request.has_var("_active"):
         return vs_filterlist.from_html_vars("")
 
@@ -162,25 +170,27 @@ def active_context_from_request(infos: SingleInfos, context: VisualContext) -> V
     # construct crosslinks manually without the filter menu.
     # We must merge with the view context as many views have defaults, which
     # are not included in the crosslink.
-    if flag := _active_filter_flag(set(vs_filterlist._filters.keys()), request.itervars()):
+    if flag := _active_filter_flag(set(vs_filterlist._filters.keys()), request.itervars()):  # noqa: SLF001
         with request.stashed_vars():
             request.set_var("_active", flag)
             return get_merged_context(context, vs_filterlist.from_html_vars(""))
     return context
 
 
-def requested_context_from_request(infos: SingleInfos) -> VisualContext:
+def requested_context_from_request(
+    infos: SingleInfos, request_cache: RequestCache[RequestCacheConfig]
+) -> VisualContext:
     """Returns the filter context as requested by the user in the URL
 
     Differs from active_context_from_request() as it does not merge with the view context.
     """
-    vs_filterlist = VisualFilterListWithAddPopup(info_list=infos)
+    vs_filterlist = VisualFilterListWithAddPopup(info_list=infos, request_cache=request_cache)
     if request.has_var("_active"):
         return vs_filterlist.from_html_vars("")
 
     # Test if filters are in url and reconstruct them. This is because we
     # construct cross-links manually without the filter menu.
-    if flag := _active_filter_flag(set(vs_filterlist._filters.keys()), request.itervars()):
+    if flag := _active_filter_flag(set(vs_filterlist._filters.keys()), request.itervars()):  # noqa: SLF001
         with request.stashed_vars():
             request.set_var("_active", flag)
             return vs_filterlist.from_html_vars("")
@@ -197,19 +207,41 @@ def _active_filter_flag(allowed_filters: set[str], url_vars: Iterator[tuple[str,
 
 
 def get_missing_single_infos(single_infos: SingleInfos, context: VisualContext) -> set[FilterName]:
-    return missing_context_filters(get_single_info_keys(single_infos), context)
+    return missing_context_filters(set(get_single_info_keys(single_infos)), context)
+
+
+def filled_context_filters(context: VisualContext) -> set[FilterName]:
+    """The filters of the context that hold a value."""
+    return {
+        filter_name
+        for filter_name, filter_context in context.items()
+        if isinstance(filter_context, dict) and any(filter_context.values())
+    }
+
+
+def configured_context_filters(
+    context: VisualContext, request_cache: RequestCache[RequestCacheConfig]
+) -> set[FilterName]:
+    """The filters of the context whose components all hold a value."""
+    configured: set[FilterName] = set()
+    for filter_name, filter_context in context.items():
+        if not isinstance(filter_context, dict):
+            continue
+        if (filter_object := filter_registry.get(filter_name)) is None:
+            continue
+        try:
+            components = list(filter_object.components(request_cache))
+        except NotImplementedError:
+            continue
+        if all(component.is_configured(filter_context) for component in components):
+            configured.add(filter_name)
+    return configured
 
 
 def missing_context_filters(
     require_filters: set[FilterName], context: VisualContext
 ) -> set[FilterName]:
-    set_filters = (
-        filter_name
-        for filter_name, filter_context in context.items()
-        if any(filter_context.values())
-    )
-
-    return require_filters.difference(set_filters)
+    return require_filters.difference(filled_context_filters(context))
 
 
 def get_missing_single_infos_group_aware(
@@ -256,8 +288,8 @@ def info_params(info_key: InfoName) -> list[FilterName]:
     return [key for key, _vs in visual_info_registry[info_key]().single_spec]
 
 
-def get_single_info_keys(single_infos: SingleInfos) -> set[FilterName]:
-    return set(chain.from_iterable(map(info_params, single_infos)))
+def get_single_info_keys(single_infos: SingleInfos) -> list[FilterName]:
+    return list(dict.fromkeys(chain.from_iterable(map(info_params, single_infos))))
 
 
 def get_singlecontext_vars(context: VisualContext, single_infos: SingleInfos) -> dict[str, str]:
@@ -271,9 +303,12 @@ def get_singlecontext_vars(context: VisualContext, single_infos: SingleInfos) ->
     }
 
     def var_value(filter_name: FilterName) -> str:
-        if filter_vars := context.get(filter_name):
-            if filt := filter_registry.get(filter_name):
-                return filter_vars.get(filt.htmlvars[0], "")
+        # A saved context can hold the filter value directly instead of the HTTP variables
+        if not isinstance(raw_vars := context.get(filter_name), dict):
+            return ""
+        filter_vars: FilterHTTPVariables = raw_vars
+        if filt := filter_registry.get(filter_name):
+            return filter_vars.get(filt.htmlvars[0], "")
         return ""
 
     return {

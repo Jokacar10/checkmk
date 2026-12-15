@@ -6,12 +6,12 @@ conditions defined in the file COPYING, which is part of this source code packag
 
 <script setup lang="ts">
 import axios from 'axios'
+import CmkParagraph from 'cmk-ui-library/components/typography/CmkParagraph.vue'
+import CmkCheckbox from 'cmk-ui-library/components/user-input/CmkCheckbox.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
 import { ref, watch } from 'vue'
 
-import usei18n from '@/lib/i18n'
-
-import CmkParagraph from '@/components/typography/CmkParagraph.vue'
-import CmkCheckbox from '@/components/user-input/CmkCheckbox.vue'
+import { getCsrfToken } from '@/lib/csrf'
 
 const props = defineProps<{
   is_start_url: boolean
@@ -35,8 +35,7 @@ const setStartUrl = async (startUrlValue?: string): Promise<void> => {
     const response = await axios.post(url, null, {
       params: {
         name: startUrlValue,
-        // @ts-expect-error  TODO change if something is implemented to use CSRF token
-        _csrf_token: global_csrf_token
+        _csrf_token: getCsrfToken()
       }
     })
 

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -55,10 +57,10 @@ rulespec_registry.register(
         check_group_name="mongodb_collections",
         group=RulespecGroupCheckParametersStorage,
         item_spec=lambda: TextInput(
-            title=_("MongoDB Collection Size"),
+            title=_("MongoDB collection size"),
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mongodb_collections,
-        title=lambda: _("MongoDB Collection Size"),
+        title=lambda: _("MongoDB collection size"),
     )
 )

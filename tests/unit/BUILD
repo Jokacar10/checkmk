@@ -1,6 +1,7 @@
-load("@aspect_rules_py//py:defs.bzl", "py_library", "py_pytest_main", "py_test")
+load("@aspect_rules_py//py:defs.bzl", "py_library")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@cmk_requirements//:requirements.bzl", "requirement")
+load("//bazel/rules:py_cmk_test.bzl", "py_cmk_test")
 
 package(default_visibility = [":__subpackages__"])
 
@@ -11,21 +12,18 @@ py_library(
         "conftest.py",
         "mocks_and_helpers.py",
     ],
-    deps = [
-        "//cmk:lib_cmk",
-        "//packages/cmk-livestatus-client:py_livestatus",
-        "//tests:testlib",
-        requirement("fakeredis"),
-        requirement("pytest_metadata"),
+    visibility = [
+        ":__subpackages__",
+        "//non-free/packages/cmk-bakery:__pkg__",
+        "//non-free/packages/cmk-robotmk:__pkg__",
     ],
-)
-
-py_pytest_main(
-    name = "__test__",
     deps = [
+        "//cmk/base",
+        "//packages/cmk-licensing",
+        "//packages/cmk-livestatus-client:py_livestatus",
+        "//tests/testlib/pytest_helpers",
+        "//tests/testlib/unit",
         requirement("pytest"),
-        # pytest-xdist for `--numprocesses=NPROC`
-        requirement("pytest-xdist"),
     ],
 )
 
@@ -33,98 +31,90 @@ write_file(
     name = "cannot_fail",
     out = "test_cannot_fail.py",
     content = [
-        "def test_cannot_fail():",
+        "def test_cannot_fail() -> None:",
         "    assert True",
     ],
 )
 
-py_test(
+py_cmk_test(
     # Start the collection and load the conftests.  The complexity
     # of those warrants this target.
     name = "smoke",
     size = "small",
     srcs = [
-        "__test__.py",
         "test_cannot_fail.py",
     ],
-    args = [
-        "--config-file=$(location @//:pyproject.toml)",
-        "--import-mode=importlib",
-    ],
-    data = ["@//:pyproject.toml"],
-    main = ":__test__.py",
+    env = {"EDITION": "community"},
+    use_project_pytest_config = True,
     deps = [
-        ":__test__",
         ":conftest",
-        "//cmk:lib_cmk",
-        "//tests:testlib",
+        "//tests/testlib/system",
     ],
 )
 
-py_test(
-    name = "repo",
-    # https://bazel.build/reference/be/common-definitions#test.size
-    size = "large",
-    srcs = ["__test__.py"] + glob(
-        include = ["**/*.py"],
-        exclude = [
-            "omdlib/**/*.py",
-            "**/*pylint*.py",
-            "**/*pylint*/**/*.py",
+py_cmk_test(
+    name = "pytest_config",
+    size = "small",
+    srcs = ["test_pytest_config.py"],
+    use_project_pytest_config = True,
+)
+
+py_cmk_test(
+    name = "repo_community",
+    size = "small",
+    timeout = "moderate",
+    # This is the "catch all" target. Don't add new stuff here.
+    srcs = [
+        "__init__.py",
+    ] + glob(
+        include = [
+            "cmk/*.py",
+            "cmk/bi/**/*.py",
+            "cmk/diskspace/**/*.py",
+            "cmk/fields/**/*.py",
+            "cmk/notifications/**/*.py",
+            "cmk/piggyback_hub/**/*.py",
+            "cmk/piggyback/**/*.py",
+            "cmk/product_usage/**/*.py",
+            "cmk/server_side_calls_backend/**/*.py",
+            "cmk/special_agents/**/*.py",
+            "livestatus/**/*.py",
         ],
+        exclude = ["**/nonfree/**"],
     ),
     args = [
-        "--config-file=$(location @//:pyproject.toml)",
-        "--import-mode=importlib",
         "--random-order-bucket=global",
-        "--dist=loadfile",
     ],
-    data = ["@//:pyproject.toml"] + glob(
-        include = [
-            # canned data
-            "**/_check_form_submit_response",
-            "**/test-files/**",
-            "**/tree_test_data/**",
-            "**/*.json",
-            "**/*.jsonl",
-            "**/*.log",
-        ],
-        allow_empty = True,
-        exclude = ["**/*.py"],
-    ) + select({
-        "@//:gpl_repo": [],
-        "@//:gpl+enterprise_repo": glob(
-            [
-                "**/*.xml",
-                "**/*.pem",
-            ],
-            allow_empty = True,
-        ),
-    }),
-    main = ":__test__.py",
+    use_project_pytest_config = True,
+    visibility = ["//tests:__subpackages__"],
     deps = [
-        ":__test__",
-        requirement("astroid"),
-        requirement("fastapi"),
-        requirement("httpx"),
-        requirement("mypy-boto3-logs"),
-        requirement("mypy-extensions"),
-        requirement("pika"),
+        ":conftest",
+        "//cmk:cmkpasswd",
+        "//cmk/bi",
+        "//cmk/config",
+        "//cmk/diskspace",
+        "//cmk/fields",
+        "//cmk/piggyback:cli",
+        "//cmk/piggyback:hub",
+        "//cmk/product_usage:product_usage_cli",
+        "//cmk/special_agents",
+        "//packages/cmk-messaging",
+        requirement("exchangelib"),
+        requirement("fakeredis"),
+        requirement("feedparser"),
+        requirement("google-cloud-monitoring"),
+        requirement("jsonschema"),
+        requirement("marshmallow"),
         requirement("polyfactory"),
-        requirement("pylint"),
+        requirement("pysmb"),
         requirement("pytest-asyncio"),
         requirement("pytest-mock"),
         requirement("pytest-random-order"),
+        requirement("python-snap7"),
+        requirement("requests"),
         requirement("responses"),
         requirement("time-machine"),
-        "//cmk:lib_cmk_repo",
-        "//tests:testlib",
-        "//tests/unit:conftest",
-    ] + select({
-        "@//:gpl_repo": [],
-        "@//:gpl+enterprise_repo": [
-            requirement("python-multipart"),
-            "//non-free/packages/cmk-mknotifyd",
-        ],
-    }),
+        requirement("vcrpy"),
+        requirement("werkzeug"),
+    ],
 )

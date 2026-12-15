@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -10,13 +12,12 @@ from functools import partial
 from typing import override
 
 from cmk.ccc.plugin_registry import Registry
-from cmk.gui.config import Config
 
 
 @dataclass
-class CronJob:
+class CronJob[T]:
     name: str
-    callable: Callable[[Config], None] | partial
+    callable: Callable[[T], None] | partial
     interval: timedelta
     run_in_thread: bool = False
 

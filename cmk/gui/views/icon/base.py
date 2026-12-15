@@ -3,16 +3,42 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
+from cmk.gui.config import Config
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.type_defs import ColumnName, Row
-from cmk.gui.type_defs import Icon as IconSpec
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.speaklater import LazyString
-from cmk.utils.tags import TagID
+from cmk.gui.utils.roles import UserPermissions
+from cmk.ruleset_matcher.tags import TagID
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, StaticIcon
+from cmk.web.utils.speaklater import LazyString
+
+IconSpec = DynamicIcon | StaticIcon
+
+
+@dataclass
+class IconConfig:
+    """Required subset of Config needed for icons - Add whichever is needed"""
+
+    wato_enabled: bool
+    mkeventd_enabled: bool
+    multisite_draw_ruleicon: bool
+    staleness_threshold: float
+    debug: bool
+
+    @classmethod
+    def from_config(cls, config: Config) -> IconConfig:
+        return cls(
+            wato_enabled=config.wato_enabled,
+            mkeventd_enabled=config.mkeventd_enabled,
+            multisite_draw_ruleicon=config.multisite_draw_ruleicon,
+            staleness_threshold=config.staleness_threshold,
+            debug=config.debug,
+        )
 
 
 class Icon:
@@ -27,6 +53,8 @@ class Icon:
                 Row,
                 Sequence[TagID],
                 Mapping[str, str],
+                UserPermissions,
+                IconConfig,
             ],
             None
             | IconSpec
@@ -34,7 +62,9 @@ class Icon:
             | tuple[IconSpec, str]
             | tuple[IconSpec, str, str]
             | tuple[IconSpec, str, str | None]
-            | tuple[IconSpec, str, tuple[str, str]],
+            | tuple[IconSpec, str, tuple[str, str]]
+            | tuple[IconSpec, str | None, tuple[str, str] | None]
+            | tuple[IconSpec, str, ClickAction],
         ],
         columns: Sequence[ColumnName] = (),
         host_columns: Sequence[ColumnName] = (),
@@ -88,6 +118,8 @@ class Icon:
         row: Row,
         tags: Sequence[TagID],
         custom_vars: Mapping[str, str],
+        user_permissions: UserPermissions,
+        icon_config: IconConfig,
     ) -> (
         None
         | IconSpec
@@ -96,8 +128,10 @@ class Icon:
         | tuple[IconSpec, str, str]
         | tuple[IconSpec, str, str | None]
         | tuple[IconSpec, str, tuple[str, str]]
+        | tuple[IconSpec, str | None, tuple[str, str] | None]
+        | tuple[IconSpec, str, ClickAction]
     ):
-        return self._render_func(what, row, tags, custom_vars)
+        return self._render_func(what, row, tags, custom_vars, user_permissions, icon_config)
 
     @property
     def toplevel(self) -> bool:

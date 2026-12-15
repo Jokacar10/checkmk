@@ -11,8 +11,8 @@ from cmk.gui.openapi.framework import ETag
 from cmk.gui.openapi.framework.model import ApiOmitted
 from cmk.gui.openapi.framework.model.base_models import LinkModel
 from cmk.gui.openapi.restful_objects.constructors import object_href
-from cmk.gui.utils import permission_verification as permissions
-from cmk.utils.password_store import Password
+from cmk.utils.password_store import PasswordConfig
+from cmk.web.utils import permission_verification as permissions
 
 PERMISSIONS = permissions.AllPerm(
     [
@@ -30,25 +30,24 @@ RW_PERMISSIONS = permissions.AllPerm(
 )
 
 
-def serialize_password(ident: str, details: Password) -> PasswordObject:
-    details = complement_customer(details)
+def serialize_password(ident: str, details: PasswordConfig) -> PasswordObject:
+    details_with_customer = complement_customer(dict(details))
     return PasswordObject(
         domainType="password",
         id=ident,
-        title=details["title"],
+        title=details_with_customer["title"],
         extensions=PasswordExtension(
-            comment=details.get("comment", ApiOmitted()),
-            documentation_url=details.get("docu_url", ApiOmitted()),
-            editable_by=details.get("owned_by") or ApiOmitted(),
-            owned_by=details.get("owned_by") or ApiOmitted(),
-            shared_with=details.get("shared_with", ApiOmitted()),
-            customer=details.get("customer") or ApiOmitted(),
+            comment=details_with_customer.get("comment", ApiOmitted()),
+            documentation_url=details_with_customer.get("docu_url", ApiOmitted()),
+            editable_by=details_with_customer.get("owned_by") or ApiOmitted(),
+            shared_with=details_with_customer.get("shared_with", ApiOmitted()),
+            customer=details_with_customer.get("customer") or ApiOmitted(),
         ),
         links=[LinkModel.create("self", object_href("password", "{name}"))],
     )
 
 
-def password_etag(ident: str, password: Password) -> ETag:
+def password_etag(ident: str, password: PasswordConfig) -> ETag:
     return ETag(
         {
             "id": ident,

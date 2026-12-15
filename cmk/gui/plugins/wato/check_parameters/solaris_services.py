@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -22,9 +23,10 @@ from cmk.gui.valuespec import (
     TextInput,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_inventory_solaris_services_rules():
+def _valuespec_inventory_solaris_services_rules() -> Dictionary:
     return Dictionary(
         title=_("Solaris service discovery"),
         elements=[
@@ -51,7 +53,7 @@ def _valuespec_inventory_solaris_services_rules():
                 Alternative(
                     title=_("Service name"),
                     elements=[
-                        FixedValue(value="full_descr", title=_("Full Description"), totext=""),
+                        FixedValue(value="full_descr", title=_("Full description"), totext=""),
                         FixedValue(
                             value="descr_without_prefix",
                             title=_("Description without type prefix"),
@@ -73,13 +75,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="inventory_solaris_services_rules",
+        name=RuleGroup.DiscoveryParameters("inventory_solaris_services_rules"),
         valuespec=_valuespec_inventory_solaris_services_rules,
     )
 )
 
 
-def _parameter_valuespec_solaris_services():
+def _parameter_valuespec_solaris_services() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -87,8 +89,8 @@ def _parameter_valuespec_solaris_services():
                 ListOfStrings(
                     title=_("Alternative names for the service"),
                     help=_(
-                        "Here you can specify alternative names that the service might have. "
-                        "This helps when the exact spelling of the services can changed from "
+                        "Here, you can specify alternative names that the service might have. "
+                        "This helps, when the exact spelling of the services can change from "
                         "one version to another."
                     ),
                 ),

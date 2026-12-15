@@ -5,13 +5,14 @@
 """When the user wants to scan the services of multiple hosts at once
 this mode is used."""
 
+# mypy: disable-error-code="type-arg"
+
 import copy
 from collections.abc import Collection
 from typing import cast, override
 
-from livestatus import SiteConfigurations
-
 from cmk.ccc.hostaddress import HostName
+from cmk.ccc.site import omd_site
 from cmk.checkengine.discovery import DiscoverySettings
 from cmk.gui import forms, sites
 from cmk.gui.breadcrumb import Breadcrumb
@@ -23,8 +24,10 @@ from cmk.gui.i18n import _
 from cmk.gui.log import logger
 from cmk.gui.logged_in import user
 from cmk.gui.page_menu import make_simple_form_page_menu, PageMenu
-from cmk.gui.type_defs import ActionResult, PermissionName
-from cmk.gui.utils.csrf_token import check_csrf_token
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.utils.roles import UserPermissionSerializableConfig
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
 from cmk.gui.wato.pages.folders import ModeFolder
 from cmk.gui.watolib.automations import make_automation_config
@@ -40,9 +43,13 @@ from cmk.gui.watolib.bulk_discovery import (
 from cmk.gui.watolib.hosts_and_folders import (
     disk_or_search_folder_from_request,
     Folder,
+    make_folder_tree,
     SearchFolder,
 )
 from cmk.gui.watolib.mode import ModeRegistry, WatoMode
+from cmk.livestatus_client import SiteConfigurations
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.permission_verification import PermissionName
 
 from ._bulk_actions import get_hostnames_from_checkboxes
 
@@ -73,10 +80,14 @@ class ModeBulkDiscovery(WatoMode):
         self._all = bool(request.var("all"))
         self._just_started = False
         self._get_bulk_discovery_params()
-        self._job = BulkDiscoveryBackgroundJob()
         self._folder = disk_or_search_folder_from_request(
-            request.var("folder"), request.get_ascii_input("host")
+            make_folder_tree(self._ctx.config),
+            request.var("folder"),
+            request.get_ascii_input("host"),
+            acting_user=user,
+            request=request,
         )
+        self._job = BulkDiscoveryBackgroundJob(back_url=self._folder.url())
 
     def _get_bulk_discovery_params(self) -> None:
         self._bulk_discovery_params = copy.deepcopy(active_config.bulk_discovery_default_settings)
@@ -127,12 +138,12 @@ class ModeBulkDiscovery(WatoMode):
 
     @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         user.need_permission("wato.services")
 
         try:
-            transactions.check_transaction()
+            transactions.check_transaction(request)
             if (
                 result := start_bulk_discovery(
                     self._job,
@@ -141,9 +152,17 @@ class ModeBulkDiscovery(WatoMode):
                     self._do_full_scan,
                     self._ignore_errors,
                     self._bulk_size,
+                    UserPermissionSerializableConfig.from_global_config(config),
                     pprint_value=config.wato_pprint_config,
                     debug=config.debug,
                     use_git=config.wato_use_git,
+                    activation_site_configs=activation_sites(config.sites),
+                    local_site=omd_site(),
+                    acting_user=user.id,
+                    site_configs=config.sites,
+                    wato_hide_folders_without_read_permissions=config.wato_hide_folders_without_read_permissions,
+                    wato_host_attrs=config.wato_host_attrs,
+                    tags=config.tags.get_dict_format(),
                 )
             ).is_error():
                 raise result.error
@@ -153,7 +172,9 @@ class ModeBulkDiscovery(WatoMode):
                 raise
             logger.exception("Failed to start bulk discovery")
             raise MKUserError(
-                None, _("Failed to start discovery: %s") % ("%s" % e).replace("\n", "\n<br>")
+                None,
+                _("Failed to start discovery: %(error)s")
+                % {"error": ("%s" % e).replace("\n", "\n<br>")},
             )
 
         raise HTTPRedirect(self._job.detail_url())
@@ -164,8 +185,8 @@ class ModeBulkDiscovery(WatoMode):
 
         if self._job.is_active():
             html.show_message(
-                _('Bulk discovery currently running in <a href="%s">background</a>.')
-                % self._job.detail_url()
+                _('Bulk discovery currently running in <a href="%(url)s">background</a>.')
+                % {"url": self._job.detail_url()}
             )
             return
 
@@ -184,8 +205,8 @@ class ModeBulkDiscovery(WatoMode):
                 #   imported/selected hosts can be executed
                 vs = vs_bulk_discovery(render_form=True, include_subfolders=False)
                 msgs.append(
-                    _("You have selected <b>%d</b> hosts for bulk discovery.")
-                    % len(self._get_hosts_to_discover(site_configs))
+                    _("You have selected <b>%(count)d</b> hosts for bulk discovery.")
+                    % {"count": len(self._get_hosts_to_discover(site_configs))}
                 )
                 # The cast is needed for the moment, because mypy does not understand our data structure here
                 selection = cast(
@@ -201,6 +222,7 @@ class ModeBulkDiscovery(WatoMode):
             )
             html.open_p()
             html.write_text_permissive(" ".join(msgs))
+            html.close_p()
             vs.render_input("bulkinventory", self._bulk_discovery_params)
             forms.end()
 
@@ -212,10 +234,7 @@ class ModeBulkDiscovery(WatoMode):
         else:
             restrict_to_hosts = None
 
-        if self._only_ok_agent:
-            skip_hosts = self._find_hosts_with_failed_agent()
-        else:
-            skip_hosts = []
+        skip_hosts = self._find_hosts_with_failed_agent() if self._only_ok_agent else []
 
         # 'all' not set -> only inventorize checked hosts
         hosts_to_discover = []
@@ -229,7 +248,7 @@ class ModeBulkDiscovery(WatoMode):
                 if host_name in skip_hosts:
                     continue
                 host = self._folder.load_host(host_name)
-                host.permissions.need_permission("write")
+                host.permissions.need_permission("write", user)
                 hosts_to_discover.append(
                     DiscoveryHost(
                         site_id := host.site_id(),
@@ -250,7 +269,7 @@ class ModeBulkDiscovery(WatoMode):
                 if host_name in skip_hosts:
                     continue
                 host = folder.load_host(host_name)
-                host.permissions.need_permission("write")
+                host.permissions.need_permission("write", user)
                 hosts_to_discover.append(
                     DiscoveryHost(
                         site_id := host.site_id(),

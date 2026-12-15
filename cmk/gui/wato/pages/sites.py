@@ -2,39 +2,45 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Mode for managing sites"""
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
+"""Mode for managing sites"""
 
 import socket
 import traceback
 from collections.abc import Collection, Iterable, Iterator, Mapping
-from copy import deepcopy
-from typing import Any, assert_never, cast, Literal, overload
+from http import HTTPStatus
+from typing import Any, assert_never, cast, overload, override
 from urllib.parse import urlparse
-
-from livestatus import (
-    BrokerConnection,
-    BrokerConnections,
-    BrokerSite,
-    ConnectionId,
-    NetworkSocketDetails,
-    SiteConfiguration,
-    SiteConfigurations,
-    TLSParams,
-)
 
 import cmk.gui.sites
 import cmk.gui.watolib.audit_log as _audit_log
-import cmk.gui.watolib.changes as _changes
 import cmk.utils.paths
 from cmk.ccc.exceptions import MKGeneralException, MKTerminate, MKTimeout
+from cmk.ccc.regex import SITE_ID_PATTERN
 from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
 from cmk.gui.exceptions import FinalizeRequest, MKUserError
+from cmk.gui.form_specs import (
+    create_validation_error_for_mk_user_error,
+    DisplayMode,
+    FormSpecAdapter,
+    parse_data_from_field_id,
+    RawDiskData,
+    read_data_from_frontend,
+    render_form_spec,
+)
+from cmk.gui.form_specs.generators.dict_to_catalog import create_flat_catalog_from_dictionary
+from cmk.gui.form_specs.unstable import id_validators, not_empty
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    Tuple,
+)
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.htmllib.tag_rendering import render_end_tag
@@ -51,83 +57,53 @@ from cmk.gui.page_menu import (
     PageMenuSearch,
     PageMenuTopic,
 )
-from cmk.gui.pages import AjaxPage, PageEndpoint, PageRegistry, PageResult
+from cmk.gui.pages import AjaxPage, PageContext, PageEndpoint, PageRegistry, PageResult
 from cmk.gui.site_config import (
     distributed_setup_remote_sites,
-    has_distributed_setup_remote_sites,
-    is_distributed_setup_remote_site,
     is_replication_enabled,
     site_is_local,
 )
 from cmk.gui.sites import SiteStatus
 from cmk.gui.table import Table, table_element
-from cmk.gui.type_defs import ActionResult, PermissionName
+from cmk.gui.type_defs import ActionResult, TrustedCertificateAuthorities
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.userdb import distributed_saml_supported
 from cmk.gui.utils.compatibility import make_site_version_info
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.session import session
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeactionuri,
-    makeactionuri_contextless,
-    makeuri_contextless,
-)
 from cmk.gui.utils.user_errors import user_errors
-from cmk.gui.valuespec import (
-    Alternative,
-    Checkbox,
-    Dictionary,
-    DropdownChoice,
-    FixedValue,
-    HTTPUrl,
-    ID,
-    Integer,
-    MonitoredHostname,
-    NetworkPort,
-    TextInput,
-    Tuple,
-    ValueSpec,
-)
 from cmk.gui.wato.pages._html_elements import wato_html_head
-from cmk.gui.wato.pages.global_settings import ABCEditGlobalSettingMode, ABCGlobalSettingsMode
-from cmk.gui.wato.piggyback_hub import CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT
 from cmk.gui.watolib.activate_changes import get_free_message
 from cmk.gui.watolib.automation_commands import OMDStatus
 from cmk.gui.watolib.automations import (
     do_site_login,
     MKAutomationException,
-    RemoteAutomationConfig,
+    remote_automation_config_from_site_config,
 )
 from cmk.gui.watolib.broker_certificates import trigger_remote_certs_creation
 from cmk.gui.watolib.broker_connections import BrokerConnectionsConfigFile
 from cmk.gui.watolib.config_domain_name import (
     ABCConfigDomain,
     config_variable_registry,
-    ConfigVariableGroup,
 )
-from cmk.gui.watolib.config_domains import (
-    ConfigDomainGUI,
-    finalize_all_settings_per_site,
+from cmk.gui.watolib.config_domains import ConfigDomainCACertificates, ConfigDomainGUI
+from cmk.gui.watolib.config_sync import (
+    populate_saml_site_endpoint_urls,
 )
 from cmk.gui.watolib.global_settings import (
+    add_global_settings_change,
     load_configuration_settings,
-    load_site_global_settings,
+    make_pending_changes,
     save_global_settings,
-    save_site_global_settings,
 )
 from cmk.gui.watolib.hosts_and_folders import (
     Folder,
-    folder_preserving_link,
-    folder_tree,
     FolderSiteStats,
-    make_action_link,
+    FolderTree,
+    make_folder_tree,
 )
 from cmk.gui.watolib.mode import mode_url, ModeRegistry, redirect, WatoMode
-from cmk.gui.watolib.piggyback_hub import (
-    validate_piggyback_hub_config,
-)
+from cmk.gui.watolib.pending_changes import Change, ChangeScope, PendingChanges
 from cmk.gui.watolib.site_management import (
     add_changes_after_editing_broker_connection,
     add_changes_after_editing_site_connection,
@@ -135,42 +111,159 @@ from cmk.gui.watolib.site_management import (
 from cmk.gui.watolib.sites import (
     is_livestatus_encrypted,
     ldap_connections_are_configurable,
+    load_site_globals,
     PingResult,
     ReplicationStatus,
     ReplicationStatusFetcher,
+    save_site_globals,
     site_globals_editable,
     site_management_registry,
+    STATIC_PERMISSIONS_SITES,
+)
+from cmk.licensing.license_distribution_registry import distribute_license_to_remotes
+from cmk.licensing.registry import get_license_state
+from cmk.livestatus_client import (
+    BrokerConnection,
+    BrokerConnections,
+    BrokerSite,
+    ConnectionId,
+    NetworkSocketDetails,
+    SiteConfiguration,
+    SiteConfigurations,
+    TLSParams,
 )
 from cmk.messaging import check_remote_connection, ConnectionFailed, ConnectionOK, ConnectionRefused
+from cmk.rulesets.internal.form_specs import (
+    SingleChoiceElementExtended,
+    SingleChoiceExtended,
+)
+from cmk.rulesets.v1 import Help, Label, Message, Title
+from cmk.rulesets.v1.form_specs import (
+    BooleanChoice,
+    CascadingSingleChoice,
+    CascadingSingleChoiceElement,
+    DefaultValue,
+    DictElement,
+    Dictionary,
+    FieldSize,
+    FixedValue,
+    Integer,
+    MonitoredHost,
+    String,
+    validators,
+)
 from cmk.utils.encryption import CertificateDetails, fetch_certificate_details
-from cmk.utils.licensing.registry import is_free
 from cmk.utils.paths import omd_root
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import makeactionuri, makeactionuri_contextless, makeuri_contextless
 
 
 def register(page_registry: PageRegistry, mode_registry: ModeRegistry) -> None:
-    page_registry.register(PageEndpoint("wato_ajax_fetch_site_status", PageAjaxFetchSiteStatus))
+    page_registry.register(PageEndpoint("wato_ajax_fetch_site_status", PageAjaxFetchSiteStatus()))
     mode_registry.register(ModeEditSite)
     mode_registry.register(ModeEditBrokerConnection)
     mode_registry.register(ModeDistributedMonitoring)
-    mode_registry.register(ModeEditSiteGlobals)
-    mode_registry.register(ModeEditSiteGlobalSetting)
     mode_registry.register(ModeSiteLivestatusEncryption)
+
+
+class StatusHostFormSpecAdapter(FormSpecAdapter[tuple[SiteId, str] | None, CascadingSingleChoice]):
+    """Serialize the status host between its model and form representation.
+
+    The model (and on-disk) shape is ``tuple[SiteId, str] | None``; only the
+    form UI works with the cascading choice tuple ``("disabled", None)`` /
+    ``("enabled", (site_id, host_name))``.
+    """
+
+    def __init__(self, configured_sites: SiteConfigurations) -> None:
+        self._configured_sites = configured_sites
+
+    @override
+    def form_spec(self) -> CascadingSingleChoice:
+        status_host_docu_url = "https://checkmk.com/checkmk_multisite_statushost.html"
+        site_elements: list[SingleChoiceElementExtended[str]] = [
+            SingleChoiceElementExtended(
+                name=str(sk),
+                title=Title(si.get("alias", sk)),  # astrein: disable=localization
+            )
+            for sk, si in self._configured_sites.items()
+        ]
+        return CascadingSingleChoice(
+            title=Title("Status host"),
+            elements=[
+                CascadingSingleChoiceElement(
+                    name="disabled",
+                    title=Title("No status host"),
+                    parameter_form=FixedValue(
+                        value=None, title=Title("No status host"), label=Label("")
+                    ),
+                ),
+                CascadingSingleChoiceElement(
+                    name="enabled",
+                    title=Title("Use the following status host"),
+                    parameter_form=Tuple(
+                        title=Title("Use the following status host"),
+                        layout="horizontal",
+                        elements=[
+                            SingleChoiceExtended[str](
+                                title=Title("Site:"),
+                                elements=site_elements,
+                            ),
+                            MonitoredHost(),
+                        ],
+                    ),
+                ),
+            ],
+            help_text=Help(  # astrein: disable=localization
+                _(
+                    "By specifying a status host for each non-local connection, "
+                    "you prevent the graphical user interface (GUI) from running into timeouts when remote sites do not respond. "
+                    "You need to add the remote monitoring servers as hosts to your local monitoring "
+                    "site and use their host state as the reachability state of the remote site. Please "
+                    'refer to the <a href="%(status_host_docu_url)s" target="_blank">User Guide</a> for details.'
+                )
+                % {"status_host_docu_url": status_host_docu_url}
+            ),
+        )
+
+    @override
+    def from_form_spec(self, data: object) -> tuple[SiteId, str] | None:
+        match data:
+            case ("disabled", None):
+                return None
+            case ("enabled", (site_id, host_name)):
+                return SiteId(str(site_id)), str(host_name)
+            case _:
+                raise ValueError(f"Invalid status host form data: {data!r}")
+
+    @override
+    def to_form_spec(self, model: tuple[SiteId, str] | None) -> tuple[str, object]:
+        if model is None:
+            return "disabled", None
+        return "enabled", model
 
 
 class ModeEditSite(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_site"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
-        return ["sites"]
+        return STATIC_PERMISSIONS_SITES
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeDistributedMonitoring
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, site: str) -> str: ...
@@ -180,11 +273,12 @@ class ModeEditSite(WatoMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._site_mgmt = site_management_registry["site_management"]
 
         _site_id_return = request.get_ascii_input("site")
@@ -193,10 +287,13 @@ class ModeEditSite(WatoMode):
         self._clone_id = None if _clone_id_return is None else SiteId(_clone_id_return)
         self._new = self._site_id is None
 
-        if is_free() and (self._new or self._site_id != omd_site()):
+        if get_license_state(omd_root).blocks_distributed_setup_changes_free() and (
+            self._new or self._site_id != omd_site()
+        ):
             raise MKUserError(None, get_free_message())
 
         self._configured_sites = self._site_mgmt.load_sites()
+        self._status_host_adapter = StatusHostFormSpecAdapter(self._configured_sites)
 
         if self._clone_id:
             try:
@@ -206,35 +303,37 @@ class ModeEditSite(WatoMode):
 
         elif self._new:
             self._site = SiteConfiguration(
-                {
-                    "id": SiteId(""),
-                    "alias": "",
-                    "url_prefix": "",
-                    "disabled": False,
-                    "insecure": False,
-                    "multisiteurl": "",
-                    "persist": False,
-                    "proxy": {},
-                    "message_broker_port": 5672,
-                    "user_sync": "all",
-                    "status_host": None,
-                    "replicate_mkps": True,
-                    "replicate_ec": True,
-                    "socket": (
-                        "tcp",
-                        NetworkSocketDetails(
-                            address=("", 6557),
-                            tls=(
-                                "encrypted",
-                                TLSParams(verify=True),
-                            ),
+                id=SiteId(""),
+                alias="",
+                url_prefix="",
+                disabled=False,
+                insecure=False,
+                multisiteurl="",
+                persist=False,
+                proxy={},
+                message_broker_port=5672,
+                authentication_connections=(
+                    ("all", ["ldap", "saml"]) if distributed_saml_supported() else ("all", ["ldap"])
+                ),
+                user_attribute_sync_connections="all",
+                status_host=None,
+                replicate_mkps=True,
+                replicate_ec=True,
+                socket=(
+                    "tcp",
+                    NetworkSocketDetails(
+                        address=("", 6557),
+                        tls=(
+                            "encrypted",
+                            TLSParams(verify=True),
                         ),
                     ),
-                    "timeout": 5,
-                    "disable_wato": True,
-                    "user_login": True,
-                    "replication": None,
-                }
+                ),
+                timeout=5,
+                disable_wato=True,
+                user_login=True,
+                replication=None,
+                is_trusted=False,
             )
 
         else:
@@ -244,15 +343,18 @@ class ModeEditSite(WatoMode):
             except KeyError:
                 raise MKUserError(None, _("The requested site does not exist"))
 
+    @override
     def title(self) -> str:
         if self._new:
             return _("Add site connection")
-        return _("Edit site connection %s") % self._site_id
+        return _("Edit site connection %(site_id)s") % {"site_id": self._site_id}
 
+    @override
     def _breadcrumb_url(self) -> str:
         assert self._site_id is not None
         return self.mode_url(site=self._site_id)
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         menu = make_simple_form_page_menu(
             _("Connection"), breadcrumb, form_name="site", button_name="_save"
@@ -266,10 +368,15 @@ class ModeEditSite(WatoMode):
             )
         return menu
 
-    def _site_from_valuespec(self, config: Config) -> SiteConfiguration:
-        vs = self._valuespec(config)
-        raw_site_spec = vs.from_html_vars("site")
-        vs.validate_value(raw_site_spec, "site")
+    def _site_from_form_spec(self, config: Config) -> SiteConfiguration:
+        flat_catalog = self._flat_catalog(config)
+        raw_site_spec = parse_data_from_field_id(flat_catalog, "_edit_site_id")
+        assert isinstance(raw_site_spec, dict)
+
+        if "status_host" in raw_site_spec:
+            raw_site_spec["status_host"] = self._status_host_adapter.from_form_spec(
+                raw_site_spec["status_host"]
+            )
 
         site_spec = cast(SiteConfiguration, raw_site_spec)
         if self._new:
@@ -279,13 +386,15 @@ class ModeEditSite(WatoMode):
 
     def save_site_changes(
         self,
+        tree: FolderTree,
         site_spec: SiteConfiguration,
         configured_sites: SiteConfigurations,
         *,
         pprint_value: bool,
         use_git: bool,
+        liveproxyd_enabled: bool,
     ) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("sites"))
 
         # Take over all unknown elements from existing site specs, like for
@@ -293,6 +402,8 @@ class ModeEditSite(WatoMode):
         if self._site_id is None:
             raise MKUserError(None, _("Site ID must be set"))
 
+        # TODO: Isn't the loop below simply the same as:
+        # site_spec = configured_sites.get(self._site_id, site_spec) | site_spec
         for key, value in configured_sites.get(self._site_id, {}).items():
             # We need to review whether or not we still want to allow setting arbritrary keys
             site_spec.setdefault(key, value)  # type: ignore[misc]
@@ -309,9 +420,13 @@ class ModeEditSite(WatoMode):
 
         self._site = configured_sites[self._site_id] = site_spec
         self._site_mgmt.save_sites(
+            tree,
             configured_sites,
             activate=True,
             pprint_value=pprint_value,
+            liveproxyd_enabled=liveproxyd_enabled,
+            use_git=use_git,
+            acting_user_id=user.id,
         )
 
         msg = add_changes_after_editing_site_connection(
@@ -320,76 +435,141 @@ class ModeEditSite(WatoMode):
             replication_enabled=is_replication_enabled(site_spec),
             is_local_site=site_is_local(site_spec),
             connected_sites=sites_to_update,
-            use_git=use_git,
+            pending_changes=_pending_changes(
+                configured_sites,
+                use_git=use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
 
         flash(msg)
         return redirect(mode_url("sites"))
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        site_spec = self._site_from_valuespec(config)
+        site_spec = self._site_from_form_spec(config)
         return self.save_site_changes(
+            make_folder_tree(config),
             site_spec,
             self._configured_sites,
             pprint_value=config.wato_pprint_config,
             use_git=config.wato_use_git,
+            liveproxyd_enabled=config.liveproxyd_enabled,
         )
 
+    @override
     def page(self, config: Config) -> None:
+        flat_catalog = self._flat_catalog(config)
         with html.form_context("site"):
-            self._valuespec(config).render_input("site", dict(self._site))
-
+            if request.has_var("_edit_site_id"):
+                # Re-render after a failed save: restore submitted values and show
+                # inline validation errors so the user doesn't lose their input.
+                render_form_spec(
+                    flat_catalog,
+                    "_edit_site_id",
+                    read_data_from_frontend("_edit_site_id"),
+                    do_validate=True,
+                )
+            else:
+                self._site.pop("secret", None)
+                self._site.pop("globals", None)
+                render_form_spec(
+                    flat_catalog,
+                    "_edit_site_id",
+                    # Inject computed SAML SP endpoint URLs for the read-only
+                    # display fields.
+                    RawDiskData(self._form_data_for_render()),
+                    do_validate=False,
+                )
             forms.end()
             html.hidden_fields()
 
-    def _valuespec(self, config: Config) -> Dictionary:
-        basic_elements = self._basic_elements(config)
-        livestatus_elements = self._livestatus_elements()
-        replication_elements = self._replication_elements()
+    def _form_data_for_render(self) -> dict:
+        """Build the form-input dict for the site-edit dialog.
 
-        return Dictionary(
-            elements=basic_elements + livestatus_elements + replication_elements,
-            headers=[
-                (_("Basic settings"), [key for key, _vs in basic_elements]),
-                (_("Status connection"), [key for key, _vs in livestatus_elements]),
-                (_("Configuration connection"), [key for key, _vs in replication_elements]),
-            ],
-            render="form",
-            form_narrow=True,
-            optional_keys=[],
-        )
+        Translates the on-disk shapes of `status_host` and
+        `authentication_connections` into the cascading-choice tuples the
+        form spec expects, and fills SAML endpoint URLs so the read-only
+        display widgets show meaningful values.
+        """
+        data: dict = dict(populate_saml_site_endpoint_urls(self._site, empty_marker=""))
+        if "status_host" in data:
+            data["status_host"] = self._status_host_adapter.to_form_spec(data["status_host"])
+        # Both keys are always present (cmk-update-config migrates legacy
+        # specs). The on-disk ("all", [types]) form already matches the form
+        # choice tuple.
+        value = data["authentication_connections"]
+        if value == "disabled":
+            data["authentication_connections"] = ("disabled", True)
+        elif isinstance(value, list):
+            data["authentication_connections"] = ("list", value)
+        value = data["user_attribute_sync_connections"]
+        if isinstance(value, list):
+            data["user_attribute_sync_connections"] = ("list", value)
+        return data
 
-    def _basic_elements(self, config: Config) -> list[tuple[str, ValueSpec]]:
+    def _flat_catalog(self, config: Config):  # type: ignore[no-untyped-def]
+        basic = self._basic_elements(config)
+        livestatus = self._livestatus_elements()
+        replication = self._replication_elements()
+        user_config = self._user_config_elements()
+        spec = Dictionary(elements={**basic, **livestatus, **replication, **user_config})
+        headers = [
+            (_("Basic settings"), list(basic.keys())),
+            (_("Status connection"), list(livestatus.keys())),
+            (_("Configuration connection"), list(replication.keys())),
+        ]
+        if user_config:
+            headers.append((_("User configuration"), list(user_config.keys())))
+        return create_flat_catalog_from_dictionary(spec, headers=headers)
+
+    def _basic_elements(self, config: Config) -> dict[str, DictElement]:  # noqa: ARG002
         if self._new:
-            vs_site_id: TextInput | FixedValue = ID(
-                title=_("Site ID"),
-                size=60,
-                allow_empty=False,
-                help=_(
+            id_form_spec: FixedValue | String = String(
+                title=Title("Site ID"),
+                help_text=Help(
                     "The site ID must be identical (case sensitive) with the instance's exact name."
                 ),
-                validate=self._validate_site_id,
+                field_size=FieldSize.LARGE,
+                custom_validate=[
+                    not_empty(Message("Site ID cannot be empty")),
+                    validators.MatchRegex(
+                        regex=SITE_ID_PATTERN,
+                        error_msg=Message(
+                            "The site id must begin with a letter or underscore, may contain only "
+                            "letters, digits and underscores and must be 1 to 16 characters long."
+                        ),
+                    ),
+                    create_validation_error_for_mk_user_error(self._validate_site_id),
+                ],
             )
         else:
-            vs_site_id = FixedValue(
-                value=self._site_id,
-                title=_("Site ID"),
-            )
+            id_form_spec = FixedValue(value=self._site_id, title=Title("Site ID"))
 
-        return [
-            ("id", vs_site_id),
-            (
-                "alias",
-                TextInput(
-                    title=_("Alias"),
-                    size=60,
-                    help=_("An alias or description of the site."),
-                    allow_empty=False,
+        return {
+            "id": DictElement(required=True, parameter_form=id_form_spec),
+            "alias": DictElement(
+                required=True,
+                parameter_form=String(
+                    title=Title("Alias"),
+                    help_text=Help("An alias or description of the site."),
+                    field_size=FieldSize.LARGE,
+                    custom_validate=[
+                        validators.LengthInRange(
+                            min_value=1, error_msg=Message("Text field cannot be empty")
+                        )
+                    ],
                 ),
             ),
-        ]
+        }
 
-    def _validate_site_id(self, value, varprefix):
+    @staticmethod
+    def _validate_multisiteurl(value: str) -> None:
+        if value:
+            validators.Url([validators.UrlProtocol.HTTP, validators.UrlProtocol.HTTPS])(value)
+
+    def _validate_site_id(self, value: str) -> None:
         if value in self._site_mgmt.load_sites():
             raise MKUserError("id", _("This ID is already being used by another connection."))
 
@@ -402,31 +582,31 @@ class ModeEditSite(WatoMode):
         # backend. See CMK-6968.
         if value == "%s_bi" % omd_site():
             raise MKUserError(
-                varprefix,
+                None,
                 _(
-                    "You can not connect remote sites named <tt>[central_site]_bi</tt>. You will "
+                    "You cannot connect remote sites named <tt>[central_site]_bi</tt>. You will "
                     "have to rename your remote site to be able to connect it with this site."
                 ),
             )
 
-    def _livestatus_elements(self):
+    def _livestatus_elements(self) -> dict[str, DictElement]:
         proxy_docu_url = "https://checkmk.com/checkmk_multisite_modproxy.html"
-        status_host_docu_url = "https://checkmk.com/checkmk_multisite_statushost.html"
-        site_choices = [
-            (sk, si.get("alias", sk)) for (sk, si) in self._site_mgmt.load_sites().items()
-        ]
 
-        return [
-            ("socket", self._site_mgmt.connection_method_valuespec()),
-            ("proxy", self._site_mgmt.livestatus_proxy_valuespec()),
-            (
-                "timeout",
-                Integer(
-                    title=_("Connect timeout"),
-                    size=2,
-                    unit=_("Seconds"),
-                    minvalue=0,
-                    help=_(
+        return {
+            "socket": DictElement(
+                required=True,
+                parameter_form=self._site_mgmt.connection_method_form_spec(),
+            ),
+            "proxy": DictElement(
+                required=True,
+                parameter_form=self._site_mgmt.livestatus_proxy_form_spec(),
+            ),
+            "timeout": DictElement(
+                required=True,
+                parameter_form=Integer(
+                    title=Title("Connect timeout"),
+                    unit_symbol="Seconds",
+                    help_text=Help(
                         "This sets the time that the GUI waits for a connection "
                         "to the site to be established before the site is "
                         "considered to be unreachable. It is highly recommended to set a value "
@@ -435,94 +615,76 @@ class ModeEditSite(WatoMode):
                         "Livestatus proxy daemon the GUI connects to the local proxy, in this "
                         "situation a lower value, like 2 seconds is recommended."
                     ),
+                    custom_validate=[
+                        validators.NumberInRange(
+                            min_value=0, error_msg=Message("Integer field cannot be empty")
+                        )
+                    ],
                 ),
             ),
-            (
-                "persist",
-                Checkbox(
-                    title=_("Persistent connection"),
-                    label=_("Use persistent connections"),
-                    help=_(
+            "persist": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Persistent connection"),
+                    label=Label("Use persistent connections"),
+                    help_text=Help(
                         "If you enable persistent connections then the GUI will try to keep open "
                         "the connection to the remote sites. This brings a great speed up in high-latency "
                         "situations but locks a number of threads in the Livestatus module of the target site."
                     ),
                 ),
             ),
-            (
-                "url_prefix",
-                TextInput(
-                    title=_("URL prefix"),
-                    size=60,
-                    help=_(
-                        "The URL prefix will be prepended to links of add-ons like NagVis "
-                        "when a link to such applications points to a host or "
-                        "service on that site. You can either use an absolute URL prefix like <tt>http://some.host/mysite/</tt> "
-                        "or a relative URL like <tt>/mysite/</tt>. When using relative prefixes you needed a mod_proxy "
-                        "configuration in your local system Apache that proxies such URLs to the according remote site. "
-                        "Please refer to the <a target=_blank href='%s'>online documentation</a> for details. "
-                        "The prefix should end with a slash. Omit the <tt>/nagvis/</tt> from the prefix."
-                    )
-                    % proxy_docu_url,
-                    allow_empty=True,
+            "url_prefix": DictElement(
+                required=True,
+                parameter_form=String(
+                    title=Title("URL prefix"),
+                    field_size=FieldSize.LARGE,
+                    help_text=Help(  # astrein: disable=localization
+                        _(
+                            "The URL prefix will be prepended to links of add-ons like NagVis "
+                            "when a link to such applications points to a host or "
+                            "service on that site. You can either use an absolute URL prefix like <tt>http://some.host/mysite/</tt> "
+                            "or a relative URL like <tt>/mysite/</tt>. When using relative prefixes you need a mod_proxy "
+                            "configuration in your local system Apache that proxies such URLs to the according remote site. "
+                            'Please refer to the <a href="%(proxy_docu_url)s" target="_blank">User Guide</a> for details. '
+                            "The prefix should end with a slash. Omit the <tt>/nagvis/</tt> from the prefix."
+                        )
+                        % {"proxy_docu_url": proxy_docu_url}
+                    ),
                 ),
             ),
-            (
-                "status_host",
-                Alternative(
-                    title=_("Status host"),
-                    elements=[
-                        FixedValue(value=None, title=_("No status host"), totext=""),
-                        Tuple(
-                            title=_("Use the following status host"),
-                            orientation="horizontal",
-                            elements=[
-                                DropdownChoice(
-                                    title=_("Site:"),
-                                    choices=site_choices,
-                                    sorted=True,
-                                ),
-                                self._vs_host(),
-                            ],
-                        ),
-                    ],
-                    help=_(
-                        "By specifying a status host for each non-local connection "
-                        "you prevent graphical user interface (GUI) from running into timeouts when remote sites do not respond. "
-                        "You need to add the remote monitoring servers as hosts into your local monitoring "
-                        "site and use their host state as a reachability state of the remote site. Please "
-                        "refer to the <a target=_blank href='%s'>online documentation</a> for details."
-                    )
-                    % status_host_docu_url,
-                ),
+            "status_host": DictElement(
+                required=True,
+                parameter_form=self._status_host_adapter.form_spec(),
             ),
-            (
-                "disabled",
-                Checkbox(
-                    title=_("Disable in status GUI"),
-                    label=_("Temporarily disable this connection"),
-                    help=_(
+            "disabled": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Disable in status GUI"),
+                    label=Label("Temporarily disable this connection"),
+                    help_text=Help(
                         "If you disable a connection, then no data of this site will be shown in the status GUI. "
                         "The replication is not affected by this, however."
                     ),
                 ),
             ),
-        ]
+        }
 
-    def _vs_host(self):
-        return MonitoredHostname(title=_("Host:"))
-
-    def _replication_elements(self):
-        elements = [
-            (
-                "replication",
-                DropdownChoice(
-                    title=_("Enable replication"),
-                    choices=[
-                        (None, _("No replication with this site")),
-                        ("slave", _("Push configuration to this site")),
+    def _replication_elements(self) -> dict[str, DictElement]:
+        elements: dict[str, DictElement] = {
+            "replication": DictElement(
+                required=True,
+                parameter_form=SingleChoiceExtended[None | str](
+                    elements=[
+                        SingleChoiceElementExtended(
+                            name=None, title=Title("No replication with this site")
+                        ),
+                        SingleChoiceElementExtended(
+                            name="slave", title=Title("Push configuration to this site")
+                        ),
                     ],
-                    help=_(
+                    title=Title("Enable replication"),
+                    help_text=Help(
                         "Replication allows you to manage several monitoring sites with a "
                         "logically centralized setup. Remote sites receive their configuration "
                         "from the central sites. <br><br>Note: Remote sites "
@@ -531,114 +693,140 @@ class ModeEditSite(WatoMode):
                     ),
                 ),
             ),
-            (
-                "message_broker_port",
-                NetworkPort(title=_("Message broker port"), default_value=5672),
+            "message_broker_port": DictElement(
+                required=True,
+                parameter_form=Integer(
+                    title=Title("Message broker port"),
+                    prefill=DefaultValue(5672),
+                    custom_validate=[validators.NetworkPort()],
+                ),
             ),
-            (
-                "multisiteurl",
-                HTTPUrl(
-                    title=_("URL of remote site"),
-                    help=_(
+            "multisiteurl": DictElement(
+                required=True,
+                parameter_form=String(
+                    title=Title("URL of remote site"),
+                    field_size=FieldSize.LARGE,
+                    help_text=Help(
                         "URL of the remote Checkmk including <tt>/check_mk/</tt>. "
                         "This URL is in many cases the same as the URL-Prefix but with <tt>check_mk/</tt> "
                         "appended, but it must always be an absolute URL. Please note, that "
                         "that URL will be fetched by the Apache server of the local "
                         "site itself, whilst the URL-Prefix is used by your local Browser."
                     ),
-                    allow_empty=True,
+                    custom_validate=[self._validate_multisiteurl],
                 ),
             ),
-            (
-                "disable_wato",
-                Checkbox(
-                    title=_("Disable remote configuration"),
-                    label=_("Disable configuration via Setup on this site"),
-                    help=_(
+            "disable_wato": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Disable remote configuration"),
+                    label=Label("Disable configuration via Setup on this site"),
+                    help_text=Help(
                         "It is recommended to disable access to Setup completely on the remote site. "
                         "Otherwise a user who does not know about the replication could make local "
                         "changes that are overridden at the next configuration activation."
                     ),
                 ),
             ),
-            (
-                "insecure",
-                Checkbox(
-                    title=_("Ignore TLS errors"),
-                    label=_("Ignore SSL certificate errors"),
-                    help=_(
+            "insecure": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Ignore TLS errors"),
+                    label=Label("Ignore SSL certificate errors"),
+                    help_text=Help(
                         "This might be needed to make the synchronization accept problems with "
                         "SSL certificates when using an SSL secured connection."
                     ),
                 ),
             ),
-            (
-                "user_login",
-                Checkbox(
-                    title=_("Direct login to web GUI allowed"),
-                    label=_("Users are allowed to directly login into the web GUI of this site"),
-                    help=_(
-                        "When enabled, this site is marked for synchronisation every time a web GUI "
-                        "related option is changed and users are allowed to login "
-                        "to the web GUI of this site."
+            "user_login": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Direct login to web GUI allowed"),
+                    label=Label(
+                        "Users are allowed to directly log in into the web GUI of this site"
+                    ),
+                    help_text=Help(
+                        "When enabled, this site is marked for synchronization every time a web GUI "
+                        "related option is changed and users are allowed to log in "
+                        "to the web GUI of this site. "
                         "The access to the Rest API is unaffected by this option though."
                     ),
                 ),
             ),
-        ]
-
-        if ldap_connections_are_configurable():
-            elements.append(
-                ("user_sync", self._site_mgmt.user_sync_valuespec(self._site_id, self._site))
-            )
-
-        elements.extend(
-            [
-                (
-                    "replicate_ec",
-                    Checkbox(
-                        title=_("Replicate Event Console config"),
-                        label=_("Replicate Event Console configuration to this site"),
-                        help=_(
-                            "This option enables the distribution of global settings and rules of the Event Console "
-                            "to the remote site. Any change in the local Event Console settings will mark the site "
-                            "as <i>need sync</i>. A synchronization will automatically reload the Event Console of "
-                            "the remote site."
-                        ),
+            "is_trusted": DictElement(
+                required=True,
+                parameter_form=BooleanChoice(
+                    title=Title("Trust this site completely"),
+                    label=Label("Trust this site completely"),
+                    help_text=Help(
+                        "When this option is enabled the central site might get compromised by a rogue remote site. "
+                        "If you disable this option, some features, such as HTML rendering in service descriptions for the services monitored on this remote site, will no longer work. "
+                        "In case the sites are managed by different groups of people, especially when belonging to different organizations, we recommend to disable this setting."
                     ),
                 ),
-                (
-                    "replicate_mkps",
-                    Checkbox(
-                        title=_("Replicate extensions"),
-                        label=_("Replicate extensions (MKPs and files in <tt>~/local/</tt>)"),
-                        help=_(
-                            "If you enable the replication of MKPs then during each <i>Activate Changes</i> MKPs "
-                            "that are installed on your central site and all other files below the <tt>~/local/</tt> "
-                            "directory will be also transferred to the remote site. Note: <b>all other MKPs and files "
-                            "below <tt>~/local/</tt> on the remote site will be removed</b>."
-                        ),
-                    ),
+            ),
+        }
+
+        elements["replicate_ec"] = DictElement(
+            required=True,
+            parameter_form=BooleanChoice(
+                title=Title("Replicate Event Console config"),
+                label=Label("Replicate Event Console configuration to this site"),
+                help_text=Help(
+                    "This option enables the distribution of global settings and rules of the Event Console "
+                    "to the remote site. Any change in the local Event Console settings will mark the site "
+                    "as <i>need sync</i>. A synchronization will automatically reload the Event Console of "
+                    "the remote site."
                 ),
-            ]
+            ),
+        )
+        elements["replicate_mkps"] = DictElement(
+            required=True,
+            parameter_form=BooleanChoice(
+                title=Title("Replicate extensions"),
+                label=Label("Replicate extensions (MKPs and files in <tt>~/local/</tt>)"),
+                help_text=Help(
+                    "If you enable the replication of MKPs then during each <i>Activate changes</i> MKPs "
+                    "that are installed on your central site and all other files below the <tt>~/local/</tt> "
+                    "directory will be also transferred to the remote site. Note: <b>all other MKPs and files "
+                    "below <tt>~/local/</tt> on the remote site will be removed</b>."
+                ),
+            ),
         )
         return elements
+
+    def _user_config_elements(self) -> dict[str, DictElement]:
+        if not ldap_connections_are_configurable():
+            return {}
+        return {
+            "authentication_connections": DictElement(
+                required=True,
+                parameter_form=self._site_mgmt.authentication_connections_form_spec(),
+            ),
+            "user_attribute_sync_connections": DictElement(
+                required=True,
+                parameter_form=self._site_mgmt.user_attribute_sync_connections_form_spec(),
+            ),
+        }
 
 
 class ModeEditBrokerConnection(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "edit_broker_connection"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
-        return ["sites"]
+        return STATIC_PERMISSIONS_SITES
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeDistributedMonitoring
 
-    # pylint does not understand this overloading
     @overload
     @classmethod
     def mode_url(cls, *, site: str) -> str: ...
@@ -648,6 +836,7 @@ class ModeEditBrokerConnection(WatoMode):
     def mode_url(cls, **kwargs: str) -> str: ...
 
     @classmethod
+    @override
     def mode_url(cls, **kwargs: str) -> str:
         return super().mode_url(**kwargs)
 
@@ -655,8 +844,8 @@ class ModeEditBrokerConnection(WatoMode):
     def _is_new(self) -> bool:
         return self._edit_id is None
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._site_mgmt = site_management_registry["site_management"]
 
         self._connection: BrokerConnection | None = None
@@ -681,37 +870,43 @@ class ModeEditBrokerConnection(WatoMode):
             try:
                 self._connection = self._connections[el_id]
             except IndexError:
-                raise MKUserError(None, _("The requested connection %s does not exist") % el_id)
+                raise MKUserError(
+                    None, _("The requested connection %(el_id)s does not exist") % {"el_id": el_id}
+                )
 
+    @override
     def title(self) -> str:
         if self._is_new:
             return _("Add message broker connection")
-        return _("Edit message broker connection %s") % self._edit_id
+        return _("Edit message broker connection %(edit_id)s") % {"edit_id": self._edit_id}
 
+    @override
     def _breadcrumb_url(self) -> str:
         assert self._edit_id is not None
         return self.mode_url(site=self._edit_id)
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = make_simple_form_page_menu(
+        return make_simple_form_page_menu(
             _("Connection"), breadcrumb, form_name="broker_connection", button_name="_save"
         )
-        return menu
 
-    def _validate_connection_id(self, connection_id: str, varprefix: str | None) -> None:
+    def _validate_connection_id(self, connection_id: str) -> None:
         if self._site_mgmt.broker_connection_id_exists(connection_id):
             raise MKUserError(
                 None,
-                _("Connection id %s already exists.") % connection_id,
+                _("Connection ID %(connection_id)s already exists.")
+                % {"connection_id": connection_id},
             )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return redirect(mode_url("sites"))
 
-        vs = self._valuespec(config)
-        raw_site_spec = vs.from_html_vars("broker_connection")
-        vs.validate_value(raw_site_spec, "broker_connection")
+        flat_catalog = self._flat_catalog(config)
+        raw_site_spec = parse_data_from_field_id(flat_catalog, "_edit_broker_connection_id")
+        assert isinstance(raw_site_spec, dict)
 
         try:
             source_site, dest_site = (
@@ -738,114 +933,121 @@ class ModeEditBrokerConnection(WatoMode):
             connection_id=raw_site_spec["unique_id"],
             is_new_broker_connection=self._is_new,
             sites=[source_site, dest_site],
-            use_git=config.wato_use_git,
+            pending_changes=_pending_changes(
+                config.sites,
+                use_git=config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
         )
 
         flash(msg)
         return redirect(mode_url("sites"))
 
+    @override
     def page(self, config: Config) -> None:
+        connection_vs = (
+            {
+                "unique_id": self._edit_id if self._edit_id else "",
+                "connecter": self._connection.connecter.site_id,
+                "connectee": self._connection.connectee.site_id,
+            }
+            if self._connection
+            else {}
+        )
+        flat_catalog = self._flat_catalog(config)
         with html.form_context("broker_connection"):
-            connection_vs = (
-                {
-                    "unique_id": self._edit_id if self._edit_id else "",
-                    "connecter": self._connection.connecter.site_id,
-                    "connectee": self._connection.connectee.site_id,
-                }
-                if self._connection
-                else {}
+            render_form_spec(
+                flat_catalog,
+                "_edit_broker_connection_id",
+                RawDiskData(connection_vs),
+                do_validate=False,
             )
-
-            self._valuespec(config).render_input("broker_connection", connection_vs)
             forms.end()
             html.hidden_fields()
 
-    def _valuespec(self, config: Config) -> Dictionary:
-        basic_elements = self._basic_elements(config)
-
-        return Dictionary(
-            elements=basic_elements,
-            headers=[
-                (_("Connection"), [key for key, _vs in basic_elements]),
-            ],
-            render="form",
-            form_narrow=True,
-            optional_keys=[],
-            help=_(
+    def _flat_catalog(self, config: Config):  # type: ignore[no-untyped-def]
+        basic = self._basic_elements(config)
+        spec = Dictionary(
+            elements=basic,
+            help_text=Help(
                 "You can define pairs of sites here that will be able to directly "
                 "communicate, without routing the messages via the central site. "
                 "Messages themselves will be sent in both directions: from the "
-                "connecter to the connectee and vice versa. "
+                "initiating peer to the accepting peer and vice versa. "
                 "Note that the order in which you choose the sites here still might matter, "
                 "depending on your network restrictions: "
                 "The initiating peer must be able to establish a TCP connection to the accepting "
                 "peer."
             ),
         )
+        headers = [(_("Connection"), list(basic.keys()))]
+        return create_flat_catalog_from_dictionary(spec, headers=headers)
 
-    def _basic_elements(self, config: Config) -> list[tuple[str, ValueSpec]]:
-        replicated_sites_choices = [
-            (sk, si.get("alias", sk))
+    def _basic_elements(self, config: Config) -> dict[str, DictElement]:
+        replicated_sites_elements: list[SingleChoiceElementExtended[str]] = [
+            SingleChoiceElementExtended(
+                name=str(sk),
+                title=Title(si.get("alias", sk)),  # astrein: disable=localization
+            )
             for sk, si in distributed_setup_remote_sites(config.sites).items()
         ]
 
-        return [
-            (
-                (
-                    "unique_id",
-                    FixedValue(
-                        value=self._edit_id,
-                        title=_("Unique ID"),
-                    ),
-                )
-                if self._edit_id
-                else (
-                    "unique_id",
-                    ID(
-                        title=_("Unique ID"),
-                        size=60,
-                        allow_empty=False,
-                        validate=self._validate_connection_id,
-                    ),
-                )
-            ),
-            (
-                "connecter",
-                DropdownChoice(
-                    title=_("Initiating peer"),
-                    choices=replicated_sites_choices,
-                    sorted=True,
-                    help=_("Select the site that is establishing the TCP connection."),
+        if self._edit_id:
+            unique_id_form_spec: FixedValue | String = FixedValue(
+                value=self._edit_id, title=Title("Unique ID")
+            )
+        else:
+            unique_id_form_spec = String(
+                title=Title("Unique ID"),
+                field_size=FieldSize.LARGE,
+                custom_validate=[
+                    *id_validators(Message("Unique ID cannot be empty")),
+                    create_validation_error_for_mk_user_error(self._validate_connection_id),
+                ],
+            )
+
+        return {
+            "unique_id": DictElement(required=True, parameter_form=unique_id_form_spec),
+            "connecter": DictElement(
+                required=True,
+                parameter_form=SingleChoiceExtended[str](
+                    title=Title("Initiating peer"),
+                    elements=replicated_sites_elements,
+                    help_text=Help("Select the site that is establishing the TCP connection."),
                 ),
             ),
-            (
-                "connectee",
-                DropdownChoice(
-                    title=_("Accepting peer"),
-                    choices=replicated_sites_choices,
-                    sorted=True,
-                    help=_("Select the site that is accepting the TCP connection."),
+            "connectee": DictElement(
+                required=True,
+                parameter_form=SingleChoiceExtended[str](
+                    title=Title("Accepting peer"),
+                    elements=replicated_sites_elements,
+                    help_text=Help("Select the site that is accepting the TCP connection."),
                 ),
             ),
-        ]
+        }
 
 
 class ModeDistributedMonitoring(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "sites"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
-        return ["sites"]
+        return STATIC_PERMISSIONS_SITES
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._site_mgmt = site_management_registry["site_management"]
 
+    @override
     def title(self) -> str:
         return _("Distributed monitoring")
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         page_menu: PageMenu = PageMenu(
             dropdowns=[
@@ -858,7 +1060,7 @@ class ModeDistributedMonitoring(WatoMode):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Add connection"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
                                         makeuri_contextless(request, [("mode", "edit_site")]),
                                     ),
@@ -867,7 +1069,7 @@ class ModeDistributedMonitoring(WatoMode):
                                 ),
                                 PageMenuEntry(
                                     title=_("Add peer-to-peer message broker connection"),
-                                    icon_name="new",
+                                    icon_name=StaticIcon(IconNames.new),
                                     item=make_simple_link(
                                         makeuri_contextless(
                                             request, [("mode", "edit_broker_connection")]
@@ -887,46 +1089,78 @@ class ModeDistributedMonitoring(WatoMode):
         page_menu.add_doc_reference(title=self.title(), doc_ref=DocReference.DISTRIBUTED_MONITORING)
         return page_menu
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         delete_id = request.get_ascii_input("_delete")
-        if delete_id and transactions.check_transaction():
+        if delete_id and transactions.check_transaction(request):
             return self._action_delete(
+                make_folder_tree(config),
                 SiteId(delete_id),
                 pprint_value=config.wato_pprint_config,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
+                liveproxyd_enabled=config.liveproxyd_enabled,
                 use_git=config.wato_use_git,
             )
 
         delete_folders_id = request.get_ascii_input("_delete_folders")
-        if delete_folders_id and transactions.check_transaction():
+        if delete_folders_id and transactions.check_transaction(request):
             return self._action_delete_folders(
-                SiteId(delete_folders_id), use_git=config.wato_use_git
+                make_folder_tree(config),
+                SiteId(delete_folders_id),
+                pprint_value=config.wato_pprint_config,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
 
         delete_connection_id = request.get_ascii_input("_delete_connection_id")
-        if delete_connection_id and transactions.check_transaction():
+        if delete_connection_id and transactions.check_transaction(request):
             return self._action_delete_broker_connection(
                 ConnectionId(delete_connection_id),
                 pprint_value=config.wato_pprint_config,
-                use_git=config.wato_use_git,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
             )
 
         logout_id = request.get_ascii_input("_logout")
         if logout_id:
             return self._action_logout(
+                make_folder_tree(config),
                 SiteId(logout_id),
                 pprint_value=config.wato_pprint_config,
+                pending_changes=_pending_changes(
+                    config.sites,
+                    use_git=config.wato_use_git,
+                    local_site=omd_site(),
+                    user_id=user.id,
+                ),
+                liveproxyd_enabled=config.liveproxyd_enabled,
                 use_git=config.wato_use_git,
             )
 
         login_id = request.get_ascii_input("_login")
         if login_id:
             return self._action_login(
+                make_folder_tree(config),
                 SiteId(login_id),
                 debug=config.debug,
                 pprint_value=config.wato_pprint_config,
                 use_git=config.wato_use_git,
+                liveproxyd_enabled=config.liveproxyd_enabled,
             )
 
         if trigger_certs_site_id := request.get_ascii_input("_trigger_certs_creation"):
@@ -938,11 +1172,21 @@ class ModeDistributedMonitoring(WatoMode):
         configured_sites = self._site_mgmt.load_sites()
         site = configured_sites[trigger_certs_site_id]
         trigger_remote_certs_creation(trigger_certs_site_id, site, force=True, debug=debug)
-        flash(_("Remote broker certificates created for site %s.") % trigger_certs_site_id)
+        flash(
+            _("Remote broker certificates created for site %(trigger_certs_site_id)s.")
+            % {"trigger_certs_site_id": trigger_certs_site_id}
+        )
         return redirect(mode_url("sites"))
 
     def _action_delete(
-        self, delete_id: SiteId, *, pprint_value: bool, use_git: bool
+        self,
+        tree: FolderTree,
+        delete_id: SiteId,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
+        liveproxyd_enabled: bool,
+        use_git: bool,
     ) -> ActionResult:
         # TODO: Can we delete this ancient code? The site attribute is always available
         # these days and the following code does not seem to have any effect.
@@ -956,18 +1200,18 @@ class ModeDistributedMonitoring(WatoMode):
         # Prevent deletion of the local site. This does not make sense, even on
         # standalone sites or distributed remote sites.
         if delete_id == omd_site():
-            raise MKUserError(None, _("You can not delete the connection to the local site."))
+            raise MKUserError(None, _("You cannot delete the connection to the local site."))
 
         # Make sure that site is not being used by hosts and folders
-        folder_site_stats = FolderSiteStats.build(folder_tree().root_folder())
+        folder_site_stats = FolderSiteStats.build(tree.root_folder())
 
-        if delete_id in folder_site_stats.hosts.keys():
+        if delete_id in folder_site_stats.hosts:
             search_url = makeactionuri_contextless(
                 request,
-                transactions,
+                transactions.get(),
                 [
                     ("host_search_change_site", "on"),
-                    ("host_search_site", DropdownChoice.option_id(delete_id)),
+                    ("host_search_site", delete_id),
                     ("host_search", "1"),
                     ("folder", ""),
                     ("mode", "search"),
@@ -978,10 +1222,10 @@ class ModeDistributedMonitoring(WatoMode):
                 None,
                 _(
                     "You cannot delete this connection. It still has hosts related to the site "
-                    'assigned to it. You can use the <a href="%s">host '
+                    'assigned to it. You can use the <a href="%(search_url)s">host '
                     "search</a> to get a list of the hosts."
                 )
-                % search_url,
+                % {"search_url": search_url},
             )
 
         folders_related_to_site = folder_site_stats.folders.get(delete_id, set())
@@ -993,50 +1237,77 @@ class ModeDistributedMonitoring(WatoMode):
                 None,
                 _(
                     "You cannot delete this connection. It still has non-empty "
-                    "folders/hosts assigned to it: %s"
+                    "folders/hosts assigned to it: %(folders)s"
                     "You need to first navigate to each folder and move/remove the nested "
                     "folders/hosts."
                 )
-                % self._build_urls_for_folders(non_empty_folders),
+                % {"folders": self._build_urls_for_folders(non_empty_folders)},
             )
 
         if empty_folders:
             delete_folders_url = makeactionuri_contextless(
-                request, transactions, [("_delete_folders", delete_id), ("mode", "sites")]
+                request, transactions.get(), [("_delete_folders", delete_id), ("mode", "sites")]
             )
             raise MKUserError(
                 None,
                 _(
                     "You cannot delete this connection. It still has empty folders assigned "
-                    "to it: %s"
-                    'If you want us to remove these automatically, click <a href="%s">delete</a>.'
+                    "to it: %(folders)s. "
+                    'If you want us to remove these automatically, click <a href="%(delete_url)s">delete</a>.'
                 )
-                % (self._build_urls_for_folders(empty_folders), delete_folders_url),
+                % {
+                    "folders": self._build_urls_for_folders(empty_folders),
+                    "delete_url": delete_folders_url,
+                },
             )
 
         self._site_mgmt.delete_site(
+            tree,
             delete_id,
             pprint_value=pprint_value,
+            pending_changes=pending_changes,
+            liveproxyd_enabled=liveproxyd_enabled,
             use_git=use_git,
+            acting_user_id=user.id,
         )
         return redirect(mode_url("sites"))
 
-    def _action_delete_folders(self, delete_id: SiteId, *, use_git: bool) -> ActionResult:
-        folder_site_stats = FolderSiteStats.build(folder_tree().root_folder())
+    def _action_delete_folders(
+        self,
+        tree: FolderTree,
+        delete_id: SiteId,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
+    ) -> ActionResult:
+        folder_site_stats = FolderSiteStats.build(tree.root_folder())
         folders_related_to_site = folder_site_stats.folders.get(delete_id, set())
         empty_folders = {folder for folder in folders_related_to_site if folder.is_empty()}
 
         if not empty_folders:
-            raise MKUserError(None, _("No empty folders for %s available to delete.") % delete_id)
+            raise MKUserError(
+                None,
+                _("No empty folders for %(delete_id)s available to delete.")
+                % {"delete_id": delete_id},
+            )
 
         for empty_folder in empty_folders:
             if (parent := empty_folder.parent()) is not None:
-                parent.delete_subfolder(empty_folder.name(), use_git=use_git)
+                parent.delete_subfolder(
+                    empty_folder.name(),
+                    pprint_value=pprint_value,
+                    pending_changes=pending_changes,
+                    acting_user=user,
+                )
 
         return redirect(mode_url("sites"))
 
     def _action_delete_broker_connection(
-        self, delete_connection_id: ConnectionId, *, pprint_value: bool, use_git: bool
+        self,
+        delete_connection_id: ConnectionId,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
     ) -> ActionResult:
         source_site, dest_site = self._site_mgmt.delete_broker_connection(
             delete_connection_id, pprint_value=pprint_value
@@ -1045,41 +1316,60 @@ class ModeDistributedMonitoring(WatoMode):
             connection_id=delete_connection_id,
             is_new_broker_connection=False,
             sites=[source_site, dest_site],
-            use_git=use_git,
+            pending_changes=pending_changes,
         )
         return redirect(mode_url("sites"))
 
     def _action_logout(
-        self, logout_id: SiteId, *, pprint_value: bool, use_git: bool
+        self,
+        tree: FolderTree,
+        logout_id: SiteId,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
+        liveproxyd_enabled: bool,
+        use_git: bool,
     ) -> ActionResult:
         configured_sites = self._site_mgmt.load_sites()
         site = configured_sites[logout_id]
         if "secret" in site:
             del site["secret"]
         self._site_mgmt.save_sites(
+            tree,
             configured_sites,
             activate=True,
             pprint_value=pprint_value,
-        )
-        _changes.add_change(
-            action_name="edit-site",
-            text=_("Logged out of remote site %s") % HTMLWriter.render_tt(site["alias"]),
-            user_id=user.id,
-            domains=[ConfigDomainGUI()],
-            sites=[omd_site()],
+            liveproxyd_enabled=liveproxyd_enabled,
             use_git=use_git,
+            acting_user_id=user.id,
+        )
+        pending_changes.add(
+            Change(
+                action_name="edit-site",
+                text=_("Logged out of remote site %(site_alias)s")
+                % {"site_alias": HTMLWriter.render_tt(site["alias"])},
+                domains=[ConfigDomainGUI().ident()],
+            ),
+            ChangeScope.local_site(),
         )
         flash(_("Logged out."))
         return redirect(mode_url("sites"))
 
     def _action_login(
-        self, login_id: SiteId, *, debug: bool, pprint_value: bool, use_git: bool
+        self,
+        tree: FolderTree,
+        login_id: SiteId,
+        *,
+        debug: bool,
+        pprint_value: bool,
+        use_git: bool,
+        liveproxyd_enabled: bool,
     ) -> ActionResult:
         configured_sites = self._site_mgmt.load_sites()
         if request.get_ascii_input("_cancel"):
             return redirect(mode_url("sites"))
 
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         site = configured_sites[login_id]
@@ -1102,14 +1392,22 @@ class ModeDistributedMonitoring(WatoMode):
 
                 site["secret"] = secret
                 self._site_mgmt.save_sites(
+                    tree,
                     configured_sites,
                     activate=True,
                     pprint_value=pprint_value,
+                    liveproxyd_enabled=liveproxyd_enabled,
+                    use_git=use_git,
+                    acting_user_id=user.id,
                 )
-                message = _("Successfully logged into remote site %s.") % HTMLWriter.render_tt(
-                    site["alias"]
-                )
+                message = _("Successfully logged into remote site %(site_alias)s.") % {
+                    "site_alias": HTMLWriter.render_tt(site["alias"])
+                }
                 trigger_remote_certs_creation(login_id, site, force=False, debug=debug)
+                distribute_license_to_remotes(
+                    logger,
+                    remote_automation_configs=[remote_automation_config_from_site_config(site)],
+                )
 
                 _audit_log.log_audit(
                     action="edit-site",
@@ -1121,7 +1419,7 @@ class ModeDistributedMonitoring(WatoMode):
                 return redirect(mode_url("sites"))
 
             except MKAutomationException as e:
-                error = _("Cannot connect to remote site: %s") % e
+                error = _("Cannot connect to remote site: %(e)s") % {"e": e}
 
             except MKUserError as e:
                 user_errors.add(e)
@@ -1131,32 +1429,34 @@ class ModeDistributedMonitoring(WatoMode):
                 logger.exception("error logging in")
                 if debug:
                     raise
-                error = (_("Internal error: %s\n%s") % (e, traceback.format_exc())).replace(
-                    "\n", "\n<br>"
-                )
+                error = (
+                    _("Internal error: %(error)s\n%(traceback)s")
+                    % {"error": e, "traceback": traceback.format_exc()}
+                ).replace("\n", "\n<br>")
                 user_errors.add(MKUserError("_name", error))
 
         wato_html_head(
-            title=_('Login into site "%s"') % site["alias"], breadcrumb=self.breadcrumb()
+            title=_('Login into site "%(site_alias)s"') % {"site_alias": site["alias"]},
+            breadcrumb=self.breadcrumb(),
         )
         if error:
             html.show_error(error)
 
         html.p(
             _(
-                "One manual login as administrator to the Multisite GUI of the remote site"
-                ' "%s" is required to initialize the connection.'
+                "One manual login as administrator to the graphical user interface (GUI) of the remote site"
+                ' "%(site_alias)s" is required to initialize the connection.'
                 " The credentials will only be used for the initial handshake and not be stored."
-                " If the login is successful then both sides will exchange a login secret"
+                " If the login is successful, then both sides will exchange a login secret"
                 " which will be used for subsequent remote calls."
             )
-            % HTMLWriter.render_tt(site["alias"])
+            % {"site_alias": HTMLWriter.render_tt(site["alias"])}
         )
 
         with html.form_context("login", method="POST"):
             forms.header(_("Login credentials"))
             forms.section(_("Administrator name"))
-            html.text_input("_name")
+            html.text_input(varname="_name")
             html.set_focus("_name")
             forms.section(_("Administrator password"))
             html.password_input("_passwd")
@@ -1170,12 +1470,13 @@ class ModeDistributedMonitoring(WatoMode):
             html.hidden_field("_login", login_id)
             html.hidden_fields()
         html.footer()
-        return FinalizeRequest(code=200)
+        return FinalizeRequest(code=HTTPStatus.OK)
 
+    @override
     def page(self, config: Config) -> None:
         sites = sort_sites(site_configs := self._site_mgmt.load_sites())
 
-        if is_free():
+        if get_license_state(omd_root).blocks_distributed_setup_changes_free():
             html.show_message(get_free_message(format_html=True))
 
         html.div("", id_="message_container")
@@ -1183,11 +1484,12 @@ class ModeDistributedMonitoring(WatoMode):
             "sites",
             _("Connections"),
             empty_text=_(
-                "You have not configured any local or remotes sites. Multisite will "
-                "implicitly add the data of the local monitoring site. If you add remotes "
+                "You have not configured any local or remote sites. The graphical user interface (GUI) will "
+                "implicitly add the data of the local monitoring site. If you add remote "
                 "sites, please do not forget to add your local monitoring site also, if "
                 "you want to display its data."
             ),
+            limit=config.table_row_limit,
         ) as table:
             for site_id, site in sites:
                 table.row()
@@ -1207,6 +1509,7 @@ class ModeDistributedMonitoring(WatoMode):
                 "brokers_connections",
                 _("Peer-to-peer message broker connections"),
                 empty_text=_("You have not configured any peer-to-peer connections."),
+                limit=config.table_row_limit,
             ) as table:
                 for conn_id, connection in connections.items():
                     table.row()
@@ -1214,7 +1517,7 @@ class ModeDistributedMonitoring(WatoMode):
                     self._show_buttons_connection(table, conn_id)
                     self._show_basic_settings_connection(table, conn_id, connection)
 
-        html.javascript("cmk.sites.fetch_site_status();")
+        html.call_ts_function(function_name="fetch_site_status")
 
     def _build_url_for_folder(self, folder: Folder) -> str:
         url = makeuri_contextless(request, [("folder", folder.path()), ("mode", "folder")])
@@ -1226,24 +1529,33 @@ class ModeDistributedMonitoring(WatoMode):
 
     def _show_buttons_connection(self, table: Table, connection_id: str) -> None:
         table.cell(_("Actions"), css=["buttons"])
-        edit_url = folder_preserving_link(
-            [("mode", "edit_broker_connection"), ("edit_connection_id", connection_id)]
+        edit_url = makeuri_contextless(
+            request,
+            [("mode", "edit_broker_connection"), ("edit_connection_id", connection_id)],
+            filename="wato.py",
         )
-        html.icon_button(edit_url, _("Properties"), "edit")
+        html.icon_button(edit_url, _("Properties"), StaticIcon(IconNames.edit))
 
-        clone_url = folder_preserving_link(
-            [("mode", "edit_broker_connection"), ("clone_connection_id", connection_id)]
+        clone_url = makeuri_contextless(
+            request,
+            [("mode", "edit_broker_connection"), ("clone_connection_id", connection_id)],
+            filename="wato.py",
         )
         html.icon_button(
-            clone_url, _("Clone this connection in order to create a new one"), "clone"
+            clone_url,
+            _("Clone this connection in order to create a new one"),
+            StaticIcon(IconNames.clone),
         )
 
         delete_url = make_confirm_delete_link(
-            url=makeactionuri(request, transactions, [("_delete_connection_id", connection_id)]),
+            i18n=_,
+            url=makeactionuri(
+                request, transactions.get(), [("_delete_connection_id", connection_id)]
+            ),
             title=_("Delete peer-to-peer connection to site"),
-            message=_("ID: %s") % connection_id,
+            message=_("ID: %(connection_id)s") % {"connection_id": connection_id},
         )
-        html.icon_button(delete_url, _("Delete"), "delete")
+        html.icon_button(delete_url, _("Delete"), StaticIcon(IconNames.delete))
 
     def _show_buttons(
         self,
@@ -1253,12 +1565,18 @@ class ModeDistributedMonitoring(WatoMode):
         site_configs: SiteConfigurations,
     ) -> None:
         table.cell(_("Actions"), css=["buttons"])
-        edit_url = folder_preserving_link([("mode", "edit_site"), ("site", site_id)])
-        html.icon_button(edit_url, _("Properties"), "edit")
+        edit_url = makeuri_contextless(
+            request, [("mode", "edit_site"), ("site", site_id)], filename="wato.py"
+        )
+        html.icon_button(edit_url, _("Properties"), StaticIcon(IconNames.edit))
 
-        clone_url = folder_preserving_link([("mode", "edit_site"), ("clone", site_id)])
+        clone_url = makeuri_contextless(
+            request, [("mode", "edit_site"), ("clone", site_id)], filename="wato.py"
+        )
         html.icon_button(
-            clone_url, _("Clone this connection in order to create a new one"), "clone"
+            clone_url,
+            _("Clone this connection in order to create a new one"),
+            StaticIcon(IconNames.clone),
         )
 
         # Prevent deletion of the local site. This does not make sense, even on
@@ -1267,23 +1585,31 @@ class ModeDistributedMonitoring(WatoMode):
             html.empty_icon_button()
         else:
             delete_url = make_confirm_delete_link(
-                url=makeactionuri(request, transactions, [("_delete", site_id)]),
+                i18n=_,
+                url=makeactionuri(request, transactions.get(), [("_delete", site_id)]),
                 title=_("Delete connection to site"),
                 suffix=site.get("alias", ""),
-                message=_("ID: %s") % site_id,
+                message=_("ID: %(site_id)s") % {"site_id": site_id},
             )
-            html.icon_button(delete_url, _("Delete"), "delete")
+            html.icon_button(delete_url, _("Delete"), StaticIcon(IconNames.delete))
 
         if site_globals_editable(site_configs, site):
-            globals_url = folder_preserving_link([("mode", "edit_site_globals"), ("site", site_id)])
+            globals_url = makeuri_contextless(
+                request, [("site", site_id)], filename="site_specific_settings.py"
+            )
 
-            has_site_globals = bool(site.get("globals"))
-            title = _("Site specific global configuration")
-            if has_site_globals:
-                icon = "site_globals_modified"
-                title += " (%s)" % (_("%d specific settings") % len(site.get("globals", {})))
+            # the settings pushed to a remote site also carry variables no page shows
+            overrides = [
+                varname
+                for varname in load_site_globals(site_configs, site_id)
+                if varname in config_variable_registry
+            ]
+            title = _("Site-specific global configuration")
+            if overrides:
+                icon = StaticIcon(IconNames.site_globals_modified)
+                title += " (%s)" % (_("%(count)d specific settings") % {"count": len(overrides)})
             else:
-                icon = "site_globals"
+                icon = StaticIcon(IconNames.site_globals)
 
             html.icon_button(globals_url, title, icon)
 
@@ -1295,7 +1621,11 @@ class ModeDistributedMonitoring(WatoMode):
         table.cell(_("Accepting peer"), connection.connectee.site_id)
 
     def _show_basic_settings(
-        self, table: Table, site_id: SiteId, site: SiteConfiguration, config: Config
+        self,
+        table: Table,
+        site_id: SiteId,
+        site: SiteConfiguration,
+        config: Config,  # noqa: ARG002
     ) -> None:
         table.cell(_("ID"), site_id)
         table.cell(_("Alias"), site.get("alias", ""))
@@ -1304,30 +1634,45 @@ class ModeDistributedMonitoring(WatoMode):
         self, table: Table, site_id: SiteId, site: SiteConfiguration
     ) -> None:
         table.cell(_("Status connection"))
-        vs_connection = self._site_mgmt.connection_method_valuespec()
-        html.write_text_permissive(vs_connection.value_to_html(site["socket"]))
+        render_form_spec(
+            self._site_mgmt.connection_method_form_spec(),
+            "_connection_display_%s" % site_id,
+            RawDiskData(site["socket"]),
+            do_validate=False,
+            display_mode=DisplayMode.READONLY,
+        )
 
     def _show_status_connection_status(
-        self, table: Table, site_id: SiteId, site: SiteConfiguration
+        self,
+        table: Table,
+        site_id: SiteId,
+        site: SiteConfiguration,  # noqa: ARG002
     ) -> None:
         table.cell("")
 
-        encrypted_url = folder_preserving_link(
-            [("mode", "site_livestatus_encryption"), ("site", site_id)]
+        encrypted_url = makeuri_contextless(
+            request, [("mode", "site_livestatus_encryption"), ("site", site_id)], filename="wato.py"
         )
-        html.icon_button(encrypted_url, _("Show details about Livestatus encryption"), "encrypted")
+        html.icon_button(
+            encrypted_url,
+            _("Show details about Livestatus encryption"),
+            StaticIcon(IconNames.encrypted),
+        )
 
         # The status is fetched asynchronously for all sites. Show a temporary loading icon.
         html.open_div(id_="livestatus_status_%s" % site_id, class_="connection_status")
-        html.icon(
-            "reload",
-            _("Fetching Livestatus status"),
-            class_=["reloading", "replication_status_loading"],
+        html.static_icon(
+            StaticIcon(IconNames.reload),
+            title=_("Fetching Livestatus status"),
+            css_classes=["reloading", "replication_status_loading"],
         )
         html.close_div()
 
     def _show_config_connection_config(
-        self, table: Table, site_id: SiteId, site: SiteConfiguration
+        self,
+        table: Table,
+        site_id: SiteId,  # noqa: ARG002
+        site: SiteConfiguration,
     ) -> None:
         table.cell(_("Configuration connection"))
         if not is_replication_enabled(site):
@@ -1351,24 +1696,35 @@ class ModeDistributedMonitoring(WatoMode):
         if is_replication_enabled(site):
             if site.get("secret"):
                 logout_url = make_confirm_delete_link(
-                    url=make_action_link([("mode", "sites"), ("_logout", site_id)]),
+                    i18n=_,
+                    url=makeactionuri_contextless(
+                        request,
+                        transactions.get(),
+                        [("mode", "sites"), ("_logout", site_id)],
+                        filename="wato.py",
+                    ),
                     title=_("Log out of site"),
                     suffix=site["alias"],
-                    message=_("ID: %s") % site_id,
+                    message=_("ID: %(site_id)s") % {"site_id": site_id},
                     confirm_button=_("Log out"),
                 )
-                html.icon_button(logout_url, _("Logout"), "autherr")
+                html.icon_button(logout_url, _("Logout"), StaticIcon(IconNames.autherr))
             else:
-                login_url = make_action_link([("mode", "sites"), ("_login", site_id)])
-                html.icon_button(login_url, _("Login"), "authok")
+                login_url = makeactionuri_contextless(
+                    request,
+                    transactions.get(),
+                    [("mode", "sites"), ("_login", site_id)],
+                    filename="wato.py",
+                )
+                html.icon_button(login_url, _("Login"), StaticIcon(IconNames.authok))
 
         html.open_div(id_="replication_status_%s" % site_id, class_="connection_status")
         if is_replication_enabled(site):
             # The status is fetched asynchronously for all sites. Show a temporary loading icon.
-            html.icon(
-                "reload",
-                _("Fetching replication status"),
-                class_=["reloading", "replication_status_loading"],
+            html.static_icon(
+                StaticIcon(IconNames.reload),
+                title=_("Fetching replication status"),
+                css_classes=["reloading", "replication_status_loading"],
             )
         html.close_div()
 
@@ -1377,8 +1733,11 @@ class ModeDistributedMonitoring(WatoMode):
     ) -> None:
         table.cell("Remote message broker")
         if is_replication_enabled(site):
-            trigger_url = make_action_link(
-                [("mode", "sites"), ("_trigger_certs_creation", site_id)]
+            trigger_url = makeactionuri_contextless(
+                request,
+                transactions.get(),
+                [("mode", "sites"), ("_trigger_certs_creation", site_id)],
+                filename="wato.py",
             )
             html.open_ts_container(
                 container="div",
@@ -1386,9 +1745,9 @@ class ModeDistributedMonitoring(WatoMode):
                 arguments={"redirect_url": trigger_url},
             )
             html.icon_button(
-                url="javascript:void(0)",
+                url="#",
                 title=_("Recreate certificates"),
-                icon="recreate_broker_certificate",
+                icon=StaticIcon(IconNames.recreate_broker_certificate),
                 class_=["lockable"],
             )
             html.write_text_permissive(_("Recreate certificates"))
@@ -1397,10 +1756,10 @@ class ModeDistributedMonitoring(WatoMode):
         html.open_div(id_=f"message_broker_status_{site_id}", class_="connection_status")
         if is_replication_enabled(site):
             # The status is fetched asynchronously for all sites. Show a temporary loading icon.
-            html.icon(
-                "reload",
-                _("Fetching message broker status"),
-                class_=["reloading", "replication_status_loading"],
+            html.static_icon(
+                StaticIcon(IconNames.reload),
+                title=_("Fetching message broker status"),
+                css_classes=["reloading", "replication_status_loading"],
             )
         html.close_div()
 
@@ -1408,18 +1767,31 @@ class ModeDistributedMonitoring(WatoMode):
 class PageAjaxFetchSiteStatus(AjaxPage):
     """AJAX handler for asynchronous fetching of the site status"""
 
-    def page(self, config: Config) -> PageResult:
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
         user.need_permission("wato.sites")
 
         site_states = {}
 
         sites = site_management_registry["site_management"].load_sites()
-        replication_sites = [
-            (site_id, RemoteAutomationConfig.from_site_config(site_config))
-            for (site_id, site_config) in sites.items()
-            if is_replication_enabled(site_config)
-        ]
-        remote_status = ReplicationStatusFetcher().fetch(replication_sites, debug=config.debug)
+
+        replication_sites = []
+        remote_status: dict[SiteId, ReplicationStatus] = {}
+        for site_id, site_config in sites.items():
+            if not is_replication_enabled(site_config):
+                continue
+            try:
+                replication_sites.append(
+                    (site_id, remote_automation_config_from_site_config(site_config))
+                )
+            except MKGeneralException as e:
+                remote_status[site_id] = ReplicationStatus(
+                    site_id=site_id, success=False, response=e
+                )
+
+        remote_status.update(
+            ReplicationStatusFetcher().fetch(replication_sites, debug=ctx.config.debug)
+        )
 
         for site_id, site in sites.items():
             site_id_str: str = site_id
@@ -1454,18 +1826,20 @@ class PageAjaxFetchSiteStatus(AjaxPage):
         status = replication_status[site_id]
         if status.success:
             assert not isinstance(status.response, Exception)
-            icon = "checkmark"
-            msg = _("Online (%s)") % make_site_version_info(
-                status.response.version,
-                status.response.edition,
-                status.response.license_state,
-            )
+            icon = StaticIcon(IconNames.checkmark)
+            msg = _("Online (%(version_info)s)") % {
+                "version_info": make_site_version_info(
+                    status.response.version,
+                    status.response.edition,
+                    status.response.license_state,
+                )
+            }
         else:
             assert isinstance(status.response, Exception)
-            icon = "cross"
+            icon = StaticIcon(IconNames.cross)
             msg = "%s" % status.response
 
-        return html.render_icon(icon, title=msg) + HTMLWriter.render_span(
+        return html.render_static_icon(icon, title=msg) + HTMLWriter.render_span(
             msg, style="vertical-align:middle"
         )
 
@@ -1481,8 +1855,8 @@ class PageAjaxFetchSiteStatus(AjaxPage):
         else:
             message = status_msg.title()
 
-        icon = "checkmark" if status == "online" else "cross"
-        return html.render_icon(icon, title=message) + HTMLWriter.render_span(
+        icon = StaticIcon(IconNames.checkmark if status == "online" else IconNames.cross)
+        return html.render_static_icon(icon, title=message) + HTMLWriter.render_span(
             message, style="vertical-align:middle"
         )
 
@@ -1500,7 +1874,7 @@ class PageAjaxFetchSiteStatus(AjaxPage):
         icon, message = self._get_connection_status_icon_message(
             site_id, site, ping_response.omd_status
         )
-        return html.render_icon(icon, title=message) + HTMLWriter.render_span(
+        return html.render_static_icon(icon, title=message) + HTMLWriter.render_span(
             message, style="vertical-align:middle"
         )
 
@@ -1509,284 +1883,72 @@ class PageAjaxFetchSiteStatus(AjaxPage):
         remote_site_id: SiteId,
         site: SiteConfiguration,
         remote_omd_status: OMDStatus,
-    ) -> tuple[Literal["checkmark", "cross", "alert", "disabled"], str]:
+    ) -> tuple[StaticIcon, str]:
         if (remote_host := urlparse(site["multisiteurl"]).hostname) is None:
-            return "cross", _("Offline: No valid multisite URL configured")
+            return StaticIcon(IconNames.cross), _(
+                "Offline: No valid URL for graphical user interface (GUI) configured"
+            )
 
         if remote_omd_status["rabbitmq"] == 5:
-            return "disabled", _("Disabled")
+            return StaticIcon(IconNames.disabled), _("Disabled")
 
         remote_port = site["message_broker_port"]
         try:
             connection_status = check_remote_connection(
                 omd_root, remote_host, remote_port, remote_site_id
             )
-        except (MKTerminate, MKTimeout):
+        except MKTerminate, MKTimeout:
             raise
         except Exception as e:
-            return "alert", _("Unkown error: %s") % (e,)
+            return StaticIcon(IconNames.alert), _("Unknown error: %(e)s") % {"e": e}
 
         match connection_status:
             case ConnectionOK():
-                return "checkmark", _("Online")
+                return StaticIcon(IconNames.checkmark), _("Online")
             case ConnectionFailed(error):
-                return "cross", _("Failed to establish connection: %s") % (error,)
+                return StaticIcon(IconNames.cross), _(
+                    "Failed to establish connection: %(error)s"
+                ) % {"error": error}
             case ConnectionRefused.WRONG_SITE:
-                return "cross", _(
-                    "Connection to port %s refused. You are probably connecting to the wrong site."
-                ) % (remote_port,)
+                return StaticIcon(IconNames.cross), _(
+                    "Connection to port %(remote_port)s refused. You are probably connecting to the wrong site."
+                ) % {"remote_port": remote_port}
             case ConnectionRefused.SELF_SIGNED:
-                return "cross", _(
-                    "Connection to port %s refused. The site is using a self-signed certificate. Are you logged in?"
-                ) % (remote_port,)
+                return StaticIcon(IconNames.cross), _(
+                    "Connection to port %(remote_port)s refused. The site is using a self-signed certificate. Are you logged in?"
+                ) % {"remote_port": remote_port}
             case ConnectionRefused.CERTIFICATE_VERIFY_FAILED:
-                return "cross", _("Connection to port %s refused: Invalid certificate")
+                return StaticIcon(IconNames.cross), _(
+                    "Connection to port %(remote_port)s refused: Invalid certificate"
+                ) % {"remote_port": remote_port}
             case ConnectionRefused.CLOSED:
-                return "cross", _("Not available")
+                return StaticIcon(IconNames.cross), _("Not available")
 
-                return "cross", _("Connection to port %s refused") % (remote_port,)
+                return "cross", _("Connection to port %(remote_port)s refused") % {  # type: ignore[unreachable]
+                    "remote_port": remote_port
+                }
             case _:
                 assert_never(_)
 
 
-class ModeEditSiteGlobals(ABCGlobalSettingsMode):
-    @classmethod
-    def name(cls) -> str:
-        return "edit_site_globals"
-
-    @staticmethod
-    def static_permissions() -> Collection[PermissionName]:
-        return ["sites"]
-
-    @classmethod
-    def parent_mode(cls) -> type[WatoMode] | None:
-        return ModeEditSite
-
-    # pylint does not understand this overloading
-    @overload
-    @classmethod
-    def mode_url(cls, *, site: str) -> str: ...
-
-    @overload
-    @classmethod
-    def mode_url(cls, **kwargs: str) -> str: ...
-
-    @classmethod
-    def mode_url(cls, **kwargs: str) -> str:
-        return super().mode_url(**kwargs)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._site_id = SiteId(request.get_ascii_input_mandatory("site"))
-        self._site_mgmt = site_management_registry["site_management"]
-        self._configured_sites = self._site_mgmt.load_sites()
-        try:
-            self._site = self._configured_sites[self._site_id]
-        except KeyError:
-            raise MKUserError("site", _("This site does not exist."))
-
-        # 2. Values of global settings
-        self._global_settings = load_configuration_settings()
-
-        # 3. Site specific global settings
-
-        if is_distributed_setup_remote_site(self._configured_sites):
-            self._current_settings = dict(load_site_global_settings())
-        else:
-            self._current_settings = self._site.get("globals", {})
-
-    def title(self) -> str:
-        return _("Edit site specific global settings of %s") % self._site_id
-
-    def _breadcrumb_url(self) -> str:
-        return self.mode_url(site=self._site_id)
-
-    def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = PageMenu(
-            dropdowns=[
-                _page_menu_dropdown_site_details(
-                    self._site_id, self._site, self._configured_sites, self.name()
-                ),
-            ],
-            breadcrumb=breadcrumb,
-            inpage_search=PageMenuSearch(),
-        )
-
-        self._extend_display_dropdown(menu)
-        return menu
-
-    # TODO: Consolidate with ModeEditGlobals.action()
-    def action(self, config: Config) -> ActionResult:
-        varname = request.get_ascii_input("_varname")
-        action = request.get_ascii_input("_action")
-        if not varname:
-            return None
-
-        if varname not in config_variable_registry:
-            return None
-
-        config_variable = config_variable_registry[varname]
-        def_value = self._global_settings.get(varname, self._default_values[varname])
-
-        if not transactions.check_transaction():
-            return None
-
-        if varname in self._current_settings:
-            new_value = not self._current_settings[varname]
-        else:
-            new_value = not def_value
-
-        if varname == CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT:
-            site_specific_settings = {
-                site_id: deepcopy(site_conf.get("globals", {}))
-                for site_id, site_conf in config.sites.items()
-            }
-            site_specific_settings[self._site_id][varname] = new_value
-
-            validate_piggyback_hub_config(
-                config.sites,
-                finalize_all_settings_per_site(
-                    self._default_values, self._global_settings, site_specific_settings
-                ),
-            )
-
-        self._current_settings[varname] = new_value
-
-        msg = _("Changed site specific configuration variable %s to %s.") % (
-            varname,
-            _("on") if self._current_settings[varname] else _("off"),
-        )
-
-        self._site.setdefault("globals", {})[varname] = self._current_settings[varname]
-        self._site_mgmt.save_sites(
-            self._configured_sites,
-            activate=False,
-            pprint_value=config.wato_pprint_config,
-        )
-
-        if self._site_id == omd_site():
-            save_site_global_settings(self._current_settings)
-
-        _changes.add_change(
-            action_name="edit-configvar",
-            text=msg,
-            user_id=user.id,
-            sites=[self._site_id],
-            domains=[config_variable.domain()],
-            need_restart=config_variable.need_restart(),
-            use_git=config.wato_use_git,
-        )
-
-        if action == "_reset":
-            flash(msg)
-        return redirect(mode_url("edit_site_globals", site=self._site_id))
-
-    def _groups(self) -> Iterable[ConfigVariableGroup]:
-        return self._get_groups(show_all=True)
-
-    @property
-    def edit_mode_name(self) -> str:
-        return "edit_site_configvar"
-
-    def page(self, config: Config) -> None:
-        html.help(
-            _(
-                "Here you can configure global settings, that should just be applied "
-                "on that site. <b>Note</b>: this only makes sense if the site "
-                "is part of a distributed setup."
-            )
-        )
-
-        if not is_distributed_setup_remote_site(self._configured_sites):
-            if not has_distributed_setup_remote_sites(self._configured_sites):
-                html.show_error(
-                    _(
-                        "You can not configure site specific global settings "
-                        "in non distributed setups."
-                    )
-                )
-                return
-
-            if not is_replication_enabled(self._site) and not site_is_local(
-                self._configured_sites[self._site_id]
-            ):
-                html.show_error(
-                    _(
-                        "This site is not the central site nor a replication "
-                        "remote site. You cannot configure specific settings for it."
-                    )
-                )
-                return
-
-        self._show_configuration_variables(debug=config.debug)
-
-
-class ModeEditSiteGlobalSetting(ABCEditGlobalSettingMode):
-    @classmethod
-    def name(cls) -> str:
-        return "edit_site_configvar"
-
-    @staticmethod
-    def static_permissions() -> Collection[PermissionName]:
-        return ["global"]
-
-    @classmethod
-    def parent_mode(cls) -> type[WatoMode] | None:
-        return ModeEditSiteGlobals
-
-    def _from_vars(self) -> None:
-        super()._from_vars()
-        self._site_id = SiteId(request.get_ascii_input_mandatory("site"))
-        if self._site_id:
-            self._configured_sites = site_management_registry["site_management"].load_sites()
-            try:
-                site = self._configured_sites[self._site_id]
-            except KeyError:
-                raise MKUserError("site", _("Invalid site"))
-
-        self._current_settings = site.setdefault("globals", {})
-        self._global_settings = load_configuration_settings()
-
-    def title(self) -> str:
-        return _("Site-specific global configuration for %s") % self._site_id
-
-    def _affected_sites(self):
-        return [self._site_id]
-
-    def _save(self, *, pprint_value: bool, use_git: bool) -> None:
-        site_management_registry["site_management"].save_sites(
-            self._configured_sites,
-            activate=False,
-            pprint_value=pprint_value,
-        )
-        if self._site_id == omd_site():
-            save_site_global_settings(self._current_settings)
-
-    def _show_global_setting(self) -> None:
-        forms.section(_("Global setting"))
-        html.write_text_permissive(
-            self._valuespec.value_to_html(self._global_settings[self._varname])
-        )
-
-    def _back_url(self) -> str:
-        return ModeEditSiteGlobals.mode_url(site=self._site_id)
-
-
 class ModeSiteLivestatusEncryption(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "site_livestatus_encryption"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
-        return ["sites"]
+        return STATIC_PERMISSIONS_SITES
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEditSite
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
         self._site_id = SiteId(request.get_ascii_input_mandatory("site"))
         self._site_mgmt = site_management_registry["site_management"]
         self._configured_sites = self._site_mgmt.load_sites()
@@ -1795,9 +1957,11 @@ class ModeSiteLivestatusEncryption(WatoMode):
         except KeyError:
             raise MKUserError("site", _("This site does not exist."))
 
+    @override
     def title(self) -> str:
-        return _("Livestatus encryption of %s") % self._site_id
+        return _("Livestatus encryption of %(site_id)s") % {"site_id": self._site_id}
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -1808,8 +1972,9 @@ class ModeSiteLivestatusEncryption(WatoMode):
             breadcrumb=breadcrumb,
         )
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        if not transactions.check_transaction():
+        if not transactions.check_transaction(request):
             return None
 
         action = request.get_ascii_input_mandatory("_action")
@@ -1822,7 +1987,7 @@ class ModeSiteLivestatusEncryption(WatoMode):
             cert_details = self._fetch_certificate_details()
         except Exception as e:
             logger.exception("Failed to fetch peer certificate")
-            html.show_error(_("Failed to fetch peer certificate (%s)") % e)
+            html.show_error(_("Failed to fetch peer certificate (%(e)s)") % {"e": e})
             return None
 
         cert_pem = None
@@ -1833,47 +1998,88 @@ class ModeSiteLivestatusEncryption(WatoMode):
         if cert_pem is None:
             raise MKGeneralException(_("Failed to find matching certificate in chain"))
 
-        config_variable = config_variable_registry["trusted_certificate_authorities"]
-
         global_settings = load_configuration_settings()
-        trusted = global_settings.get(
-            "trusted_certificate_authorities",
-            ABCConfigDomain.get_all_default_globals()["trusted_certificate_authorities"],
-        )
-        trusted_cas = trusted.setdefault("trusted_cas", [])
+        local_site_globals = load_site_globals(self._configured_sites, omd_site())
 
-        if (cert_str := cert_pem.decode()) in trusted_cas:
+        # If the local site uses site specific settings on trusted_certificate_authorities, we
+        # must add the remote's certificate there.
+        site_specific = "trusted_certificate_authorities" in local_site_globals
+        current_cas = cast(
+            TrustedCertificateAuthorities,
+            (local_site_globals if site_specific else global_settings).get(
+                "trusted_certificate_authorities",
+                ABCConfigDomain.get_all_default_globals()["trusted_certificate_authorities"],
+            ),
+        )
+
+        if (cert_str := cert_pem.decode()) in current_cas["trusted_cas"]:
+            # The per-site CA store is derived from this setting and only rebuilt
+            # when the setting is saved. Refresh it here as well, so a store that
+            # went stale (e.g. the setting was written as a file) is repaired by
+            # trusting the CA again, even though nothing new is saved.
+            ConfigDomainCACertificates.update_remote_sites_cas(current_cas["trusted_cas"])
             raise MKUserError(
                 None,
-                _('The CA is already a <a href="%s">trusted CA</a>.')
-                % "wato.py?mode=edit_configvar&varname=trusted_certificate_authorities",
+                _('The CA is already a <a href="%(url)s">trusted CA</a>.')
+                % {
+                    "url": (
+                        makeuri_contextless(
+                            request,
+                            [("site", omd_site()), ("varname", "trusted_certificate_authorities")],
+                            filename="site_specific_settings.py",
+                        )
+                        if site_specific
+                        else "global_settings.py?varname=trusted_certificate_authorities"
+                    )
+                },
             )
 
-        trusted_cas.append(cert_str)
-
-        _changes.add_change(
-            action_name="edit-configvar",
-            text=_("Added CA with fingerprint %s to trusted certificate authorities")
-            % digest_sha256,
-            user_id=user.id,
-            domains=[config_variable.domain()],
-            need_restart=config_variable.need_restart(),
-            use_git=config.wato_use_git,
-        )
-        save_global_settings(
-            {
-                **global_settings,
-                "trusted_certificate_authorities": trusted,
-            }
+        new_cas = TrustedCertificateAuthorities(
+            use_system_wide_cas=current_cas["use_system_wide_cas"],
+            trusted_cas=[*current_cas["trusted_cas"], cert_str],
         )
 
-        flash(_("Added CA with fingerprint %s to trusted certificate authorities") % digest_sha256)
+        if site_specific:
+            save_site_globals(
+                omd_site(),
+                self._configured_sites,
+                {**local_site_globals, "trusted_certificate_authorities": new_cas},
+                tree=make_folder_tree(config),
+                pprint_value=config.wato_pprint_config,
+                liveproxyd_enabled=config.liveproxyd_enabled,
+                use_git=config.wato_use_git,
+                acting_user_id=user.id,
+            )
+        else:
+            save_global_settings(
+                {**global_settings, "trusted_certificate_authorities": new_cas}, config.sites
+            )
+
+        add_global_settings_change(
+            config_variable_registry["trusted_certificate_authorities"],
+            text=_("Added CA with fingerprint %(digest_sha256)s to trusted certificate authorities")
+            % {"digest_sha256": digest_sha256},
+            sites=[omd_site()] if site_specific else None,
+            pending_changes=_pending_changes(
+                config.sites,
+                use_git=config.wato_use_git,
+                local_site=omd_site(),
+                user_id=user.id,
+            ),
+            domain_settings_of_change={},
+        )
+
+        flash(
+            _("Added CA with fingerprint %(digest_sha256)s to trusted certificate authorities")
+            % {"digest_sha256": digest_sha256}
+        )
         return None
 
+    @override
     def page(self, config: Config) -> None:
         if not is_livestatus_encrypted(self._site):
             html.show_message(
-                _("The livestatus connection to this site is configured not to be encrypted.")
+                _("The Livestatus connection to this site is configured not to be encrypted.")
             )
             return
 
@@ -1891,7 +2097,7 @@ class ModeSiteLivestatusEncryption(WatoMode):
             cert_details = list(self._fetch_certificate_details())
         except Exception as e:
             logger.exception("Failed to fetch peer certificate")
-            html.show_error(_("Failed to fetch peer certificate (%s)") % e)
+            html.show_error(_("Failed to fetch peer certificate (%(e)s)") % {"e": e})
             return
 
         html.h3(_("Certificate details"))
@@ -1921,24 +2127,28 @@ class ModeSiteLivestatusEncryption(WatoMode):
             html.close_tr()
         html.close_table()
 
-        with table_element("certificate_chain", _("Certificate chain")) as table:
+        with table_element(
+            "certificate_chain", _("Certificate chain"), limit=config.table_row_limit
+        ) as table:
             for cert_detail in reversed(cert_details[1:]):
                 table.row()
                 table.cell(_("Actions"), css=["buttons"])
                 if cert_detail.is_ca:
                     url = makeactionuri(
                         request,
-                        transactions,
+                        transactions.get(),
                         [
                             ("_action", "trust"),
                             ("_digest", cert_detail.digest_sha256),
                         ],
                     )
-                    html.icon_button(url=url, title=_("Add to trusted CAs"), icon="trust")
+                    html.icon_button(
+                        url=url, title=_("Add to trusted CAs"), icon=StaticIcon(IconNames.trust)
+                    )
                 table.cell(_("Issued to"), cert_detail.issued_to)
                 table.cell(_("Issued by"), cert_detail.issued_by)
                 table.cell(_("Is CA"), _("Yes") if cert_detail.is_ca else _("No"))
-                table.cell(_("Fingerprint"), cert_detail.digest_sha256)
+                table.cell(_("Fingerprint (SHA256)"), cert_detail.digest_sha256)
                 table.cell(_("Valid till"), cert_detail.valid_till)
                 table.cell(
                     _("Trusted"),
@@ -1950,11 +2160,11 @@ class ModeSiteLivestatusEncryption(WatoMode):
         if cert.verify_result.is_valid:
             return _("Yes")
 
-        return _("No (Error: %s, Code: %d, Depth: %d)") % (
-            cert.verify_result.error_message,
-            cert.verify_result.error_number,
-            cert.verify_result.error_depth,
-        )
+        return _("No (error: %(error)s, code: %(code)d, depth: %(depth)d)") % {
+            "error": cert.verify_result.error_message,
+            "code": cert.verify_result.error_number,
+            "depth": cert.verify_result.error_depth,
+        }
 
     def _cert_trusted_css_class(self, cert: CertificateDetails) -> str:
         return "state state0" if cert.verify_result.is_valid else "state state2"
@@ -1988,19 +2198,21 @@ def _page_menu_dropdown_site_details(
 def _page_menu_entries_site_details(
     site_id: str, site: SiteConfiguration, site_configs: SiteConfigurations, current_mode: str
 ) -> Iterator[PageMenuEntry]:
-    if current_mode != "edit_site_globals" and site_globals_editable(site_configs, site):
+    if site_globals_editable(site_configs, site):
         yield PageMenuEntry(
             title=_("Global settings"),
-            icon_name="configuration",
+            icon_name=StaticIcon(IconNames.configuration),
             item=make_simple_link(
-                makeuri_contextless(request, [("mode", "edit_site_globals"), ("site", site_id)]),
+                makeuri_contextless(
+                    request, [("site", site_id)], filename="site_specific_settings.py"
+                ),
             ),
         )
 
     if current_mode != "edit_site":
         yield PageMenuEntry(
             title=_("Edit connection"),
-            icon_name="edit",
+            icon_name=StaticIcon(IconNames.edit),
             item=make_simple_link(
                 makeuri_contextless(request, [("mode", "edit_site"), ("site", site_id)]),
             ),
@@ -2009,7 +2221,7 @@ def _page_menu_entries_site_details(
     if current_mode != "site_livestatus_encryption":
         yield PageMenuEntry(
             title=_("Status encryption"),
-            icon_name="encrypted",
+            icon_name=StaticIcon(IconNames.encrypted),
             item=make_simple_link(
                 makeuri_contextless(
                     request,
@@ -2028,4 +2240,19 @@ def sort_sites(sites: SiteConfigurations) -> list[tuple[SiteId, SiteConfiguratio
             sid_s[1]["alias"],
             sid_s[0],
         ),
+    )
+
+
+def _pending_changes(
+    sites: SiteConfigurations,
+    *,
+    use_git: bool,
+    local_site: SiteId,
+    user_id: UserId | None,
+) -> PendingChanges:
+    return make_pending_changes(
+        activation_sites=activation_sites(sites),
+        local_site=local_site,
+        acting_user=user_id,
+        use_git=use_git,
     )

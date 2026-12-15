@@ -2,6 +2,7 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
+use crate::updater::{section, Updater};
 use crate::{agent_receiver_api, certs, config, site_spec, version};
 use anyhow::{Context, Result as AnyhowResult};
 use log::debug;
@@ -23,9 +24,25 @@ enum CertParsingResult {
 }
 
 #[derive(serde::Serialize)]
+struct TrustedCaInfo {
+    common_name: String,
+    fingerprint: String,
+    from: String,
+    to: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum TrustedCaParsingResult {
+    Success(TrustedCaInfo),
+    Error(String),
+}
+
+#[derive(serde::Serialize)]
 struct LocalConnectionStatus {
     connection_mode: config::ConnectionMode,
     cert_info: CertParsingResult,
+    trusted_cas: Vec<TrustedCaParsingResult>,
 }
 
 enum Remote {
@@ -78,6 +95,11 @@ struct Status {
     ip_allowlist: Vec<String>,
     allow_legacy_pull: bool,
     connections: Vec<ConnectionStatus>,
+
+    /// If `None` then `serde` attribute drops `agent_updates` from
+    /// the status output instead of writing it as `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_updates: Option<section::AgentUpdates>,
 }
 
 impl CertInfo {
@@ -98,6 +120,32 @@ impl CertParsingResult {
             Ok(cert_info) => CertParsingResult::Success(cert_info),
             _ => CertParsingResult::Error(String::from("parsing_error")),
         }
+    }
+}
+
+impl TrustedCaInfo {
+    fn from(certificate: &str) -> AnyhowResult<TrustedCaInfo> {
+        let pem = certs::parse_pem(certificate)?;
+        let x509 = pem.parse_x509()?;
+        Ok(TrustedCaInfo {
+            common_name: certs::common_names(x509.subject())?.join(", "),
+            fingerprint: certs::sha256_fingerprint(&pem.contents),
+            from: certs::render_asn1_time(&x509.validity().not_before),
+            to: certs::render_asn1_time(&x509.validity().not_after),
+        })
+    }
+}
+
+impl TrustedCaParsingResult {
+    fn from(certificate: &str) -> TrustedCaParsingResult {
+        match TrustedCaInfo::from(certificate) {
+            Ok(info) => TrustedCaParsingResult::Success(info),
+            _ => TrustedCaParsingResult::Error(String::from("parsing_error")),
+        }
+    }
+
+    fn from_all(certificates: &[String]) -> Vec<TrustedCaParsingResult> {
+        certificates.iter().map(|c| Self::from(c)).collect()
     }
 }
 
@@ -128,6 +176,7 @@ impl ConnectionStatus {
             local: LocalConnectionStatus {
                 connection_mode: conn_mode,
                 cert_info: CertParsingResult::from(&conn.trust.certificate),
+                trusted_cas: TrustedCaParsingResult::from_all(&conn.trust.root_certs),
             },
             remote: match agent_rec_api {
                 Some(agent_rec_api) => {
@@ -145,6 +194,7 @@ impl ConnectionStatus {
             local: LocalConnectionStatus {
                 connection_mode: config::ConnectionMode::Pull,
                 cert_info: CertParsingResult::from(&conn.certificate),
+                trusted_cas: TrustedCaParsingResult::from_all(&conn.root_certs),
             },
             remote: Remote::Imported,
         }
@@ -172,6 +222,15 @@ impl ConnectionStatus {
             CertParsingResult::Error(..) => {
                 lines.push(mark_problematic("Certificate parsing failed"))
             }
+        }
+        for trusted_ca in &self.local.trusted_cas {
+            lines.push(match trusted_ca {
+                TrustedCaParsingResult::Success(info) => format!(
+                    "Trusted CA: {} (fingerprint: {}, valid: {} - {})",
+                    info.common_name, info.fingerprint, info.from, info.to
+                ),
+                TrustedCaParsingResult::Error(..) => mark_problematic("Trusted CA parsing failed"),
+            });
         }
         lines
     }
@@ -233,7 +292,7 @@ impl ConnectionStatus {
         format!(
             "{}\n\tUUID: {}\n\tLocal:\n\t\t{}\n\tRemote:\n\t\t{}",
             match &self.site_data {
-                Some(site_data) => format!("Connection: {}", &site_data.site_id),
+                Some(site_data) => format!("Connection: {}", site_data.site_id),
                 None => "Imported connection:".to_string(),
             },
             self.uuid,
@@ -253,6 +312,7 @@ impl Status {
     fn from(
         registry: &config::Registry,
         pull_config: &config::PullConfig,
+        updater: &Updater,
         agent_rec_api: &Option<impl agent_receiver_api::RegistrationStatusV2>,
     ) -> Status {
         let mut conn_stats = Vec::new();
@@ -283,6 +343,7 @@ impl Status {
             ip_allowlist: pull_config.allowed_ip.to_vec(),
             allow_legacy_pull: pull_config.allow_legacy_pull(),
             connections: conn_stats,
+            agent_updates: updater.agent_updates(registry),
         }
     }
 
@@ -303,7 +364,7 @@ impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "Version: {}\nAgent socket: {}\nIP allowlist: {}{}{}",
+            "Version: {}\nAgent socket: {}\nIP allowlist: {}{}{}{}",
             self.version,
             match self.agent_socket_operational {
                 true => String::from("operational"),
@@ -316,6 +377,10 @@ impl std::fmt::Display for Status {
             match self.allow_legacy_pull {
                 true => "\nLegacy mode: enabled",
                 false => "",
+            },
+            match &self.agent_updates {
+                Some(agent_updates) => format!("\nAgent updates:\n\t{agent_updates}"),
+                None => String::from("\nAgent updates: not configured"),
             },
             if self.connections.is_empty() {
                 String::from("\nNo connections")
@@ -333,22 +398,24 @@ impl std::fmt::Display for Status {
     }
 }
 
-fn mark_problematic(to_mark: &(impl std::fmt::Display + ?Sized)) -> String {
+pub(crate) fn mark_problematic(to_mark: &(impl std::fmt::Display + ?Sized)) -> String {
     format!("{to_mark} (!!)")
 }
 
 fn _status(
     registry: &config::Registry,
     pull_config: &config::PullConfig,
+    updater: &Updater,
     json: bool,
     agent_rec_api: &Option<impl agent_receiver_api::RegistrationStatusV2>,
 ) -> AnyhowResult<String> {
-    Status::from(registry, pull_config, agent_rec_api).to_string(json)
+    Status::from(registry, pull_config, updater, agent_rec_api).to_string(json)
 }
 
 pub fn status(
     registry: &config::Registry,
     pull_config: &config::PullConfig,
+    updater: &Updater,
     client_config: config::ClientConfig,
     json: bool,
     query_remote: bool,
@@ -359,6 +426,7 @@ pub fn status(
         _status(
             registry,
             pull_config,
+            updater,
             json,
             &match query_remote {
                 true => Some(agent_receiver_api::Api {
@@ -392,6 +460,7 @@ mod test_status {
         LocalConnectionStatus {
             connection_mode: config::ConnectionMode::Pull,
             cert_info: CertParsingResult::Success(cert_info()),
+            trusted_cas: vec![],
         }
     }
 
@@ -408,7 +477,8 @@ mod test_status {
                     uuid: uuid::Uuid::from_str("99f56bbc-5965-4b34-bc70-1959ad1d32d6").unwrap(),
                     local: LocalConnectionStatus {
                         connection_mode: config::ConnectionMode::Pull,
-                        cert_info: CertParsingResult::Success(cert_info())
+                        cert_info: CertParsingResult::Success(cert_info()),
+                        trusted_cas: vec![],
                     },
                     remote: Remote::QueryDisabled
                 }
@@ -587,6 +657,73 @@ mod test_status {
         );
     }
 
+    #[test]
+    fn test_trusted_ca_parsing_success() {
+        match TrustedCaParsingResult::from(crate::constants::TEST_ROOT_CERT) {
+            TrustedCaParsingResult::Success(info) => {
+                assert_eq!(info.common_name, "Site 'heute' local CA");
+                // SHA-256 fingerprint: 32 bytes rendered as uppercase hex pairs joined by ":".
+                assert_eq!(info.fingerprint.len(), 32 * 3 - 1);
+                assert!(info
+                    .fingerprint
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase() || c == ':'));
+            }
+            TrustedCaParsingResult::Error(..) => panic!("expected a successful parse"),
+        }
+    }
+
+    #[test]
+    fn test_trusted_ca_parsing_error() {
+        assert!(matches!(
+            TrustedCaParsingResult::from("not a certificate"),
+            TrustedCaParsingResult::Error(..)
+        ));
+    }
+
+    #[test]
+    fn test_connection_status_fmt_trusted_cas() {
+        assert_eq!(
+            format!(
+                "{}",
+                ConnectionStatus {
+                    site_data: Some(SiteData {
+                        site_id: site_spec::SiteID::from_str("localhost/site").unwrap(),
+                        receiver_port: 8000,
+                    }),
+                    uuid: uuid::Uuid::from_str("99f56bbc-5965-4b34-bc70-1959ad1d32d6").unwrap(),
+                    local: LocalConnectionStatus {
+                        connection_mode: config::ConnectionMode::Pull,
+                        cert_info: CertParsingResult::Success(cert_info()),
+                        trusted_cas: vec![
+                            TrustedCaParsingResult::Success(TrustedCaInfo {
+                                common_name: String::from("Site 'site' local CA"),
+                                fingerprint: String::from("AB:CD:EF"),
+                                from: String::from("Thu, 16 Dec 2021 08:18:41 +0000"),
+                                to: String::from("Tue, 18 Apr 3020 08:18:41 +0000"),
+                            }),
+                            TrustedCaParsingResult::Error(String::from("parsing_error")),
+                        ],
+                    },
+                    remote: Remote::QueryDisabled,
+                }
+            ),
+            String::from(
+                "Connection: localhost/site\n\
+                 \tUUID: 99f56bbc-5965-4b34-bc70-1959ad1d32d6\n\
+                 \tLocal:\n\
+                 \t\tConnection mode: pull-agent\n\
+                 \t\tConnecting to receiver port: 8000\n\
+                 \t\tCertificate issuer: Site 'site' local CA\n\
+                 \t\tCertificate validity: Thu, 16 Dec 2021 08:18:41 +0000 - Tue, 18 Apr 3020 08:18:41 +0000\n\
+                 \t\tTrusted CA: Site 'site' local CA (fingerprint: AB:CD:EF, valid: Thu, 16 Dec 2021 08:18:41 +0000 - Tue, 18 Apr 3020 08:18:41 +0000)\n\
+                 \t\tTrusted CA parsing failed (!!)\n\
+                 \tRemote:\n\
+                 \t\tRemote query disabled"
+            )
+        );
+    }
+
     fn build_status() -> Status {
         Status {
             version: String::from("1.0.0"),
@@ -623,6 +760,7 @@ mod test_status {
                             from: String::from("Thu, 16 Dec 2021 08:18:41 +0000"),
                             to: String::from("Tue, 18 Apr 3020 08:18:41 +0000"),
                         }),
+                        trusted_cas: vec![],
                     },
                     remote: Remote::StatusResponse(Ok(
                         agent_receiver_api::RegistrationStatusV2Response::Registered(
@@ -634,6 +772,7 @@ mod test_status {
                     )),
                 },
             ],
+            agent_updates: None,
         }
     }
 
@@ -643,7 +782,8 @@ mod test_status {
             build_status().to_string(false).unwrap(),
             "Version: 1.0.0\n\
              Agent socket: operational\n\
-             IP allowlist: 192.168.1.13 [::1]\n\n\n\
+             IP allowlist: 192.168.1.13 [::1]\n\
+             Agent updates: not configured\n\n\n\
              Connection: localhost/site\n\
              \tUUID: 50611369-7a42-4c0b-927e-9a14330401fe\n\
              \tLocal:\n\
@@ -684,6 +824,7 @@ mod test_status {
                 ip_allowlist: vec![],
                 allow_legacy_pull: true,
                 connections: vec![],
+                agent_updates: None,
             }
             .to_string(false)
             .unwrap(),
@@ -691,8 +832,17 @@ mod test_status {
              Agent socket: inoperational (!!)\n\
              IP allowlist: any\n\
              Legacy mode: enabled\n\
+             Agent updates: not configured\n\
              No connections"
         );
+    }
+
+    #[test]
+    fn test_status_json_without_update_configuration() {
+        let json: serde_json::Value =
+            serde_json::from_str(&build_status().to_string(true).unwrap()).unwrap();
+
+        assert!(json.get("agent_updates").is_none());
     }
 
     struct MockApi {}
@@ -721,6 +871,8 @@ mod test_status {
             "server/push-site",
             "99f56bbc-5965-4b34-bc70-1959ad1d32d6",
         );
+        // An empty directory -> no updater configuration
+        let home = tempfile::tempdir().unwrap();
 
         assert_eq!(
             _status(
@@ -735,6 +887,10 @@ mod test_status {
                     r.registry.clone()
                 )
                 .unwrap(),
+                &Updater::new(&crate::environment::PathResolver::new(
+                    crate::environment::SetupMode::Classic,
+                    home.path()
+                )),
                 false,
                 &Some(MockApi {}),
             )
@@ -742,13 +898,15 @@ mod test_status {
             format!(
                 "Version: {}\n\
                  Agent socket: {}\n\
-                 IP allowlist: any\n\n\n\
+                 IP allowlist: any\n\
+                 Agent updates: not configured\n\n\n\
                  Connection: server/push-site\n\
                  \tUUID: 99f56bbc-5965-4b34-bc70-1959ad1d32d6\n\
                  \tLocal:\n\
                  \t\tConnection mode: push-agent\n\
                  \t\tConnecting to receiver port: 8000\n\
                  \t\tCertificate parsing failed (!!)\n\
+                 \t\tTrusted CA parsing failed (!!)\n\
                  \tRemote:\n\
                  \t\tConnection mode: pull-agent (!!)\n\
                  \t\tHostname: host",

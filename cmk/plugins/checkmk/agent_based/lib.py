@@ -3,10 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="no-any-return"
+
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, UTC
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import NamedTuple
 
@@ -68,15 +70,18 @@ class CertInfoController(BaseModel):
     @field_validator("to", mode="before")
     @classmethod
     def _parse_cert_validity(cls, value: str | datetime) -> datetime:
-        return (
-            value
-            if isinstance(value, datetime)
-            else datetime.strptime(value, "%a, %d %b %Y %H:%M:%S %z")
-        )
+        # The controller writes RFC 2822 dates, which are English in any locale.
+        return value if isinstance(value, datetime) else parsedate_to_datetime(value)
+
+
+class TrustedCa(BaseModel):
+    common_name: str
+    fingerprint: str
 
 
 class LocalConnectionStatus(BaseModel):
     cert_info: CertInfoController
+    trusted_cas: Sequence[TrustedCa] = []
 
 
 class Connection(BaseModel):
@@ -90,6 +95,10 @@ class Connection(BaseModel):
         if self.coordinates:
             return self._coordinates_to_site_id(self.coordinates)
         return None
+
+    def get_site_name(self) -> str | None:
+        site_id = self.get_site_id()
+        return site_id.rsplit("/", 1)[-1] if site_id else None
 
     @staticmethod
     def _coordinates_to_site_id(coordinates: str) -> str:
@@ -107,6 +116,7 @@ class ControllerSection(BaseModel):
     agent_socket_operational: bool = True
     ip_allowlist: Sequence[str] = []
     connections: Sequence[Connection]
+    agent_updates: CMKAgentUpdateSection | None = None
 
 
 class CertInfo(BaseModel):

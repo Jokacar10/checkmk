@@ -8,12 +8,11 @@ import abc
 import enum
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, override, Self
-
-from livestatus import SiteConfiguration, SiteGlobals
+from urllib.parse import quote
 
 import cmk.ccc.version as cmk_version
 import cmk.utils.paths
@@ -21,8 +20,18 @@ from cmk.ccc import store
 from cmk.ccc.plugin_registry import Registry
 from cmk.ccc.site import SiteId
 from cmk.gui.log import logger
-from cmk.gui.userdb import user_sync_default_config
+from cmk.gui.userdb import (
+    get_active_saml_connections,
+    resolved_authentication_connections,
+    user_sync_default_config,
+)
 from cmk.gui.watolib.config_domain_name import wato_fileheader
+from cmk.livestatus_client import (
+    AuthenticationConnectionEntry,
+    SAMLAuthenticationEntry,
+    SiteConfiguration,
+    SiteGlobals,
+)
 from cmk.messaging import rabbitmq
 
 Command = list[str]
@@ -127,6 +136,28 @@ class ReplicationPathRegistry(Registry[ReplicationPath]):
 replication_path_registry = ReplicationPathRegistry()
 
 
+@dataclass(frozen=True, kw_only=True)
+class SnapshotFileCreator:
+    """A per-site snapshot file creator contributed by an (edition-specific) component.
+
+    The snapshot collectors call every registered creator once per site while preparing the
+    sync files (see `prepare_snapshot_files`). This lets components in the `nonfree` tree inject
+    site-dependent files into the snapshot without the core snapshot layer importing them.
+    """
+
+    ident: str
+    create_files: Callable[[Path, SiteConfiguration], None]
+
+
+class SnapshotFileCreatorRegistry(Registry[SnapshotFileCreator]):
+    @override
+    def plugin_name(self, instance: SnapshotFileCreator) -> str:
+        return instance.ident
+
+
+snapshot_file_creator_registry = SnapshotFileCreatorRegistry()
+
+
 class SnapshotSettings(NamedTuple):
     # TODO: Refactor to Path
     snapshot_path: str
@@ -152,14 +183,14 @@ class ABCSnapshotDataCollector(abc.ABC):
         """Site independent preparation of files to be used for the sync snapshots
         This will be called once before iterating over all sites.
         """
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def get_generic_components(self) -> list[ReplicationPath]:
         """Return the site independent snapshot components
         These will be collected by the SnapshotManager once when entering the context manager
         """
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def get_site_components(
@@ -169,7 +200,7 @@ class ABCSnapshotDataCollector(abc.ABC):
 
         The generic components have the advantage that they only need to be created once for all
         sites and can be shared between the sites to optimize processing."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 def is_user_file(filepath: str) -> bool:
@@ -177,28 +208,134 @@ def is_user_file(filepath: str) -> bool:
     return entry.startswith("user_") or entry in ["tableoptions.mk", "treestates.mk", "sidebar.mk"]
 
 
+def populate_saml_site_endpoint_urls(
+    site_config: SiteConfiguration, *, empty_marker: str = "-"
+) -> SiteConfiguration:
+    """Inject SAML SP endpoint URLs into the resolved authentication connections.
+
+    Returns a copy of `site_config` where each SAML entry under
+    `authentication_connections` carries `metadata_endpoint` and `acs_endpoint`
+    populated from the site's `multisiteurl` and the connection ID. Used by
+    `get_site_globals()` so the propagated `sitespecific.mk` carries the
+    resolved URLs instead of the placeholder ``-``.
+
+    `multisiteurl` is only set on remote sites — it's the URL the central uses
+    to reach them. On the central / single-site setups it's empty; in that
+    case the SAML connection's own `checkmk_assertion_consumer_service_endpoint`
+    serves as the displayed ACS URL (matching the runtime fallback in
+    `_pages._site_interface_config`).
+
+    Entries that don't have enough information yet (e.g. a brand-new entry
+    without a connection ID, or a site without a callback URL configured)
+    carry `empty_marker` instead: the ``-`` default for the sync path, or
+    ``""`` for the site-edit form where the endpoint widgets render their
+    placeholder alert for empty values.
+    """
+    auth_conns = site_config.get("authentication_connections")
+    if not isinstance(auth_conns, list):
+        # "disabled" or the dynamic ("all", [types]) form — there are no
+        # explicit SAML entries to populate.
+        return site_config
+
+    callback_url = site_config.get("multisiteurl", "")
+    populated = _populate_endpoint_urls(auth_conns, callback_url, empty_marker=empty_marker)
+    return {**site_config, "authentication_connections": populated}
+
+
+def _populate_endpoint_urls(
+    entries: list[AuthenticationConnectionEntry], callback_url: str, *, empty_marker: str
+) -> list[AuthenticationConnectionEntry]:
+    populated: list[AuthenticationConnectionEntry] = []
+    for entry in entries:
+        if entry[0] != "saml":
+            populated.append(entry)
+            continue
+        _kind, saml_entry = entry
+        connection_id = saml_entry.get("connection_id", "")
+        metadata, acs = _saml_endpoint_urls(callback_url, connection_id, empty_marker=empty_marker)
+        new_entry: SAMLAuthenticationEntry = {
+            "connection_id": connection_id,
+            "metadata_endpoint": metadata,
+            "acs_endpoint": acs,
+        }
+        populated.append(("saml", new_entry))
+    return populated
+
+
+def _saml_endpoint_urls(
+    callback_url: str, connection_id: str, *, empty_marker: str
+) -> tuple[str, str]:
+    """Compute the per-site SAML metadata + ACS URLs for a connection.
+
+    On a remote site `callback_url` is the site's `multisiteurl` and the URLs
+    are derived from it. On the central / single-site setups `callback_url`
+    is empty; we then fall back to the connection's own
+    `checkmk_assertion_consumer_service_endpoint` so the editor displays the
+    actual URL pysaml2 will use at runtime (mirroring
+    `_pages._site_interface_config`).
+    """
+    if callback_url and connection_id:
+        # URL-encode ``connection_id`` for defense-in-depth: ``validate_connection_id``
+        # currently only enforces uniqueness, so a future relaxation of the
+        # upstream ``ID()`` valuespec could otherwise let characters like ``&``
+        # or ``=`` smuggle extra query parameters into the IdP request.
+        return (
+            f"{callback_url}saml_metadata.py?RelayState={quote(connection_id, safe='')}",
+            f"{callback_url}saml_acs.py?acs",
+        )
+
+    if not connection_id:
+        return empty_marker, empty_marker
+
+    connection = get_active_saml_connections().get(connection_id)
+    if connection is None:
+        return empty_marker, empty_marker
+
+    acs_endpoint = connection["checkmk_assertion_consumer_service_endpoint"]
+    if not acs_endpoint:
+        return empty_marker, empty_marker
+    # `checkmk_metadata_endpoint` is already stored as
+    # `<server>/saml_metadata.py?RelayState=<connection_id>` (see
+    # `checkmk_service_provider_metadata` in `_config.py`), so it must not be
+    # appended to again.
+    return connection["checkmk_metadata_endpoint"], acs_endpoint
+
+
 def get_site_globals(site_id: SiteId, site_config: SiteConfiguration) -> SiteGlobals:
     site_globals = site_config.get("globals", {}).copy()
     site_globals.update(
         {
             "wato_enabled": not site_config.get("disable_wato", True),
-            "userdb_automatic_sync": site_config.get(
-                "user_sync", user_sync_default_config(site_config, site_id)
-            ),
+            "userdb_automatic_sync": user_sync_default_config(site_config, site_id),
             "user_login": site_config.get("user_login", False),
+            "authentication_connections": _populate_endpoint_urls(
+                resolved_authentication_connections(site_config),
+                site_config.get("multisiteurl", ""),
+                empty_marker="-",
+            ),
         }
+    )
+    # Propagate the site's own `user_attribute_sync_connections`. The key is
+    # always written by the site editor and cmk-update-config; a spec
+    # constructed in code without it gets the legacy behavior of syncing all.
+    site_globals["user_attribute_sync_connections"] = site_config.get(
+        "user_attribute_sync_connections", "all"
     )
     return site_globals
 
 
 def create_distributed_wato_files(base_dir: Path, site_id: SiteId, is_remote: bool) -> None:
-    _create_distributed_wato_file_for_base(base_dir, site_id, is_remote)
-    _create_distributed_wato_file_for_dcd(base_dir, is_remote)
-    _create_distributed_wato_file_for_omd(base_dir, is_remote)
+    _create_distributed_wato_file_for_base(
+        base_dir.joinpath("etc/check_mk/conf.d/distributed_wato.mk"), site_id, is_remote
+    )
+    _create_distributed_wato_file_for_dcd(
+        base_dir.joinpath("etc/check_mk/dcd.d/wato/distributed.mk"), is_remote
+    )
+    _create_distributed_wato_file_for_omd(base_dir / "etc/omd/distributed.mk", is_remote)
 
 
 def _create_distributed_wato_file_for_base(
-    base_dir: Path, site_id: SiteId, is_remote: bool
+    output_file_path: Path, site_id: SiteId, is_remote: bool
 ) -> None:
     output = wato_fileheader()
     output += (
@@ -209,23 +346,23 @@ def _create_distributed_wato_file_for_base(
     output += "distributed_wato_site = '%s'\n" % site_id
     output += "is_distributed_setup_remote_site = %r\n" % is_remote
 
-    store.save_text_to_file(base_dir.joinpath("etc/check_mk/conf.d/distributed_wato.mk"), output)
+    store.save_text_to_file(output_file_path, output)
 
 
-def _create_distributed_wato_file_for_dcd(base_dir: Path, is_remote: bool) -> None:
-    if cmk_version.edition(cmk.utils.paths.omd_root) is cmk_version.Edition.CRE:
+def _create_distributed_wato_file_for_dcd(output_file_path: Path, is_remote: bool) -> None:
+    if cmk_version.edition(cmk.utils.paths.omd_root) is cmk_version.Edition.COMMUNITY:
         return
 
     output = wato_fileheader()
     output += "dcd_is_wato_remote_site = %r\n" % is_remote
 
-    store.save_text_to_file(base_dir.joinpath("etc/check_mk/dcd.d/wato/distributed.mk"), output)
+    store.save_text_to_file(output_file_path, output)
 
 
-def _create_distributed_wato_file_for_omd(base_dir: Path, is_remote: bool) -> None:
+def _create_distributed_wato_file_for_omd(output_file_path: Path, is_remote: bool) -> None:
     output = wato_fileheader()
     output += f"is_wato_remote_site = {is_remote}\n"
-    store.save_text_to_file(base_dir / "etc/omd/distributed.mk", output)
+    store.save_text_to_file(output_file_path, output)
 
 
 def create_rabbitmq_new_definitions_file(base_dir: Path, definition: rabbitmq.Definitions) -> None:

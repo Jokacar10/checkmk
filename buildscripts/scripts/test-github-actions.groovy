@@ -2,28 +2,27 @@
 
 /// file: test-github-actions.groovy
 
-def main() {
+void main() {
     def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
     def test_jenkins_helper = load("${checkout_dir}/buildscripts/scripts/utils/test_helper.groovy");
+
     def safe_branch_name = versioning.safe_branch_name();
+    // The branch-specific part must not contain dots (e.g. 2.5.0),
+    // because this results in an invalid branch name.
+    // The pod templates uses - instead.
+    def container_safe_branch_name = safe_branch_name.replace(".", "-");
 
     dir("${checkout_dir}") {
         stage('Prepare checkout folder') {
             versioning.delete_non_cre_files();
         }
 
-        targets = cmd_output(
-            "grep target: .github/workflows/pr.yaml | cut -f2 -d':'"
-        ).split("\n").collect({target -> target.trim()});
-
-
-        targets.each({target ->
-            test_jenkins_helper.execute_test([
-                name: target,
-                cmd: "make -C tests ${target}",
-                container_name: "ubuntu-2404-${safe_branch_name}-latest",
-            ]);
-        })
+        test_jenkins_helper.execute_test([
+            name: "make test-github-actions",
+            cmd: "make test-github-actions",
+            container_name: "ubuntu-2404-${container_safe_branch_name}-latest",
+            disable_hot_cache: true,
+        ]);
     }
 }
 

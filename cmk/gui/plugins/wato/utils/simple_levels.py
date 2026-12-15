@@ -2,6 +2,9 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 from typing import Literal
 
 from cmk.gui.i18n import _
@@ -37,7 +40,7 @@ def _FixedLevels(
         raise ValueError(f"illegal ValueSpec type {spec}, expected Integer or Float or Age")
 
     return Tuple(
-        title=_("Fixed Levels"),
+        title=_("Fixed levels"),
         elements=[
             element(0, _("Warning at"), _("Warning below")),
             element(1, _("Critical at"), _("Critical below")),
@@ -47,7 +50,7 @@ def _FixedLevels(
 
 def SimpleLevels(
     spec: _Spec = Float,
-    help: str | None = None,
+    help: str | None = None,  # noqa: A002
     default_levels: tuple[float | int, float | int] = (0.0, 0.0),
     default_value: tuple[float, float] | None = None,
     title: str | None = None,

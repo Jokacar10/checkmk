@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.plugins.oracle.constants import (
     ORACLE_IO_FILES,
     ORACLE_IO_SIZES,
@@ -46,7 +48,7 @@ def _formspec_discovery_oracle_performance() -> Dictionary:
                 parameter_form=FixedValue(
                     value=True,
                     title=Title("Create separate service for DB time"),
-                    label=Label("Extracts DB time performance data into a separate service"),
+                    label=Label("Extracts DB time metrics into a separate service"),
                 ),
             ),
             "memory": DictElement(
@@ -55,7 +57,7 @@ def _formspec_discovery_oracle_performance() -> Dictionary:
                     value=True,
                     title=Title("Create separate service for memory information"),
                     label=Label(
-                        "Extracts SGA performance data into a separate service and additionally displays PGA performance data"
+                        "Extracts SGA metrics into a separate service and additionally displays PGA metrics"
                     ),
                 ),
             ),
@@ -63,7 +65,7 @@ def _formspec_discovery_oracle_performance() -> Dictionary:
                 required=False,
                 parameter_form=FixedValue(
                     value=True,
-                    title=Title("Create additional service for IO stats bytes"),
+                    title=Title("Create additional service for I/O stats bytes"),
                     label=Label(
                         "Creates a new service that displays information about disk I/O of database files. "
                         "This service displays the number of bytes read and written to database files."
@@ -74,7 +76,7 @@ def _formspec_discovery_oracle_performance() -> Dictionary:
                 required=False,
                 parameter_form=FixedValue(
                     value=True,
-                    title=Title("Create additional service for IO stats requests"),
+                    title=Title("Create additional service for I/O stats requests"),
                     label=Label(
                         "Creates a new service that displays information about disk I/O of database files. "
                         "This service displays the number of single block read and write requests that are being made to database files."
@@ -113,12 +115,12 @@ _PERSEC_LEVELS = SimpleLevels(
 
 # FIXME: This is currently written in a way that prevents us from adding
 # any localization.
-def _parameter_valuespec_oracle_performance():
+def _parameter_valuespec_oracle_performance() -> Dictionary:
     # memory
     memory_choices = [
         CascadingSingleChoiceElement(
             name=ga.metric,
-            title=Title(ga.name),  # pylint: disable=localization-of-non-literal-string
+            title=Title(ga.name),  # astrein: disable=localization
             parameter_form=SimpleLevels(
                 form_spec_template=DataSize(
                     displayed_magnitudes=(
@@ -146,7 +148,9 @@ def _parameter_valuespec_oracle_performance():
                 target_array.append(
                     CascadingSingleChoiceElement(
                         name=f"oracle_ios_f_{iofile.id}_{size_code}_{io_code}",
-                        title=Title(f" {iofile.name} {size_text} {io_text}"),  # pylint: disable=localization-of-non-literal-string
+                        title=Title(  # astrein: disable=localization
+                            f" {iofile.name} {size_text} {io_text}"
+                        ),
                         parameter_form=SimpleLevels(
                             form_spec_template=Integer(unit_symbol=io_unit),
                             level_direction=LevelDirection.UPPER,
@@ -166,7 +170,7 @@ def _parameter_valuespec_oracle_performance():
         waitclasses_choices.append((waitclass.metric_fg, "%s wait class (FG)" % waitclass.name))
 
     return Dictionary(
-        help_text=Help("Here you can set levels for the Oracle performance metrics."),
+        help_text=Help("Here, you can set levels for the Oracle performance metrics."),
         elements={
             "dbtime": DictElement(
                 required=False,
@@ -211,7 +215,7 @@ def _parameter_valuespec_oracle_performance():
                         title=Title("Field"),
                         elements=iostat_bytes_choices,
                     ),
-                    title=Title("Levels for IO stats bytes"),
+                    title=Title("Levels for I/O stats bytes"),
                 ),
             ),
             "iostat_ios": DictElement(
@@ -221,7 +225,7 @@ def _parameter_valuespec_oracle_performance():
                         title=Title("Field"),
                         elements=iostat_ios_choices,
                     ),
-                    title=Title("Levels for IO stats requests"),
+                    title=Title("Levels for I/O stats requests"),
                 ),
             ),
             "waitclasses": DictElement(
@@ -232,7 +236,7 @@ def _parameter_valuespec_oracle_performance():
                         elements=[
                             CascadingSingleChoiceElement(
                                 name=name,
-                                title=Title(title),  # pylint: disable=localization-of-non-literal-string
+                                title=Title(title),  # astrein: disable=localization
                                 parameter_form=_PERSEC_LEVELS,
                             )
                             for name, title in waitclasses_choices

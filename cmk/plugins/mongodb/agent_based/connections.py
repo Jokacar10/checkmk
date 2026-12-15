@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 # <<<mongodb_connections>>>
 # current 68
 # available 51132
@@ -26,12 +28,14 @@ from cmk.agent_based.v2 import (
 )
 
 
-def inventory_mongodb_connections(section: StringTable) -> DiscoveryResult:
+def discover_mongodb_connections(section: StringTable) -> DiscoveryResult:  # noqa: ARG001
     yield Service(item="Connections")
 
 
 def check_mongodb_connections(
-    item: str, params: Mapping[str, Any], section: StringTable
+    item: str,  # noqa: ARG001
+    params: Mapping[str, Any],
+    section: StringTable,
 ) -> CheckResult:
     info_dict = {x[0]: x[1] for x in section}
 
@@ -83,7 +87,7 @@ def _is_int(key_list: Sequence[str], info_dict: Mapping[str, object]) -> bool:
     for key in key_list:
         try:
             int(info_dict[key])  # type: ignore[call-overload]
-        except (KeyError, ValueError, TypeError):
+        except KeyError, ValueError, TypeError:
             return False
     return True
 
@@ -101,7 +105,7 @@ agent_section_mongodb_connections = AgentSection(
 check_plugin_mongodb_connections = CheckPlugin(
     name="mongodb_connections",
     service_name="MongoDB %s",
-    discovery_function=inventory_mongodb_connections,
+    discovery_function=discover_mongodb_connections,
     check_function=check_mongodb_connections,
     check_ruleset_name="db_connections_mongodb",
     check_default_parameters={

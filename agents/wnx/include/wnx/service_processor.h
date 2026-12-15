@@ -42,6 +42,8 @@
 #include "providers/skype.h"
 #include "providers/spool.h"
 #include "providers/system_time.h"
+#include "providers/w32time_peers.h"
+#include "providers/w32time_status.h"
 #include "providers/wmi.h"
 #include "read_file.h"
 #include "realtime.h"
@@ -347,7 +349,6 @@ private:
 
     // all pre operation required for normal functionality
     void preStartBinaries();
-    void detachedPluginsStart();
 
     TheMiniProcess ohm_process_;
     void updateMaxWaitTime(int timeout_seconds) noexcept;
@@ -600,8 +601,9 @@ private:
                     AnswerIdToNumber(answer),                       // answer id
                     tout, command);
                 XLOG::d.i("async RunStdCmd: {}", wtools::ToUtf8(cmd_line));
-                if (tools::RunStdCommand(cmd_line, tools::WaitForEnd::no) ==
-                    0) {
+                const auto result =
+                    tools::RunStdCommand(cmd_line, tools::WaitForEnd::no);
+                if (!result || result->pid == 0) {
                     XLOG::l("Exec is failed with error [{}]", ::GetLastError());
                     return false;
                 }
@@ -660,6 +662,10 @@ private:
         provider::kWmiCpuLoad, cma::provider::wmi::kSepChar};
 
     SectionProvider<provider::PerfCpuLoad> perf_cpuload_provider_;
+
+    SectionProvider<provider::W32TimeStatus> w32time_status_provider_;
+
+    SectionProvider<provider::W32TimePeers> w32time_peers_provider_;
 
 #if defined(ENABLE_WHITE_BOX_TESTING)
     friend class ServiceProcessorTest;

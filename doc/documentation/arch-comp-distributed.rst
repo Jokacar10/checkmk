@@ -156,9 +156,27 @@ information from remote sites to the central site. This is the single
 communication channel used by the status UI.
 
 The :doc:`arch-comp-liveproxyd` is helping the UI to manage the connections in
-the Enterprise Editions.
+the commercial editions.
 
 TODO: Document how to debug these
+
+Remote sites on older versions
+``````````````````````````````
+
+Remote sites are updated before the central site, so a remote site on an older
+version than the central site is not supported. Remote automation calls already
+refuse such a site (`cmk.ccc.version.versions_compatible()`, called from
+`cmk.gui.watolib.automations`). The monitor pages (`cmk.gui.monitor`) and the
+monitoring tables of dashboards apply the same rule to Livestatus, by product
+decision: rather than showing such a site's data in a degraded form, for example
+sorted in the GUI, their host and service listings leave out every online remote
+site whose version base, as Livestatus reports it, is older than the central
+site's, and name these
+sites in the `unsupported_sites` of their response, so the UI can warn about
+them. Patch releases of the same version count as supported, and so does a site
+whose version is missing or cannot be read. The rule is
+`cmk.gui.monitor.site_scope.unsupported_sites()`. The classic views do not apply
+it.
 
 HTTP API of Setup (Remote automation calls)
 -------------------------------------------
@@ -220,12 +238,14 @@ Notification Spooler
 --------------------
 
 By default notifications are sent out locally from every site. This can be
-customized with the Checkmk Enterprise Editions using the
+customized with the commercial editions using the
 :doc:`arch-comp-mknotifyd`.
 
 See also
 ========
 
+- :doc:`sec-auth-saml-distributed` (which connections may authenticate users on
+  which site, and what the central site propagates to make that work)
 - :doc:`arch-comp-gui`
 - :doc:`arch-comp-livestatus`
 - :doc:`arch-comp-liveproxyd`

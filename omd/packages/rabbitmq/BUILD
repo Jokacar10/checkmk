@@ -1,5 +1,5 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mklink", "strip_prefix")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
 exports_files(["skel.permissions"])
 
@@ -12,7 +12,7 @@ pkg_files(
         "RABBITMQ_PORT",
     ],
     attributes = pkg_attributes(
-        mode = "0755",
+        mode = "0644",
     ),
     prefix = "lib/omd/hooks",
     tags = ["manual"],
@@ -54,23 +54,43 @@ pkg_mklink(
 pkg_tar(
     name = "rabbitmq_lib",
     package_dir = "lib/rabbitmq",
+    stamp = 1,
     tags = ["manual"],
     deps = [
         "@rabbitmq//:rabbitmq.tar.gz",
     ],
 )
 
+pkg_files(
+    name = "monitor_broker_bin",
+    srcs = ["cmk-monitor-broker"],
+    attributes = pkg_attributes(
+        mode = "0755",
+    ),
+    prefix = "bin",
+)
+
 pkg_tar(
     name = "rabbitmq",
     srcs = [
         ":85-rabbitmq",
+        ":monitor_broker_bin",
         ":rabbitmq_hooks",
         ":skel",
         ":skel_755",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//omd:__pkg__"],
     deps = [
         "rabbitmq_lib",
+    ],
+)
+
+sh_library(
+    name = "omd_packages_rabbitmq_sh",
+    srcs = [
+        "cmk-monitor-broker",
+        "skel/etc/init.d/rabbitmq",
     ],
 )

@@ -9,7 +9,7 @@ Don't add new stuff here!
 
 import logging
 import shutil
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from itertools import groupby
 from pathlib import Path
@@ -68,8 +68,11 @@ def format_file_name(package_id: PackageID) -> str:
 def _log_exception(m: Manifest, name: str) -> Iterator[None]:
     try:
         yield
-    except Exception as e:
-        _logger.error("[%s %s]: Error in post %s hook: %s", m.name, m.version, name, e)
+    except Exception:
+        _logger.exception(
+            "[%(name)s %(version)s]: Error in post %(hook)s hook",
+            {"name": m.name, "version": m.version, "hook": name},
+        )
 
 
 def release(
@@ -80,11 +83,11 @@ def release(
     if (manifest := installer.get_installed_manifest(pacname)) is None:
         raise PackageError(f"Package {pacname} not installed or corrupt.")
 
-    _logger.info("Releasing files of package %s into freedom...", pacname)
+    _logger.info("Releasing files of package %(pacname)s into freedom...", {"pacname": pacname})
     for part, files in manifest.files.items():
-        _logger.info("  Part '%s':", part.ident)
+        _logger.info("  Part '%(ident)s':", {"ident": part.ident})
         for f in files:
-            _logger.info("    %s", f)
+            _logger.info("    %(file)s", {"file": f})
 
     for part in set(manifest.files) & set(callbacks):
         with _log_exception(manifest, "release"):
@@ -273,9 +276,8 @@ def edit(
         raise PackageError(f"No such package installed: {pacname}")
 
     # Renaming: check for collision
-    if pacname != new_manifest.name:
-        if installer.is_installed(new_manifest.name):
-            raise PackageError("Cannot rename package: a package with that name already exists.")
+    if pacname != new_manifest.name and installer.is_installed(new_manifest.name):
+        raise PackageError("Cannot rename package: a package with that name already exists.")
 
     _raise_for_invalid_files_entries(new_manifest, path_config)
     _validate_package_files(new_manifest, installer)
@@ -359,13 +361,18 @@ def _install(
 
     if old_manifest := installer.get_installed_manifest(manifest.name):
         _logger.info(
-            "[%s %s]: Updating from %s",
-            manifest.name,
-            manifest.version,
-            old_manifest.version,
+            "[%(name)s %(version)s]: Updating from %(old_version)s",
+            {
+                "name": manifest.name,
+                "version": manifest.version,
+                "old_version": old_manifest.version,
+            },
         )
     else:
-        _logger.info("[%s %s]: Installing", manifest.name, manifest.version)
+        _logger.info(
+            "[%(name)s %(version)s]: Installing",
+            {"name": manifest.name, "version": manifest.version},
+        )
 
     _raise_for_installability(
         installer,
@@ -409,7 +416,10 @@ def _install(
 def _remove_pycache(manifest: Manifest, folder: Path) -> None:
     pycache_folder = folder / "__pycache__"
     shutil.rmtree(pycache_folder, ignore_errors=True)
-    _logger.debug("[%s %s]: Removed folder %s", manifest.name, manifest.version, pycache_folder)
+    _logger.debug(
+        "[%(name)s %(version)s]: Removed folder %(folder)s",
+        {"name": manifest.name, "version": manifest.version, "folder": pycache_folder},
+    )
 
 
 def _clear_remove_folders(manifest: Manifest, part: Path, folder: Path) -> None:
@@ -418,10 +428,8 @@ def _clear_remove_folders(manifest: Manifest, part: Path, folder: Path) -> None:
     try:
         folder_path.rmdir()
         _logger.debug(
-            "[%s %s]: Removed empty directory %s",
-            manifest.name,
-            manifest.version,
-            folder,
+            "[%(name)s %(version)s]: Removed empty directory %(folder)s",
+            {"name": manifest.name, "version": manifest.version, "folder": folder},
         )
     except OSError:
         return  # no point in recursing further
@@ -438,7 +446,7 @@ def remove_files(
     errors = []
     paths_to_clean = set()
     for part, files in manifest.files.items():
-        _logger.debug("  Part '%s':", part.ident)
+        _logger.debug("  Part '%(ident)s':", {"ident": part.ident})
         for fn in set(files) - set(keep_files.get(part, [])):
             paths_to_clean.add((part_path := path_config.get_path(part), fn.parent))
             path = part_path / fn
@@ -447,7 +455,10 @@ def remove_files(
             except OSError as e:
                 errors.append(f"[{manifest.name} {manifest.version}]: Error removing {path}: {e}")
             else:
-                _logger.info("[%s %s]: Removed file %s", manifest.name, manifest.version, path)
+                _logger.info(
+                    "[%(name)s %(version)s]: Removed file %(path)s",
+                    {"name": manifest.name, "version": manifest.version, "path": path},
+                )
 
     for part_path, folder in paths_to_clean:
         _clear_remove_folders(manifest, part_path, folder)
@@ -516,10 +527,12 @@ def _fix_files_permissions(manifest: Manifest, path_config: PathConfig) -> None:
             has_perm = path.stat().st_mode & 0o7777
             if has_perm != desired_perm:
                 _logger.debug(
-                    "Fixing %s: %s -> %s",
-                    path,
-                    filemode(has_perm),
-                    filemode(desired_perm),
+                    "Fixing %(path)s: %(current_mode)s -> %(desired_mode)s",
+                    {
+                        "path": path,
+                        "current_mode": filemode(has_perm),
+                        "desired_mode": filemode(desired_perm),
+                    },
                 )
                 path.chmod(desired_perm)
 
@@ -692,6 +705,61 @@ def update_active_packages(
     )
 
 
+def force_active_packages(
+    installer: Installer,
+    path_config: PathConfig,
+    package_store: PackageStore,
+    callbacks: Mapping[PackagePart, PackageOperationCallbacks],
+    previously_active: Collection[PackageID],
+    site_version: str,
+    parse_version: Callable[[str], ComparableVersion],
+) -> tuple[Sequence[Manifest], Sequence[Manifest], Sequence[PackageID]]:
+    """Make exactly the given packages the active ones, regardless of the site version"""
+    uninstalled = []
+    failed = []
+    # Uninstall first: the packages to install may ship the same files.
+    for manifest in installer.get_installed_manifests():
+        if manifest.id in previously_active:
+            continue
+        try:
+            _uninstall(installer, path_config, callbacks, manifest)
+        except PackageError as exc:
+            _logger.warning(
+                "[%(name)s %(version)s]: Not uninstalled: %(error)s",
+                {"name": manifest.name, "version": manifest.version, "error": exc},
+            )
+            failed.append(manifest.id)
+        else:
+            uninstalled.append(manifest)
+
+    active = {m.id for m in installer.get_installed_manifests()}
+    installed = []
+    for package_id in previously_active:
+        if package_id in active:
+            continue
+        try:
+            installed.append(
+                install(
+                    installer,
+                    package_store,
+                    package_id,
+                    path_config,
+                    callbacks,
+                    site_version=site_version,
+                    # A previously active package may have been force installed.
+                    version_check=False,
+                    parse_version=parse_version,
+                )
+            )
+        except PackageError as exc:
+            _logger.warning(
+                "[%(name)s %(version)s]: Not installed: %(error)s",
+                {"name": package_id.name, "version": package_id.version, "error": exc},
+            )
+            failed.append(package_id)
+    return uninstalled, installed, failed
+
+
 def _deinstall_inapplicable_active_packages(
     installer: Installer,
     path_config: PathConfig,
@@ -713,7 +781,10 @@ def _deinstall_inapplicable_active_packages(
                 parse_version=parse_version,
             )
         except PackageError as exc:
-            _logger.info("[%s %s]: Uninstalling: %s", manifest.name, manifest.version, exc)
+            _logger.info(
+                "[%(name)s %(version)s]: Uninstalling: %(error)s",
+                {"name": manifest.name, "version": manifest.version, "error": exc},
+            )
             _uninstall(
                 installer,
                 path_config,
@@ -722,7 +793,10 @@ def _deinstall_inapplicable_active_packages(
             )
             uninstalled.append(manifest)
         else:
-            _logger.info("[%s %s]: Not uninstalling", manifest.name, manifest.version)
+            _logger.info(
+                "[%(name)s %(version)s]: Not uninstalling",
+                {"name": manifest.name, "version": manifest.version},
+            )
     return uninstalled
 
 
@@ -752,9 +826,15 @@ def _install_applicable_inactive_packages(
                     )
                 )
             except PackageError as exc:
-                _logger.info("[%s %s]: Not installed: %s", name, manifest.version, exc)
+                _logger.info(
+                    "[%(name)s %(version)s]: Not installed: %(error)s",
+                    {"name": name, "version": manifest.version, "error": exc},
+                )
             else:
-                _logger.info("[%s %s]: Installed", name, manifest.version)
+                _logger.info(
+                    "[%(name)s %(version)s]: Installed",
+                    {"name": name, "version": manifest.version},
+                )
                 # We're done with this package.
                 # Do not try to install older versions, or the installation function will
                 # silently downgrade the package.
@@ -800,10 +880,8 @@ def disable_outdated(
             )
         except PackageError as exc:
             _logger.info(
-                "[%s %s]: Disabling: %s",
-                manifest.name,
-                manifest.version,
-                exc,
+                "[%(name)s %(version)s]: Disabling: %(error)s",
+                {"name": manifest.name, "version": manifest.version, "error": exc},
             )
             if (
                 disabled_manifest := disable(
@@ -816,7 +894,10 @@ def disable_outdated(
             ) is not None:
                 disabled.append(disabled_manifest)
         else:
-            _logger.info("[%s %s]: Not disabling", manifest.name, manifest.version)
+            _logger.info(
+                "[%(name)s %(version)s]: Not disabling",
+                {"name": manifest.name, "version": manifest.version},
+            )
     return disabled
 
 

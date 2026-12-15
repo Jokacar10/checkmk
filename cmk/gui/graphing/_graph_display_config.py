@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+from collections.abc import Container
+from enum import StrEnum
+from typing import Literal, Self
+
+from pydantic import BaseModel
+
+from cmk.gui.i18n import _
+from cmk.gui.type_defs import (
+    GraphRenderOptionsVS,
+    GraphTitleFormatVS,
+    SizePT,
+    VerticalAxisWidth,
+)
+
+# Pixels per "ex" graph-size unit: graph sizes are configured/stored in ex, this scales them to the
+# CSS pixel dimensions used by both the legacy HTML renderer and the engine (Vue) graph group.
+#
+# TODO: This is not acurate! Rendering of the graphs is wrong especially when the font size is changed
+# this does not lead to correct results. We should find a way to fix this. Otherwise the font size
+# chaning of the graph rendering options won't work as expected.
+HTML_SIZE_PER_EX = 11.0
+
+
+class GraphTitleFormat(BaseModel):
+    plain: bool
+    add_host_name: bool
+    add_host_alias: bool
+    add_service_description: bool
+
+    @classmethod
+    def from_vs(cls, title_format_vs: Container[GraphTitleFormatVS]) -> Self:
+        return cls(
+            plain="plain" in title_format_vs,
+            add_host_name="add_host_name" in title_format_vs,
+            add_host_alias="add_host_alias" in title_format_vs,
+            add_service_description="add_service_description" in title_format_vs,
+        )
+
+
+class GraphRenderOptions(BaseModel):
+    fixed_timerange: bool | None = None
+    font_size: SizePT | None = None
+    resizable: bool | None = None
+    show_controls: bool | None = None
+    show_graph_time: bool | None = None
+    show_legend: bool | None = None
+    show_margin: bool | None = None
+    show_pin: bool | None = None
+    show_time_axis: bool | None = None
+    show_time_range_previews: bool | None = None
+    show_title: bool | Literal["inline"] | None = None
+    show_vertical_axis: bool | None = None
+    size: tuple[int, int] | None = None
+    title_format: GraphTitleFormat | None = None
+    vertical_axis_width: VerticalAxisWidth | None = None
+
+    @classmethod
+    def from_graph_render_options_vs(cls, render_options_vs: GraphRenderOptionsVS) -> Self:
+        return cls.model_validate(
+            render_options_vs
+            | (
+                {"title_format": GraphTitleFormat.from_vs(title_format_vs)}
+                if (title_format_vs := render_options_vs.get("title_format")) is not None
+                else {}
+            )
+        )
+
+
+_DEFAULT_TITLE_FORMAT = GraphTitleFormat(
+    plain=True,
+    add_host_name=False,
+    add_host_alias=False,
+    add_service_description=False,
+)
+
+
+class GraphDisplayConfigBase(BaseModel):
+    font_size: SizePT = SizePT(8.0)
+    show_graph_time: bool = True
+    show_legend: bool = True
+    show_margin: bool = True
+    show_time_axis: bool = True
+    show_vertical_axis: bool = True
+    title_format: GraphTitleFormat = _DEFAULT_TITLE_FORMAT
+    vertical_axis_width: VerticalAxisWidth = "fixed"
+
+    @classmethod
+    def from_options(cls, options: GraphRenderOptions) -> Self:
+        return cls.model_validate(options.model_dump(exclude_none=True))
+
+
+class GraphDisplayConfigHTML(GraphDisplayConfigBase):
+    fixed_timerange: bool = False
+    resizable: bool = True
+    show_controls: bool = True
+    show_pin: bool = True
+    show_time_range_previews: bool = True
+    show_title: bool | Literal["inline"] = True
+
+
+_DEFAULT_GRAPH_SIZE: tuple[float, float] = (70.0, 16.0)
+
+
+def resolve_size(options: GraphRenderOptions) -> tuple[float, float]:
+    """Determine the initial canvas size for a new interaction state.
+
+    Priority: GraphRenderOptions.size → (70, 16) default. The per-user "graph_size"
+    profile entry is gone with the renderer that was its only writer.
+    """
+    if options.size:
+        return (float(options.size[0]), float(options.size[1]))
+    return _DEFAULT_GRAPH_SIZE
+
+
+class GraphDestinations(StrEnum):
+    dashlet = "dashlet"
+    view = "view"
+    report = "report"
+    notification = "notification"
+
+    @classmethod
+    def choices(cls) -> list[tuple[str, str]]:
+        return [
+            (cls.dashlet, _("Dashboard element")),
+            (cls.view, _("View")),
+            (cls.report, _("Report")),
+            (cls.notification, _("Notification")),
+        ]

@@ -7,47 +7,57 @@
 import os
 import shutil
 import socket
-import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from pathlib import Path
+from dataclasses import fields
 from typing import Literal
 
-import cmk.ccc.debug
 import cmk.utils.password_store
 import cmk.utils.paths
 from cmk import trace
-from cmk.base.config import ConfigCache
-from cmk.ccc import tty
-from cmk.ccc.config_path import VersionedConfigPath
-from cmk.ccc.exceptions import MKBailOut, MKGeneralException
+from cmk.base.config import ConfigCache, CoreObjectsConfig
+from cmk.base.configlib.loaded_config import BaseConfig
+from cmk.base.core.active_config_layout import RELATIVE_PATH_SECRETS
+from cmk.ccc import config_path
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostAddress, HostName, Hosts
-from cmk.ccc.store import activation_lock
+from cmk.ccc.version import Edition
+from cmk.checkengine.checker_helper_config import make_packed_config_writer
 from cmk.checkengine.checkerplugin import ConfiguredService
+from cmk.checkengine.fetcher_utils.trigger import FetcherTriggerFactory
 from cmk.checkengine.plugins import AgentBasedPlugins, ServiceID
+from cmk.core_client import CoreAction, CoreClient
+from cmk.licensing.basics.paths import get_licensed_state_file_path
+from cmk.licensing.handler import LicensingHandlerFactory
+from cmk.monitoring_config.internal import IntermediateMonitoringConfig, MonitoringConfigBuilder
+from cmk.ruleset_matcher.labels import Labels
+from cmk.ruleset_matcher.tags import HostTags
 from cmk.utils import config_warnings, ip_lookup
-from cmk.utils.labels import Labels
 from cmk.utils.log import console
-from cmk.utils.rulesets import RuleSetName
-from cmk.utils.rulesets.ruleset_matcher import RuleSpec
 from cmk.utils.servicename import ServiceName
 
-from ._base_core import CoreAction, MonitoringCore
+from ._activation_lock import activation_lock, LockingMode
+from ._snapshot_local_dir import snapshot_local_dir
+from ._snapshot_trusted_cas import snapshot_trusted_cas
 
 tracer = trace.get_tracer()
 
 
-type _LockingMode = Literal["abort", "wait"] | None
+class CoreActivationError(Exception):
+    """The monitoring configuration could not be created or activated"""
 
 
-def do_reload(
+def build_and_activate_monitoring_config(
+    action: CoreAction,
     config_cache: ConfigCache,
+    core_objects_config: CoreObjectsConfig,
     hosts_config: Hosts,
+    host_tags: HostTags,
     final_service_name_config: Callable[
-        [HostName, ServiceName, Callable[[HostName], Mapping[str, str]]], ServiceName
+        [HostName, ServiceName, Callable[[HostName], Labels]], ServiceName
     ],
-    passive_service_name_config: Callable[[HostName, ServiceID, str | None], str],
+    passive_service_name_config: Callable[[HostName, ServiceID, str | None], ServiceName],
     enforced_services_table: Callable[
         [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
     ],
@@ -57,78 +67,33 @@ def do_reload(
     ],
     ip_address_of: ip_lookup.ConfiguredIPLookup[ip_lookup.CollectFailedHosts],
     ip_address_of_mgmt: ip_lookup.IPLookupOptional,
-    core: MonitoringCore,
+    core_client: CoreClient,
     plugins: AgentBasedPlugins,
     *,
-    discovery_rules: Mapping[RuleSetName, Sequence[RuleSpec]],
-    hosts_to_update: set[HostName] | None,
-    service_depends_on: Callable[[HostName, ServiceName], Sequence[ServiceName]],
-    locking_mode: _LockingMode,
-    duplicates: Sequence[HostName],
-    bake_on_restart: Callable[[], None],
-) -> None:
-    do_restart(
-        config_cache,
-        hosts_config,
-        final_service_name_config,
-        passive_service_name_config,
-        enforced_services_table,
-        get_ip_stack_config,
-        default_address_family,
-        ip_address_of,
-        ip_address_of_mgmt,
-        core,
-        plugins,
-        action=CoreAction.RELOAD,
-        discovery_rules=discovery_rules,
-        hosts_to_update=hosts_to_update,
-        service_depends_on=service_depends_on,
-        locking_mode=locking_mode,
-        duplicates=duplicates,
-        bake_on_restart=bake_on_restart,
-    )
-
-
-def do_restart(
-    config_cache: ConfigCache,
-    host_config: Hosts,
-    final_service_name_config: Callable[
-        [HostName, ServiceName, Callable[[HostName], Mapping[str, str]]], ServiceName
-    ],
-    passive_service_name_config: Callable[[HostName, ServiceID, str | None], str],
-    enforced_services_table: Callable[
-        [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
-    ],
-    get_ip_stack_config: Callable[[HostName], ip_lookup.IPStackConfig],
-    default_address_family: Callable[
-        [HostName], Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
-    ],
-    ip_address_of: ip_lookup.ConfiguredIPLookup[ip_lookup.CollectFailedHosts],
-    ip_address_of_mgmt: ip_lookup.IPLookupOptional,
-    core: MonitoringCore,
-    plugins: AgentBasedPlugins,
-    *,
-    discovery_rules: Mapping[RuleSetName, Sequence[RuleSpec]],
-    action: CoreAction = CoreAction.RESTART,
+    config_builders: Sequence[MonitoringConfigBuilder],
     hosts_to_update: set[HostName] | None = None,
-    service_depends_on: Callable[[HostName, ServiceName], Sequence[ServiceName]],
-    locking_mode: _LockingMode,
+    service_depends_on: Callable[[HostAddress, ServiceName], Sequence[ServiceName]],
+    locking_mode: LockingMode,
     duplicates: Sequence[HostName],
-    bake_on_restart: Callable[[], None],
+    licensing_handler_factory: LicensingHandlerFactory,
+    edition: Edition,
+    loaded_config: BaseConfig,
+    make_fetcher_trigger: FetcherTriggerFactory,
+    debug: bool,
 ) -> None:
     try:
-        with activation_lock(
-            main_mk_file=cmk.utils.paths.default_config_dir / "main.mk", mode=locking_mode
-        ):
+        with activation_lock(mode=locking_mode):
             do_create_config(
-                core=core,
+                core_client=core_client,
+                config_builders=config_builders,
                 config_cache=config_cache,
-                hosts_config=host_config,
+                core_objects_config=core_objects_config,
+                hosts_config=hosts_config,
+                host_tags=host_tags,
                 final_service_name_config=final_service_name_config,
                 passive_service_name_config=passive_service_name_config,
                 enforced_services_table=enforced_services_table,
                 plugins=plugins,
-                discovery_rules=discovery_rules,
                 get_ip_stack_config=get_ip_stack_config,
                 default_address_family=default_address_family,
                 ip_address_of=ip_address_of,
@@ -136,20 +101,26 @@ def do_restart(
                 hosts_to_update=hosts_to_update,
                 service_depends_on=service_depends_on,
                 duplicates=duplicates,
-                bake_on_restart=bake_on_restart,
+                licensing_handler_factory=licensing_handler_factory,
+                edition=edition,
+                loaded_config=loaded_config,
+                make_fetcher_trigger=make_fetcher_trigger,
+                debug=debug,
             )
-            core.run(action)
+            core_client.run(action, log=_print)
 
     except Exception as e:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
-        raise MKBailOut("An error occurred: %s" % e)
+        raise CoreActivationError("An error occurred: %s" % e)
 
 
 def do_create_config(
-    core: MonitoringCore,
+    core_client: CoreClient,
     config_cache: ConfigCache,
+    core_objects_config: CoreObjectsConfig,
     hosts_config: Hosts,
+    host_tags: HostTags,
     final_service_name_config: Callable[
         [HostName, ServiceName, Callable[[HostName], Labels]], ServiceName
     ],
@@ -158,7 +129,6 @@ def do_create_config(
         [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
     ],
     plugins: AgentBasedPlugins,
-    discovery_rules: Mapping[RuleSetName, Sequence[RuleSpec]],
     get_ip_stack_config: Callable[[HostName], ip_lookup.IPStackConfig],
     default_address_family: Callable[
         [HostName], Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
@@ -168,8 +138,13 @@ def do_create_config(
     hosts_to_update: set[HostName] | None,
     service_depends_on: Callable[[HostAddress, ServiceName], Sequence[ServiceName]],
     *,
+    config_builders: Sequence[MonitoringConfigBuilder],
     duplicates: Collection[HostName],
-    bake_on_restart: Callable[[], None],
+    licensing_handler_factory: LicensingHandlerFactory,
+    edition: Edition,
+    loaded_config: BaseConfig,
+    make_fetcher_trigger: FetcherTriggerFactory,
+    debug: bool,
 ) -> None:
     """Creating the monitoring core configuration and additional files
 
@@ -178,7 +153,7 @@ def do_create_config(
     """
     with suppress(IOError):
         sys.stdout.write(
-            "Generating configuration for core (type %s)...\n" % core.name(),
+            "Generating configuration for core (type %s)...\n" % loaded_config.monitoring_core,
         )
         sys.stdout.flush()
 
@@ -186,47 +161,47 @@ def do_create_config(
         with tracer.span(
             "create_core_config",
             attributes={
-                "cmk.core_config.core": core.name(),
+                "cmk.core_config.core": loaded_config.monitoring_core,
                 "cmk.core_config.core_config.hosts_to_update": repr(hosts_to_update),
             },
         ):
-            _create_core_config(
-                core,
+            _create_active_config(
+                core_client,
                 config_cache,
+                core_objects_config,
                 hosts_config,
+                host_tags,
                 final_service_name_config,
                 passive_service_name_config,
                 enforced_services_table,
                 plugins,
-                discovery_rules,
                 get_ip_stack_config,
                 default_address_family,
                 ip_address_of,
                 ip_address_of_mgmt,
                 hosts_to_update=hosts_to_update,
                 service_depends_on=service_depends_on,
+                config_builders=config_builders,
                 duplicates=duplicates,
+                licensing_handler_factory=licensing_handler_factory,
+                edition=edition,
+                loaded_config=loaded_config,
+                make_fetcher_trigger=make_fetcher_trigger,
+                debug=debug,
             )
     except Exception as e:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
         raise MKGeneralException("Error creating configuration: %s" % e)
 
-    with tracer.span("bake_on_restart"):
-        bake_on_restart()
-
 
 @contextmanager
-def _backup_objects_file(core: MonitoringCore) -> Iterator[None]:
-    # TODO: should be a property of MonitoringCore, it seems.
-    if core.name() == "nagios":
-        objects_file = str(cmk.utils.paths.nagios_objects_file)
-    else:
-        objects_file = str(cmk.utils.paths.var_dir / "core/config")
+def _backup_objects_file(core_client: CoreClient) -> Iterator[None]:
+    objects_file = core_client.objects_file()
 
     backup_path = None
     if os.path.exists(objects_file):
-        backup_path = objects_file + ".save"
+        backup_path = f"{objects_file}.save"
         shutil.copy2(objects_file, backup_path)
 
     try:
@@ -237,13 +212,9 @@ def _backup_objects_file(core: MonitoringCore) -> Iterator[None]:
                 os.rename(backup_path, objects_file)
             raise
 
-        if (  # TODO: should also be a property of the core?
-            core.name() == "nagios"
-            and cmk.utils.paths.nagios_config_file.exists()
-            and not _do_check_nagiosconfig()
-        ):
+        if not core_client.config_is_valid(log_stdout=_print, log_verbose=console.verbose):
             broken_config_path = cmk.utils.paths.tmp_dir / "check_mk_objects.cfg.broken"
-            shutil.move(cmk.utils.paths.nagios_objects_file, broken_config_path)
+            shutil.move(objects_file, broken_config_path)
 
             if backup_path:
                 os.rename(backup_path, objects_file)
@@ -259,10 +230,19 @@ def _backup_objects_file(core: MonitoringCore) -> Iterator[None]:
             os.remove(backup_path)
 
 
-def _create_core_config(
-    core: MonitoringCore,
+# NOTE:
+# this does more than just creating the core config!
+# It also creates the relay config and the core _helper_ configs
+# (the core helpers are *not* part of the core!)
+# We generally understand the existence of the "latest" link that
+# we create below to indicate that the configuration is ready to be used.
+# Everything that should be in it must be created before creating that link.
+def _create_active_config(
+    core_client: CoreClient,
     config_cache: ConfigCache,
+    core_objects_config: CoreObjectsConfig,
     hosts_config: Hosts,
+    host_tags: HostTags,
     final_service_name_config: Callable[
         [HostName, ServiceName, Callable[[HostName], Labels]], ServiceName
     ],
@@ -271,7 +251,6 @@ def _create_core_config(
         [HostName], Mapping[ServiceID, tuple[object, ConfiguredService]]
     ],
     plugins: AgentBasedPlugins,
-    discovery_rules: Mapping[RuleSetName, Sequence[RuleSpec]],
     get_ip_stack_config: Callable[[HostName], ip_lookup.IPStackConfig],
     default_address_family: Callable[
         [HostName], Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
@@ -281,7 +260,13 @@ def _create_core_config(
     hosts_to_update: set[HostName] | None,
     service_depends_on: Callable[[HostAddress, ServiceName], Sequence[ServiceName]],
     *,
+    config_builders: Sequence[MonitoringConfigBuilder],
     duplicates: Collection[HostName],
+    licensing_handler_factory: LicensingHandlerFactory,
+    edition: Edition,
+    loaded_config: BaseConfig,
+    make_fetcher_trigger: FetcherTriggerFactory,
+    debug: bool,
 ) -> None:
     config_warnings.initialize()
 
@@ -289,30 +274,100 @@ def _create_core_config(
 
     # recompute and save passwords, to ensure consistency:
     passwords = config_cache.collect_passwords()
-    cmk.utils.password_store.save(passwords, cmk.utils.password_store.pending_password_store_path())
+    cmk.utils.password_store.save(
+        {k: s.reveal() for k, s in passwords.items()},
+        cmk.utils.password_store.pending_secrets_path_site(),
+    )
 
-    config_path = VersionedConfigPath.next(cmk.utils.paths.omd_root)
-    with config_path.create(is_cmc=core.is_cmc()), _backup_objects_file(core):
-        core.create_config(
-            config_path,
-            config_cache,
-            hosts_config,
-            final_service_name_config,
-            passive_service_name_config,
-            enforced_services_table,
-            plugins,
-            discovery_rules,
-            get_ip_stack_config,
-            default_address_family,
-            ip_address_of,
-            ip_address_of_mgmt,
-            hosts_to_update=hosts_to_update,
-            service_depends_on=service_depends_on,
+    with (
+        config_path.create(cmk.utils.paths.omd_root) as config_creation_context,
+        _backup_objects_file(core_client),
+    ):
+        intermediate_config = IntermediateMonitoringConfig(
+            edition=edition,
+            make_fetcher_trigger=make_fetcher_trigger,
+            debug=debug,
+            config_creation_context=config_creation_context,
             passwords=passwords,
+            licensing_handler=licensing_handler_factory(debug=debug),
+            config_cache=config_cache,
+            core_objects_config=core_objects_config,
+            hosts_config=hosts_config,
+            host_tags=host_tags,
+            plugins=plugins,
+            hosts_to_update=hosts_to_update,
+            loaded_config=loaded_config,
+            final_service_name_config=final_service_name_config,
+            passive_service_name_config=passive_service_name_config,
+            enforced_services_table=enforced_services_table,
+            get_ip_stack_config=get_ip_stack_config,
+            default_address_family=default_address_family,
+            ip_address_of=ip_address_of,
+            ip_address_of_mgmt=ip_address_of_mgmt,
+            service_depends_on=service_depends_on,
         )
 
+        for builder in config_builders:
+            builder.build(intermediate_config)
+
+    core_client.cleanup_old_configs()
+
+
+def config_builders(
+    core: MonitoringConfigBuilder,
+) -> Sequence[MonitoringConfigBuilder]:
+    """Everything that goes into one activation, in the order it is created.
+
+    The monitoring core is one builder among others. The engine does not know what
+    any of them writes -- only that they all write into the same config directory,
+    and in which order.
+    """
+    return (
+        MonitoringConfigBuilder(
+            name="local_dir",
+            build=lambda intermediate_config: snapshot_local_dir(
+                cmk.utils.paths.local_root, intermediate_config.config_creation_context.path_created
+            ),
+        ),
+        MonitoringConfigBuilder(
+            name="trusted_cas",
+            build=lambda intermediate_config: snapshot_trusted_cas(
+                cmk.utils.paths.trusted_ca_file,
+                intermediate_config.config_creation_context.path_created,
+            ),
+        ),
+        MonitoringConfigBuilder(name="checker_config", build=_write_checker_config),
+        MonitoringConfigBuilder(
+            name="licensed_state",
+            build=lambda intermediate_config: (
+                intermediate_config.licensing_handler.persist_licensed_state(
+                    get_licensed_state_file_path(cmk.utils.paths.omd_root)
+                )
+            ),
+        ),
+        core,
+        MonitoringConfigBuilder(name="active_secrets", build=_save_active_secrets),
+    )
+
+
+def _write_checker_config(intermediate_config: IntermediateMonitoringConfig) -> None:
+    make_packed_config_writer(
+        {
+            f.name: getattr(intermediate_config.loaded_config, f.name)
+            for f in fields(intermediate_config.loaded_config)
+        },
+        intermediate_config.hosts_config,
+        is_online=intermediate_config.config_cache.is_online,
+        is_active=intermediate_config.config_cache.is_active,
+    )(intermediate_config.config_creation_context.path_created)
+
+
+def _save_active_secrets(intermediate_config: IntermediateMonitoringConfig) -> None:
     cmk.utils.password_store.save(
-        passwords, cmk.utils.password_store.core_password_store_path(Path(config_path))
+        {k: s.reveal() for k, s in intermediate_config.passwords.items()},
+        cmk.utils.password_store.active_secrets_path_site(
+            RELATIVE_PATH_SECRETS, intermediate_config.config_creation_context.path_created
+        ),
     )
 
 
@@ -329,25 +384,3 @@ def _print(txt: str) -> None:
     with suppress(IOError):
         sys.stdout.write(txt)
         sys.stdout.flush()
-
-
-def _do_check_nagiosconfig() -> bool:
-    """Execute nagios config verification to ensure the created check_mk_objects.cfg is valid"""
-    command = [str(cmk.utils.paths.nagios_binary), "-vp", str(cmk.utils.paths.nagios_config_file)]
-    console.verbose(f"Running '{subprocess.list2cmdline(command)}'")
-    _print("Validating Nagios configuration...")
-
-    completed_process = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        close_fds=True,
-        encoding="utf-8",
-        check=False,
-    )
-    if not completed_process.returncode:
-        _print(tty.ok + "\n")
-        return True
-
-    _print(f"ERROR:\n{completed_process.stdout}")
-    return False

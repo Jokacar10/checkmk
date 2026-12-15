@@ -199,6 +199,17 @@ TEST_F(FileInfoFixture, ConfigWithoutFiles) {
     EXPECT_TRUE(!table[1].empty());
 }
 
+TEST_F(FileInfoFixture, ConfigWithoutPath) {
+    auto cfg = cfg::GetLoadedConfig();
+    cfg[cfg::groups::kFileInfo].remove(cfg::vars::kFileInfoPath);
+
+    const auto table = generate();
+
+    ASSERT_EQ(table.size(), 2);
+    EXPECT_EQ(table[0], hdr);
+    EXPECT_GT(std::stoll(table[1]), 100000);
+}
+
 TEST_F(FileInfoFixture, ConfigWithFiles) {
     // we simulate changing in config
     loadFilesInConfig();
@@ -443,8 +454,23 @@ TEST(FileInfoTest, WindowsResources) {
     fs::path win_res_path = R"(c:\windows\Resources\)";
     auto files = details::FindFilesByMask(
         (win_res_path / "**" / "aero" / "aero*.*").wstring());
-    EXPECT_TRUE(files.size() == 2)
-        << "Normal OS HAVE TO HAVE only 2 aero msstyles files in windows/resources";
+    // Desktop Experience ships aero.msstyles and aerolite.msstyles, Server
+    // Core only aerolite.msstyles: expect exactly the ones this edition has,
+    // listed in sorted order to compare with the sorted glob result.
+    const auto aero_dir = win_res_path / "Themes" / "aero";
+    ASSERT_TRUE(fs::exists(aero_dir / "aerolite.msstyles"));
+    std::vector<std::wstring> expected;
+    for (const auto *name : {L"aero.msstyles", L"aerolite.msstyles"}) {
+        if (fs::exists(aero_dir / name)) {
+            expected.emplace_back(name);
+        }
+    }
+    std::vector<std::wstring> found;
+    for (const auto &f : files) {
+        found.emplace_back(tools::ToLower(f.filename().wstring()));
+    }
+    rs::sort(found);
+    EXPECT_EQ(found, expected);
 }
 
 TEST(FileInfoTest, Unicode) {
@@ -531,6 +557,12 @@ TEST(FileInfoTest, MakeFileInfoExisting) {
 }
 
 TEST(FileInfoTest, MakeFileInfoPagefile) {
+    // pagefile.sys exists but is locked (ec==32); skip if no pagefile at all
+    std::error_code ec;
+    const bool pagefile_present = fs::exists("c:\\pagefile.sys", ec);
+    if (!pagefile_present && ec.value() != 32) {
+        GTEST_SKIP() << "c:\\pagefile.sys not present on this system";
+    }
     for (auto mode : modes) {
         static const std::string name{"c:\\pagefile.sys"};
         auto x = details::MakeFileInfoString(name, mode);
@@ -539,7 +571,7 @@ TEST(FileInfoTest, MakeFileInfoPagefile) {
         auto ftime = std::stoll(table[table.size() - 1]);
         auto cur_time = std::chrono::system_clock::to_time_t(
             std::chrono::system_clock::now());
-        EXPECT_GT(cur_time, ftime);
+        EXPECT_GE(cur_time, ftime);
         auto sz = std::stoll(table[table.size() - 2]);
         EXPECT_GT(sz, 0);
     }

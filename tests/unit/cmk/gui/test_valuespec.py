@@ -3,9 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import datetime
 from binascii import unhexlify
 from collections.abc import Sequence
+from html.parser import HTMLParser
+from typing import override
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -15,6 +18,7 @@ import cmk.gui.valuespec as vs
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import request
+from cmk.gui.utils.output_funnel import output_funnel
 
 
 @pytest.mark.parametrize(
@@ -76,7 +80,7 @@ def test_age_value_to_json_conversion(value: int, result: str) -> None:
         ),
     ],
 )
-def test_dropdownchoice_value_to_json_conversion(
+def test_dropdownchoice_value_to_json_conversion(  # type: ignore[misc]
     choices: vs.DropdownChoices, value: object, result: vs.ValueSpecText
 ) -> None:
     assert vs.DropdownChoice[object](choices=choices).value_to_html(value) == result
@@ -99,7 +103,7 @@ def test_dropdownchoice_value_to_json_conversion(
         "invalid_choice_invalid_deprecated_choice",
     ],
 )
-def test_dropdownchoice_validate_datatype(
+def test_dropdownchoice_validate_datatype(  # type: ignore[misc]
     choices: vs.DropdownChoices,
     deprecated_choices: Sequence[str | None],
     value: int | None,
@@ -179,7 +183,7 @@ def test_email_validation(address: str) -> None:
     vs.EmailAddress().validate_value(address, "")
 
 
-def _example_image_data():
+def _example_image_data() -> bytes:
     """A tiny but valid PNG image"""
     return unhexlify(
         b"89504e470d0a1a0a0000000d494844520000000100"
@@ -231,9 +235,9 @@ def test_email_validation_non_compliance(address: str) -> None:
 @pytest.mark.parametrize(
     "address",
     [
-        "text",
-        "user@foo",
-        "\t\n a@localhost \t\n",  # whitespace is removed in from_html_vars
+        pytest.param("text", id="no @ symbol"),
+        pytest.param("user@foo", id="local hostname only"),
+        pytest.param("\t\n a@localhost \t\n", id="whitespace around address"),
     ],
 )
 def test_email_validation_raises(address: str) -> None:
@@ -296,11 +300,11 @@ def test_password_from_html_vars_not_set() -> None:
         ([], None, None),
     ],
 )
-def test_default_value_in_cascading_dropdown(
-    choices,
-    default_value,
-    expected_default,
-):
+def test_default_value_in_cascading_dropdown(  # type: ignore[misc]
+    choices: vs.CascadingDropdownChoices,
+    default_value: vs.CascadingDropdownChoiceIdent,  # noqa: ARG001
+    expected_default: vs.CascadingDropdownChoiceValue | None,
+) -> None:
     assert vs.CascadingDropdown(choices=choices).default_value() == expected_default
 
 
@@ -327,11 +331,11 @@ def test_default_value_in_cascading_dropdown(
         ([("value", "Title", None)], None, "value"),
     ],
 )
-def test_canonical_value_in_cascading_dropdown(
-    choices,
-    default_value,
-    expected_canonical,
-):
+def test_canonical_value_in_cascading_dropdown(  # type: ignore[misc]
+    choices: vs.CascadingDropdownChoices,
+    default_value: vs.CascadingDropdownChoiceIdent,  # noqa: ARG001
+    expected_canonical: vs.CascadingDropdownChoiceValue | None,
+) -> None:
     assert vs.CascadingDropdown(choices=choices).canonical_value() == expected_canonical
 
 
@@ -357,7 +361,7 @@ def test_canonical_value_in_cascading_dropdown(
         ),
     ],
 )
-def test_mask_to_json(valuespec, value, expected):
+def test_mask_to_json[T](valuespec: vs.ValueSpec[T], value: T, expected: object) -> None:
     masked = valuespec.mask(value)
     assert valuespec.value_to_json(masked) == expected
 
@@ -399,3 +403,84 @@ def test_nvalid_hostnames_rejected(hostname: str) -> None:
 
     with pytest.raises(MKUserError):
         vs.Hostname().validate_value(hostname, "varprefix")
+
+
+def _stack_imbalance_errors(html_fragment: str) -> list[str]:
+    void_elements = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
+    class _Checker(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[str] = []
+            self.errors: list[str] = []
+
+        @override
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag not in void_elements:
+                self.stack.append(tag)
+
+        @override
+        def handle_endtag(self, tag: str) -> None:
+            if tag in void_elements:
+                return
+            if tag in self.stack:
+                while self.stack and self.stack[-1] != tag:
+                    self.errors.append(f"<{self.stack.pop()}> not closed before </{tag}>")
+                self.stack.pop()
+            else:
+                self.errors.append(f"</{tag}> has no matching open tag")
+
+    checker = _Checker()
+    checker.feed(html_fragment)
+    checker.errors.extend(f"<{t}> never closed" for t in checker.stack)
+    return checker.errors
+
+
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_dictionary_form_with_nested_form_part_renders_balanced_html() -> None:
+    inner = vs.Dictionary(
+        elements=[
+            ("folder", vs.TextInput(title="Folder")),
+            ("host_tags", vs.TextInput(title="Host tags")),
+        ],
+        headers=[
+            ("Folder", "condition explicit", ["folder"]),
+            ("Host tags", "condition explicit", ["host_tags"]),
+        ],
+        render="form_part",
+        optional_keys=[],
+    )
+    outer = vs.Dictionary(
+        elements=[
+            ("title", vs.TextInput(title="Title")),
+            ("conditions", vs.Transform(valuespec=inner)),
+        ],
+        headers=[
+            ("General properties", ["title"]),
+            ("Conditions", ["conditions"]),
+        ],
+        render="form",
+        optional_keys=[],
+    )
+
+    with output_funnel.plugged():
+        outer.render_input("_edit", {})
+        rendered = "".join(output_funnel.drain())
+
+    assert '<div id="_edit_d_conditions"></td>' not in rendered
+    assert _stack_imbalance_errors(rendered) == []

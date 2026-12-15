@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import glob
 import io
 import os
@@ -13,13 +15,14 @@ import time
 import traceback
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 from typing import IO, Literal, NotRequired, TypedDict, TypeVar
 
 import cmk.utils.paths
 from cmk import trace
+from cmk.ccc import tar_archive
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.user import UserId
 from cmk.gui.i18n import _
@@ -30,7 +33,7 @@ from cmk.gui.watolib.audit_log import log_audit
 var_dir = str(cmk.utils.paths.var_dir) + "/wato/"
 snapshot_dir = var_dir + "snapshots/"
 
-backup_domains: dict[str, "DomainSpec"] = {}
+backup_domains: dict[str, DomainSpec] = {}
 
 
 class DomainSpec(TypedDict):
@@ -79,7 +82,7 @@ class SnapshotStatus(TypedDict):
 
 
 @contextmanager
-def create_snapshot_in_concurrent_thread(
+def create_snapshot_in_concurrent_thread(  # type: ignore[misc]
     *,
     comment: str | None,
     created_by: UserId | None,
@@ -125,10 +128,10 @@ def create_snapshot(
     )
 
     data: SnapshotData = {}
-    data["comment"] = _("Activated changes by %s.") % (created_by or "")
+    data["comment"] = _("Activated changes by %(created_by)s.") % {"created_by": created_by or ""}
 
     if comment:
-        data["comment"] += _("Comment: %s") % comment
+        data["comment"] += _("Comment: %(comment)s") % {"comment": comment}
 
     # with SuperUserContext the user.id is None; later this value will be encoded for tar
     data["created_by"] = created_by or ""
@@ -144,7 +147,7 @@ def create_snapshot(
         use_git=use_git,
         user_id=created_by,
     )
-    logger.debug("Backup snapshot creation took %.4f", time.time() - start)
+    logger.debug("Backup snapshot creation took %(duration).4f", {"duration": time.time() - start})
 
 
 def _do_create_snapshot(data: SnapshotData, secret: bytes) -> None:
@@ -270,8 +273,8 @@ def get_snapshot_status(
     validate_checksums: bool = False,
     check_correct_core: bool = True,
 ) -> SnapshotStatus:
-    if isinstance(snapshot, tuple):
-        name, file_stream = snapshot
+    if isinstance(snapshot, tuple):  # type: ignore[unreachable]
+        name, file_stream = snapshot  # type: ignore[unreachable]
     else:
         name = snapshot
         file_stream = None
@@ -291,13 +294,13 @@ def get_snapshot_status(
 
     def access_snapshot(handler: Callable[[IO | str], T]) -> T:
         if file_stream:
-            file_stream.seek(0)
+            file_stream.seek(0)  # type: ignore[unreachable]
             return handler(file_stream)
         return handler(snapshot_dir + name)
 
     def check_size() -> None:
         if file_stream:
-            file_stream.seek(0, os.SEEK_END)
+            file_stream.seek(0, os.SEEK_END)  # type: ignore[unreachable]
             size = file_stream.tell()
         else:
             statinfo = os.stat(snapshot_dir + name)
@@ -322,7 +325,8 @@ def get_snapshot_status(
             for tarname in status["files"]:
                 if tarname not in allowed_files:
                     raise MKGeneralException(
-                        _("Invalid snapshot (contains invalid tarfile %s)") % tarname
+                        _("Invalid snapshot (contains invalid tarfile %(tarname)s)")
+                        % {"tarname": tarname}
                     )
         else:  # new snapshots
             for entry in ("comment", "created_by", "type"):
@@ -333,13 +337,15 @@ def get_snapshot_status(
 
                     status[entry] = access_snapshot(handler)
                 else:
-                    raise MKGeneralException(_("Invalid snapshot (missing file: %s)") % entry)
+                    raise MKGeneralException(
+                        _("Invalid snapshot (missing file: %(entry)s)") % {"entry": entry}
+                    )
 
     def check_core() -> None:
         if "check_mk.tar.gz" not in status["files"]:
             return
 
-        cmk_tar = io.BytesIO(access_snapshot(lambda x: _get_file_content(x, "check_mk.tar.gz")))
+        cmk_tar = access_snapshot(lambda x: _get_file_content(x, "check_mk.tar.gz"))
         snapshot_cmc = _file_exists_in_tar(cmk_tar, "conf.d/microcore.mk")
         using_cmc = (cmk.utils.paths.omd_root / "etc/check_mk/conf.d/microcore.mk").exists()
         if using_cmc and not snapshot_cmc:
@@ -469,42 +475,39 @@ def get_snapshot_status(
 def _list_tar_content(the_tarfile: str | IO[bytes]) -> dict[str, FileInfo]:
     files: dict[str, FileInfo] = {}
     try:
-        if not isinstance(the_tarfile, str):
-            the_tarfile.seek(0)
-            with tarfile.open("r", fileobj=the_tarfile) as tar:
-                for x in tar.getmembers():
-                    files.update({x.name: {"size": x.size}})
+        if isinstance(the_tarfile, str):
+            context = tar_archive.open_path_streaming(Path(the_tarfile), compression="*")
         else:
-            with tarfile.open(the_tarfile, "r") as tar:
-                for x in tar.getmembers():
-                    files.update({x.name: {"size": x.size}})
+            context = tar_archive.open_buffer_streaming(the_tarfile, compression="*")
+
+        with context as archive:
+            for member in archive:
+                files[member.name] = {"size": member.size}
 
     except Exception:
         return {}
+
     return files
 
 
-def _file_exists_in_tar(the_tarfile: IO[bytes], filename: str) -> bool:
+def _file_exists_in_tar(the_tarfile: bytes, filename: str) -> bool:
     try:
-        the_tarfile.seek(0)
-        with tarfile.open("r", fileobj=the_tarfile) as tar:
+        with tar_archive.open_bytes_streaming(the_tarfile, compression="*") as tar:
             return any(member.name == filename for member in tar)
-    except (tarfile.TarError, OSError, EOFError):
+    except tarfile.TarError, OSError, EOFError:
         return False
 
 
 def _get_file_content(the_tarfile: str | IO[bytes], filename: str) -> bytes:
-    if not isinstance(the_tarfile, str):
-        the_tarfile.seek(0)
-        with tarfile.open("r", fileobj=the_tarfile) as tar:
-            if obj := tar.extractfile(filename):
-                return obj.read()
+    if isinstance(the_tarfile, str):
+        context = tar_archive.open_path_streaming(Path(the_tarfile), compression="*")
     else:
-        with tarfile.open(the_tarfile, "r") as tar:
-            if obj := tar.extractfile(filename):
-                return obj.read()
+        context = tar_archive.open_buffer_streaming(the_tarfile, compression="*")
 
-    raise MKGeneralException(_("Failed to extract %s") % filename)
+    with context as archive:
+        if obj := archive.extractfile_by_name(filename):
+            return obj.read()
+    raise MKGeneralException(_("Failed to extract %(filename)s") % {"filename": filename})
 
 
 def _get_default_backup_domains() -> dict[str, DomainSpec]:
@@ -527,7 +530,7 @@ def snapshot_secret() -> bytes:
 
 
 def extract_snapshot(
-    tar: tarfile.TarFile,
+    tar: tar_archive.SafeIndexedTarFile,
     domains: dict[str, DomainSpec],
 ) -> None:
     """Used to restore a configuration snapshot for "discard changes"""
@@ -556,7 +559,10 @@ def extract_snapshot(
                 if os.access("/".join(path_tokens), os.W_OK):
                     return True  # exists and writable
 
-                errors.append(_("Permission problem: Path not writable %s") % "/".join(path_tokens))
+                errors.append(
+                    _("Permission problem: Path not writable %(path)s")
+                    % {"path": "/".join(path_tokens)}
+                )
                 return False  # not writable
 
             return check_exists_or_writable(path_tokens[:-1])
@@ -573,10 +579,10 @@ def extract_snapshot(
             check=False,
         )
         if completed_process.stderr:
-            errors.append(_("Contains corrupt file %s") % tar_member.name)
+            errors.append(_("Contains corrupt file %(name)s") % {"name": tar_member.name})
             return errors
 
-        for line in completed_process.stdout:
+        for line in completed_process.stdout.splitlines():
             full_path = str(prefix) + "/" + line
             path_tokens = full_path.split("/")
             check_exists_or_writable(path_tokens)
@@ -592,9 +598,7 @@ def extract_snapshot(
             return []
 
         def path_valid(_prefix: str | Path, path: str) -> bool:
-            if path.startswith("/") or path.startswith(".."):
-                return False
-            return True
+            return not path.startswith(("/", ".."))
 
         # Remove old stuff
         for what, path in domain.get("paths", {}):
@@ -648,8 +652,8 @@ def extract_snapshot(
         return []
 
     total_errors = []
-    logger.info("Restoring snapshot: %s", tar.name)
-    logger.info("Domains: %s", ", ".join(tar_domains.keys()))
+    logger.info("Restoring snapshot: %(snapshot)s", {"snapshot": tar.name})
+    logger.info("Domains: %(domains)s", {"domains": ", ".join(tar_domains.keys())})
     for what, abort_on_error, handler in [
         ("Permissions", True, check_domain),
         (
@@ -696,7 +700,8 @@ def extract_snapshot(
                 )
             if abort_on_error:
                 raise MKGeneralException(
-                    _("%s - Unable to restore snapshot:<br>%s") % (what, "<br>".join(errors))
+                    _("%(what)s - Unable to restore snapshot:<br>%(errors)s")
+                    % {"what": what, "errors": "<br>".join(errors)}
                 )
             total_errors.extend(errors)
 
@@ -705,7 +710,7 @@ def extract_snapshot(
 
     if total_errors:
         raise MKGeneralException(
-            _("Errors on restoring snapshot:<br>%s") % "<br>".join(total_errors)
+            _("Errors on restoring snapshot:<br>%(errors)s") % {"errors": "<br>".join(total_errors)}
         )
 
 
@@ -748,7 +753,24 @@ def _wipe_directory(path: str) -> None:
         if os.path.isdir(p):
             shutil.rmtree(p, ignore_errors=True)
         else:
-            try:
+            with suppress(FileNotFoundError):
                 os.remove(p)
-            except FileNotFoundError:
-                pass
+
+
+def _list_snapshots() -> list[str]:
+    try:
+        return sorted(
+            (p.name for p in Path(snapshot_dir).iterdir() if p.is_file()),
+            reverse=True,
+        )
+    except OSError:
+        return []
+
+
+def get_last_wato_snapshot_file(*, debug: bool) -> None | str:
+    """Return the filename of the latest non-broken automatic snapshot, or None."""
+    for snapshot_file in _list_snapshots():
+        status = get_snapshot_status(snapshot=snapshot_file, debug=debug)
+        if status["type"] == "automatic" and not status["broken"]:
+            return snapshot_file
+    return None

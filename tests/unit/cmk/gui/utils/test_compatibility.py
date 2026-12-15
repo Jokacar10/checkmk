@@ -15,283 +15,361 @@ from cmk.gui.utils.compatibility import (
     LicensingCompatibility,
     LicensingCompatible,
 )
-from cmk.utils.licensing.handler import LicenseState
+from cmk.licensing.handler import LicenseState
 
 
 @pytest.mark.parametrize(
-    "central_edition, central_license_state, remote_edition, remote_license_state, expected_compatibility",
+    "central_edition, central_license_state, remote_edition, remote_license_state, is_replication_enabled, expected_compatibility",
     [
         pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CRE-CRE",
+            id="community-community",
         ),
         pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CRE-CEE",
+            id="community-pro",
         ),
         pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CRE-CCE",
+            id="community-ultimate",
         ),
         pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
+            True,
             LicenseStateIncompatible("Remote site in license state free is not allowed"),
-            id="CRE-CCE-free",
+            id="community-ultimate-free",
         ),
         pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CRE-CME",
+            True,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="community-ultimatemt",
         ),
         pytest.param(
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CEE-CRE",
+            id="pro-community",
         ),
         pytest.param(
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CEE-CEE",
+            id="pro-pro",
         ),
         pytest.param(
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CEE-CCE",
+            id="pro-ultimate",
         ),
         pytest.param(
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
+            True,
             LicenseStateIncompatible("Remote site in license state free is not allowed"),
-            id="CEE-CCE-free",
+            id="pro-ultimate-free",
         ),
         pytest.param(
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CEE-CME",
+            True,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="pro-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.TRIAL,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CRE",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.TRIAL,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CEE",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.TRIAL,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CCE-trial-CCE",
+            id="ultimate-trial-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
+            True,
             LicenseStateIncompatible("Remote site in license state free is not allowed"),
-            id="CCE-CCE-free",
+            id="ultimate-ultimate-free",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.TRIAL,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CME",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CRE",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CEE",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CCE-licensed-CCE",
+            id="ultimate-licensed-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CME",
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CRE",
+            id="ultimate-unlicensed-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CEE",
+            id="ultimate-unlicensed-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CCE",
+            id="ultimate-unlicensed-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CME",
+            id="ultimate-unlicensed-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CRE",
+            id="ultimate-free-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CEE",
+            id="ultimate-free-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CCE",
+            id="ultimate-free-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
+            True,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CME",
+            id="ultimate-free-ultimatemt",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CME-CRE",
+            True,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="ultimatemt-community",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CEE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CME-CEE",
+            True,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="ultimatemt-pro",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.LICENSED,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CME-CCE",
+            True,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="ultimatemt-ultimate",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
+            True,
             LicenseStateIncompatible("Remote site in license state free is not allowed"),
-            id="CME-CCE-free",
+            id="ultimatemt-ultimate-free",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
+            True,
             LicensingCompatible(),
-            id="CME-CME",
+            id="ultimatemt-ultimatemt",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.COMMUNITY,
+            LicenseState.LICENSED,
+            False,
+            LicensingCompatible(),
+            id="ultimate-community",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.PRO,
+            LicenseState.LICENSED,
+            False,
+            LicensingCompatible(),
+            id="ultimate-pro",
         ),
     ],
 )
@@ -300,208 +378,301 @@ def test_license_compatibility_distributed_setup(
     central_license_state: LicenseState,
     remote_edition: Edition,
     remote_license_state: LicenseState,
+    is_replication_enabled: bool,
     expected_compatibility: LicensingCompatibility,
 ) -> None:
     actual_compatibility = is_distributed_setup_compatible_for_licensing(
-        central_edition, central_license_state, remote_edition, remote_license_state
+        central_edition,
+        central_license_state,
+        remote_edition,
+        remote_license_state,
+        is_replication_enabled,
     )
     assert isinstance(actual_compatibility, type(expected_compatibility))
     if not isinstance(expected_compatibility, LicensingCompatible) and not isinstance(
         actual_compatibility, LicensingCompatible
     ):
-        assert actual_compatibility._reason == expected_compatibility._reason
+        assert actual_compatibility._reason == expected_compatibility._reason  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
-    "central_edition, central_license_state, remote_edition, expected_compatibility",
+    "central_edition, central_license_state, remote_edition, is_replication_enabled, expected_compatibility",
     [
         pytest.param(
-            Edition.CRE, LicenseState.LICENSED, Edition.CRE, LicensingCompatible(), id="CRE-CRE"
-        ),
-        pytest.param(
-            Edition.CRE, LicenseState.LICENSED, Edition.CEE, LicensingCompatible(), id="CRE-CEE"
-        ),
-        pytest.param(
-            Edition.CRE, LicenseState.LICENSED, Edition.CCE, LicensingCompatible(), id="CRE-CCE"
-        ),
-        pytest.param(
-            Edition.CRE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.COMMUNITY,
+            False,
             LicensingCompatible(),
-            id="CRE-CME",
+            id="community-community",
         ),
         pytest.param(
-            Edition.CEE, LicenseState.LICENSED, Edition.CRE, LicensingCompatible(), id="CEE-CRE"
-        ),
-        pytest.param(
-            Edition.CEE, LicenseState.LICENSED, Edition.CEE, LicensingCompatible(), id="CEE-CEE"
-        ),
-        pytest.param(
-            Edition.CEE, LicenseState.LICENSED, Edition.CCE, LicensingCompatible(), id="CEE-CCE"
-        ),
-        pytest.param(
-            Edition.CEE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.PRO,
+            False,
             LicensingCompatible(),
-            id="CEE-CME",
+            id="community-pro",
         ),
         pytest.param(
-            Edition.CCE,
-            LicenseState.TRIAL,
-            Edition.CRE,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CRE",
-        ),
-        pytest.param(
-            Edition.CCE,
-            LicenseState.TRIAL,
-            Edition.CEE,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CEE",
-        ),
-        pytest.param(
-            Edition.CCE,
-            LicenseState.TRIAL,
-            Edition.CCE,
+            Edition.COMMUNITY,
+            LicenseState.LICENSED,
+            Edition.ULTIMATE,
+            False,
             LicensingCompatible(),
-            id="CCE-trial-CCE",
+            id="community-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
-            LicenseState.TRIAL,
-            Edition.CME,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-trial-CME",
-        ),
-        pytest.param(
-            Edition.CCE,
+            Edition.COMMUNITY,
             LicenseState.LICENSED,
-            Edition.CRE,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CRE",
-        ),
-        pytest.param(
-            Edition.CCE,
-            LicenseState.LICENSED,
-            Edition.CEE,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CEE",
-        ),
-        pytest.param(
-            Edition.CCE,
-            LicenseState.LICENSED,
-            Edition.CCE,
+            Edition.ULTIMATEMT,
+            False,
             LicensingCompatible(),
-            id="CCE-licensed-CCE",
+            id="community-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.PRO,
             LicenseState.LICENSED,
-            Edition.CME,
-            EditionsIncompatible("Only CCE remote sites can be added to CCE central site"),
-            id="CCE-licensed-CME",
+            Edition.COMMUNITY,
+            False,
+            LicensingCompatible(),
+            id="pro-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.PRO,
+            LicenseState.LICENSED,
+            Edition.PRO,
+            False,
+            LicensingCompatible(),
+            id="pro-pro",
+        ),
+        pytest.param(
+            Edition.PRO,
+            LicenseState.LICENSED,
+            Edition.ULTIMATE,
+            False,
+            LicensingCompatible(),
+            id="pro-ultimate",
+        ),
+        pytest.param(
+            Edition.PRO,
+            LicenseState.LICENSED,
+            Edition.ULTIMATEMT,
+            False,
+            LicensingCompatible(),
+            id="pro-ultimatemt",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.COMMUNITY,
+            False,
+            LicensingCompatible(),
+            id="ultimate-community",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.PRO,
+            False,
+            LicensingCompatible(),
+            id="ultimate-pro",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.TRIAL,
+            Edition.COMMUNITY,
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-community",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.TRIAL,
+            Edition.PRO,
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-pro",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.TRIAL,
+            Edition.ULTIMATE,
+            False,
+            LicensingCompatible(),
+            id="ultimate-trial-ultimate",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.TRIAL,
+            Edition.ULTIMATEMT,
+            False,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-trial-ultimatemt",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.COMMUNITY,
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-community",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.PRO,
+            True,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-pro",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.ULTIMATE,
+            False,
+            LicensingCompatible(),
+            id="ultimate-licensed-ultimate",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
+            LicenseState.LICENSED,
+            Edition.ULTIMATEMT,
+            False,
+            EditionsIncompatible(
+                "A Checkmk Ultimate central site can only have remote sites with Checkmk Ultimate "
+                "or Checkmk Pro/Community remote sites without configuration replication."
+            ),
+            id="ultimate-licensed-ultimatemt",
+        ),
+        pytest.param(
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CRE",
+            id="ultimate-unlicensed-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CEE,
+            Edition.PRO,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CEE",
+            id="ultimate-unlicensed-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CCE,
+            Edition.ULTIMATE,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CCE",
+            id="ultimate-unlicensed-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.UNLICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state unlicensed"
             ),
-            id="CCE-unlicensed-CME",
+            id="ultimate-unlicensed-ultimatemt",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CRE,
+            Edition.COMMUNITY,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CRE",
+            id="ultimate-free-community",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CEE,
+            Edition.PRO,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CEE",
+            id="ultimate-free-pro",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CCE,
+            Edition.ULTIMATE,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CCE",
+            id="ultimate-free-ultimate",
         ),
         pytest.param(
-            Edition.CCE,
+            Edition.ULTIMATE,
             LicenseState.FREE,
-            Edition.CME,
+            Edition.ULTIMATEMT,
+            False,
             LicenseStateIncompatible(
                 "Remote sites are not allowed when central site in license state free"
             ),
-            id="CCE-free-CME",
+            id="ultimate-free-ultimatemt",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CRE,
+            Edition.COMMUNITY,
+            False,
             LicensingCompatible(),
-            id="CME-CRE",
+            id="ultimatemt-community",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CEE,
+            Edition.PRO,
+            False,
             LicensingCompatible(),
-            id="CME-CEE",
+            id="ultimatemt-pro",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CCE,
-            EditionsIncompatible("Mix of CME and non-CME is not allowed."),
-            id="CME-CCE",
+            Edition.ULTIMATE,
+            False,
+            EditionsIncompatible(
+                "Mix of Checkmk Ultimate and Checkmk Ultimate with Multi-Tenancy is not possible."
+            ),
+            id="ultimatemt-ultimate",
         ),
         pytest.param(
-            Edition.CME,
+            Edition.ULTIMATEMT,
             LicenseState.LICENSED,
-            Edition.CME,
+            Edition.ULTIMATEMT,
+            False,
             LicensingCompatible(),
-            id="CME-CME",
+            id="ultimatemt-ultimatemt",
         ),
     ],
 )
@@ -509,16 +680,18 @@ def test_license_compatibility_distributed_monitoring(
     central_edition: Edition,
     central_license_state: LicenseState,
     remote_edition: Edition,
+    is_replication_enabled: bool,
     expected_compatibility: LicensingCompatibility,
 ) -> None:
     actual_compatibility = is_distributed_monitoring_compatible_for_licensing(
         central_edition,
         central_license_state,
         remote_edition,
+        is_replication_enabled,
     )
 
     assert isinstance(actual_compatibility, type(expected_compatibility))
     if not isinstance(expected_compatibility, LicensingCompatible) and not isinstance(
         actual_compatibility, LicensingCompatible
     ):
-        assert actual_compatibility._reason == expected_compatibility._reason
+        assert actual_compatibility._reason == expected_compatibility._reason  # noqa: SLF001

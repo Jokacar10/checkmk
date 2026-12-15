@@ -2,23 +2,36 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
+use crate::certs::trusted_cas;
 use crate::{
     agent_receiver_api::{self, RegistrationStatusV2},
     certs, config, misc, site_spec, types, version,
 };
 use anyhow::{bail, Context, Result as AnyhowResult};
 use log::{error, info};
+use std::path::Path;
 
 trait TrustEstablishing {
-    fn prompt_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()>;
+    /// Fetches the certificate of the agent receiver and shows it.
+    ///
+    /// # Returns
+    ///
+    /// The PEM-encoded certificate.
+    fn fetch_server_certificate(
+        &self,
+        server: &str,
+        port: &u16,
+        use_proxy: bool,
+    ) -> AnyhowResult<String>;
+    fn confirm_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()>;
     fn prompt_password(&self, user: &str) -> AnyhowResult<String>;
 }
 
 struct InteractiveTrust {}
 
 impl InteractiveTrust {
-    fn display_cert(server: &str, port: &u16) -> AnyhowResult<()> {
-        let pem_str = certs::fetch_server_cert_pem(server, port)?;
+    fn display_cert(server: &str, port: &u16, use_proxy: bool) -> AnyhowResult<String> {
+        let pem_str = certs::fetch_server_cert_pem(server, port, use_proxy)?;
         let pem = certs::parse_pem(&pem_str)?;
         let x509 = pem.parse_x509()?;
         let validity = x509.validity();
@@ -37,14 +50,22 @@ impl InteractiveTrust {
             certs::render_asn1_time(&validity.not_before),
             certs::render_asn1_time(&validity.not_after),
         );
-        Ok(())
+        Ok(pem_str)
     }
 }
 
 impl TrustEstablishing for InteractiveTrust {
-    fn prompt_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()> {
+    fn fetch_server_certificate(
+        &self,
+        server: &str,
+        port: &u16,
+        use_proxy: bool,
+    ) -> AnyhowResult<String> {
         eprintln!("Attempting to register at {server}, port {port}. Server certificate details:\n",);
-        InteractiveTrust::display_cert(server, port)?;
+        InteractiveTrust::display_cert(server, port, use_proxy)
+    }
+
+    fn confirm_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()> {
         eprintln!();
         eprintln!("Do you want to establish this connection? [Y/n]");
         eprint!("> ");
@@ -70,60 +91,71 @@ impl TrustEstablishing for InteractiveTrust {
 
     fn prompt_password(&self, user: &str) -> AnyhowResult<String> {
         eprintln!();
-        eprint!("Please enter password for '{user}'\n> ");
+        eprint!("Password for Checkmk user '{user}':\n> ");
         rpassword::read_password().context("Failed to obtain API password")
     }
 }
 
-fn registration_server_cert<'a>(
-    config: &'a config::RegistrationConnectionConfig,
+fn server_trust(
+    config: &config::RegistrationConnectionConfig,
     trust_establisher: &impl TrustEstablishing,
-) -> AnyhowResult<Option<&'a str>> {
-    match &config.root_certificate {
-        Some(cert) => {
-            if config.trust_server_cert {
-                eprintln!(
-                    "Blind trust of server certificate enabled but a root certificate was \
-                     given in the configuration and will be used to verify the server certificate."
-                );
-            }
-            Ok(Some(cert))
+) -> AnyhowResult<certs::ServerTrust> {
+    if config.root_certificates.is_empty() {
+        let server = &config.site_id.server;
+        let port = &config.receiver_port;
+        let cert = trust_establisher.fetch_server_certificate(
+            server,
+            port,
+            config.client_config.use_proxy,
+        )?;
+        certs::check_valid_now(&cert)
+            .context(format!("Cannot register at {server}, port {port}"))?;
+        if !config.trust_server_cert {
+            trust_establisher.confirm_server_certificate(server, port)?;
         }
-        None => {
-            if !config.trust_server_cert {
-                trust_establisher
-                    .prompt_server_certificate(&config.site_id.server, &config.receiver_port)?;
-            }
-            Ok(None)
-        }
+        return Ok(certs::ServerTrust::Confirmed(cert));
     }
+    if config.trust_server_cert {
+        eprintln!(
+            "--trust-cert is set, but root certificates were given in the configuration \
+             and will be used to verify the server certificate."
+        );
+    }
+    Ok(certs::ServerTrust::Roots(config.root_certificates.clone()))
 }
 
-struct RegistrationInput<'a> {
-    root_cert: Option<&'a str>,
+struct RegistrationInput {
+    trust: certs::ServerTrust,
     credentials: types::Credentials,
     uuid: uuid::Uuid,
     private_key: String,
     csr: String,
 }
 
-fn prepare_registration<'a>(
-    config: &'a config::RegistrationConnectionConfig,
+fn prepare_registration(
+    config: &config::RegistrationConnectionConfig,
     trust_establisher: &impl TrustEstablishing,
-) -> AnyhowResult<RegistrationInput<'a>> {
+) -> AnyhowResult<RegistrationInput> {
     let uuid = uuid::Uuid::new_v4();
     let (csr, private_key) = certs::make_csr(&uuid.to_string()).context("Error creating CSR.")?;
-    let root_cert = registration_server_cert(config, trust_establisher)?;
-    let credentials = types::Credentials {
-        username: config.username.clone(),
-        password: if let Some(password) = &config.password {
-            String::from(password)
+    let trust = server_trust(config, trust_establisher)?;
+    let credentials = if let Some(token) = &config.one_time_token {
+        types::Credentials::one_time_token(token.clone())
+    } else {
+        let username = config
+            .username
+            .as_ref()
+            .context("Username missing while no one-time token provided")?
+            .clone();
+        let password = if let Some(password) = &config.password {
+            password.clone()
         } else {
-            trust_establisher.prompt_password(&config.username)?
-        },
+            trust_establisher.prompt_password(&username)?
+        };
+        types::Credentials::username_password(username, password)
     };
     Ok(RegistrationInput {
-        root_cert,
+        trust,
         credentials,
         uuid,
         private_key,
@@ -135,6 +167,7 @@ struct RegistrationResult {
     root_cert: String,
     agent_cert: String,
     connection_mode: config::ConnectionMode,
+    agent_update_authorization: agent_receiver_api::AgentUpdateAuthorization,
 }
 
 impl std::convert::From<agent_receiver_api::RegisterExistingResponse> for RegistrationResult {
@@ -143,6 +176,7 @@ impl std::convert::From<agent_receiver_api::RegisterExistingResponse> for Regist
             root_cert: register_existing_response.root_cert,
             agent_cert: register_existing_response.agent_cert,
             connection_mode: register_existing_response.connection_mode,
+            agent_update_authorization: register_existing_response.agent_update_authorization,
         }
     }
 }
@@ -167,19 +201,24 @@ impl RegistrationEndpointCall for RegistrationCallExisting<'_> {
         registration_input: &RegistrationInput,
         agent_rec_api: &impl agent_receiver_api::Registration,
     ) -> AnyhowResult<RegistrationResult> {
-        Ok(RegistrationResult::from(
-            agent_rec_api
-                .register_existing(
-                    site_url,
-                    &registration_input.root_cert,
-                    &registration_input.credentials,
-                    &registration_input.uuid,
-                    &registration_input.csr,
-                    self.host_name,
-                )
-                .context(format!("Error registering existing host at {}", site_url))?,
-        ))
+        let response = agent_rec_api
+            .register_existing(
+                site_url,
+                &registration_input.trust,
+                &registration_input.credentials,
+                &registration_input.uuid,
+                &registration_input.csr,
+                self.host_name,
+            )
+            .context(format!("Error registering existing host at {}", site_url))?;
+        check_root_cert(&response.root_cert, site_url)?;
+        Ok(RegistrationResult::from(response))
     }
+}
+
+fn check_root_cert(root_cert: &str, site_url: &reqwest::Url) -> AnyhowResult<()> {
+    certs::check_valid_now(root_cert)
+        .context(format!("The root certificate from {site_url} is not valid"))
 }
 
 struct RegistrationCallNew<'a> {
@@ -196,13 +235,14 @@ impl RegistrationEndpointCall for RegistrationCallNew<'_> {
         let reg_new_response = agent_rec_api
             .register_new(
                 site_url,
-                &registration_input.root_cert,
+                &registration_input.trust,
                 &registration_input.credentials,
                 &registration_input.uuid,
                 &registration_input.csr,
                 self.agent_labels,
             )
             .context(format!("Error registering new host at {}", site_url))?;
+        check_root_cert(&reg_new_response.root_cert, site_url)?;
 
         loop {
             match agent_rec_api
@@ -231,6 +271,7 @@ impl RegistrationEndpointCall for RegistrationCallNew<'_> {
                         root_cert: reg_new_response.root_cert,
                         agent_cert: success_resp.agent_cert,
                         connection_mode: success_resp.connection_mode,
+                        agent_update_authorization: success_resp.agent_update_authorization,
                     });
                 }
             }
@@ -240,18 +281,19 @@ impl RegistrationEndpointCall for RegistrationCallNew<'_> {
 
 fn direct_registration(
     config: &config::RegistrationConnectionConfig,
-    registry: &mut config::Registry,
+    registration_input: &RegistrationInput,
+    registry: &mut config::WritableRegistry,
     agent_rec_api: &impl agent_receiver_api::Registration,
-    trust_establisher: &impl TrustEstablishing,
     endpoint_call: &impl RegistrationEndpointCall,
-) -> AnyhowResult<()> {
-    let registration_input = prepare_registration(config, trust_establisher)?;
-
+) -> AnyhowResult<AddedConnection> {
     let registration_result = endpoint_call.call(
         &site_spec::make_site_url(&config.site_id, &config.receiver_port)?,
-        &registration_input,
+        registration_input,
         agent_rec_api,
     )?;
+
+    let mut root_certs = vec![registration_result.root_cert];
+    config::add_missing_root_certs(&mut root_certs, &config.root_certificates);
 
     registry.register_connection(
         &registration_result.connection_mode,
@@ -259,17 +301,22 @@ fn direct_registration(
         config::TrustedConnectionWithRemote {
             trust: config::TrustedConnection {
                 uuid: registration_input.uuid,
-                private_key: registration_input.private_key,
+                private_key: registration_input.private_key.clone(),
                 certificate: registration_result.agent_cert,
-                root_cert: registration_result.root_cert,
+                root_certs,
             },
             receiver_port: config.receiver_port,
+            agent_update_authorization: registration_result.agent_update_authorization,
         },
     );
 
     registry.save()?;
 
-    Ok(())
+    Ok(AddedConnection {
+        uuid: registration_input.uuid,
+        credentials: registration_input.credentials.clone(),
+        agent_update_authorization: registration_result.agent_update_authorization,
+    })
 }
 
 fn proxy_registration(
@@ -306,7 +353,7 @@ fn proxy_registration(
                 uuid: registration_input.uuid,
                 private_key: registration_input.private_key,
                 certificate: registration_result.agent_cert,
-                root_cert: registration_result.root_cert,
+                root_certs: vec![registration_result.root_cert],
             }
         })?
     );
@@ -321,36 +368,77 @@ pub struct ProxyPullData {
 
 impl config::JSONLoader for ProxyPullData {}
 
+/// A connection that a registration added to the registry.
+pub struct AddedConnection {
+    pub uuid: uuid::Uuid,
+    /// The credentials the registration used, including a password typed at the
+    /// prompt.
+    // TODO(au): Read the credentials before the registration starts. They only
+    // pass through here because the password prompt happens in the middle of the
+    // registration.
+    pub credentials: types::Credentials,
+    pub agent_update_authorization: agent_receiver_api::AgentUpdateAuthorization,
+}
+
+#[cfg(test)]
+impl AddedConnection {
+    /// With placeholder credentials.
+    pub fn new(
+        uuid: uuid::Uuid,
+        agent_update_authorization: agent_receiver_api::AgentUpdateAuthorization,
+    ) -> Self {
+        Self {
+            uuid,
+            credentials: types::Credentials::username_password("user", "password"),
+            agent_update_authorization,
+        }
+    }
+}
+
 pub fn register_existing(
     config: &config::RegisterExistingConfig,
-    registry: &mut config::Registry,
-) -> AnyhowResult<()> {
-    direct_registration(
+    registry_path: &Path,
+) -> AnyhowResult<AddedConnection> {
+    let registration_input = prepare_registration(&config.connection_config, &InteractiveTrust {})?;
+    let connection = direct_registration(
         &config.connection_config,
-        registry,
+        &registration_input,
+        &mut config::Registry::writable(registry_path)?,
         &agent_receiver_api::Api {
             use_proxy: config.connection_config.client_config.use_proxy,
         },
-        &InteractiveTrust {},
         &RegistrationCallExisting {
             host_name: &config.host_name,
         },
     )?;
     println!("Registration complete.");
-    Ok(())
+    Ok(connection)
 }
 
 pub fn register_new(
     config: &config::RegisterNewConfig,
-    registry: &mut config::Registry,
-) -> AnyhowResult<()> {
-    direct_registration(
+    registry_path: &Path,
+) -> AnyhowResult<AddedConnection> {
+    let registration_input = prepare_registration(&config.connection_config, &InteractiveTrust {})?;
+    register_new_prepared(
+        config,
+        &registration_input,
+        &mut config::Registry::writable(registry_path)?,
+    )
+}
+
+fn register_new_prepared(
+    config: &config::RegisterNewConfig,
+    registration_input: &RegistrationInput,
+    registry: &mut config::WritableRegistry,
+) -> AnyhowResult<AddedConnection> {
+    let connection = direct_registration(
         &config.connection_config,
+        registration_input,
         registry,
         &agent_receiver_api::Api {
             use_proxy: config.connection_config.client_config.use_proxy,
         },
-        &InteractiveTrust {},
         &RegistrationCallNew {
             agent_labels: &config.agent_labels,
         },
@@ -358,42 +446,62 @@ pub fn register_new(
     println!(
         "Registration complete. It may take few minutes until the newly created host and its services are visible in the site."
     );
-    Ok(())
+    Ok(connection)
 }
 
+/// Register the pre-configured connections that are not registered yet.
+///
+/// # Returns
+///
+/// The connections that were added.
 pub fn register_pre_configured(
     pre_configured_connections: &config::PreConfiguredConnections,
     client_config: &config::ClientConfig,
-    registry: &mut config::Registry,
-) -> AnyhowResult<()> {
+    registry: &mut config::WritableRegistry,
+    baked_cas: &trusted_cas::BakedCAs,
+) -> AnyhowResult<Vec<AddedConnection>> {
     _register_pre_configured(
         pre_configured_connections,
         client_config,
         registry,
         &RegistrationPreConfiguredImpl {},
+        baked_cas,
     )
 }
 
 fn _register_pre_configured(
     pre_configured_connections: &config::PreConfiguredConnections,
     client_config: &config::ClientConfig,
-    registry: &mut config::Registry,
+    registry: &mut config::WritableRegistry,
     registration_pre_configured: &impl RegistrationPreConfigured,
-) -> AnyhowResult<()> {
-    for (site_id, pre_configured_connection) in pre_configured_connections.connections.iter() {
-        if let Err(error) = process_pre_configured_connection(
+    baked_cas: &trusted_cas::BakedCAs,
+) -> AnyhowResult<Vec<AddedConnection>> {
+    let context = PreConfiguredContext {
+        agent_labels: &pre_configured_connections.agent_labels,
+        client_config,
+        baked_cas,
+    };
+    // Keep and overwrite let the order decide which connection becomes the update
+    // source, and which one the Python updater is registered for. A HashMap
+    // iterates differently at every start.
+    let mut connections: Vec<_> = pre_configured_connections.connections.iter().collect();
+    connections.sort_by_key(|(site_id, _)| *site_id);
+    let mut added_connections = vec![];
+    for (site_id, pre_configured_connection) in connections {
+        match process_pre_configured_connection(
             site_id,
             pre_configured_connection,
-            &pre_configured_connections.agent_labels,
-            client_config,
+            &context,
             registry,
             registration_pre_configured,
         ) {
-            error!(
+            Ok(Some(connection)) => added_connections.push(connection),
+            Ok(None) => {}
+            Err(error) => error!(
                 "Error while processing connection {}: {}",
                 site_id,
                 misc::anyhow_error_to_human_readable(&error)
-            )
+            ),
         }
     }
 
@@ -411,15 +519,16 @@ fn _register_pre_configured(
 
     registry
         .save()
-        .context("Failed to save registered connections")
+        .context("Failed to save registered connections")?;
+    Ok(added_connections)
 }
 
 trait RegistrationPreConfigured {
     fn register(
         &self,
         config: &config::RegisterNewConfig,
-        registry: &mut config::Registry,
-    ) -> AnyhowResult<()>;
+        registry: &mut config::WritableRegistry,
+    ) -> AnyhowResult<AddedConnection>;
 
     fn registration_status_v2(
         &self,
@@ -435,9 +544,13 @@ impl RegistrationPreConfigured for RegistrationPreConfiguredImpl {
     fn register(
         &self,
         config: &config::RegisterNewConfig,
-        registry: &mut config::Registry,
-    ) -> AnyhowResult<()> {
-        register_new(config, registry)
+        registry: &mut config::WritableRegistry,
+    ) -> AnyhowResult<AddedConnection> {
+        register_new_prepared(
+            config,
+            &prepare_registration(&config.connection_config, &InteractiveTrust {})?,
+            registry,
+        )
     }
 
     fn registration_status_v2(
@@ -456,14 +569,21 @@ impl RegistrationPreConfigured for RegistrationPreConfiguredImpl {
     }
 }
 
+/// The inputs of [`_register_pre_configured`] that are the same for every connection.
+struct PreConfiguredContext<'a> {
+    agent_labels: &'a types::AgentLabels,
+    client_config: &'a config::ClientConfig,
+    baked_cas: &'a trusted_cas::BakedCAs,
+}
+
 fn process_pre_configured_connection(
     site_id: &site_spec::SiteID,
     pre_configured: &config::PreConfiguredConnection,
-    agent_labels: &types::AgentLabels,
-    client_config: &config::ClientConfig,
-    registry: &mut config::Registry,
+    context: &PreConfiguredContext,
+    registry: &mut config::WritableRegistry,
     registration_pre_configured: &impl RegistrationPreConfigured,
-) -> AnyhowResult<()> {
+) -> AnyhowResult<Option<AddedConnection>> {
+    let client_config = context.client_config;
     let receiver_port = match pre_configured.port {
         Some(receiver_port) => receiver_port,
         None => site_spec::discover_receiver_port(site_id, client_config)?,
@@ -483,31 +603,46 @@ fn process_pre_configured_connection(
             )?,
             agent_receiver_api::RegistrationStatusV2Response::Registered(..)
         ) {
-            return Ok(());
+            return Ok(None);
         }
+    }
+
+    let (username, password, one_time_token) = match &pre_configured.credentials {
+        types::Credentials::UsernamePassword { username, password } => {
+            (Some(username.clone()), Some(password.clone()), None)
+        }
+        types::Credentials::OneTimeToken { ott } => (None, None, Some(ott.clone())),
+    };
+
+    // The baked CAs are trusted for the registration handshake as well, so that a host can
+    // still register while the site is presenting a certificate of an upcoming CA.
+    let mut root_certificates = vec![pre_configured.root_cert.clone()];
+    if let Some(site_cas) = context.baked_cas.get(&site_id.site) {
+        config::add_missing_root_certs(&mut root_certificates, site_cas);
     }
 
     let registration_config = config::RegisterNewConfig::new(
         config::RegistrationConnectionConfig {
             site_id: site_id.clone(),
             receiver_port,
-            username: pre_configured.credentials.username.clone(),
-            password: Some(pre_configured.credentials.password.clone()),
-            root_certificate: Some(pre_configured.root_cert.clone()),
+            username: username.clone(),
+            password: password.clone(),
+            one_time_token,
+            root_certificates,
             trust_server_cert: false,
             client_config: client_config.clone(),
         },
-        agent_labels.clone(),
+        context.agent_labels.clone(),
     )?;
 
-    registration_pre_configured.register(&registration_config, registry)?;
+    let connection = registration_pre_configured.register(&registration_config, registry)?;
     info!("Registered new connection {}", site_id);
 
-    Ok(())
+    Ok(Some(connection))
 }
 
 fn delete_vanished_connections<'a>(
-    registry: &mut config::Registry,
+    registry: &mut config::WritableRegistry,
     site_ids_to_delete: impl Iterator<Item = &'a site_spec::SiteID>,
 ) {
     for site_id in site_ids_to_delete {
@@ -544,6 +679,7 @@ mod tests {
     const SITE: &str = "site";
     const HOST_NAME: &str = "host";
     const USERNAME: &str = "user";
+    const SERVER_CERT: &str = crate::constants::TEST_CERT_OK;
 
     fn site_id() -> site_spec::SiteID {
         site_spec::SiteID {
@@ -562,15 +698,17 @@ mod tests {
     }
 
     struct MockApi {
-        expect_root_cert: bool,
+        root_cert: String,
+        expected_trust: certs::ServerTrust,
         expected_registration_method: Option<RegistrationMethod>,
+        agent_update_authorization: agent_receiver_api::AgentUpdateAuthorization,
     }
 
     impl agent_receiver_api::Registration for MockApi {
         fn register_existing(
             &self,
             base_url: &reqwest::Url,
-            root_cert: &Option<&str>,
+            trust: &certs::ServerTrust,
             _credentials: &types::Credentials,
             _uuid: &uuid::Uuid,
             _csr: &str,
@@ -581,19 +719,20 @@ mod tests {
                 RegistrationMethod::Existing
             ));
             assert!(base_url == &expected_url());
-            assert!(root_cert.is_some() == self.expect_root_cert);
+            assert_eq!(trust, &self.expected_trust);
             assert!(host_name == HOST_NAME);
             Ok(agent_receiver_api::RegisterExistingResponse {
-                root_cert: String::from("root_cert"),
+                root_cert: self.root_cert.clone(),
                 agent_cert: String::from("agent_cert"),
                 connection_mode: config::ConnectionMode::Pull,
+                agent_update_authorization: self.agent_update_authorization,
             })
         }
 
         fn register_new(
             &self,
             base_url: &reqwest::Url,
-            root_cert: &Option<&str>,
+            trust: &certs::ServerTrust,
             _credentials: &types::Credentials,
             _uuid: &uuid::Uuid,
             _csr: &str,
@@ -604,10 +743,10 @@ mod tests {
                 RegistrationMethod::New
             ));
             assert!(base_url == &expected_url());
-            assert!(root_cert.is_some() == self.expect_root_cert);
+            assert_eq!(trust, &self.expected_trust);
             assert!(ag_labels == &agent_labels());
             Ok(agent_receiver_api::RegisterNewResponse {
-                root_cert: String::from("root_cert"),
+                root_cert: self.root_cert.clone(),
             })
         }
 
@@ -627,19 +766,33 @@ mod tests {
                 agent_receiver_api::RegisterNewOngoingResponseSuccess {
                     agent_cert: String::from("agent_cert"),
                     connection_mode: config::ConnectionMode::Push,
+                    agent_update_authorization: self.agent_update_authorization,
                 },
             ))
         }
     }
 
     struct MockInteractiveTrust {
-        expect_server_cert_prompt: bool,
+        expect_server_cert_fetch: bool,
+        expect_server_cert_question: bool,
         expect_password_prompt: bool,
     }
 
     impl TrustEstablishing for MockInteractiveTrust {
-        fn prompt_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()> {
-            assert!(self.expect_server_cert_prompt);
+        fn fetch_server_certificate(
+            &self,
+            server: &str,
+            port: &u16,
+            _use_proxy: bool,
+        ) -> AnyhowResult<String> {
+            assert!(self.expect_server_cert_fetch);
+            assert!(server == SERVER);
+            assert!(port == &PORT);
+            Ok(String::from(SERVER_CERT))
+        }
+
+        fn confirm_server_certificate(&self, server: &str, port: &u16) -> AnyhowResult<()> {
+            assert!(self.expect_server_cert_question);
             assert!(server == SERVER);
             assert!(port == &PORT);
             Ok(())
@@ -652,6 +805,40 @@ mod tests {
         }
     }
 
+    fn expired_cert() -> String {
+        let mut params = rcgen::CertificateParams::new(vec![String::from(SERVER)]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        let cert = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, cert.der()).unwrap()
+    }
+
+    /// Fetches `server_cert` and declines it when asked.
+    struct DecliningTrust {
+        server_cert: String,
+    }
+
+    impl TrustEstablishing for DecliningTrust {
+        fn fetch_server_certificate(
+            &self,
+            _server: &str,
+            _port: &u16,
+            _use_proxy: bool,
+        ) -> AnyhowResult<String> {
+            Ok(self.server_cert.clone())
+        }
+
+        fn confirm_server_certificate(&self, _server: &str, _port: &u16) -> AnyhowResult<()> {
+            bail!("declined")
+        }
+
+        fn prompt_password(&self, _user: &str) -> AnyhowResult<String> {
+            Ok(String::from("password"))
+        }
+    }
+
     fn agent_labels() -> types::AgentLabels {
         let mut al = std::collections::HashMap::new();
         al.insert(String::from("a"), String::from("b"));
@@ -659,16 +846,17 @@ mod tests {
     }
 
     fn registration_connection_config(
-        root_certificate: Option<String>,
+        root_certificates: Vec<String>,
         password: Option<String>,
         trust_server_cert: bool,
     ) -> config::RegistrationConnectionConfig {
         config::RegistrationConnectionConfig {
             site_id: site_id(),
             receiver_port: PORT,
-            username: String::from(USERNAME),
+            username: Some(String::from(USERNAME)),
             password,
-            root_certificate,
+            one_time_token: None,
+            root_certificates,
             trust_server_cert,
             client_config: config::ClientConfig {
                 use_proxy: false,
@@ -682,38 +870,112 @@ mod tests {
 
         #[test]
         fn test_interactive_trust() {
-            assert!(prepare_registration(
-                &registration_connection_config(None, None, false),
-                &MockInteractiveTrust {
-                    expect_server_cert_prompt: true,
-                    expect_password_prompt: true,
-                },
+            assert_eq!(
+                prepare_registration(
+                    &registration_connection_config(vec![], None, false),
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: true,
+                        expect_server_cert_question: true,
+                        expect_password_prompt: true,
+                    },
+                )
+                .unwrap()
+                .trust,
+                certs::ServerTrust::Confirmed(String::from(SERVER_CERT))
+            );
+        }
+
+        /// CMK-38212
+        #[test]
+        fn test_trust_server_cert_skips_only_the_question() {
+            assert_eq!(
+                prepare_registration(
+                    &registration_connection_config(vec![], Some(String::from("password")), true),
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: true,
+                        expect_server_cert_question: false,
+                        expect_password_prompt: false,
+                    },
+                )
+                .unwrap()
+                .trust,
+                certs::ServerTrust::Confirmed(String::from(SERVER_CERT))
+            );
+        }
+
+        /// CMK-38212
+        #[test]
+        fn test_a_declined_server_cert_stops_the_registration() {
+            assert!(format!(
+                "{:#}",
+                prepare_registration(
+                    &registration_connection_config(vec![], None, false),
+                    &DecliningTrust {
+                        server_cert: String::from(SERVER_CERT),
+                    },
+                )
+                .err()
+                .unwrap()
             )
-            .is_ok());
+            .contains("declined"));
+        }
+
+        /// CMK-38212
+        #[test]
+        fn test_an_expired_server_cert_stops_the_registration_before_the_question() {
+            assert!(format!(
+                "{:#}",
+                prepare_registration(
+                    &registration_connection_config(vec![], None, false),
+                    &DecliningTrust {
+                        server_cert: expired_cert(),
+                    },
+                )
+                .err()
+                .unwrap()
+            )
+            .contains("The certificate expired on"));
         }
 
         #[test]
-        fn test_blind_trust() {
-            assert!(prepare_registration(
-                &registration_connection_config(None, Some(String::from("password")), true),
+        fn test_prepare_registration_with_token() {
+            let mut config = registration_connection_config(
+                vec![],
+                None,
+                true, /* no question about the server certificate */
+            );
+            config.username = None;
+            config.one_time_token = Some(String::from("ott-token"));
+
+            let registration = prepare_registration(
+                &config,
                 &MockInteractiveTrust {
-                    expect_server_cert_prompt: false,
+                    expect_server_cert_fetch: true,
+                    expect_server_cert_question: false,
                     expect_password_prompt: false,
                 },
             )
-            .is_ok());
+            .expect("token-based registration should succeed");
+
+            match registration.credentials {
+                types::Credentials::OneTimeToken { ref ott } => {
+                    assert_eq!(ott, "ott-token");
+                }
+                _ => panic!("expected one-time-token credentials"),
+            }
         }
 
         #[test]
         fn test_root_cert_from_config() {
             assert!(prepare_registration(
                 &registration_connection_config(
-                    Some(String::from("root_certificate")),
+                    vec![String::from("root_certificate")],
                     Some(String::from("password")),
                     false
                 ),
                 &MockInteractiveTrust {
-                    expect_server_cert_prompt: false,
+                    expect_server_cert_fetch: false,
+                    expect_server_cert_question: false,
                     expect_password_prompt: false,
                 },
             )
@@ -721,11 +983,12 @@ mod tests {
         }
 
         #[test]
-        fn test_root_cert_from_config_and_blind_trust() {
+        fn test_root_cert_from_config_and_trust_server_cert() {
             assert!(prepare_registration(
-                &registration_connection_config(Some(String::from("root_certificate")), None, true),
+                &registration_connection_config(vec![String::from("root_certificate")], None, true),
                 &MockInteractiveTrust {
-                    expect_server_cert_prompt: false,
+                    expect_server_cert_fetch: false,
+                    expect_server_cert_question: false,
                     expect_password_prompt: true,
                 },
             )
@@ -736,21 +999,209 @@ mod tests {
     mod test_register_manual {
         use super::*;
 
+        /// CMK-39588 AC3
+        #[test]
+        fn test_a_new_registration_with_the_site_of_the_source_becomes_the_source() {
+            use crate::config::JSONLoader;
+            use crate::environment::{PathResolver, SetupMode};
+            use crate::updater;
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let paths = PathResolver::new(SetupMode::Classic, dir.path());
+            let r = TestRegistry::new();
+            let config = registration_connection_config(vec![], None, false);
+            let trust = MockInteractiveTrust {
+                expect_server_cert_fetch: true,
+                expect_server_cert_question: true,
+                expect_password_prompt: true,
+            };
+            let api = MockApi {
+                root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
+                expected_registration_method: Some(RegistrationMethod::Existing),
+                agent_update_authorization:
+                    agent_receiver_api::AgentUpdateAuthorization::Authorized,
+            };
+            let call = RegistrationCallExisting {
+                host_name: HOST_NAME,
+            };
+            let register = |registry: &mut config::WritableRegistry| {
+                let connection = direct_registration(
+                    &config,
+                    &prepare_registration(&config, &trust).unwrap(),
+                    registry,
+                    &api,
+                    &call,
+                )
+                .unwrap();
+                let uuid = connection.uuid;
+                updater::after_connection_changes(
+                    &paths,
+                    &[connection],
+                    &config::UpdaterRegistration::Keep,
+                    None,
+                    registry,
+                )
+                .unwrap();
+                uuid
+            };
+
+            let mut registry = r.writable();
+            register(&mut registry);
+            let second = register(&mut registry);
+
+            assert_eq!(
+                updater::UpdateState::load(&paths.updater_state_path)
+                    .unwrap()
+                    .source
+                    .unwrap()
+                    .uuid,
+                second
+            );
+        }
+
+        /// CMK-39588 AC1
+        #[test]
+        fn test_register_existing_carries_the_authorization() {
+            let registration_config = registration_connection_config(vec![], None, false);
+
+            let connection = direct_registration(
+                &registration_config,
+                &prepare_registration(
+                    &registration_config,
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: true,
+                        expect_server_cert_question: true,
+                        expect_password_prompt: true,
+                    },
+                )
+                .unwrap(),
+                &mut TestRegistry::new().writable(),
+                &MockApi {
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
+                    expected_registration_method: Some(RegistrationMethod::Existing),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::NotPermitted,
+                },
+                &RegistrationCallExisting {
+                    host_name: HOST_NAME,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                connection.agent_update_authorization,
+                agent_receiver_api::AgentUpdateAuthorization::NotPermitted
+            );
+        }
+
+        /// CMK-41723 AC4
+        #[test]
+        fn test_register_existing_keeps_the_answer_of_the_site_in_the_registry() {
+            let registration_config = registration_connection_config(vec![], None, false);
+            let r = TestRegistry::new();
+            let mut registry = r.writable();
+
+            direct_registration(
+                &registration_config,
+                &prepare_registration(
+                    &registration_config,
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: true,
+                        expect_server_cert_question: true,
+                        expect_password_prompt: true,
+                    },
+                )
+                .unwrap(),
+                &mut registry,
+                &MockApi {
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
+                    expected_registration_method: Some(RegistrationMethod::Existing),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::CommunityEdition,
+                },
+                &RegistrationCallExisting {
+                    host_name: HOST_NAME,
+                },
+            )
+            .unwrap();
+
+            let (_site_id, connection) = registry.get_standard_pull_connections().next().unwrap();
+            assert_eq!(
+                connection.agent_update_authorization,
+                agent_receiver_api::AgentUpdateAuthorization::CommunityEdition
+            );
+        }
+
+        /// CMK-39588 AC1, AC6
+        #[test]
+        fn test_register_new_carries_the_authorization() {
+            let registration_config = registration_connection_config(
+                vec![String::from("root_certificate")],
+                Some(String::from("password")),
+                false,
+            );
+
+            let connection = direct_registration(
+                &registration_config,
+                &prepare_registration(
+                    &registration_config,
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: false,
+                        expect_server_cert_question: false,
+                        expect_password_prompt: false,
+                    },
+                )
+                .unwrap(),
+                &mut TestRegistry::new().writable(),
+                &MockApi {
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Roots(vec![String::from(
+                        "root_certificate",
+                    )]),
+                    expected_registration_method: Some(RegistrationMethod::New),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::NotPermitted,
+                },
+                &RegistrationCallNew {
+                    agent_labels: &agent_labels(),
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                connection.agent_update_authorization,
+                agent_receiver_api::AgentUpdateAuthorization::NotPermitted
+            );
+        }
+
         #[test]
         fn test_existing() {
-            let mut r = TestRegistry::new();
-            let registry = &mut r.registry;
+            let r = TestRegistry::new();
+            let registry = &mut r.writable();
+            let registration_config = registration_connection_config(vec![], None, false);
+            let registration_input = prepare_registration(
+                &registration_config,
+                &MockInteractiveTrust {
+                    expect_server_cert_fetch: true,
+                    expect_server_cert_question: true,
+                    expect_password_prompt: true,
+                },
+            )
+            .unwrap();
             assert!(!registry.path().exists());
             assert!(direct_registration(
-                &registration_connection_config(None, None, false),
+                &registration_config,
+                &registration_input,
                 registry,
                 &MockApi {
-                    expect_root_cert: false,
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
                     expected_registration_method: Some(RegistrationMethod::Existing),
-                },
-                &MockInteractiveTrust {
-                    expect_server_cert_prompt: true,
-                    expect_password_prompt: true,
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
                 },
                 &RegistrationCallExisting {
                     host_name: HOST_NAME
@@ -763,23 +1214,35 @@ mod tests {
 
         #[test]
         fn test_new() {
-            let mut r = TestRegistry::new();
-            let registry = &mut r.registry;
+            let r = TestRegistry::new();
+            let registry = &mut r.writable();
+            let registration_config = registration_connection_config(
+                vec![String::from("root_certificate")],
+                Some(String::from("password")),
+                false,
+            );
+            let registration_input = prepare_registration(
+                &registration_config,
+                &MockInteractiveTrust {
+                    expect_server_cert_fetch: false,
+                    expect_server_cert_question: false,
+                    expect_password_prompt: false,
+                },
+            )
+            .unwrap();
             assert!(!registry.path().exists());
             assert!(direct_registration(
-                &registration_connection_config(
-                    Some(String::from("root_certificate")),
-                    Some(String::from("password")),
-                    false
-                ),
+                &registration_config,
+                &registration_input,
                 registry,
                 &MockApi {
-                    expect_root_cert: true,
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Roots(vec![String::from(
+                        "root_certificate"
+                    )]),
                     expected_registration_method: Some(RegistrationMethod::New),
-                },
-                &MockInteractiveTrust {
-                    expect_server_cert_prompt: false,
-                    expect_password_prompt: false,
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
                 },
                 &RegistrationCallNew {
                     agent_labels: &agent_labels()
@@ -794,19 +1257,101 @@ mod tests {
         fn test_proxy() {
             assert!(proxy_registration(
                 &config::RegisterExistingConfig {
-                    connection_config: registration_connection_config(None, None, true),
+                    connection_config: registration_connection_config(vec![], None, true),
                     host_name: String::from(HOST_NAME),
                 },
                 &MockApi {
-                    expect_root_cert: false,
+                    root_cert: String::from(crate::constants::TEST_ROOT_CERT),
+                    expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
                     expected_registration_method: Some(RegistrationMethod::Existing),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
                 },
                 &MockInteractiveTrust {
-                    expect_server_cert_prompt: false,
+                    expect_server_cert_fetch: true,
+                    expect_server_cert_question: false,
                     expect_password_prompt: true,
                 },
             )
             .is_ok());
+        }
+
+        /// CMK-38212
+        #[test]
+        fn test_existing_rejects_expired_root_cert() {
+            let r = TestRegistry::new();
+            let registration_config = registration_connection_config(vec![], None, false);
+
+            let error = direct_registration(
+                &registration_config,
+                &prepare_registration(
+                    &registration_config,
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: true,
+                        expect_server_cert_question: true,
+                        expect_password_prompt: true,
+                    },
+                )
+                .unwrap(),
+                &mut r.writable(),
+                &MockApi {
+                    root_cert: expired_cert(),
+                    expected_trust: certs::ServerTrust::Confirmed(String::from(SERVER_CERT)),
+                    expected_registration_method: Some(RegistrationMethod::Existing),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
+                },
+                &RegistrationCallExisting {
+                    host_name: HOST_NAME,
+                },
+            )
+            .err()
+            .unwrap();
+
+            assert!(format!("{error:#}").contains("is not valid: The certificate expired on"));
+            assert!(!r.registry.path().exists());
+        }
+
+        /// CMK-38212
+        #[test]
+        fn test_new_rejects_expired_root_cert() {
+            let r = TestRegistry::new();
+            let registration_config = registration_connection_config(
+                vec![String::from("root_certificate")],
+                Some(String::from("password")),
+                false,
+            );
+
+            let error = direct_registration(
+                &registration_config,
+                &prepare_registration(
+                    &registration_config,
+                    &MockInteractiveTrust {
+                        expect_server_cert_fetch: false,
+                        expect_server_cert_question: false,
+                        expect_password_prompt: false,
+                    },
+                )
+                .unwrap(),
+                &mut r.writable(),
+                &MockApi {
+                    root_cert: expired_cert(),
+                    expected_trust: certs::ServerTrust::Roots(vec![String::from(
+                        "root_certificate",
+                    )]),
+                    expected_registration_method: Some(RegistrationMethod::New),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
+                },
+                &RegistrationCallNew {
+                    agent_labels: &agent_labels(),
+                },
+            )
+            .err()
+            .unwrap();
+
+            assert!(format!("{error:#}").contains("is not valid: The certificate expired on"));
+            assert!(!r.registry.path().exists());
         }
     }
 
@@ -847,10 +1392,7 @@ mod tests {
                         site_spec::SiteID::from_str("server/pre-baked-pull-site").unwrap(),
                         config::PreConfiguredConnection {
                             port: Some(1001),
-                            credentials: types::Credentials {
-                                username: String::from("user"),
-                                password: String::from("password"),
-                            },
+                            credentials: types::Credentials::username_password("user", "password"),
                             root_cert: String::from("root_cert"),
                         },
                     ),
@@ -858,10 +1400,7 @@ mod tests {
                         site_spec::SiteID::from_str("server/pre-baked-pull-site-2").unwrap(),
                         config::PreConfiguredConnection {
                             port: Some(1002),
-                            credentials: types::Credentials {
-                                username: String::from("user"),
-                                password: String::from("password"),
-                            },
+                            credentials: types::Credentials::username_password("user", "password"),
                             root_cert: String::from("root_cert"),
                         },
                     ),
@@ -869,10 +1408,7 @@ mod tests {
                         site_spec::SiteID::from_str("server/pre-baked-push-site").unwrap(),
                         config::PreConfiguredConnection {
                             port: Some(1003),
-                            credentials: types::Credentials {
-                                username: String::from("user"),
-                                password: String::from("password"),
-                            },
+                            credentials: types::Credentials::username_password("user", "password"),
                             root_cert: String::from("root_cert"),
                         },
                     ),
@@ -880,10 +1416,7 @@ mod tests {
                         site_spec::SiteID::from_str("server/pre-baked-push-site-2").unwrap(),
                         config::PreConfiguredConnection {
                             port: Some(1004),
-                            credentials: types::Credentials {
-                                username: String::from("user"),
-                                password: String::from("password"),
-                            },
+                            credentials: types::Credentials::username_password("user", "password"),
                             root_cert: String::from("root_cert"),
                         },
                     ),
@@ -898,18 +1431,23 @@ mod tests {
 
         struct MockRegistrationPreConfiguredImpl {
             is_registered_at_remote: bool,
+            expected_root_certificates: Vec<String>,
         }
 
         impl RegistrationPreConfigured for MockRegistrationPreConfiguredImpl {
             fn register(
                 &self,
                 config: &config::RegisterNewConfig,
-                registry: &mut config::Registry,
-            ) -> AnyhowResult<()> {
+                registry: &mut config::WritableRegistry,
+            ) -> AnyhowResult<AddedConnection> {
                 assert!(config.connection_config.password.is_some());
-                assert!(config.connection_config.root_certificate.is_some());
+                assert_eq!(
+                    config.connection_config.root_certificates,
+                    self.expected_root_certificates
+                );
                 assert!(!config.connection_config.trust_server_cert);
                 assert_eq!(config.agent_labels.get("key").unwrap(), "value");
+                let uuid = uuid::Uuid::new_v4();
                 registry.register_connection(
                     std::collections::HashMap::from([
                         ("server/pre-baked-pull-site", config::ConnectionMode::Pull),
@@ -922,15 +1460,21 @@ mod tests {
                     &config.connection_config.site_id,
                     config::TrustedConnectionWithRemote {
                         trust: config::TrustedConnection {
-                            uuid: uuid::Uuid::new_v4(),
+                            uuid,
                             private_key: String::from("private_key"),
                             certificate: String::from("certificate"),
-                            root_cert: String::from("root_cert"),
+                            root_certs: vec![String::from("root_cert")],
                         },
                         receiver_port: config.connection_config.receiver_port,
+                        agent_update_authorization: Default::default(),
                     },
                 );
-                Ok(())
+                Ok(AddedConnection {
+                    uuid,
+                    credentials: types::Credentials::username_password("user", "password"),
+                    agent_update_authorization:
+                        agent_receiver_api::AgentUpdateAuthorization::Authorized,
+                })
             }
 
             fn registration_status_v2(
@@ -972,10 +1516,10 @@ mod tests {
 
         fn test_registry_after_registration(
             keep_existing_connections: bool,
-            registry: &mut config::Registry,
+            registry: &config::Registry,
         ) {
             // We reload to ensure that the changes were written to disk
-            let mut registry = config::Registry::from_file(registry.path()).unwrap();
+            let registry = config::Registry::from_file(registry.path()).unwrap();
 
             let mut expected_pull_site_ids =
                 vec!["server/pre-baked-pull-site", "server/pre-baked-pull-site-2"];
@@ -996,7 +1540,7 @@ mod tests {
 
             assert_eq!(
                 registry
-                    .get_connection_as_mut(
+                    .get_connection(
                         &site_spec::SiteID::from_str("server/pre-baked-pull-site").unwrap()
                     )
                     .unwrap()
@@ -1005,7 +1549,7 @@ mod tests {
             );
             assert_eq!(
                 registry
-                    .get_connection_as_mut(
+                    .get_connection(
                         &site_spec::SiteID::from_str("server/pre-baked-push-site").unwrap()
                     )
                     .unwrap()
@@ -1024,58 +1568,135 @@ mod tests {
 
         #[test]
         fn test_keep_existing_connections() {
-            let mut r = registry();
+            let r = registry();
+            let mut writable = r.writable();
             assert!(_register_pre_configured(
                 &pre_configured_connections(true),
                 &config::ClientConfig {
                     use_proxy: false,
                     validate_api_cert: false,
                 },
-                &mut r.registry,
+                &mut writable,
                 &MockRegistrationPreConfiguredImpl {
-                    is_registered_at_remote: true
+                    is_registered_at_remote: true,
+                    expected_root_certificates: vec![String::from("root_cert")],
                 },
+                &trusted_cas::BakedCAs::new(),
             )
             .is_ok());
-            test_registry_after_registration(true, &mut r.registry)
+            test_registry_after_registration(true, &writable)
+        }
+
+        #[test]
+        fn test_only_the_added_connections_are_returned() {
+            let r = registry();
+            let mut writable = r.writable();
+            let added_connections = _register_pre_configured(
+                &pre_configured_connections(true),
+                &config::ClientConfig {
+                    use_proxy: false,
+                    validate_api_cert: false,
+                },
+                &mut writable,
+                &MockRegistrationPreConfiguredImpl {
+                    is_registered_at_remote: true,
+                    expected_root_certificates: vec![String::from("root_cert")],
+                },
+                &trusted_cas::BakedCAs::new(),
+            )
+            .unwrap();
+            let mut site_ids: Vec<String> = added_connections
+                .iter()
+                .map(|connection| {
+                    writable
+                        .retrieve_standard_connection_by_uuid(&connection.uuid)
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            site_ids.sort();
+            assert_eq!(
+                site_ids,
+                [
+                    "server/pre-baked-pull-site-2",
+                    "server/pre-baked-push-site-2"
+                ]
+            );
+        }
+
+        /// CMK-39588 AC6
+        #[test]
+        fn test_registrations_are_sorted_by_site_id() {
+            let r = registry();
+            let mut writable = r.writable();
+            let added_connections = _register_pre_configured(
+                &pre_configured_connections(true),
+                &config::ClientConfig {
+                    use_proxy: false,
+                    validate_api_cert: false,
+                },
+                &mut writable,
+                &MockRegistrationPreConfiguredImpl {
+                    is_registered_at_remote: false,
+                    expected_root_certificates: vec![String::from("root_cert")],
+                },
+                &trusted_cas::BakedCAs::new(),
+            )
+            .unwrap();
+            let site_ids: Vec<String> = added_connections
+                .iter()
+                .map(|connection| {
+                    writable
+                        .retrieve_standard_connection_by_uuid(&connection.uuid)
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                site_ids,
+                [
+                    "server/pre-baked-pull-site",
+                    "server/pre-baked-pull-site-2",
+                    "server/pre-baked-push-site",
+                    "server/pre-baked-push-site-2",
+                ]
+            );
         }
 
         #[test]
         fn test_remove_vanished_connections() {
-            let mut r = registry();
+            let r = registry();
+            let mut writable = r.writable();
             assert!(_register_pre_configured(
                 &pre_configured_connections(false),
                 &config::ClientConfig {
                     use_proxy: false,
                     validate_api_cert: false,
                 },
-                &mut r.registry,
+                &mut writable,
                 &MockRegistrationPreConfiguredImpl {
-                    is_registered_at_remote: true
+                    is_registered_at_remote: true,
+                    expected_root_certificates: vec![String::from("root_cert")],
                 },
+                &trusted_cas::BakedCAs::new(),
             )
             .is_ok());
-            test_registry_after_registration(false, &mut r.registry)
+            test_registry_after_registration(false, &writable)
         }
 
         #[test]
         fn test_port_update_only() {
-            let mut r = TestRegistry::new();
-            let registry = &mut r.registry;
-            registry.register_connection(
+            let r = TestRegistry::new().add_connection(
                 &config::ConnectionMode::Pull,
-                &site_spec::SiteID::from_str("server/pre-baked-pull-site").unwrap(),
-                config::TrustedConnectionWithRemote::from(uuid::Uuid::new_v4()),
+                "server/pre-baked-pull-site",
+                uuid::Uuid::new_v4(),
             );
             let pre_configured_connections = config::PreConfiguredConnections {
                 connections: std::collections::HashMap::from([(
                     site_spec::SiteID::from_str("server/pre-baked-pull-site").unwrap(),
                     config::PreConfiguredConnection {
                         port: Some(1001),
-                        credentials: types::Credentials {
-                            username: String::from("user"),
-                            password: String::from("password"),
-                        },
+                        credentials: types::Credentials::username_password("user", "password"),
                         root_cert: String::from("root_cert"),
                     },
                 )]),
@@ -1085,6 +1706,7 @@ mod tests {
                 )]),
                 keep_existing_connections: true,
             };
+            let registry = &mut r.writable();
             assert!(_register_pre_configured(
                 &pre_configured_connections,
                 &config::ClientConfig {
@@ -1093,16 +1715,18 @@ mod tests {
                 },
                 registry,
                 &MockRegistrationPreConfiguredImpl {
-                    is_registered_at_remote: true
+                    is_registered_at_remote: true,
+                    expected_root_certificates: vec![String::from("root_cert")],
                 },
+                &trusted_cas::BakedCAs::new(),
             )
             .is_ok());
 
             // We reload to ensure that the changes were written to disk
-            let mut registry = config::Registry::from_file(registry.path()).unwrap();
+            let registry = config::Registry::from_file(registry.path()).unwrap();
             assert_eq!(
                 registry
-                    .get_connection_as_mut(
+                    .get_connection(
                         &site_spec::SiteID::from_str("server/pre-baked-pull-site").unwrap()
                     )
                     .unwrap()
@@ -1112,8 +1736,45 @@ mod tests {
         }
 
         #[test]
+        fn test_baked_cas_are_trusted_for_the_registration() {
+            let r = registry();
+            let mut writable = r.writable();
+            assert!(_register_pre_configured(
+                &pre_configured_connections(true),
+                &config::ClientConfig {
+                    use_proxy: false,
+                    validate_api_cert: false,
+                },
+                &mut writable,
+                &MockRegistrationPreConfiguredImpl {
+                    is_registered_at_remote: false,
+                    expected_root_certificates: vec![
+                        String::from("root_cert"),
+                        String::from("upcoming_site_ca"),
+                    ],
+                },
+                &trusted_cas::BakedCAs::from(
+                    [
+                        "pre-baked-pull-site",
+                        "pre-baked-pull-site-2",
+                        "pre-baked-push-site",
+                        "pre-baked-push-site-2",
+                    ]
+                    .map(|site| {
+                        (
+                            String::from(site),
+                            vec![String::from("root_cert"), String::from("upcoming_site_ca")],
+                        )
+                    }),
+                ),
+            )
+            .is_ok());
+        }
+
+        #[test]
         fn test_registered_locally_but_not_at_remote() -> AnyhowResult<()> {
-            let mut r = registry();
+            let r = registry();
+            let mut writable = r.writable();
             let registry_before_registration = r.registry.clone();
             let pre_configured_connections = pre_configured_connections(true);
             assert!(_register_pre_configured(
@@ -1122,10 +1783,12 @@ mod tests {
                     use_proxy: false,
                     validate_api_cert: false,
                 },
-                &mut r.registry,
+                &mut writable,
                 &MockRegistrationPreConfiguredImpl {
-                    is_registered_at_remote: false
+                    is_registered_at_remote: false,
+                    expected_root_certificates: vec![String::from("root_cert")],
                 },
+                &trusted_cas::BakedCAs::new(),
             )
             .is_ok());
 
@@ -1134,11 +1797,11 @@ mod tests {
             // registered --> re-registration
             for site_id in pre_configured_connections.connections.keys() {
                 if let Some(connection_before_registration) =
-                    registry_before_registration.get(site_id)
+                    registry_before_registration.get_connection(site_id)
                 {
                     assert_ne!(
                         connection_before_registration.trust.uuid,
-                        r.registry.get(site_id).unwrap().trust.uuid
+                        writable.get_connection(site_id).unwrap().trust.uuid
                     );
                 }
             }

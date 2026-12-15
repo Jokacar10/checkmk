@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _parameter_valuespec_sym_brightmail_queues():
+def _parameter_valuespec_sym_brightmail_queues() -> Dictionary:
     return Dictionary(
         help=_(
             "This check is used to monitor successful email delivery through "
@@ -90,6 +90,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Instance name"), allow_empty=True),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_sym_brightmail_queues,
-        title=lambda: _("Symantec Brightmail Queues"),
+        title=lambda: _("Symantec Brightmail queues"),
     )
 )

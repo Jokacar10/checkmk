@@ -3,10 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Any
 
 from cmk.agent_based.v2 import Attributes, TableRow
-from cmk.plugins.omd.agent_based import inventory_checkmk_server as inv_checkmk
+from cmk.plugins.omd.agent_based import inventory_checkmk_server
 
 SECTION_LIVESTATUS_STATUS = {
     "heute": {
@@ -140,7 +139,7 @@ SECTION_LIVESTATUS_STATUS = {
         "service_checks_rate": "2.28431",
     },
 }
-SECTION_OMD_STATUS: dict[str, dict[str, Any]] = {
+SECTION_OMD_STATUS: dict[str, dict[str, object]] = {
     "cisco": {
         "stopped": [
             "mkeventd",
@@ -265,8 +264,8 @@ MERGED_SECTION_ENTERPRISE = {
                 "livestatus_usage": 0.0,
                 "mkeventd": "running",
                 "mknotifyd": "running",
-                "num_hosts": "1",
-                "num_services": "48",
+                "num_hosts": 1,
+                "num_services": 48,
                 "rrdcached": "running",
                 "stunnel": "not existent",
                 "xinetd": "not existent",
@@ -286,8 +285,8 @@ MERGED_SECTION_ENTERPRISE = {
                 "livestatus_usage": 0.0,
                 "mkeventd": "running",
                 "mknotifyd": "running",
-                "num_hosts": "2",
-                "num_services": "103",
+                "num_hosts": 2,
+                "num_services": 103,
                 "rrdcached": "running",
                 "stunnel": "not existent",
                 "xinetd": "not existent",
@@ -310,13 +309,16 @@ MERGED_SECTION_ENTERPRISE = {
 
 
 def test_merge_sections() -> None:
-    assert MERGED_SECTION_ENTERPRISE == inv_checkmk.merge_sections(
-        SECTION_LIVESTATUS_STATUS, SECTION_OMD_STATUS, SECTION_OMD_INFO
+    assert (
+        inventory_checkmk_server.merge_sections(
+            SECTION_LIVESTATUS_STATUS, SECTION_OMD_STATUS, SECTION_OMD_INFO
+        )
+        == MERGED_SECTION_ENTERPRISE
     )
 
 
-def test_inventory_checkmk() -> None:
-    assert list(inv_checkmk.generate_inventory(MERGED_SECTION_ENTERPRISE)) == [
+def test_inventorize_checkmk() -> None:
+    assert list(inventory_checkmk_server.generate_inventory(MERGED_SECTION_ENTERPRISE)) == [
         TableRow(
             path=["software", "applications", "check_mk", "sites"],
             key_columns={"site": "cisco"},
@@ -350,8 +352,8 @@ def test_inventory_checkmk() -> None:
                 "livestatus_usage": 0.0,
                 "mkeventd": "running",
                 "mknotifyd": "running",
-                "num_hosts": "1",
-                "num_services": "48",
+                "num_hosts": 1,
+                "num_services": 48,
                 "rrdcached": "running",
                 "stunnel": "not existent",
                 "xinetd": "not existent",
@@ -373,8 +375,8 @@ def test_inventory_checkmk() -> None:
                 "livestatus_usage": 0.0,
                 "mkeventd": "running",
                 "mknotifyd": "running",
-                "num_hosts": "2",
-                "num_services": "103",
+                "num_hosts": 2,
+                "num_services": 103,
                 "rrdcached": "running",
                 "stunnel": "not existent",
                 "xinetd": "not existent",

@@ -4,28 +4,34 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
-import { onBeforeUnmount, ref, useTemplateRef } from 'vue'
+import type { DynamicIcon } from 'cmk-shared-typing/typescript/icon'
+import type {
+  UnifiedSearchResultItemInlineButton,
+  UnifiedSearchResultTarget
+} from 'cmk-shared-typing/typescript/unified_search'
+import CmkDynamicIcon from 'cmk-ui-library/components/CmkIcon/CmkDynamicIcon/CmkDynamicIcon.vue'
+import CmkLink from 'cmk-ui-library/components/CmkLink.vue'
+import CmkZebra from 'cmk-ui-library/components/CmkZebra.vue'
+import { immediateWatch } from 'cmk-ui-library/lib/watch'
+import { computed, onBeforeUnmount, ref, useTemplateRef } from 'vue'
 
-import type { UnifiedSearchResultElementInlineButton } from '@/lib/unified-search/providers/unified'
-import { immediateWatch } from '@/lib/watch'
+import { showLoadingTransition } from '@/loading-transition/loadingTransition'
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
 
-import type { CmkIconProps } from '@/components/CmkIcon.vue'
-import CmkIcon from '@/components/CmkIcon.vue'
-import CmkZebra from '@/components/CmkZebra.vue'
-
-import { getSearchUtils } from '../../providers/search-utils'
 import ResultItemTitle from './ResultItemTitle.vue'
 
 export interface ResultItemProps {
   idx: number
-  icon?: CmkIconProps | undefined
+  icon?: DynamicIcon | undefined
   title: string
   html?: string | undefined
-  url?: string | undefined
-  inlineButtons?: UnifiedSearchResultElementInlineButton[] | undefined
+  target?: UnifiedSearchResultTarget | undefined
+  inline_buttons?: UnifiedSearchResultItemInlineButton[] | undefined
   context?: string | undefined
   focus?: boolean | undefined
   breadcrumb?: string[] | undefined
+  zebra?: boolean | undefined
+  indented?: boolean | undefined
 }
 const props = defineProps<ResultItemProps>()
 
@@ -33,6 +39,9 @@ const focusRef = useTemplateRef('item-focus')
 const focusInlineRef = useTemplateRef('item-focus-inline')
 const currentlySelected = ref<number>(-1)
 const searchUtils = getSearchUtils()
+
+const wrapperComponent = computed(() => (props.zebra ? CmkZebra : 'div'))
+const wrapperProps = computed(() => (props.zebra ? { num: props.idx } : {}))
 
 const shortcutCallbackIds = ref<string[]>([])
 shortcutCallbackIds.value.push(searchUtils.shortCuts.onArrowLeft(toggleLeft))
@@ -54,12 +63,12 @@ function toggleInline(d: number, set: boolean = false) {
       currentlySelected.value += d
     }
 
-    if (props.inlineButtons && props.inlineButtons.length > 0) {
+    if (props.inline_buttons && props.inline_buttons.length > 0) {
       if (currentlySelected.value < 0) {
-        currentlySelected.value = props.inlineButtons.length
+        currentlySelected.value = props.inline_buttons.length
       }
 
-      if (currentlySelected.value > props.inlineButtons.length) {
+      if (currentlySelected.value > props.inline_buttons.length) {
         currentlySelected.value = 0
       }
     }
@@ -99,22 +108,19 @@ onBeforeUnmount(() => {
 
 <template>
   <li class="result-item">
-    <CmkZebra :num="idx" class="result-item-handler-wrapper">
+    <component :is="wrapperComponent" v-bind="wrapperProps" class="result-item-handler-wrapper">
       <a
-        v-if="props.url"
+        v-if="props.target"
         ref="item-focus"
-        :href="props.url"
-        target="main"
+        :href="props.target.url"
         class="result-item-handler"
-        :class="{ focus: props.focus }"
+        :class="{ focus: props.focus, indented: props.indented }"
+        @click="target?.transition && showLoadingTransition(target.transition, props.title, $event)"
       >
         <div v-if="props.icon" class="result-item-inner-start">
-          <CmkIcon
-            :name="props.icon.name"
-            :rotate="props.icon.rotate"
-            :size="props.icon.size"
-            class="result-item-icon"
-          ></CmkIcon>
+          <div class="result-item-icon">
+            <CmkDynamicIcon :spec="props.icon" />
+          </div>
         </div>
         <div class="result-item-inner-end">
           <span
@@ -122,17 +128,22 @@ onBeforeUnmount(() => {
             class="result-item-breadcrumb"
             >{{ props.breadcrumb.join(' > ') }}</span
           >
-          <ResultItemTitle :title="props.html ? props.html : props.title"></ResultItemTitle>
+          <ResultItemTitle
+            :title="props.html ? props.html : props.title"
+            :context="props.context ? props.context : ''"
+          ></ResultItemTitle>
         </div>
       </a>
-      <button v-else ref="item-focus" class="result-item-handler" :class="{ focus: props.focus }">
+      <button
+        v-else
+        ref="item-focus"
+        class="result-item-handler"
+        :class="{ focus: props.focus, indented: props.indented }"
+      >
         <div v-if="props.icon" class="result-item-inner-start">
-          <CmkIcon
-            :name="props.icon.name"
-            :rotate="props.icon.rotate"
-            :size="props.icon.size"
-            class="result-item-icon"
-          ></CmkIcon>
+          <div class="result-item-icon">
+            <CmkDynamicIcon :spec="props.icon" />
+          </div>
         </div>
         <div class="result-item-inner-end">
           <span
@@ -140,49 +151,50 @@ onBeforeUnmount(() => {
             class="result-item-breadcrumb"
             >{{ props.breadcrumb.join(' > ') }}</span
           >
-          <ResultItemTitle :title="props.html ? props.html : props.title"></ResultItemTitle>
+          <ResultItemTitle
+            :title="props.html ? props.html : props.title"
+            :context="props.context ? props.context : ''"
+          ></ResultItemTitle>
         </div>
       </button>
-      <a
-        v-for="(ib, i) in props.inlineButtons"
-        ref="item-focus-inline"
+      <div
+        v-for="(ib, i) in props.inline_buttons"
         :key="i"
-        :href="ib.url"
-        target="main"
         class="result-item-handler inline"
+        :class="{ indented: props.indented }"
       >
-        <div v-if="ib.icon" class="result-item-inner-start">
-          <CmkIcon
-            :name="ib.icon.name"
-            :rotate="ib.icon.rotate"
-            :size="ib.icon.size"
-            class="result-item-icon"
-          ></CmkIcon>
-        </div>
-        <div class="result-item-inner-end">
-          <ResultItemTitle :title="ib.title"></ResultItemTitle>
-        </div>
-      </a>
-    </CmkZebra>
+        <CmkLink ref="item-focus-inline" :href="ib.target.url" class="inline-button">
+          <CmkDynamicIcon v-if="ib.icon" :spec="ib.icon" size="small" class="result-item-icon" />
+          {{ ib.title }}
+        </CmkLink>
+      </div>
+    </component>
   </li>
 </template>
 
 <style scoped>
 /* stylelint-disable checkmk/vue-bem-naming-convention */
+
 .result-item {
   list-style-type: none;
 
+  .result-item-icon {
+    margin-right: var(--spacing);
+  }
+
   .result-item-handler-wrapper {
+    position: relative;
     width: 100%;
+    overflow: hidden;
     height: auto;
     display: flex;
     flex-direction: row;
-    align-items: center;
+    align-items: stretch;
     justify-content: space-between;
   }
 
   .result-item-handler {
-    padding: var(--spacing);
+    padding: var(--dimension-3) var(--dimension-4);
     margin: 0;
     background: var(--default-bg-color);
     text-decoration: none;
@@ -191,26 +203,44 @@ onBeforeUnmount(() => {
     border-radius: 0;
     display: flex;
     flex-direction: row;
-    box-sizing: content-box;
     border: 1px solid var(--default-bg-color);
     flex: 10;
+    width: 100%;
+    box-sizing: border-box;
+
+    &.indented {
+      padding-left: var(--dimension-8);
+    }
 
     &:hover {
       background-color: var(--ux-theme-5);
       border: 1px solid var(--ux-theme-5);
     }
 
+    &.inline {
+      padding: 0 var(--spacing);
+      flex: 1;
+      box-sizing: border-box;
+      height: auto;
+      position: relative;
+      align-items: center;
+
+      &:hover {
+        background-color: var(--default-bg-color);
+        border: 1px solid var(--default-bg-color);
+      }
+
+      .inline-button {
+        .result-item-icon {
+          margin-right: var(--dimension-3);
+        }
+      }
+    }
+
     &:active,
     &:focus {
       border: 1px solid var(--success);
       outline: none;
-    }
-
-    &.inline {
-      flex: 1;
-      margin-left: 1px;
-      min-height: 54px;
-      box-sizing: border-box;
     }
   }
 
@@ -226,6 +256,8 @@ onBeforeUnmount(() => {
     flex: 5;
     justify-content: center;
     align-items: flex-start;
+    font-weight: var(--font-weight-default);
+    min-width: 0;
   }
 }
 
@@ -242,9 +274,5 @@ onBeforeUnmount(() => {
   }
 
   font-weight: bold;
-}
-
-.result-item-icon {
-  margin-right: var(--spacing);
 }
 </style>

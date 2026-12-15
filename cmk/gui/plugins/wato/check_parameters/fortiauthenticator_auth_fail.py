@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_fortiauthenticator():
+def _parameter_valuespec_fortiauthenticator() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -38,6 +38,6 @@ rulespec_registry.register(
         check_group_name="fortiauthenticator_auth_fail",
         group=RulespecGroupCheckParametersNetworking,
         parameter_valuespec=_parameter_valuespec_fortiauthenticator,
-        title=lambda: _("Fortinet FortiAuthenticator Authentication failures"),
+        title=lambda: _("Fortinet FortiAuthenticator authentication failures"),
     )
 )

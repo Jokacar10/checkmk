@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+from typing import override
+
 import cmk.utils.paths
 from cmk.gui import ifaceoper
 from cmk.gui.i18n import _
@@ -10,6 +12,7 @@ from cmk.gui.valuespec import (
     Age,
     CascadingDropdown,
     Dictionary,
+    DictionaryModel,
     DropdownChoice,
     DualListChoice,
     ListOf,
@@ -17,7 +20,6 @@ from cmk.gui.valuespec import (
     MonitoringState,
     RegExp,
     TextInput,
-    ValueSpec,
 )
 from cmk.gui.watolib.rulespecs import (
     HostRulespec,
@@ -25,8 +27,9 @@ from cmk.gui.watolib.rulespecs import (
     RulespecGroupRegistry,
     RulespecRegistry,
 )
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.ruleset_matcher.definition import RuleGroup
 
+from . import _host_labels
 from ._valuespecs import vs_element_inventory_visible_raw_path, vs_inventory_path_or_keys_help
 
 
@@ -39,25 +42,29 @@ def register(
     rulespec_registry.register(InvParameterInvIf)
     rulespec_registry.register(InvParameterLnxSysctl)
     rulespec_registry.register(InvRetentionIntervals)
+    rulespec_registry.register(InvHostLabels)
 
 
 class RulespecGroupInventory(RulespecGroup):
     @property
+    @override
     def name(self) -> str:
         return "inventory"
 
     @property
+    @override
     def title(self) -> str:
-        return _("HW/SW Inventory")
+        return _("HW/SW inventory")
 
     @property
-    def help(self):
+    @override
+    def help(self) -> str:
         return _("Configuration of the Checkmk hardware- and software inventory system")
 
 
 def _valuespec_active_checks_cmk_inv() -> Dictionary:
     return Dictionary(
-        title=_("Do HW/SW Inventory"),
+        title=_("Do HW/SW inventory"),
         help=_(
             "All hosts configured via this rule set will do a hardware and "
             "software inventory. For each configured host a new active check "
@@ -65,7 +72,7 @@ def _valuespec_active_checks_cmk_inv() -> Dictionary:
             "normal interval for that check to something between a couple of "
             "hours and one day. "
             "<b>Note:</b> in order to get any useful "
-            "result for agent based hosts make sure that you have installed "
+            "result for agent-based hosts make sure that you have installed "
             "the agent plug-in <tt>mk_inventory</tt> on these hosts."
         ),
         elements=[
@@ -98,6 +105,27 @@ def _valuespec_active_checks_cmk_inv() -> Dictionary:
                 ),
             ),
             (
+                "new_labels",
+                MonitoringState(
+                    title=_("State of inventory-based host labels not accepted yet"),
+                    default_value=1,
+                ),
+            ),
+            (
+                "vanished_labels",
+                MonitoringState(
+                    title=_("State of accepted inventory-based host labels that vanished"),
+                    default_value=0,
+                ),
+            ),
+            (
+                "changed_labels",
+                MonitoringState(
+                    title=_("State of inventory-based host labels with a changed value"),
+                    default_value=1,
+                ),
+            ),
+            (
                 "fail_status",
                 MonitoringState(
                     title=_("State when inventory fails"),
@@ -119,7 +147,7 @@ def _valuespec_active_checks_cmk_inv() -> Dictionary:
                         "software inventory after every check cycle if there's at least "
                         "one inventory plug-in which processes status data. "
                         "<b>Note:</b> in order to get any useful "
-                        "result for agent based hosts make sure that you have installed "
+                        "result for agent-based hosts make sure that you have installed "
                         "the agent plug-in <tt>mk_inventory</tt> on these hosts."
                     ),
                     choices=[
@@ -143,7 +171,7 @@ ActiveCheckCmkInv = HostRulespec(
 
 def _valuespec_inv_exports_software_csv() -> Dictionary:
     return Dictionary(
-        title=_("Export List of Software packages as CSV file"),
+        title=_("Export list of software packages as CSV file"),
         elements=[
             (
                 "filename",
@@ -154,10 +182,10 @@ def _valuespec_inv_exports_software_csv() -> Dictionary:
                     help=_(
                         "Please specify the path to the export file. The text <tt>[HOST]</tt> "
                         "will be replaced with the host name the inventory has been done for. "
-                        "If you use a relative path then that will be relative to Checkmk's directory "
-                        "for variable data, which is <tt>%s</tt>."
+                        "If you use a relative path then that will be relative to the directory "
+                        "for variable data of Checkmk, which is <tt>%(var_dir)s</tt>."
                     )
-                    % cmk.utils.paths.var_dir,
+                    % {"var_dir": cmk.utils.paths.var_dir},
                     allow_empty=False,
                     size=64,
                     default_value="csv-export/[HOST].csv",
@@ -208,7 +236,7 @@ InvExportSoftwareCSV = HostRulespec(
 )
 
 
-def _valuespec_inv_parameters_inv_if():
+def _valuespec_inv_parameters_inv_if() -> Dictionary:
     return Dictionary(
         title=_("Parameters for switch port inventory"),
         elements=[
@@ -257,14 +285,14 @@ InvParameterInvIf = HostRulespec(
 )
 
 
-def _valuespec_inv_parameters_lnx_sysctl():
+def _valuespec_inv_parameters_lnx_sysctl() -> Dictionary:
     return Dictionary(
         title=_("Inventory of Linux kernel configuration (sysctl)"),
         help=_(
             "This rule allows for defining regex-patterns for in- and excluding kernel "
             "configuration parameters in the inventory. By default, no parameters are included. "
             "Note that some kernel configuration parameters change frequently. Inventorizing "
-            "one of these parameters will lead to frequent changes in the HW/SW Inventory, "
+            "one of these parameters will lead to frequent changes in the HW/SW inventory, "
             "which can quickly fill up the temporary file system."
         ),
         elements=[
@@ -303,8 +331,8 @@ InvParameterLnxSysctl = HostRulespec(
 )
 
 
-def _valuespec_inv_retention_intervals() -> ValueSpec:
-    def vs_choices(title):
+def _valuespec_inv_retention_intervals() -> ListOf[DictionaryModel]:
+    def vs_choices(title: str) -> CascadingDropdown:
         return CascadingDropdown(
             title=title,
             choices=[
@@ -340,7 +368,7 @@ def _valuespec_inv_retention_intervals() -> ValueSpec:
             ],
             optional_keys=["attributes", "columns"],
         ),
-        title=_("Retention intervals for HW/SW Inventory entities"),
+        title=_("Retention intervals for HW/SW inventory entities"),
         help=vs_inventory_path_or_keys_help()
         + _(
             "<br>With these intervals specific single values or table columns can be kept"
@@ -356,4 +384,12 @@ InvRetentionIntervals = HostRulespec(
     match_type="all",
     name="inv_retention_intervals",
     valuespec=_valuespec_inv_retention_intervals,
+)
+
+
+InvHostLabels = HostRulespec(
+    group=RulespecGroupInventory,
+    match_type="all",
+    name="inv_host_labels_configs",
+    valuespec=_host_labels.parameter_form,
 )

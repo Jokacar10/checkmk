@@ -3,11 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from datetime import timedelta
 
 import cmk.utils.paths
+from cmk.gui.config import Config
 from cmk.gui.cron import CronJob, CronJobRegistry
 from cmk.gui.openapi.framework.registry import VersionedEndpointRegistry
 from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamilyRegistry
@@ -19,19 +19,18 @@ from cmk.gui.watolib.config_domain_name import ConfigVariableRegistry
 from cmk.gui.watolib.rulespecs import RulespecGroupRegistry, RulespecRegistry
 
 from . import _rulespec
-from ._cleanup import ConfigVariableInventoryCleanup, InventoryCleanup
+from ._cleanup import ConfigVariableInventoryCleanup, InventoryCleanupJob
 from ._icon import InventoryHistoryIcon, InventoryIcon
 from ._openapi import register as openapi_register
 from ._rulespec import RulespecGroupInventory
 from ._tree import (
     get_history,
     get_raw_status_data_via_livestatus,
-    InventoryPath,
     load_delta_tree,
     load_latest_delta_tree,
     load_tree,
-    parse_internal_raw_path,
-    TreeSource,
+    load_tree_of_host,
+    report_corrupted_trees,
     verify_permission,
 )
 from ._valuespecs import (
@@ -43,16 +42,15 @@ from ._webapi import page_host_inv_api
 from .filters import FilterHasInv, FilterInvHasSoftwarePackage
 
 __all__ = [
-    "InventoryPath",
     "RulespecGroupInventory",
-    "TreeSource",
     "get_history",
     "get_raw_status_data_via_livestatus",
     "load_delta_tree",
     "load_latest_delta_tree",
     "load_tree",
-    "parse_internal_raw_path",
+    "load_tree_of_host",
     "register",
+    "report_corrupted_trees",
     "vs_element_inventory_visible_raw_path",
     "vs_inventory_path_or_keys_help",
     "verify_permission",
@@ -70,15 +68,13 @@ def register(
     cron_job_registry: CronJobRegistry,
     endpoint_family_registry: EndpointFamilyRegistry,
     versioned_endpoint_registry: VersionedEndpointRegistry,
-    *,
-    ignore_duplicate_endpoints: bool = False,
 ) -> None:
     config_variable_registry.register(ConfigVariableInventoryCleanup)
     page_registry.register(PageEndpoint("host_inv_api", page_host_inv_api))
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_inventory_cleanup_job",
-            callable=InventoryCleanup(cmk.utils.paths.omd_root),
+            callable=InventoryCleanupJob(cmk.utils.paths.omd_root),
             interval=timedelta(hours=24),
         )
     )
@@ -91,5 +87,4 @@ def register(
     openapi_register(
         endpoint_family_registry,
         versioned_endpoint_registry,
-        ignore_duplicates=ignore_duplicate_endpoints,
     )

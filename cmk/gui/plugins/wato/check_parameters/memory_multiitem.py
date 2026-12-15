@@ -20,7 +20,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_memory_multiitem():
+def _parameter_valuespec_memory_multiitem() -> Dictionary:
     return Dictionary(
         help=_(
             "The memory levels for one specific module of this host. This is relevant for hosts that have "

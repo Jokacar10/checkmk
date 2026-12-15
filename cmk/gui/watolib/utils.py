@@ -8,40 +8,42 @@ import base64
 from pathlib import Path
 from typing import Any
 
+import cmk.ruleset_matcher.tuple_rulesets
 import cmk.utils.paths
-import cmk.utils.rulesets.tuple_rulesets
 from cmk.ccc.exceptions import MKGeneralException
+from cmk.config.paths import BaseConfigurationMKFiles
 from cmk.gui.i18n import _
 
 # TODO: Clean up all call sites in the GUI and only use them in Setup config file loading code
-ALL_HOSTS = cmk.utils.rulesets.tuple_rulesets.ALL_HOSTS
-ALL_SERVICES = cmk.utils.rulesets.tuple_rulesets.ALL_SERVICES
-NEGATE = cmk.utils.rulesets.tuple_rulesets.NEGATE
+ALL_HOSTS = cmk.ruleset_matcher.tuple_rulesets.ALL_HOSTS
+ALL_SERVICES = cmk.ruleset_matcher.tuple_rulesets.ALL_SERVICES
+NEGATE = cmk.ruleset_matcher.tuple_rulesets.NEGATE
 
 
 def wato_root_dir() -> Path:
-    return cmk.utils.paths.check_mk_config_dir / "wato"
+    return BaseConfigurationMKFiles.from_omd_root(cmk.utils.paths.omd_root).conf_d / "wato"
 
 
 def multisite_dir() -> Path:
     return cmk.utils.paths.default_config_dir / "multisite.d/wato"
 
 
-def mk_repr(x: Any) -> bytes:
+def mk_repr(x: object) -> bytes:
     return base64.b64encode(repr(x).encode())
 
 
-def mk_eval(s: bytes | str) -> Any:
+def mk_eval(s: bytes | str) -> Any:  # type: ignore[explicit-any]
     try:
         return ast.literal_eval(base64.b64decode(s).decode())
     except Exception:
-        raise MKGeneralException(_("Unable to parse provided data: %s") % repr(s))
+        raise MKGeneralException(_("Unable to parse provided data: %(data)s") % {"data": repr(s)})
 
 
-def site_neutral_path(path: str | Path) -> str:
-    path = str(path)
-    if path.startswith("/omd"):
-        parts = path.split("/")
-        parts[3] = "[SITE_ID]"
-        return "/".join(parts)
+def site_neutral_path(path: Path) -> Path:
+    if path.is_relative_to(Path("/", "omd")):
+        return Path(
+            *path.parts[:2],
+            "[SITE_ID]",
+            *path.parts[4:],
+        )
     return path

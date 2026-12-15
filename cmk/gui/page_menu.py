@@ -9,37 +9,46 @@ page. It is meant to be used for page wide actions and navigation to other relat
 
 The hierarchy here is:
 
-    PageMenu > PageMenuDropdown > PageMenuTopic > PageMenuEntry > ABCPageMenuItem
+    PageMenu > PageMenuDropdown > PageMenuTopic > PageMenuEntry > BasePageMenuItem
 """
 
-import abc
-import json
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import cmk.ccc.version as cmk_version
-from cmk.gui.breadcrumb import Breadcrumb
-from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.breadcrumb import Breadcrumb, breadcrumb_to_utm_content
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
+from cmk.gui.htmllib.tag_rendering import HTMLTagAttributeValue
+from cmk.gui.http import Request, request
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.type_defs import Icon
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.doc_reference_urls import doc_reference_url
+from cmk.gui.utils.loading_transition import LoadingTransition
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.popups import MethodInline
 from cmk.gui.utils.selection_id import SelectionId
-from cmk.gui.utils.urls import (
-    doc_reference_url,
+from cmk.utils import paths
+from cmk.web.utils import escaping
+from cmk.web.utils.confirm_links import ConfirmLink, get_confirm_link_title
+from cmk.web.utils.doc_references import (
     DocReference,
-    get_confirm_link_title,
-    makeuri,
-    makeuri_contextless,
+    DocReferenceUtm,
     youtube_reference_url,
     YouTubeReference,
 )
-from cmk.utils import paths
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.urls import (
+    HTTPVariable,
+    is_allowed_url,
+    makeuri,
+    requested_file_name,
+    urlencode,
+    urlencode_vars,
+)
 
 
 @dataclass
@@ -48,43 +57,62 @@ class Link:
 
     url: str | None = None
     target: str | None = None
-    onclick: str | None = None
+    click_action: ClickAction | None = None
+    transition: LoadingTransition | None = None
+    # Structured description of the action, for consumers (e.g. the burger menu API) that
+    # need the action and its parameters.
+    action_id: str | None = None
+    action_parameters: list[str] | None = None
 
 
-class ABCPageMenuItem(abc.ABC):
+class BasePageMenuItem:
     """Base class for all page menu items of the page menu
     There can be different item types, like regular links, search fields, ...
     """
 
 
 @dataclass
-class PageMenuLink(ABCPageMenuItem):
+class PageMenuLink(BasePageMenuItem):
     """A generic hyper link to other pages"""
 
     link: Link
 
 
-def make_simple_link(url: str) -> PageMenuLink:
-    return PageMenuLink(Link(url=url))
+def make_simple_link(
+    url: str | ConfirmLink, *, transition: LoadingTransition | None = None
+) -> PageMenuLink:
+    if isinstance(url, ConfirmLink):
+        return make_click_action_link(ClickAction.confirm(url))
+    return PageMenuLink(Link(url=url, transition=transition))
 
 
 def make_external_link(url: str) -> PageMenuLink:
     return PageMenuLink(Link(url=url, target="_blank"))
 
 
-def make_javascript_link(javascript: str) -> PageMenuLink:
-    # Make all actions close the menu, even actions on the page, like for example toggling of the
-    # bulk selection checkboxes
-    return PageMenuLink(Link(onclick=make_javascript_action(javascript)))
-
-
-def make_javascript_action(javascript: str) -> str:
-    return javascript.rstrip(";") + ";cmk.page_menu.close_active_dropdown();"
+def make_click_action_link(
+    click_action: ClickAction,
+    *,
+    url: str | None = None,
+    action_id: str | None = None,
+    action_parameters: list[str] | None = None,
+) -> PageMenuLink:
+    return PageMenuLink(
+        Link(
+            url=url,
+            click_action=click_action,
+            action_id=action_id,
+            action_parameters=action_parameters,
+        )
+    )
 
 
 def make_form_submit_link(form_name: str, button_name: str) -> PageMenuLink:
-    return make_javascript_link(
-        f"cmk.page_menu.form_submit({json.dumps(form_name)}, {json.dumps(button_name)})"
+    return make_click_action_link(
+        ClickAction(
+            action="page_menu_form_submit",
+            arguments={"form_name": form_name, "button_name": button_name},
+        )
     )
 
 
@@ -100,16 +128,16 @@ def make_confirmed_form_submit_link(
     icon: str | None = None,
     warning: bool = False,
 ) -> PageMenuLink:
-    return make_javascript_link(
-        "cmk.page_menu.confirmed_form_submit(%s, %s, %s)"
-        % (
-            json.dumps(form_name),
-            json.dumps(button_name),
-            json.dumps(
-                confirmed_form_submit_options(
+    return make_click_action_link(
+        ClickAction(
+            action="page_menu_confirmed_form_submit",
+            arguments={
+                "form_name": form_name,
+                "button_name": button_name,
+                "options": confirmed_form_submit_options(
                     title, suffix, message, confirm_button, cancel_button, icon, warning
-                )
-            ),
+                ),
+            },
         )
     )
 
@@ -132,22 +160,20 @@ def show_success_dialog(
         "iconHtml": "<span>&check;</span>",
     }
 
-    html.javascript(
-        "cmk.forms.confirm_dialog(%s, function() {location.href = %s;})"
-        % (
-            json.dumps(dialog_options),
-            json.dumps(confirm_url),
-        )
+    html.call_ts_function(
+        function_name="confirm_dialog_redirect",
+        arguments={"dialog_options": dialog_options, "confirm_url": confirm_url},
     )
 
 
 def show_confirm_cancel_dialog(
     title: str,
-    confirm_url: str,
+    confirm_url: str | ClickAction,
     cancel_url: str | None = None,
     message: str | HTML | None = None,
     confirm_text: str | None = None,
     show_cancel_button: bool = True,
+    post_confirm_waiting_text: str | None = None,
 ) -> None:
     dialog_options = {
         "title": title,
@@ -161,13 +187,18 @@ def show_confirm_cancel_dialog(
         "showCancelButton": show_cancel_button,
     }
 
-    html.javascript(
-        "cmk.forms.confirm_dialog(%s, function() {location.href = %s;}, %s)"
-        % (
-            json.dumps(dialog_options),
-            json.dumps(confirm_url),
-            f"function() {{location.href = {json.dumps(cancel_url)}}}" if cancel_url else "null",
-        )
+    html.call_ts_function(
+        function_name="confirm_dialog_redirect",
+        arguments={
+            "dialog_options": dialog_options,
+            **(
+                {"confirm_action": asdict(confirm_url)}
+                if isinstance(confirm_url, ClickAction)
+                else {"confirm_url": confirm_url}
+            ),
+            "cancel_url": cancel_url,
+            "post_confirm_waiting_text": post_confirm_waiting_text,
+        },
     )
 
 
@@ -177,7 +208,7 @@ def confirmed_form_submit_options(
     message: str | HTML | None = None,
     confirm_text: str | None = None,
     cancel_text: str | None = None,
-    icon: str | None = None,
+    icon: str | None = None,  # noqa: ARG001
     warning: bool = False,
 ) -> dict[str, str | dict[str, str]]:
     return {
@@ -193,8 +224,21 @@ def confirmed_form_submit_options(
     }
 
 
+@dataclass(frozen=True, kw_only=True)
+class PageMenuData: ...
+
+
 @dataclass
-class PageMenuPopup(ABCPageMenuItem):
+class PageMenuVue(BasePageMenuItem):
+    """A link opening rendering a VUE component"""
+
+    component_name: str
+    data: PageMenuData
+    class_: str | None = None
+
+
+@dataclass
+class PageMenuPopup(BasePageMenuItem):
     """A link opening a pre-rendered hidden area (not necessarily a popup window)"""
 
     content: HTML
@@ -210,7 +254,7 @@ class PageMenuSidePopup(PageMenuPopup):
 
 
 @dataclass
-class PageMenuSearch(ABCPageMenuItem):
+class PageMenuSearch(BasePageMenuItem):
     """A text input box right in the menu, primarily for in page quick search"""
 
     target_mode: str | None = None
@@ -219,11 +263,11 @@ class PageMenuSearch(ABCPageMenuItem):
 
 @dataclass
 class PageMenuEntry:
-    """Representing an entry in the menu, holding the ABCPageMenuItem to be displayed"""
+    """Representing an entry in the menu, holding the BasePageMenuItem to be displayed"""
 
     title: str
-    icon_name: Icon
-    item: ABCPageMenuItem
+    icon_name: StaticIcon | DynamicIcon
+    item: BasePageMenuItem
     name: str | None = None
     description: str | None = None
     is_enabled: bool = True
@@ -240,7 +284,7 @@ class PageMenuEntry:
 @dataclass
 class PageMenuEntryCEEOnly(PageMenuEntry):
     def __post_init__(self) -> None:
-        if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CRE:
+        if cmk_version.edition(paths.omd_root) is cmk_version.Edition.COMMUNITY:
             self.is_enabled = False
             self.disabled_tooltip = _("Enterprise feature")
 
@@ -284,6 +328,8 @@ class PageMenu:
     breadcrumb: Breadcrumb | None = None
     inpage_search: PageMenuSearch | None = None
     enable_suggestions: bool = True
+    show_up_link: bool = True
+    hidden_vue_items: list[PageMenuVue] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Add the display options dropdown
@@ -293,7 +339,12 @@ class PageMenu:
         self.dropdowns.append(make_help_dropdown())
 
         # Add the up-entry
-        if self.breadcrumb and len(self.breadcrumb) > 1 and self.breadcrumb[-2].url:
+        if (
+            self.show_up_link
+            and self.breadcrumb
+            and len(self.breadcrumb) > 1
+            and self.breadcrumb[-2].url
+        ):
             self.dropdowns.append(make_up_link(self.breadcrumb))
 
     def __getitem__(self, name: str) -> PageMenuDropdown:
@@ -339,8 +390,8 @@ class PageMenu:
         if has_suggestions:
             yield PageMenuEntry(
                 title=_("Toggle suggested actions"),
-                icon_name="suggestion",
-                item=make_javascript_link("cmk.page_menu.toggle_suggestions()"),
+                icon_name=DynamicIconName("suggestion"),
+                item=make_click_action_link(ClickAction(action="page_menu_toggle_suggestions")),
                 name="toggle_suggestions",
                 is_shortcut=True,
                 is_suggested=False,
@@ -361,10 +412,19 @@ class PageMenu:
         return any(True for _s in self.suggestions)
 
     def add_doc_reference(self, title: str, doc_ref: DocReference) -> None:
+        content = (breadcrumb_to_utm_content(self.breadcrumb) if self.breadcrumb else "") or "help"
         help_dropdown = self.get_dropdown_by_name("help", make_help_dropdown())
         help_dropdown.topics[1].entries.append(
             PageMenuEntry(
-                title=title, icon_name="manual", item=make_external_link(doc_reference_url(doc_ref))
+                title=title,
+                icon_name=DynamicIconName("manual"),
+                item=make_external_link(
+                    doc_reference_url(
+                        user.language,
+                        DocReferenceUtm(campaign="help_menu", content=content),
+                        doc_ref,
+                    )
+                ),
             )
         )
 
@@ -373,10 +433,49 @@ class PageMenu:
         help_dropdown.topics[2].entries.append(
             PageMenuEntry(
                 title=title,
-                icon_name="video",
+                icon_name=DynamicIconName("video"),
                 item=make_external_link(youtube_reference_url(youtube_ref)),
             )
         )
+
+
+def _make_filtered_url(request_: Request, *, exclude: tuple[str, ...] = ()) -> str:
+    """Make a URI from the request, filtering out sensitive variables.
+
+    Related sensitive-parameter filtering lives in
+    ``cmk.gui.wsgi.applications.profile_switcher._sanitize_query_string`` (which operates on a
+    raw query string). Keep the two in sync.
+    """
+    sensitive_markers = ("_password", "_passphrase", "_secret")
+    vars_: list[HTTPVariable] = [
+        (v, val)
+        for v, val in request_.itervars()
+        if v[0] != "_" and v not in exclude and not any(marker in v for marker in sensitive_markers)
+    ]
+
+    url = urlencode(requested_file_name(request_)) + ".py"
+    if vars_:
+        url += f"?{urlencode_vars(vars_)}"
+
+    return url
+
+
+def _with_navigation(request_: Request) -> Link:
+    """Link to enter kiosk mode (chrome hidden)."""
+    start_url = _make_filtered_url(request_, exclude=("kiosk",))
+    return Link(
+        url=f"index.py?{urlencode_vars([('start_url', start_url)])}&kiosk=true",
+        target="_top",
+    )
+
+
+def _without_navigation(request_: Request) -> Link:
+    """Link to leave kiosk mode (chrome restored)."""
+    start_url = _make_filtered_url(request_, exclude=("kiosk",))
+    return Link(
+        url=f"index.py?{urlencode_vars([('start_url', start_url)])}",
+        target="_top",
+    )
 
 
 def make_display_options_dropdown() -> PageMenuDropdown:
@@ -390,31 +489,15 @@ def make_display_options_dropdown() -> PageMenuDropdown:
                     PageMenuEntry(
                         title=(_("Show page navigation")),
                         name="hide_navigation",
-                        icon_name="toggle_on",
-                        item=PageMenuLink(
-                            Link(
-                                url=(makeuri(request, [])),
-                                target="_top",
-                            )
-                        ),
+                        icon_name=DynamicIconName("toggle_on"),
+                        item=PageMenuLink(_with_navigation(request)),
                         css_classes=["hidden"],
                     ),
                     PageMenuEntry(
                         title=(_("Show page navigation")),
                         name="show_navigation",
-                        icon_name="toggle_off",
-                        item=PageMenuLink(
-                            Link(
-                                url=(
-                                    makeuri_contextless(
-                                        request,
-                                        [("start_url", makeuri(request, []))],
-                                        filename="index.py",
-                                    )
-                                ),
-                                target="_top",
-                            )
-                        ),
+                        icon_name=DynamicIconName("toggle_off"),
+                        item=PageMenuLink(_without_navigation(request)),
                     ),
                 ],
                 id_="general_display_options",
@@ -433,8 +516,10 @@ def make_help_dropdown() -> PageMenuDropdown:
                 entries=[
                     PageMenuEntry(
                         title=_("Show inline help"),
-                        icon_name="toggle_" + ("on" if user.inline_help_as_text else "off"),
-                        item=make_javascript_link("cmk.help.toggle()"),
+                        icon_name=DynamicIconName(
+                            "toggle_" + ("on" if user.inline_help_as_text else "off")
+                        ),
+                        item=make_click_action_link(ClickAction(action="toggle_inline_help")),
                         name="inline_help",
                         is_enabled=False,
                         disabled_tooltip=_("This page does not provide an inline help."),
@@ -445,9 +530,14 @@ def make_help_dropdown() -> PageMenuDropdown:
                 title=_("Articles in the User Guide"),
                 entries=[
                     PageMenuEntry(
-                        title=_("The official Checkmk user guide"),
-                        icon_name="manual",
-                        item=make_external_link(doc_reference_url()),
+                        title=_("The official Checkmk User Guide"),
+                        icon_name=DynamicIconName("manual"),
+                        item=make_external_link(
+                            doc_reference_url(
+                                user.language,
+                                DocReferenceUtm(campaign="help_menu", content="help.user_guide"),
+                            )
+                        ),
                     ),
                 ],
             ),
@@ -461,6 +551,7 @@ def make_help_dropdown() -> PageMenuDropdown:
 
 def make_up_link(breadcrumb: Breadcrumb) -> PageMenuDropdown:
     parent_item = breadcrumb[-2]
+    assert parent_item.url is not None
     return PageMenuDropdown(
         name="dummy",
         title="dummy",
@@ -469,8 +560,8 @@ def make_up_link(breadcrumb: Breadcrumb) -> PageMenuDropdown:
                 title=_("Dummy"),
                 entries=[
                     PageMenuEntry(
-                        title=parent_item.title,
-                        icon_name="up",
+                        title=str(parent_item.title),
+                        icon_name=DynamicIconName("up"),
                         item=make_simple_link(parent_item.url),
                         name="up",
                         is_list_entry=False,
@@ -490,10 +581,8 @@ def make_checkbox_selection_topic(selection_key: str, is_enabled: bool = True) -
             PageMenuEntry(
                 name="checkbox_selection",
                 title=_("Select all checkboxes"),
-                icon_name="toggle_on" if is_selected else "toggle_off",
-                item=make_javascript_link(
-                    "cmk.selection.toggle_all_rows(cmk.utils.querySelectorID('main_page_content'));"
-                ),
+                icon_name=DynamicIconName("toggle_on" if is_selected else "toggle_off"),
+                item=make_click_action_link(ClickAction(action="toggle_all_rows")),
                 is_enabled=is_enabled,
             ),
         ],
@@ -506,7 +595,7 @@ def make_simple_form_page_menu(
     form_name: str | None = None,
     button_name: str | None = None,
     save_title: str | None = None,
-    save_icon: str = "save",
+    save_icon: DynamicIconName = DynamicIconName("save"),
     save_is_enabled: bool = True,
     add_cancel_link: bool = False,
     cancel_url: str | None = None,
@@ -545,7 +634,7 @@ def _make_form_save_link(
     form_name: str,
     button_name: str,
     save_title: str | None = None,
-    save_icon: str = "save",
+    save_icon: DynamicIconName = DynamicIconName("save"),
     save_is_enabled: bool = True,
 ) -> PageMenuEntry:
     return PageMenuEntry(
@@ -564,11 +653,10 @@ def _make_form_cancel_link(breadcrumb: Breadcrumb, cancel_url: str | None) -> Pa
         if not breadcrumb or len(breadcrumb) < 2 or not breadcrumb[-2].url:
             raise ValueError("Can not create back link for this page")
         cancel_url = breadcrumb[-2].url
-    assert cancel_url is not None
 
     return PageMenuEntry(
         title=_("Cancel"),
-        icon_name="cancel",
+        icon_name=DynamicIconName("cancel"),
         item=make_simple_link(cancel_url),
         is_shortcut=True,
         is_suggested=True,
@@ -636,7 +724,7 @@ class PageMenuRenderer:
 
         if dropdown.any_show_more_entries:
             html.open_div(class_=["more_container"])
-            html.more_button(id_, dom_levels_up=2)
+            html.more_button(id_, dom_levels_up=2, show_mode=user.show_mode)
             html.close_div()
 
         for topic in dropdown.topics:
@@ -716,7 +804,50 @@ class PageMenuRenderer:
         html.close_td()
 
     def _javascript(self) -> None:
-        html.javascript("cmk.page_menu.toggle_navigation_page_menu_entry();")
+        html.call_ts_function(function_name="toggle_navigation_page_menu_entry")
+
+
+def _toggle_popup_action(entry: PageMenuEntry) -> ClickAction:
+    return ClickAction(
+        action="page_menu_toggle_popup", arguments={"popup_id": "popup_%s" % entry.name}
+    )
+
+
+def _vue_event_action(item: PageMenuVue) -> ClickAction:
+    return ClickAction(action="dispatch_custom_event", arguments={"name": item.component_name})
+
+
+def _render_entry_content(icon: StaticIcon | DynamicIcon, title: str) -> HTML:
+    with output_funnel.plugged():
+        if isinstance(icon, StaticIcon):
+            html.static_icon(icon)
+        elif not icon:
+            html.static_icon(StaticIcon(IconNames.trans))
+        else:
+            html.dynamic_icon(icon)
+        html.span(title)
+        return HTML(output_funnel.drain(), escape=False)
+
+
+def _show_entry_link(
+    content: HTML,
+    url: str | None,
+    click_action: ClickAction | None,
+    target: str | None,
+    class_: list[str] | None = None,
+    **attrs: HTMLTagAttributeValue,
+) -> None:
+    if url is None:
+        html.action_link(content, click_action=click_action, class_=class_, **attrs)
+        return
+    html.a(
+        content,
+        href=url,
+        target=target,
+        class_=class_,
+        **attrs,
+        **(click_action.data_attributes() if click_action else {}),
+    )
 
 
 class SuggestedEntryRenderer:
@@ -727,19 +858,33 @@ class SuggestedEntryRenderer:
             self._show_link_item(entry, entry.item)
         elif isinstance(entry.item, PageMenuPopup):
             self._show_popup_link_item(entry, entry.item)
+        elif isinstance(entry.item, PageMenuVue):
+            self._show_vue_link_item(entry, entry.item)
         else:
             raise NotImplementedError("Suggestion rendering not implemented for %s" % entry.item)
 
-    def _show_link_item(self, entry: PageMenuEntry, item: PageMenuLink) -> None:
-        self._show_link(
-            entry, url=item.link.url, onclick=item.link.onclick, target=item.link.target
-        )
-
-    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:
+    def _show_vue_link_item(self, entry: PageMenuEntry, item: PageMenuVue) -> None:
         self._show_link(
             entry,
-            url="javascript:void(0)",
-            onclick="cmk.page_menu.toggle_popup(%s)" % json.dumps("popup_%s" % entry.name),
+            url=None,
+            click_action=_vue_event_action(item),
+            target=None,
+            class_=item.class_ if item.class_ else None,
+        )
+
+    def _show_link_item(self, entry: PageMenuEntry, item: PageMenuLink) -> None:
+        self._show_link(
+            entry,
+            url=item.link.url,
+            click_action=item.link.click_action,
+            target=item.link.target,
+        )
+
+    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:  # noqa: ARG002
+        self._show_link(
+            entry,
+            url=None,
+            click_action=_toggle_popup_action(entry),
             target=None,
         )
 
@@ -747,18 +892,18 @@ class SuggestedEntryRenderer:
         self,
         entry: PageMenuEntry,
         url: str | None,
-        onclick: str | None,
+        click_action: ClickAction | None,
         target: str | None,
+        class_: str | None = None,
     ) -> None:
-        html.open_a(
-            href=url,
-            onclick=onclick,
+        _show_entry_link(
+            _render_entry_content(entry.icon_name, entry.shortcut_title or entry.title),
+            url=url,
+            click_action=click_action,
             target=target,
+            class_=[class_ if class_ else "suggestion_link"],
             id_=("menu_suggestion_%s" % entry.name if entry.name else None),
         )
-        html.icon(entry.icon_name or "trans")
-        html.span(entry.shortcut_title or entry.title)
-        html.close_a()
 
 
 class ShortcutRenderer:
@@ -769,19 +914,33 @@ class ShortcutRenderer:
             self._show_link_item(entry, entry.item)
         elif isinstance(entry.item, PageMenuPopup):
             self._show_popup_link_item(entry, entry.item)
+        elif isinstance(entry.item, PageMenuVue):
+            self._show_vue_link_item(entry, entry.item)
         else:
             raise NotImplementedError("Shortcut rendering not implemented for %s" % entry.item)
 
-    def _show_link_item(self, entry: PageMenuEntry, item: PageMenuLink) -> None:
-        self._show_link(
-            entry=entry, url=item.link.url, onclick=item.link.onclick, target=item.link.target
-        )
-
-    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:
+    def _show_vue_link_item(self, entry: PageMenuEntry, item: PageMenuVue) -> None:
         self._show_link(
             entry,
-            url="javascript:void(0)",
-            onclick="cmk.page_menu.toggle_popup(%s)" % json.dumps("popup_%s" % entry.name),
+            url=None,
+            click_action=_vue_event_action(item),
+            target=None,
+            class_=item.class_ if item.class_ else None,
+        )
+
+    def _show_link_item(self, entry: PageMenuEntry, item: PageMenuLink) -> None:
+        self._show_link(
+            entry=entry,
+            url=item.link.url,
+            click_action=item.link.click_action,
+            target=item.link.target,
+        )
+
+    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:  # noqa: ARG002
+        self._show_link(
+            entry,
+            url=None,
+            click_action=_toggle_popup_action(entry),
             target=None,
         )
 
@@ -789,8 +948,9 @@ class ShortcutRenderer:
         self,
         entry: PageMenuEntry,
         url: str | None,
-        onclick: str | None,
+        click_action: ClickAction | None,
         target: str | None,
+        class_: str | None = None,
     ) -> None:
         classes = ["link", "enabled" if entry.is_enabled else "disabled"]
         if entry.is_suggested:
@@ -798,11 +958,11 @@ class ShortcutRenderer:
 
         html.icon_button(
             url=url,
-            onclick=onclick,
+            click_action=click_action,
             title=entry.shortcut_title or entry.title,
             icon=entry.icon_name,
             target=target,
-            class_=[" ".join(classes)],
+            class_=[" ".join(classes + ([class_] if class_ else []))],
             id_=("menu_shortcut_%s" % entry.name if entry.name else None),
         )
 
@@ -815,35 +975,67 @@ class DropdownEntryRenderer:
             self._show_link_item(entry.title, entry.icon_name, entry.item)
         elif isinstance(entry.item, PageMenuPopup):
             self._show_popup_link_item(entry, entry.item)
+        elif isinstance(entry.item, PageMenuVue):
+            self._show_vue_link_item(entry.title, entry.icon_name, entry.item)
+            html.vue_component(
+                component_name=entry.item.component_name,
+                data=asdict(entry.item.data),
+            )
         else:
             raise NotImplementedError("Rendering not implemented for %s" % entry.item)
 
-    def _show_link_item(self, title: str, icon: Icon, item: PageMenuLink) -> None:
-        if item.link.url is not None:
-            url = item.link.url
-            onclick = None
-        else:
-            url = "javascript:void(0)"
-            onclick = item.link.onclick
-
-        self._show_link(url=url, onclick=onclick, target=item.link.target, icon=icon, title=title)
-
-    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:
+    def _show_vue_link_item(
+        self, title: str, icon: StaticIcon | DynamicIcon, item: PageMenuVue
+    ) -> None:
         self._show_link(
-            url="javascript:void(0)",
-            onclick="cmk.page_menu.toggle_popup(%s)" % json.dumps("popup_%s" % entry.name),
+            title=title,
+            icon=icon,
+            url=None,
+            click_action=_vue_event_action(item),
+            target=None,
+        )
+
+    def _show_link_item(
+        self, title: str, icon: StaticIcon | DynamicIcon, item: PageMenuLink
+    ) -> None:
+        click_action = item.link.click_action
+        if item.link.url is not None and item.link.transition is not None:
+            click_action = ClickAction(
+                action="loading_transition",
+                arguments={"template": item.link.transition.value, "title": title},
+            )
+
+        self._show_link(
+            url=item.link.url,
+            click_action=click_action,
+            target=item.link.target,
+            icon=icon,
+            title=title,
+        )
+
+    def _show_popup_link_item(self, entry: PageMenuEntry, item: PageMenuPopup) -> None:  # noqa: ARG002
+        self._show_link(
+            url=None,
+            click_action=_toggle_popup_action(entry),
             target=None,
             icon=entry.icon_name,
             title=entry.title,
         )
 
     def _show_link(
-        self, url: str, onclick: str | None, target: str | None, icon: Icon, title: str
+        self,
+        url: str | None,
+        click_action: ClickAction | None,
+        target: str | None,
+        icon: StaticIcon | DynamicIcon,
+        title: str,
     ) -> None:
-        html.open_a(href=url, onclick=onclick, target=target)
-        html.icon(icon or "trans")
-        html.span(title)
-        html.close_a()
+        _show_entry_link(
+            _render_entry_content(icon, title),
+            url=url,
+            click_action=click_action,
+            target=target,
+        )
 
 
 # TODO: Cleanup all calls using title and remove the argument
@@ -851,7 +1043,7 @@ def search_form(title: str | None = None, mode: str | None = None, default_value
     with html.form_context("search", add_transid=False):
         if title:
             html.write_text_permissive(title + " ")
-        html.text_input("search", size=32, default_value=default_value)
+        html.text_input(varname="search", size=32, default_value=default_value)
         html.hidden_fields()
         if mode:
             html.hidden_field("mode", mode, add_var=True)
@@ -864,27 +1056,33 @@ def search_form(title: str | None = None, mode: str | None = None, default_value
 def inpage_search_form(mode: str | None = None, default_value: str = "") -> None:
     form_name = "inpage_search_form"
     reset_button_id = "%s_reset" % form_name
-    was_submitted = request.get_ascii_input("filled_in") == form_name
+    was_submitted = bool(get_search_expression())
     with html.form_context(form_name, add_transid=False):
         html.text_input(
-            "search",
+            varname="search",
             size=32,
             default_value=default_value,
             placeholder=_("Find on this page ..."),
-            required=True,
             title="",
         )
-        html.hidden_fields()
         if mode:
             html.hidden_field("mode", mode, add_var=True)
-        reset_url = request.get_ascii_input_mandatory(
-            "reset_url", makeuri(request, [], delvars=["filled_in", "search"])
-        )
+        default_reset_url = makeuri(request, [], delvars=["filled_in", "search"])
+        reset_url = request.get_ascii_input_mandatory("reset_url", default_reset_url)
+        if not is_allowed_url(reset_url):
+            reset_url = default_reset_url
         html.hidden_field("reset_url", reset_url, add_var=True)
+        html.form_vars.append("submit")  # prevent hidden_fields() from re-emitting it
+        html.hidden_fields()
         html.buttonlink(reset_url, "", obj_id=reset_button_id, title=_("Reset"))
         html.button("submit", "", cssclass="submit", help_=_("Apply"))
-    html.javascript(
-        f"cmk.page_menu.inpage_search_init({json.dumps(reset_button_id)}, {json.dumps(was_submitted)})"
+    html.call_ts_function(
+        function_name="inpage_search_init",
+        arguments={
+            "reset_button_id": reset_button_id,
+            "was_submitted": was_submitted,
+            "reset_url": reset_url,
+        },
     )
 
 
@@ -904,6 +1102,12 @@ class PageMenuPopupsRenderer:
             self._show_popup(entry)
         html.close_div()
 
+        for vue_item in menu.hidden_vue_items:
+            html.vue_component(
+                component_name=vue_item.component_name,
+                data=asdict(vue_item.data),
+            )
+
     def _show_popup(self, entry: PageMenuEntry) -> None:
         assert isinstance(entry.item, PageMenuPopup)
 
@@ -920,11 +1124,10 @@ class PageMenuPopupsRenderer:
 
         html.open_div(class_="head")
         html.h3(entry.title)
-        html.a(
-            html.render_icon("close"),
-            class_="close_popup",
-            href="javascript:void(0)",
-            onclick="cmk.page_menu.close_popup(this)",
+        html.action_link(
+            html.render_static_icon(StaticIcon(IconNames.close)),
+            click_action=ClickAction(action="page_menu_close_popup"),
+            class_=["close_popup"],
         )
         html.close_div()
 
@@ -941,11 +1144,6 @@ class PageMenuPopupsRenderer:
         html.write_html(entry.item.content)
         html.close_div()
         html.close_div()
-
-        if isinstance(entry.item, PageMenuSidePopup):
-            html.final_javascript(
-                "cmk.page_menu.side_popup_add_simplebar_scrollbar(%s);" % json.dumps(popup_id)
-            )
 
 
 def doc_reference_to_page_menu(

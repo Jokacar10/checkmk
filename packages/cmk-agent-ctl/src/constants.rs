@@ -13,11 +13,41 @@ pub const CERT_RSA_KEY_SIZE: u32 = 4096;
 pub const CMK_AGENT_USER: &str = "cmk-agent";
 #[cfg(unix)]
 pub const UNIX_AGENT_SOCKET: &str = "/run/check-mk-agent.socket";
+#[cfg(windows)]
+pub const CMK_UPDATE_AGENT_CMD: &str = "check_mk_agent.exe";
+#[cfg(unix)]
+pub const CMK_UPDATE_AGENT_CMD: &str = "cmk-update-agent";
+/// The plugin of the Windows agent that `check_mk_agent.exe updater` runs
+/// (`kAgentUpdaterPython` in `agents/wnx`).
+#[cfg(windows)]
+pub const PYTHON_UPDATER_PLUGIN: &str = "cmk_update_agent.checkmk.py";
 
 // FILES
 pub const PRE_CONFIGURED_CONNECTIONS_FILE: &str = "pre_configured_connections.json";
+pub const TRUSTED_CAS_FILE: &str = "trusted_cas.json";
 pub const REGISTRY_FILE: &str = "registered_connections.json";
 pub const CONFIG_FILE: &str = "cmk-agent-ctl.toml";
+// Agent updates. Baked next to CONFIG_FILE, but a separate artifact because two
+// bakery plugins cannot write one file.
+pub const UPDATER_CONFIG_FILE: &str = "cmk-agent-ctl-update.toml";
+pub const UPDATER_STATE_FILE: &str = "agent-update-state.json";
+/// Written by the Python agent updater, read by the migration from it.
+pub const PYTHON_UPDATER_STATE_FILE: &str = "cmk-update-agent.state";
+/// The outcome of one run of the privileged install step, written by it and
+/// read by the controller. Linux only: no other platform has that step.
+#[cfg(unix)]
+pub const INSTALL_RESULT_FILE: &str = "agent-install-result.json";
+/// Directory holding a verified agent package until the installer has taken it.
+pub const UPDATER_PACKAGE_DIR: &str = "update";
+#[cfg(unix)]
+pub const LOG_FILE: &str = "cmk-agent-ctl.log";
+#[cfg(unix)]
+pub const AGENT_INFO_FILE: &str = "agent_info.json";
+#[cfg(windows)]
+pub const AGENT_INFO_FILE: &str = "checkmk.dat";
+/// The only platform the Windows agent package is baked for.
+#[cfg(windows)]
+pub const WINDOWS_PLATFORM: &str = "windows_msi";
 
 // ENVIRONMENT
 #[cfg(windows)]
@@ -30,9 +60,26 @@ pub const ENV_LOG_TO_FILE: &str = "CMK_AGENT_CTL_LOG_TO_FILE";
 pub const WIN_AGENT_HOME_DIR: &str = "\\checkmk\\agent";
 
 // ENV VARS
+/// Names the root-owned update configuration of `install-agent`.
+///
+/// The installer unit sets it. The path must come from the unit and not from
+/// the install request, which the agent user writes: the file it names decides
+/// what root is willing to install.
+#[cfg(unix)]
+pub const ENV_UPDATE_CONFIG: &str = "CMK_AGENT_CTL_UPDATE_CONFIG";
+/// Carries the password of the registration modes. Unlike the command line, the
+/// environment of a process is not readable by other users.
+pub const ENV_REGISTRATION_PASSWORD: &str = "CMK_AGENT_CTL_REGISTRATION_PASSWORD";
 pub const ENV_HOME_DIR: &str = "DEBUG_HOME_DIR";
 pub const ENV_MAX_CONNECTIONS: &str = "DEBUG_MAX_CONNECTIONS";
 pub const ENV_CONNECTION_TIMEOUT: &str = "DEBUG_CONNECTION_TIMEOUT";
+/// Set for tests only: the update thread of the daemon runs its first cycle at
+/// once instead of after a random delay.
+pub const ENV_NO_UPDATE_START_DELAY: &str = "DEBUG_NO_UPDATE_START_DELAY";
+/// Set for tests only: the update thread of the daemon runs no cycle at all, so
+/// that only an explicit `update` installs a package. Only an explicit `update`
+/// then confirms an install as well.
+pub const ENV_NO_UPDATE_THREAD: &str = "DEBUG_NO_UPDATE_THREAD";
 #[cfg(windows)]
 pub const ENV_PROGRAM_DATA: &str = "ProgramData";
 
@@ -46,11 +93,18 @@ pub const MIN_WIN_VERSION_MAJOR: u64 = 6;
 pub const MIN_WIN_VERSION_MINOR: u64 = 1;
 
 // Log Rotation default parameters
-#[cfg(windows)]
 pub mod log {
     use flexi_logger::{Cleanup, Criterion, Naming};
     pub const FILE_MAX_SIZE: Criterion = Criterion::Size(500000);
+    #[cfg(windows)]
     pub const FILE_NAMING: Naming = Naming::Numbers;
+    /// The empty infix keeps the current file at its plain name. `Naming::Numbers`
+    /// would write to `cmk-agent-ctl_rCURRENT.log`.
+    #[cfg(unix)]
+    pub const FILE_NAMING: Naming = Naming::TimestampsCustomFormat {
+        current_infix: Some(""),
+        format: "r%Y-%m-%d_%H-%M-%S",
+    };
     pub const FILE_CLEANUP: Cleanup = Cleanup::KeepLogFiles(5);
 }
 

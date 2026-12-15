@@ -6,7 +6,7 @@
 import { fireEvent, render, screen } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormConditionChoices from '@/form/components/forms/FormConditionChoices'
+import FormConditionChoices from '@/form/private/forms/FormConditionChoices'
 
 const validators: FormSpec.Validator[] = [
   {
@@ -65,7 +65,8 @@ test('FormConditionChoices shows backendValidation', async () => {
   })
 
   screen.getByText('some message')
-  await screen.findByText('Condition 1')
+
+  await screen.findByLabelText('Condition 1')
 })
 
 test('FormConditionChoices shows required', async () => {

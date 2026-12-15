@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -23,8 +25,9 @@ PiggybackTimeSettings = Sequence[tuple[_HostCondition, _KeyName, _Value]]
 
 
 # 'parse_' is a bit much here. We don't parse everything (yet).
-def parse_flattened_piggyback_time_settings(
-    source_host_name: str, rule: Mapping[str, HopeForTheBest]
+def parse_flattened_piggyback_time_settings(  # type: ignore[explicit-any]
+    source_host_name: str,
+    rule: Mapping[str, HopeForTheBest],
 ) -> PiggybackTimeSettings:
     """This rule is a first match rule.
 
@@ -80,7 +83,7 @@ def parse_flattened_piggyback_time_settings(
 
 
 @lru_cache(maxsize=128)
-def _compile(pattern: str) -> re.Pattern:
+def _compile(pattern: str) -> re.Pattern:  # type: ignore[misc]
     """Compile a regular expression pattern and cache the result.
 
     Caching by the re module is limited to 512 entries.

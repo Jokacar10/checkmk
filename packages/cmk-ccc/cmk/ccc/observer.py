@@ -8,7 +8,7 @@ import itertools
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from logging import DEBUG, Logger
-from typing import Any, Final
+from typing import Any, Final, override
 
 __all__ = [
     "ABCResourceObserver",
@@ -36,19 +36,23 @@ class ABCResourceObserver(abc.ABC):
     def check_resources(self, hint: str | None) -> None:
         """hint should provide reasonable additional information useful for analysis.
         Good examples are hostname, service name or raw command."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def config_has_changed(self) -> None:
-        pass
+        return
 
     def _context(self) -> str:
         return f'[cycle {self._num_check_cycles}, host "{self._hint}"]'
 
     def _warning(self, message: str) -> None:
-        self._logger.warning("%s %s", self._context(), message)
+        self._logger.warning(
+            "%(context)s %(message)s", {"context": self._context(), "message": message}
+        )
 
     def _error(self, message: str) -> None:
-        self._logger.error("%s %s", self._context(), message)
+        self._logger.error(
+            "%(context)s %(message)s", {"context": self._context(), "message": message}
+        )
 
     def _verbose_output_enabled(self) -> bool:
         return self._logger.isEnabledFor(DEBUG)
@@ -148,9 +152,11 @@ class FetcherMemoryObserver(AbstractMemoryObserver):
     ) -> None:
         super().__init__(logger, allowed_growth, get_vm_size, config_cache_dump_sizes)
 
+    @override
     def _context(self) -> str:
         return f'[cycle {self._num_check_cycles}, command "{self._hint}"]'
 
+    @override
     def check_resources(self, hint: str | None, verbose: bool = True) -> None:
         self._register_check(hint)
 
@@ -159,7 +165,7 @@ class FetcherMemoryObserver(AbstractMemoryObserver):
                 self._log_verbose_info()
             sys.exit(14)
 
-    def _log_verbose_info(self):
+    def _log_verbose_info(self) -> None:
         self._print_global_memory_usage()
         self._error(
             "memory usage increased from %s to %s, exiting"
@@ -181,10 +187,10 @@ def _total_size(o: object) -> int:
     Automatically finds the contents of the following builtin containers and
     their subclasses:  tuple, list, dict, set and frozenset.
     """
-    all_handlers: dict[type[Any], Callable[[Any], Iterator[object]]] = {
+    all_handlers: dict[type[Any], Callable[[Any], Iterator[object]]] = {  # type: ignore[explicit-any]
         tuple: iter,
         list: iter,
-        dict: lambda d: itertools.chain.from_iterable(d.items()),
+        dict: lambda d: (*it for it in d.items()),
         set: iter,
         frozenset: iter,
     }

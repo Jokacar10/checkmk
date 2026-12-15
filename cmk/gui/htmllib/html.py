@@ -3,9 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+
 
 import contextlib
+import dataclasses
 import json
 import pprint
 import re
@@ -13,40 +15,39 @@ import time
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Any
 
 from flask import current_app, session
 
 import cmk.ccc.version as cmk_version
 import cmk.utils.paths
-from cmk.gui import log, utils
-from cmk.gui.config import active_config
+from cmk.gui import hooks, log
 from cmk.gui.ctx_stack import request_local_attr
+from cmk.gui.dynamic_icon import resolve_icon_name
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.http import Request
-from cmk.gui.i18n import _
-from cmk.gui.logged_in import user
+from cmk.gui.i18n import _, get_current_language
 from cmk.gui.page_menu_entry import enable_page_menu_entry
 from cmk.gui.theme import Theme
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import (
-    Choice,
-    ChoiceGroup,
-    ChoiceId,
-    ChoiceText,
-    CSSSpec,
-    GroupedChoices,
-    Icon,
-)
-from cmk.gui.utils import escaping
-from cmk.gui.utils.html import HTML
+from cmk.gui.type_defs import ChoiceGroup, GroupedChoices
+from cmk.gui.utils.dataclasses import asdict_strip_none
+from cmk.gui.utils.doc_reference_urls import doc_reference_url
+from cmk.gui.utils.misc import gen_id
 from cmk.gui.utils.output_funnel import OutputFunnel
 from cmk.gui.utils.popups import PopupMethod
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import doc_reference_url, DocReference, requested_file_name
 from cmk.gui.utils.user_errors import user_errors
+from cmk.shared_typing.icon import DynamicIconAppProps, StaticIconAppProps
+from cmk.web.utils import escaping
+from cmk.web.utils.choices import Choice, ChoiceId, ChoiceText
+from cmk.web.utils.confirm_links import ConfirmLink
+from cmk.web.utils.doc_references import DocReference, DocReferenceUtm
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, IconSizes, StaticIcon
+from cmk.web.utils.urls import requested_file_name
 
-from .generator import HTMLWriter
+from .generator import ClickAction, HTMLWriter, TSFunctionCall
 from .tag_rendering import (
     HTMLContent,
     HTMLTagAttributes,
@@ -56,19 +57,53 @@ from .tag_rendering import (
     render_end_tag,
     render_start_tag,
 )
-from .type_defs import RequireConfirmation
+from .type_defs import CSSSpec, RequireConfirmation
 
 
 class _Manifest(typing.NamedTuple):
     main: str
     main_stylesheets: list[str]
+    nav_sidebar: str
+    nav_sidebar_stylesheets: list[str]
     stage1: str
 
 
-def inject_js_profiling_code():
-    return active_config.inject_js_profiling_code or html.request.has_var(
-        "inject_js_profiling_code"
-    )
+@lru_cache(maxsize=1)
+def _load_vue_manifest() -> _Manifest:
+    base = cmk.utils.paths.web_dir / "htdocs/cmk-frontend-vue"
+    with (base / ".manifest.json").open() as fo:
+        manifest = json.load(fo)
+
+    main = f"cmk-frontend-vue/{manifest['src/main.ts']['file']}"
+    main_stylesheets = _collect_stylesheets(manifest, "src/main.ts")
+    nav_sidebar = f"cmk-frontend-vue/{manifest['src/nav_sidebar.ts']['file']}"
+    nav_sidebar_stylesheets = _collect_stylesheets(manifest, "src/nav_sidebar.ts")
+    stage1 = f"cmk-frontend-vue/{manifest['src/stage1.ts']['file']}"
+    return _Manifest(main, main_stylesheets, nav_sidebar, nav_sidebar_stylesheets, stage1)
+
+
+def _collect_stylesheets(
+    manifest: Mapping[str, Any], entry_key: str, _seen: set[str] | None = None
+) -> list[str]:
+    """Recursively walk the import graph to collect every stylesheet.
+
+    An entry's "css" only lists the stylesheets of its own chunk. CSS
+    emitted for statically imported (shared) chunks lives under those
+    chunks' own manifest entries. Dependencies come first so shared/base
+    styles load before entry specific overrides.
+    """
+    seen = _seen if _seen is not None else set()
+    if entry_key in seen:
+        return []
+    seen.add(entry_key)
+    entry = manifest[entry_key]
+    stylesheets: list[str] = []
+    for imported in entry.get("imports", []):
+        stylesheets += _collect_stylesheets(manifest, imported, seen)
+    for stylesheet in entry.get("css", []):
+        if stylesheet not in stylesheets:
+            stylesheets.append(stylesheet)
+    return stylesheets
 
 
 EncType = typing.Literal[
@@ -76,6 +111,18 @@ EncType = typing.Literal[
     "application/x-www-form-urlencoded",
     "multipart/form-data",
 ]
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DropHandler:
+    """Handles dropping an element moved by an element dragger
+
+    The handler is implemented under the same name in ``drop_handlers`` in
+    packages/cmk-frontend/src/js/modules/callable_functions.ts.
+    """
+
+    name: typing.Literal["listof_drop_handler", "url_drop_handler"]
+    arguments: Mapping[str, str]
 
 
 class HTMLGenerator(HTMLWriter):
@@ -91,41 +138,44 @@ class HTMLGenerator(HTMLWriter):
         self._logger = log.logger.getChild("html")
         self._header_sent = False
         self._body_classes = ["main"]
+        self._main_navigation_open = False
+        self._inject_profiling_code = False
         self.have_help = False
 
         # Forms
         self.form_name: str | None = None
         self.form_vars: list[str] = []
         self.form_has_submit_button: bool = False
+        self.form_header_open: bool = False
+        self.form_section_open: bool = False
 
         self.request = request
 
-    @property
-    def screenshotmode(self) -> bool:
+    def _screenshotmode(self, default: bool) -> bool:
         """Enabling the screenshot mode omits the fancy background and makes it white instead."""
-        return bool(self.request.var("screenshotmode", "1" if active_config.screenshotmode else ""))
+        return bool(self.request.var("screenshotmode", "1" if default else ""))
 
     def set_focus(self, varname: str) -> None:
-        self.final_javascript(
-            f"cmk.utils.set_focus_by_name({json.dumps(self.form_name)}, {json.dumps(varname)})"
+        self.call_ts_function(
+            function_name="set_focus_by_name",
+            arguments={"form_name": self.form_name, "field_name": varname},
         )
 
     def set_focus_by_id(self, dom_id: str) -> None:
-        self.final_javascript("cmk.utils.set_focus_by_id(%s)" % (json.dumps(dom_id)))
+        self.call_ts_function(function_name="set_focus_by_id", arguments={"dom_id": dom_id})
 
     def immediate_browser_redirect(self, secs: float, url: str) -> None:
-        self.javascript(f"cmk.utils.set_reload({secs}, '{url}');")
+        self.call_ts_function(function_name="set_reload", arguments={"secs": secs, "url": url})
 
     def add_body_css_class(self, cls: str) -> None:
         self._body_classes.append(cls)
 
     def reload_whole_page(self, url: str | None = None) -> None:
         if not self.request.has_var("_ajaxid"):
-            return self.final_javascript("cmk.utils.reload_whole_page(%s)" % json.dumps(url))
-        return None
+            self.call_ts_function(function_name="reload_whole_page", arguments={"url": url})
 
     def show_localization_hint(self) -> None:
-        url = "wato.py?mode=edit_configvar&varname=user_localizations"
+        url = "global_settings.py?varname=user_localizations"
         self._write(
             self._render_message(
                 HTMLWriter.render_sup("*")
@@ -133,9 +183,9 @@ class HTMLGenerator(HTMLWriter):
                     _(
                         "These texts may be localized depending on the users' "
                         "language. You can configure the localizations "
-                        "<a href='%s'>in the global settings</a>."
+                        "<a href='%(url)s'>in the global settings</a>."
                     )
-                    % url,
+                    % {"url": url},
                     escape_links=False,
                 ),
                 "message",
@@ -167,7 +217,9 @@ class HTMLGenerator(HTMLWriter):
         help_text = HTML.without_escaping(self.resolve_help_text_macros(stripped))
 
         self.enable_help_toggle()
-        inner_html: HTML = HTMLWriter.render_div(self.render_icon("info"), class_="info_icon")
+        inner_html: HTML = HTMLWriter.render_div(
+            self.render_static_icon(StaticIcon(IconNames.info)), class_="info_icon"
+        )
         inner_html += HTMLWriter.render_div(help_text, class_="help_text")
         return HTMLWriter.render_div(inner_html, class_="help")
 
@@ -181,7 +233,13 @@ class HTMLGenerator(HTMLWriter):
             for match in matches:
                 try:
                     doc_ref: DocReference = DocReference(match[1])
-                    urls.append(doc_reference_url(doc_ref=doc_ref))
+                    urls.append(
+                        doc_reference_url(
+                            get_current_language(),
+                            DocReferenceUtm(campaign="inline_help", content="unknown.htmllib.html"),
+                            doc_ref=doc_ref,
+                        )
+                    )
                 except ValueError:
                     urls.append(None)
 
@@ -209,18 +267,29 @@ class HTMLGenerator(HTMLWriter):
             render_start_tag(
                 "link",
                 rel="shortcut icon",
-                href=theme.url("images/favicon.ico"),
+                href=theme.favicon(),
                 type_="image/ico",
                 close_tag=True,
             )
         )
 
-    def _head(self, title: str, javascripts: Sequence[str] | None = None) -> None:
+    def _head(
+        self,
+        title: str,
+        javascripts: Sequence[str] | None = None,
+        *,
+        inject_js_profiling_code: bool,
+        load_frontend_vue: str,
+        custom_style_sheet: str | None,
+    ) -> None:
         javascripts = javascripts if javascripts else []
 
         self.open_head()
-        if inject_js_profiling_code():
-            self._inject_profiling_code()
+        if inject_js_profiling_code or self.request.has_var("inject_js_profiling_code"):
+            self._inject_profiling_code = True
+            self.javascript_file(
+                HTMLGenerator._append_cache_busting_query("js/tracking_entry_min.js")
+            )
 
         self.default_html_headers()
         self.title(title)
@@ -231,16 +300,13 @@ class HTMLGenerator(HTMLWriter):
         if self.link_target:
             self.base(target=self.link_target)
 
-        font_css_filepath = "themes/facelift/fonts_inter.css"
-        css_filepath = theme.url("theme.css")
+        css_filepath = theme.css()
 
         if current_app.debug and not current_app.testing:
             HTMLGenerator._verify_file_exists_in_web_dirs(css_filepath)
-            HTMLGenerator._verify_file_exists_in_web_dirs(font_css_filepath)
-        self.stylesheet(HTMLGenerator._append_cache_busting_query(font_css_filepath))
         self.stylesheet(HTMLGenerator._append_cache_busting_query(css_filepath))
 
-        self._add_custom_style_sheet()
+        self._add_custom_style_sheet(custom_style_sheet)
 
         # Load all scripts
         for js in javascripts:
@@ -250,76 +316,64 @@ class HTMLGenerator(HTMLWriter):
                 HTMLGenerator._verify_file_exists_in_web_dirs(js_filepath)
             self.javascript_file(js_url)
 
-        self._inject_vue_frontend()
+        self._inject_vue_frontend(load_frontend_vue)
 
-        self.set_js_csrf_token()
+        self.set_csrf_token_meta()
 
         if self.browser_reload != 0.0:
-            self.javascript(f"cmk.utils.set_reload({self.browser_reload})")
+            self.meta(name="cmk-browser-reload", content=str(self.browser_reload))
 
         self.close_head()
 
-    @lru_cache
-    def _load_vue_manifest(self) -> _Manifest:
-        base = cmk.utils.paths.web_dir / "htdocs/cmk-frontend-vue"
-        with (base / ".manifest.json").open() as fo:
-            manifest = json.load(fo)
-
-        main = f"cmk-frontend-vue/{manifest['src/main.ts']['file']}"
-        main_stylesheets = manifest["src/main.ts"]["css"]
-        stage1 = f"cmk-frontend-vue/{manifest['src/stage1.ts']['file']}"
-        return _Manifest(main, main_stylesheets, stage1)
-
-    def _inject_vue_frontend(self):
-        manifest = self._load_vue_manifest()
-        if active_config.load_frontend_vue == "inject":
+    def _inject_vue_frontend(self, load_frontend_vue: str) -> None:
+        manifest = _load_vue_manifest()
+        if load_frontend_vue == "inject":
             # stage1 will try to load the hot reloading files. if this fails,
             # an error will be shown and the fallback files will be loaded.
             self.js_entrypoint(
-                json.dumps({"fallback": [manifest.main]}),
+                json.dumps({"fallback": [manifest.nav_sidebar, manifest.main]}),
                 type_="cmk-entrypoint-vue-stage1",
             )
             self.javascript_file(manifest.stage1)
         else:
             # production setup
+            # The navigation and sidebar live in their own small bundle so they
+            # can be registered without waiting for the large `main` bundle to
+            # download and execute. Inject it first.
+            # Both stylesheet lists are resolved transitively over the import
+            # graph and therefore both contain the shared chunk's CSS. Dedupe
+            # across the two injections so a shared stylesheet is linked once,
+            # keeping its earlier (nav_sidebar) cascade position.
+            injected: set[str] = set()
+            self.javascript_file(manifest.nav_sidebar, type_="module", async_=True)
             self.javascript_file(manifest.main, type_="module")
-            for stylesheet in manifest.main_stylesheets:
+            for stylesheet in (*manifest.nav_sidebar_stylesheets, *manifest.main_stylesheets):
+                if stylesheet in injected:
+                    continue
+                injected.add(stylesheet)
                 self.stylesheet(f"cmk-frontend-vue/{stylesheet}")
 
-    def _inject_profiling_code(self):
-        self.javascript("const startTime = Date.now();")
-        # A lambda, so it will get evaluated at the end of the request, not the beginning.
-        self.final_javascript(
-            lambda: f"""
-                const generationDuration = {round((time.monotonic() - self.request.started) * 1000, 0)};
-                const currentUrl = window.location.pathname + window.location.search;
-                document.addEventListener(
-                    'DOMContentLoaded',
-                    function() {{
-                        activate_tracking(currentUrl, startTime, generationDuration);
-                    }}
-                );
-            """
+    def _write_profiling_data(self) -> None:
+        self.js_entrypoint(
+            json.dumps(
+                {"generation_duration": round((time.monotonic() - self.request.started) * 1000, 0)}
+            ),
+            type_="application/json",
+            id_="cmk_tracking_data",
         )
-        self.javascript_file(HTMLGenerator._append_cache_busting_query("js/tracking_entry_min.js"))
 
-    def set_js_csrf_token(self) -> None:
+    def set_csrf_token_meta(self) -> None:
         # session is LocalProxy, only on access it is None, so we cannot test on 'is None'
         if not hasattr(session, "session_info"):
             return
-        self.javascript(
-            "var global_csrf_token = %s;" % (json.dumps(session.session_info.csrf_token))
-        )
+        self.meta(name="cmk-csrf-token", content=session.session_info.csrf_token)
 
-    def _add_custom_style_sheet(self) -> None:
+    def _add_custom_style_sheet(self, custom_style_sheet: str | None) -> None:
         for css in HTMLGenerator._plugin_stylesheets():
             self._write('<link rel="stylesheet" type="text/css" href="css/%s">\n' % css)
 
-        if active_config.custom_style_sheet:
-            self._write(
-                '<link rel="stylesheet" type="text/css" href="%s">\n'
-                % active_config.custom_style_sheet
-            )
+        if custom_style_sheet:
+            self._write('<link rel="stylesheet" type="text/css" href="%s">\n' % custom_style_sheet)
 
     @staticmethod
     def _plugin_stylesheets() -> Iterable[str]:
@@ -349,30 +403,52 @@ class HTMLGenerator(HTMLWriter):
     def html_head(
         self,
         title: str,
-        main_javascript: str = "main",
-        force: bool = False,
+        *,
+        lang: str,
+        inject_js_profiling_code: bool,
+        load_frontend_vue: str,
+        custom_style_sheet: str | None,
     ) -> None:
-        javascript_files = [main_javascript]
-        if force or not self._header_sent:
+        if not self._header_sent:
             self.write_html(HTML.without_escaping("<!DOCTYPE HTML>\n"))
-            self.open_html()
-            self._head(title, javascript_files)
+            self.open_html(lang=lang)
+            self._head(
+                title,
+                ["main"],
+                inject_js_profiling_code=inject_js_profiling_code,
+                load_frontend_vue=load_frontend_vue,
+                custom_style_sheet=custom_style_sheet,
+            )
             self._header_sent = True
 
     def body_start(
         self,
         title: str = "",
-        main_javascript: Literal["main", "side"] = "main",
-        force: bool = False,
+        *,
+        lang: str,
+        inject_js_profiling_code: bool,
+        load_frontend_vue: str,
+        custom_style_sheet: str | None,
+        screenshotmode: bool,
+        inline_help_as_text: bool,
     ) -> None:
-        self.html_head(title, main_javascript, force)
-        self.open_body(class_=self._get_body_css_classes(), data_theme=theme.get())
+        self.html_head(
+            title,
+            lang=lang,
+            inject_js_profiling_code=inject_js_profiling_code,
+            load_frontend_vue=load_frontend_vue,
+            custom_style_sheet=custom_style_sheet,
+        )
+        self.open_body(
+            class_=self._get_body_css_classes(screenshotmode, inline_help_as_text),
+            data_theme=theme.get(),
+        )
 
-    def _get_body_css_classes(self) -> list[str]:  # TODO: Sequence!
+    def _get_body_css_classes(self, screenshotmode: bool, inline_help_as_text: bool) -> list[str]:
         classes = self._body_classes[:]
-        if self.screenshotmode:
+        if self._screenshotmode(screenshotmode):
             classes += ["screenshotmode"]
-        if user.inline_help_as_text:
+        if inline_help_as_text:
             classes += ["inline_help_as_text"]
         return classes
 
@@ -395,8 +471,12 @@ class HTMLGenerator(HTMLWriter):
     def body_end(self) -> None:
         if self.have_help:
             enable_page_menu_entry(self, "inline_help")
-        self.write_final_javascript()
-        self.javascript("cmk.visibility_detection.initialize();")
+        if self._inject_profiling_code:
+            self._write_profiling_data()
+        if self._main_navigation_open:
+            hooks.call("content-area-ended")
+            self.close_div()  # #content_area
+            self._main_navigation_open = False
         self.close_body()
         self.close_html()
 
@@ -406,26 +486,28 @@ class HTMLGenerator(HTMLWriter):
         name: str,
         action: str | None = None,
         method: str = "GET",
-        onsubmit: str | None = None,
+        *,
         add_transid: bool = True,
         require_confirmation: RequireConfirmation | None = None,
         confirm_on_leave: bool = False,
         only_close: bool = False,
+        ts_function: TSFunctionCall | None = None,
     ) -> typing.Iterator[None]:
         html.begin_form(
             name=name,
             action=action,
             method=method,
-            onsubmit=onsubmit,
             add_transid=add_transid,
             require_confirmation=require_confirmation,
             confirm_on_leave=confirm_on_leave,
+            ts_function=ts_function,
         )
 
         try:
             yield
         finally:
             if only_close:
+                html.end_form_table()
                 html.close_form()
             else:
                 html.end_form()
@@ -435,11 +517,16 @@ class HTMLGenerator(HTMLWriter):
         name: str,
         action: str | None = None,
         method: str = "GET",
-        onsubmit: str | None = None,
+        *,
         add_transid: bool = True,
         require_confirmation: RequireConfirmation | None = None,
         confirm_on_leave: bool = False,
+        ts_function: TSFunctionCall | None = None,
     ) -> None:
+        """ts_function: Called on the rendered form, e.g. to register a submit handler. Can not
+        be combined with confirm_on_leave, which calls a function on the form, too."""
+        if confirm_on_leave and ts_function:
+            raise ValueError("A form can not call a TS function and confirm leaving it")
         self.form_name = name
         self.form_vars = []
         self.form_has_submit_button = False
@@ -454,29 +541,18 @@ class HTMLGenerator(HTMLWriter):
         enctype: EncType = "multipart/form-data"
 
         if confirm_on_leave:
-            html.open_ts_container(
-                container="form",
-                id_="form_%s" % name,
-                function_name="confirm_on_form_leave",
-                name=name,
-                class_=name,
-                action=action,
-                method=method,
-                onsubmit=onsubmit,
-                data_cmk_form_confirmation=data_cmk_form_confirmation,
-                enctype=enctype if method.lower() == "post" else None,
-            )
-        else:
-            self.open_form(
-                id_="form_%s" % name,
-                name=name,
-                class_=name,
-                action=action,
-                method=method,
-                onsubmit=onsubmit,
-                data_cmk_form_confirmation=data_cmk_form_confirmation,
-                enctype=enctype if method.lower() == "post" else None,
-            )
+            ts_function = TSFunctionCall(function_name="confirm_on_form_leave")
+
+        self.open_form(
+            id_="form_%s" % name,
+            name=name,
+            class_=name,
+            action=action,
+            method=method,
+            data_cmk_form_confirmation=data_cmk_form_confirmation,
+            enctype=enctype if method.lower() == "post" else None,
+            **(ts_function.data_attributes() if ts_function else {}),
+        )
 
         if hasattr(session, "session_info"):
             self.hidden_field("_csrf_token", session.session_info.csrf_token)
@@ -492,8 +568,21 @@ class HTMLGenerator(HTMLWriter):
     def end_form(self) -> None:
         if not self.form_has_submit_button:
             self.input(name="_save", type_="submit", cssclass="hidden_submit")
+        self.end_form_table()
         self.close_form()
         self.form_name = None
+
+    def end_form_table(self) -> None:
+        if not self.form_header_open:
+            return
+        self.form_header_open = False
+        if self.form_section_open:
+            self.close_td()
+            self.close_tr()
+            self.form_section_open = False
+        self.tr(HTMLWriter.render_td("", colspan=2), class_=["bottom"])
+        self.close_tbody()
+        self.close_table()
 
     def in_form(self) -> bool:
         return self.form_name is not None
@@ -511,7 +600,7 @@ class HTMLGenerator(HTMLWriter):
         self.form_vars.append(varname)
 
     # Beware: call this method just before end_form(). It will
-    # add all current non-underscored HTML variables as hiddedn
+    # add all current non-underscored HTML variables as hidden
     # field to the form - *if* they are not used in any input
     # field. (this is the reason why you must not add any further
     # input fields after this method has been called).
@@ -605,6 +694,30 @@ class HTMLGenerator(HTMLWriter):
             )
         )
 
+    def render_loading_button(
+        self,
+        name: str,
+        url: str,
+        label: str,
+        class_: str = "",
+        waiting_message: str | None = None,
+        remove_parent: bool = False,
+    ) -> HTML:
+        return self.render_input(
+            name=name,
+            type_="button",
+            class_="button " + class_,
+            value=label,
+            **ClickAction(
+                action="loading_button",
+                arguments={
+                    "url": url,
+                    "waiting_message": waiting_message or "",
+                    "remove_parent": json.dumps(remove_parent),
+                },
+            ).data_attributes(),
+        )
+
     def render_button(
         self,
         varname: str,
@@ -643,13 +756,13 @@ class HTMLGenerator(HTMLWriter):
             href += "&_transid=%s" % transactions.get()
 
         if not obj_id:
-            obj_id = utils.gen_id()
+            obj_id = gen_id()
 
         # Same API as other elements: class_ can be a list or string/None
         css_classes = ["button", "buttonlink"]
         if class_:
             if not isinstance(class_, list):
-                css_classes.append(class_)
+                css_classes.append(class_)  # type: ignore[unreachable]
             else:
                 css_classes.extend(class_)
 
@@ -662,26 +775,31 @@ class HTMLGenerator(HTMLWriter):
             style=style,
             title=title,
             disabled=disabled,
-            onclick="location.href=%s" % json.dumps(href),
+            **ClickAction(action="follow_url", arguments={"url": href}).data_attributes(),
         )
 
     def empty_icon_button(self) -> None:
-        self._write(HTMLGenerator.render_icon("trans", cssclass="iconbutton trans"))
+        self._write(
+            HTMLGenerator.render_static_icon(
+                StaticIcon(IconNames.trans), css_classes=["iconbutton trans"]
+            )
+        )
 
-    def disabled_icon_button(self, icon: str) -> None:
-        self._write(HTMLGenerator.render_icon(icon, cssclass="iconbutton"))
+    def disabled_icon_button(self, icon: StaticIcon) -> None:
+        self._write(HTMLGenerator.render_static_icon(icon, css_classes=["iconbutton"]))
 
     # TODO: Cleanup to use standard attributes etc.
     def jsbutton(
         self,
         varname: str,
         text: str,
-        onclick: str,
+        *,
         style: str = "",
         cssclass: str | None = None,
         title: str = "",
         disabled: bool = False,
         class_: CSSSpec | None = None,
+        click_action: ClickAction | None = None,
     ) -> None:
         classes = (
             ["button"]
@@ -703,11 +821,11 @@ class HTMLGenerator(HTMLWriter):
             id_=varname,
             class_=classes,
             autocomplete="off",
-            onclick=onclick,
             style=style,
             disabled=disabled_arg,
             value=text,
             title=title,
+            **(click_action.data_attributes() if click_action else {}),
         )
 
     def user_error(self, e: MKUserError, show_as_warning: bool = False) -> None:
@@ -735,6 +853,7 @@ class HTMLGenerator(HTMLWriter):
     # TODO: Try and thin out this method's list of parameters - remove unused ones
     def text_input(
         self,
+        *,
         varname: str,
         default_value: str = "",
         cssclass: str = "text",
@@ -747,13 +866,14 @@ class HTMLGenerator(HTMLWriter):
         autocomplete: str | None = None,
         style: str | None = None,
         type_: str | None = None,
-        oninput: str | None = None,
-        onblur: str | None = None,
         placeholder: str | None = None,
         data_attrs: HTMLTagAttributes | None = None,
         required: bool = False,
         title: str | None = None,
+        ts_function: TSFunctionCall | None = None,
     ) -> None:
+        """submit: ID of the button which is clicked when Enter is pressed in the field
+        ts_function: Called on the rendered input field, e.g. to register an input handler"""
         # Model
         error = user_errors.get(varname)
         value = self.request.get_str_input(varname, default_value)
@@ -764,7 +884,7 @@ class HTMLGenerator(HTMLWriter):
         self.form_vars.append(varname)
 
         if data_attrs is not None:
-            assert all(data_attr_key.startswith("data-") for data_attr_key in data_attrs.keys())
+            assert all(data_attr_key.startswith("data-") for data_attr_key in data_attrs)
 
         # View
         # TODO: Move styling away from py code
@@ -794,17 +914,13 @@ class HTMLGenerator(HTMLWriter):
             "autocomplete": autocomplete,
             "readonly": "true" if read_only else None,
             "value": value,
-            "onblur": onblur,
-            "oninput": oninput,
-            "onkeydown": (
-                ("cmk.forms.textinput_enter_submit(event, %s);" % json.dumps(submit))
-                if submit
-                else None
-            ),
+            # See packages/cmk-frontend/src/js/modules/enter_submit.ts
+            "data_cmk_enter_submit": submit or None,
             "placeholder": placeholder,
             "required": "" if required else None,
             "title": title,
             **(data_attrs or {}),
+            **(ts_function.data_attributes() if ts_function else {}),
         }
 
         if error:
@@ -825,23 +941,24 @@ class HTMLGenerator(HTMLWriter):
         self, content: HTMLContent, status: str, title: str, **attrs: HTMLTagAttributeValue
     ) -> None:
         """Shows a colored badge with text (used on Setup activation page for the site status)"""
-        self.status_label_button(content, status, title, onclick=None, **attrs)
+        self.status_label_button(content, status, title, click_action=None, **attrs)
 
     def status_label_button(
         self,
         content: HTMLContent,
         status: str,
         title: str,
-        onclick: str | None,
+        *,
+        click_action: ClickAction | None = None,
         **attrs: HTMLTagAttributeValue,
     ) -> None:
         """Shows a colored button with text (used in site and customer status snap-ins)"""
         self.div(
             content,
             title=title,
-            class_=["status_label"] + (["button"] if onclick else []) + [status],
-            onclick=onclick,
+            class_=["status_label"] + (["button"] if click_action else []) + [status],
             **attrs,
+            **(click_action.data_attributes() if click_action else {}),
         )
 
     def toggle_switch(
@@ -849,8 +966,9 @@ class HTMLGenerator(HTMLWriter):
         enabled: bool,
         help_txt: str,
         class_: CSSSpec | None = None,
-        href: str = "javascript:void(0)",
-        onclick: str | None = None,
+        href: str = "#",
+        *,
+        click_action: ClickAction | None = None,
     ) -> None:
         class_ = [] if class_ is None else class_
         class_ += ["toggle_switch"]
@@ -858,8 +976,8 @@ class HTMLGenerator(HTMLWriter):
         self.icon_button(
             url=href,
             title=help_txt,
-            icon="toggle_" + ("on" if enabled else "off"),
-            onclick=onclick,
+            icon=StaticIcon(IconNames.toggle_on if enabled else IconNames.toggle_off),
+            click_action=click_action,
             class_=class_,
         )
 
@@ -878,8 +996,8 @@ class HTMLGenerator(HTMLWriter):
         placeholder: str | None = None,
     ) -> None:
         self.text_input(
-            varname,
-            default_value,
+            varname=varname,
+            default_value=default_value,
             cssclass=cssclass,
             size=size,
             label=label,
@@ -975,7 +1093,7 @@ class HTMLGenerator(HTMLWriter):
         if error:
             self.close_x()
 
-    # Choices is a list pairs of (key, title). They keys of the choices
+    # A choice is a pair of (key, title). They keys of the choices
     # and the default value must be of type None, str or unicode.
     def dropdown(
         self,
@@ -987,9 +1105,13 @@ class HTMLGenerator(HTMLWriter):
         label: str | None = None,
         class_: CSSSpec | None = None,
         size: int = 1,
+        multiple: bool = False,
         read_only: bool = False,
+        ts_function: TSFunctionCall | None = None,
         **attrs: HTMLTagAttributeValue,
     ) -> None:
+        """ts_function: Called on the rendered select field, e.g. to register a change handler.
+        Register it with jQuery to also handle the changes triggered by select2."""
         current = self.request.get_str_input(varname, deflt)
         error = user_errors.get(varname)
         if varname:
@@ -1019,17 +1141,29 @@ class HTMLGenerator(HTMLWriter):
         # selections like the dual list choice valuespec
         css_classes = (
             []
-            if "multiple" in attrs or (isinstance(class_, list) and "ajax-vals" in class_)
+            if multiple or (isinstance(class_, list) and "ajax-vals" in class_)
             else ["select2-enable"]
         )
+
+        attrs["size"] = str(size)
+        # Size must not be 1 for multiple select fields as chrome defaults to a dropdown then
+        # Ref: https://developer.chrome.com/release-notes/142?hl=en#mobile_and_desktop_parity_for_select_element_rendering_modes
+        if multiple:
+            attrs["size"] = "10"  # Actual value unused
+            attrs["multiple"] = ""
 
         if isinstance(class_, list):
             css_classes.extend(class_)
         elif class_ is not None:
-            css_classes.append(class_)
+            css_classes.append(class_)  # type: ignore[unreachable]
 
         self.open_select(
-            name=varname, id_=varname, label=label, class_=css_classes, size=str(size), **attrs
+            name=varname,
+            id_=varname,
+            label=label,
+            class_=css_classes,
+            **attrs,
+            **(ts_function.data_attributes() if ts_function else {}),
         )
 
         for group in grouped:
@@ -1056,25 +1190,6 @@ class HTMLGenerator(HTMLWriter):
         self.close_select()
         if error:
             self.close_x()
-
-    def icon_dropdown(
-        self, varname: str, choices: Sequence[tuple[str, str, str]], deflt: str = ""
-    ) -> None:
-        current = self.request.var(varname, deflt)
-        if varname:
-            self.form_vars.append(varname)
-
-        self.open_select(class_="icon", name=varname, id_=varname, size="1")
-        for value, text, icon in choices:
-            # if both the default in choices and current was '' then selected depended on the order in choices
-            selected = (value == current) or (not value and not current)
-            self.option(
-                text,
-                value=value if value else "",
-                selected="" if selected else None,
-                style="background-image:url(%s);" % theme.url(f"images/icon_{icon}.png"),
-            )
-        self.close_select()
 
     def upload_file(self, varname: str) -> None:
         # We need this to upload files, other enctypes won't work.
@@ -1187,7 +1302,7 @@ class HTMLGenerator(HTMLWriter):
 
     def icon(
         self,
-        icon: Icon,
+        icon: DynamicIcon | StaticIcon,
         title: str | None = None,
         id_: str | None = None,
         cssclass: str | None = None,
@@ -1203,12 +1318,9 @@ class HTMLGenerator(HTMLWriter):
             )
         )
 
-    def empty_icon(self) -> None:
-        self.write_html(HTMLGenerator.render_icon("trans"))
-
     @staticmethod
     def render_icon(
-        icon: Icon,
+        icon: DynamicIcon | StaticIcon,
         title: str | None = None,
         id_: str | None = None,
         cssclass: str | None = None,
@@ -1218,106 +1330,195 @@ class HTMLGenerator(HTMLWriter):
         # The first step was to only change call sites from painters.
         theme: Theme = theme,
     ) -> HTML:
-        classes = ["icon"] + ([] if cssclass is None else [cssclass])
+        classes = [] if cssclass is None else [cssclass]
         if isinstance(class_, list):
             classes.extend(class_)
         elif class_ is not None:
-            classes.append(class_)
+            classes.append(class_)  # type: ignore[unreachable]
 
-        icon_name = icon["icon"] if isinstance(icon, dict) else icon
-        if icon_name is None:
-            icon_name = "empty"
-        src = icon_name if "/" in icon_name else theme.detect_icon_path(icon_name, prefix="icon_")
-        if src.endswith(".png"):
-            classes.append("png")
-        if src.endswith("/icon_missing.svg") and title:
-            title += " (%s)" % _("icon not found")
-
-        icon_element = render_start_tag(
-            "img",
-            close_tag=True,
-            title=title,
-            id_=id_,
-            class_=classes,
-            src=src,
-        )
-
-        if isinstance(icon, dict) and icon["emblem"] is not None:
-            return HTMLGenerator.render_emblem(icon["emblem"], title, id_, icon_element)
-
-        return icon_element
-
-    @staticmethod
-    def render_emblem(
-        emblem: str,
-        title: str | None,
-        id_: str | None,
-        icon_element: HTML | None = None,
-    ) -> HTML:
-        """Render emblem to corresponding icon (icon_element in function call)
-        or render emblem itself as icon image, used e.g. in view options."""
-
-        emblem_path = theme.detect_icon_path(emblem, prefix="emblem_")
-        if not icon_element:
-            return render_start_tag(
-                "img",
-                close_tag=True,
+        if isinstance(icon, StaticIcon):
+            return HTMLGenerator.render_static_icon(
+                icon,
                 title=title,
                 id_=id_,
-                class_="icon",
-                src=emblem_path,
+                css_classes=classes,
             )
 
-        return HTMLWriter.render_span(
-            icon_element + HTMLWriter.render_img(emblem_path, class_="emblem"),
-            class_="emblem",
+        return HTMLGenerator.render_dynamic_icon(
+            icon,
+            title=title,
+            id_=id_,
+            css_classes=classes,
+            theme=theme,
+        )
+
+    @classmethod
+    def render_static_icon(
+        cls,
+        icon: StaticIcon,
+        *,
+        size: IconSizes | None = None,
+        title: str | None = None,
+        id_: str | None = None,
+        css_classes: list[str] | None = None,
+    ) -> HTML:
+        if icon.emblem:
+            return HTMLGenerator.render_dynamic_icon(
+                icon={"icon": DynamicIconName(str(icon.icon)), "emblem": icon.emblem},
+                size=size,
+                title=title,
+                css_classes=css_classes,
+                id_=id_,
+            )
+
+        if css_classes is not None:
+            css_classes.append("icon")
+        else:
+            css_classes = ["icon"]
+
+        return HTMLGenerator.render_vue_component(
+            component_name="cmk-static-icon",
+            data=asdict_strip_none(StaticIconAppProps(icon=icon.icon, title=title, size=size)),
+            class_=css_classes,
+            id_=id_,
+        )
+
+    def static_icon(
+        self,
+        icon: StaticIcon,
+        *,
+        size: IconSizes | None = None,
+        title: str | None = None,
+        id_: str | None = None,
+        css_classes: list[str] | None = None,
+    ) -> None:
+        self.write_html(
+            HTMLGenerator.render_static_icon(
+                icon,
+                title=title,
+                size=size,
+                id_=id_,
+                css_classes=css_classes,
+            )
+        )
+
+    @staticmethod
+    def render_dynamic_icon(
+        icon: DynamicIcon,
+        size: IconSizes | None = None,
+        title: str | None = None,
+        theme: Theme = theme,
+        id_: str | None = None,
+        css_classes: list[str] | None = None,
+    ) -> HTML:
+        if css_classes is not None:
+            css_classes.append("icon")
+        else:
+            css_classes = ["icon"]
+
+        return HTMLGenerator.render_vue_component(
+            component_name="cmk-dynamic-icon",
+            data=asdict_strip_none(
+                DynamicIconAppProps(spec=resolve_icon_name(icon, theme), size=size, title=title)
+            ),
+            class_=css_classes,
+            id_=id_,
+            css_classes=css_classes,
+        )
+
+    def dynamic_icon(
+        self,
+        icon: DynamicIcon,
+        size: IconSizes | None = None,
+        title: str | None = None,
+        id_: str | None = None,
+        css_classes: list[str] | None = None,
+        *,
+        # Temporary measure for not having to change all call-sites at once.
+        # The first step was to only change call sites from painters.
+        theme: Theme = theme,
+    ) -> None:
+        self.write_html(
+            HTMLGenerator.render_dynamic_icon(
+                icon,
+                size=size,
+                title=title,
+                id_=id_,
+                css_classes=css_classes,
+                theme=theme,
+            )
         )
 
     @staticmethod
     def render_icon_button(
-        url: None | str,
+        url: None | str | ConfirmLink,
         title: str,
-        icon: Icon,
+        icon: DynamicIcon | StaticIcon,
         id_: str | None = None,
-        onclick: HTMLTagAttributeValue | None = None,
+        *,
         style: str | None = None,
         target: str | None = None,
         cssclass: str | None = None,
         class_: CSSSpec | None = None,
         # Temporary measure for not having to change all call-sites at once.
         # The first step was to only change call sites from painters.
-        theme: Theme = theme,
+        theme: Theme = theme,  # noqa: ARG004
         download: str | None = None,
+        click_action: ClickAction | None = None,
     ) -> HTML:
+        if isinstance(url, ConfirmLink):
+            click_action = ClickAction.confirm(url)
+            url = None
+
         classes = [] if cssclass is None else [cssclass]
         if isinstance(class_, list):
             classes.extend(class_)
         elif class_ is not None:
-            classes.append(class_)
+            classes.append(class_)  # type: ignore[unreachable]
 
-        href = url if not onclick else "javascript:void(0)"
-        assert href is not None
+        # Keep a real URL next to a click action: actions returning true let the browser follow it
+        href = url or "#"
+
+        if isinstance(icon, StaticIcon):
+            icon_content = HTMLGenerator.render_static_icon(icon, css_classes=["iconbutton"])
+        else:
+            icon_content = HTMLGenerator.render_dynamic_icon(icon, css_classes=["iconbutton"])
 
         return HTMLWriter.render_a(
-            content=HTMLGenerator.render_icon(icon, cssclass="iconbutton", theme=theme),
+            content=icon_content,
             href=href,
             title=title,
             id_=id_,
             class_=classes,
             style=style,
             target=target if target else "",
-            onfocus="if (this.blur) this.blur();",
-            onclick=onclick,
             download=download,
+            **(click_action.data_attributes() if click_action else {}),
+        )
+
+    def icon_loading_button(
+        self, url: str, title: str, icon: DynamicIcon | StaticIcon, waiting_message: str
+    ) -> None:
+        # Disabling siblings prevents a race where the user fires multiple
+        # long-running actions in parallel before the first navigation completes.
+        self.icon_button(
+            url=None,
+            title=title,
+            icon=icon,
+            cssclass="icon_loading_button",
+            click_action=ClickAction(
+                action="icon_loading_button",
+                arguments={"url": url, "waiting_message": waiting_message},
+            ),
         )
 
     def icon_button(
         self,
-        url: str | None,
+        url: str | ConfirmLink | None,
         title: str,
-        icon: Icon,
+        icon: DynamicIcon | StaticIcon,
         id_: str | None = None,
-        onclick: HTMLTagAttributeValue | None = None,
+        *,
         style: str | None = None,
         target: str | None = None,
         cssclass: str | None = None,
@@ -1326,6 +1527,7 @@ class HTMLGenerator(HTMLWriter):
         # The first step was to only change call sites from painters.
         theme: Theme = theme,
         download: str | None = None,
+        click_action: ClickAction | None = None,
     ) -> None:
         self.write_html(
             HTMLGenerator.render_icon_button(
@@ -1333,29 +1535,38 @@ class HTMLGenerator(HTMLWriter):
                 title,
                 icon,
                 id_,
-                onclick,
-                style,
-                target,
-                cssclass,
-                class_,
+                style=style,
+                target=target,
+                cssclass=cssclass,
+                class_=class_,
                 theme=theme,
                 download=download,
+                click_action=click_action,
             )
         )
 
+    def empty_icon(self) -> None:
+        self.static_icon(StaticIcon(IconNames.trans))
+
     def more_button(
-        self, id_: str, dom_levels_up: int, additional_js: str = "", with_text: bool = False
+        self,
+        id_: str,
+        dom_levels_up: int,
+        *,
+        with_text: bool = False,
+        show_mode: str,
     ) -> None:
-        if user.show_mode == "enforce_show_more":
+        if show_mode == "enforce_show_more":
             return
 
         self.open_a(
-            href="javascript:void(0)",
+            href="#",
             id_="more_%s" % id_,
             class_=["more", "has_text" if with_text else ""],
-            onfocus="if (this.blur) this.blur();",
-            onclick="cmk.utils.toggle_more(this, %s, %d);%s"
-            % (json.dumps(id_), dom_levels_up, additional_js),
+            **ClickAction(
+                action="toggle_more",
+                arguments={"id": id_, "dom_levels_up": str(dom_levels_up)},
+            ).data_attributes(),
         )
         self.open_div(title=_("Show more") if not with_text else "", class_="show_more")
         if with_text:
@@ -1372,11 +1583,10 @@ class HTMLGenerator(HTMLWriter):
         content: HTML,
         ident: str,
         method: PopupMethod,
+        *,
         data: Any = None,
         style: str | None = None,
         cssclass: CSSSpec | None = None,
-        onclose: str | None = None,
-        onopen: str | None = None,
         resizable: bool = False,
         popup_group: str | None = None,
         hover_switch_delay: int | None = None,
@@ -1386,14 +1596,12 @@ class HTMLGenerator(HTMLWriter):
                 content,
                 ident,
                 method,
-                data,
-                style,
-                cssclass,
-                onclose,
-                onopen,
-                resizable,
-                popup_group,
-                hover_switch_delay,
+                data=data,
+                style=style,
+                cssclass=cssclass,
+                resizable=resizable,
+                popup_group=popup_group,
+                hover_switch_delay=hover_switch_delay,
             )
         )
 
@@ -1402,49 +1610,47 @@ class HTMLGenerator(HTMLWriter):
         content: HTML,
         ident: str,
         method: PopupMethod,
+        *,
         data: Any = None,
         style: str | None = None,
         cssclass: CSSSpec | None = None,
-        onclose: str | None = None,
-        onopen: str | None = None,
         resizable: bool = False,
         popup_group: str | None = None,
         hover_switch_delay: int | None = None,
     ) -> HTML:
-        onclick = "cmk.popup_menu.toggle_popup(event, this, {}, {}, {}, {}, {},  {});".format(
-            json.dumps(ident),
-            json.dumps(method.asdict()),
-            json.dumps(data if data else None),
-            json.dumps(onclose.replace("'", "\\'") if onclose else None),
-            json.dumps(onopen.replace("'", "\\'") if onopen else None),
-            json.dumps(resizable),
+        toggle = ClickAction(
+            action="popup_menu_toggle",
+            arguments={
+                "ident": ident,
+                "method": json.dumps(method.asdict()),
+                "data": json.dumps(data if data else None),
+                "resizable": json.dumps(resizable),
+            },
         )
-
-        if popup_group:
-            onmouseenter: str | None = (
-                f"cmk.popup_menu.switch_popup_menu_group(this, {json.dumps(popup_group)}, {json.dumps(hover_switch_delay)})"
-            )
-            onmouseleave: str | None = "cmk.popup_menu.stop_popup_menu_group_switch(this)"
-        else:
-            onmouseenter = None
-            onmouseleave = None
+        group_switch = (
+            TSFunctionCall(
+                function_name="popup_menu_group_switch",
+                arguments={"popup_group": popup_group, "delay": hover_switch_delay},
+            ).data_attributes()
+            if popup_group
+            else {}
+        )
 
         atag = HTMLWriter.render_a(
             content,
             class_="popup_trigger",
-            href="javascript:void(0);",
+            href="#",
             # Needed to prevent wrong linking when views are parts of dashlets
             target="_self",
-            onclick=onclick,
-            onmouseenter=onmouseenter,
-            onmouseleave=onmouseleave,
+            **toggle.data_attributes(),
+            **group_switch,
         )
 
         classes = ["popup_trigger"]
         if isinstance(cssclass, list):
             classes.extend(cssclass)
         elif cssclass:
-            classes.append(cssclass)
+            classes.append(cssclass)  # type: ignore[unreachable]
 
         # TODO: Make method.content return HTML
         return HTMLWriter.render_div(
@@ -1454,34 +1660,24 @@ class HTMLGenerator(HTMLWriter):
             style=style,
         )
 
-    def element_dragger_url(self, dragging_tag: str, base_url: str) -> None:
-        self.write_html(
-            HTMLGenerator.render_element_dragger(
-                dragging_tag,
-                drop_handler="function(index){return cmk.element_dragging.url_drop_handler(%s, index);})"
-                % json.dumps(base_url),
-            )
-        )
-
-    def element_dragger_js(
-        self, dragging_tag: str, drop_handler: str, handler_args: Mapping[str, Any]
-    ) -> None:
-        self.write_html(
-            HTMLGenerator.render_element_dragger(
-                dragging_tag,
-                drop_handler=f"function(new_index){{return {drop_handler}({json.dumps(handler_args)}, new_index);}})",
-            )
-        )
-
     # Currently only tested with tables. But with some small changes it may work with other
     # structures too.
     @staticmethod
-    def render_element_dragger(dragging_tag: str, drop_handler: str) -> HTML:
+    def render_element_dragger(dragging_tag: str, drop_handler: DropHandler) -> HTML:
         return HTMLWriter.render_a(
-            HTMLGenerator.render_icon("drag", _("Move this entry")),
-            href="javascript:void(0)",
+            HTMLGenerator.render_static_icon(
+                StaticIcon(IconNames.drag), title=_("Move this entry")
+            ),
+            href="#",
             class_=["element_dragger"],
-            onmousedown=f"cmk.element_dragging.start(event, this, {json.dumps(dragging_tag.upper())}, {drop_handler}",
+            **TSFunctionCall(
+                function_name="element_dragger",
+                arguments={
+                    "dragging_tag": dragging_tag.upper(),
+                    "drop_handler": drop_handler.name,
+                    "drop_handler_arguments": drop_handler.arguments,
+                },
+            ).data_attributes(),
         )
 
     def date(
@@ -1489,7 +1685,6 @@ class HTMLGenerator(HTMLWriter):
         var: str,
         value: str,
         id_: str,
-        onchange: str | None = None,
     ) -> None:
         self.write_html(
             self.render_input(
@@ -1497,7 +1692,6 @@ class HTMLGenerator(HTMLWriter):
                 value=value,
                 type_="date",
                 id=id_,
-                onchange=onchange,
             )
         )
 
@@ -1506,7 +1700,6 @@ class HTMLGenerator(HTMLWriter):
         var: str,
         value: str,
         id_: str,
-        onchange: str | None = None,
     ) -> None:
         self.write_html(
             self.render_input(
@@ -1514,7 +1707,6 @@ class HTMLGenerator(HTMLWriter):
                 value=value,
                 type_="time",
                 id=id_,
-                onchange=onchange,
             )
         )
 

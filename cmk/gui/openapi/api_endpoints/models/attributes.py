@@ -2,19 +2,32 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 import datetime as dt
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from http import HTTPStatus
 from ipaddress import IPv4Network
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, override, Self
 
 from annotated_types import Ge, Interval, MaxLen, MinLen
-from pydantic import AfterValidator, model_validator, WithJsonSchema
+from pydantic import (
+    AfterValidator,
+    Discriminator,
+    model_validator,
+    PlainSerializer,
+    TypeAdapter,
+    WithJsonSchema,
+)
 
 from cmk.ccc.hostaddress import HostAddress
 from cmk.ccc.site import SiteId
+from cmk.ccc.translations import TranslationOptions
 from cmk.ccc.user import UserId
+from cmk.gui.config import active_config
 from cmk.gui.fields.attributes import (
     AuthProtocolConverter,
     AuthProtocolType,
@@ -22,6 +35,10 @@ from cmk.gui.fields.attributes import (
     PrivacyProtocolType,
 )
 from cmk.gui.logged_in import user
+from cmk.gui.openapi.api_endpoints.models.attribute_filter import (
+    attribute_filter_from_internal,
+    EditorAttributeFilter,
+)
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
 from cmk.gui.openapi.framework.model.common_fields import IPv4String, RegexString
 from cmk.gui.openapi.framework.model.converter import (
@@ -31,42 +48,61 @@ from cmk.gui.openapi.framework.model.converter import (
     UserConverter,
 )
 from cmk.gui.openapi.framework.model.dynamic_fields import WithDynamicFields
+from cmk.gui.openapi.utils import ProblemException
 from cmk.gui.watolib.host_attributes import (
+    ABCHostAttribute,
+    all_host_attributes,
     ExcludeIPRange,
     HostContactGroupSpec,
     IPMICredentials,
     IPRange,
     MetaData,
+    MetricsAssociationEnabled,
+    MetricsAssociationHostNameLookupRule,
     NetworkScanResult,
     NetworkScanSpec,
 )
-from cmk.utils.translations import TranslationOptionsSpec
+from cmk.gui.watolib.tags import load_tag_config_read_only
+from cmk.ruleset_matcher.tags import TagGroupID
+from cmk.shared_typing.attribute_filter import AttributeFilter as WireAttributeFilter
+
+# Shared between the lenient input model (flags optional) and the read-only view model
+# (flags always rendered), so extracted to module level to avoid duplication.
+_CONTACT_GROUP_USE_DESC = "Add these contact groups to the host."
+_CONTACT_GROUP_USE_FOR_SERVICES_DESC = "<p>Always add host contact groups also to its services.</p>With this option contact groups that are added to hosts are always being added to services, as well. This only makes a difference if you have assigned other contact groups to services via rules in <i>Host & Service Parameters</i>. As long as you do not have any such rule a service always inherits all contact groups from its host."
+_CONTACT_GROUP_RECURSE_USE_DESC = (
+    "Add these groups as contacts to all hosts in all sub-folders of this folder."
+)
+_CONTACT_GROUP_RECURSE_PERMS_DESC = "Give these groups also permission on all sub-folders."
 
 
 @api_model
-class HostContactGroupModel:
-    groups: list[Annotated[str, AfterValidator(GroupConverter(group_type="host").exists)]] = (
+class HostContactGroupRequestModel:
+    groups: list[Annotated[str, AfterValidator(GroupConverter(group_type="contact").exists)]] = (
         api_field(description="A list of contact groups.", example="all")
     )
-    use: bool = api_field(description="Add these contact groups to the host.")
+    use: bool = api_field(description=_CONTACT_GROUP_USE_DESC, default=False)
     use_for_services: bool = api_field(
-        description="<p>Always add host contact groups also to its services.</p>With this option contact groups that are added to hosts are always being added to services, as well. This only makes a difference if you have assigned other contact groups to services via rules in <i>Host & Service Parameters</i>. As long as you do not have any such rule a service always inherits all contact groups from its host.",
+        description=_CONTACT_GROUP_USE_FOR_SERVICES_DESC,
+        default=False,
     )
     recurse_use: bool = api_field(
-        description="Add these groups as contacts to all hosts in all sub-folders of this folder.",
+        description=_CONTACT_GROUP_RECURSE_USE_DESC,
+        default=False,
     )
     recurse_perms: bool = api_field(
-        description="Give these groups also permission on all sub-folders."
+        description=_CONTACT_GROUP_RECURSE_PERMS_DESC,
+        default=False,
     )
 
     @classmethod
-    def from_internal(cls, value: HostContactGroupSpec) -> "HostContactGroupModel":
+    def from_internal(cls, value: HostContactGroupSpec) -> HostContactGroupRequestModel:
         return cls(
             groups=value["groups"],
-            use=value["use"],
-            use_for_services=value["use_for_services"],
-            recurse_use=value["recurse_use"],
-            recurse_perms=value["recurse_perms"],
+            use=value.get("use", False),
+            use_for_services=value.get("use_for_services", False),
+            recurse_use=value.get("recurse_use", False),
+            recurse_perms=value.get("recurse_perms", False),
         )
 
     def to_internal(self) -> HostContactGroupSpec:
@@ -80,14 +116,42 @@ class HostContactGroupModel:
 
 
 @api_model
+class HostContactGroupResponseModel(HostContactGroupRequestModel):
+    """Read-only variant used in (effective) attributes responses.
+
+    The flags are declared without a default so that they are always rendered, even when
+    ``False`` - the response serializer strips fields equal to their default, which would
+    otherwise drop them (the previous implementation always included them)."""
+
+    use: bool = api_field(description=_CONTACT_GROUP_USE_DESC)
+    use_for_services: bool = api_field(description=_CONTACT_GROUP_USE_FOR_SERVICES_DESC)
+    recurse_use: bool = api_field(description=_CONTACT_GROUP_RECURSE_USE_DESC)
+    recurse_perms: bool = api_field(description=_CONTACT_GROUP_RECURSE_PERMS_DESC)
+
+    @classmethod
+    @override
+    def from_internal(cls, value: HostContactGroupSpec) -> HostContactGroupResponseModel:
+        return cls(
+            groups=value["groups"],
+            use=value.get("use", False),
+            use_for_services=value.get("use_for_services", False),
+            recurse_use=value.get("recurse_use", False),
+            recurse_perms=value.get("recurse_perms", False),
+        )
+
+
+@api_model
 class SNMPCommunityModel:
     type: Literal["v1_v2_community"] = api_field(description="SNMP v1 or v2 with community")
-    community: str = api_field(description="SNMP community (SNMP Versions 1 and 2c)")
+    community: str | ApiOmitted = api_field(
+        description="SNMP community (SNMP Versions 1 and 2c)",
+        default_factory=ApiOmitted,
+    )
 
 
 @api_model
 class SNMPv3NoAuthNoPrivacyModel:
-    type: Literal["noAuthNoPriv"] = api_field(
+    type: Literal["v3_no_auth_no_privacy"] = api_field(
         description="SNMPv3 without authentication or privacy"
     )
     security_name: str = api_field(description="Security name")
@@ -95,37 +159,44 @@ class SNMPv3NoAuthNoPrivacyModel:
     @classmethod
     def from_internal(cls, value: tuple[Literal["noAuthNoPriv"], str]) -> Self:
         return cls(
-            type=value[0],
+            type="v3_no_auth_no_privacy",
             security_name=value[1],
         )
 
     def to_internal(self) -> tuple[Literal["noAuthNoPriv"], str]:
-        return self.type, self.security_name
+        return "noAuthNoPriv", self.security_name
 
 
 @api_model
 class SNMPv3AuthNoPrivacyModel:
-    type: Literal["authNoPriv"] = api_field(
+    type: Literal["v3_auth_no_privacy"] = api_field(
         description="SNMPv3 with authentication, but without privacy"
     )
     auth_protocol: AuthProtocolType = api_field(description="Authentication protocol.")
     security_name: str = api_field(description="Security name")
-    auth_password: Annotated[str, MinLen(8)] = api_field(
+    auth_password: Annotated[str, MinLen(8)] | ApiOmitted = api_field(
         description="Authentication pass phrase.",
+        default_factory=ApiOmitted,
     )
 
     @classmethod
     def from_internal(cls, value: tuple[Literal["authNoPriv"], str, str, str]) -> Self:
         return cls(
-            type=value[0],
+            type="v3_auth_no_privacy",
             auth_protocol=AuthProtocolConverter.from_checkmk(value[1]),
             security_name=value[2],
-            auth_password=value[3],
+            auth_password=ApiOmitted(),
         )
 
     def to_internal(self) -> tuple[Literal["authNoPriv"], str, str, str]:
+        if isinstance(self.auth_password, ApiOmitted):
+            raise ProblemException(
+                status=HTTPStatus.BAD_REQUEST,
+                title="Missing SNMPv3 authentication pass phrase.",
+                detail="The 'auth_password' field is required for SNMPv3 authNoPriv credentials.",
+            )
         return (
-            self.type,
+            "authNoPriv",
             AuthProtocolConverter.to_checkmk(self.auth_protocol),
             self.security_name,
             self.auth_password,
@@ -134,33 +205,53 @@ class SNMPv3AuthNoPrivacyModel:
 
 @api_model
 class SNMPv3AuthPrivacyModel:
-    type: Literal["authPriv"] = api_field(description="SNMPv3 with authentication and privacy")
+    type: Literal["v3_auth_privacy"] = api_field(
+        description="SNMPv3 with authentication and privacy"
+    )
     auth_protocol: AuthProtocolType = api_field(description="Authentication protocol.")
     security_name: str = api_field(description="Security name")
-    auth_password: Annotated[str, MinLen(8)] = api_field(
+    auth_password: Annotated[str, MinLen(8)] | ApiOmitted = api_field(
         description="Authentication pass phrase.",
+        default_factory=ApiOmitted,
     )
     privacy_protocol: PrivacyProtocolType = api_field(
-        description="The privacy protocol. The only supported values in the Raw Edition are CBC-DES and AES-128. If selected, privacy_password needs to be supplied as well."
+        description="The privacy protocol. The only supported values in the Community Edition are CBC-DES and AES-128. If selected, privacy_password needs to be supplied as well."
     )
-    privacy_password: Annotated[str, MinLen(8)] = api_field(
+    privacy_password: Annotated[str, MinLen(8)] | ApiOmitted = api_field(
         description="Privacy pass phrase. If filled, privacy_protocol needs to be selected as well.",
+        default_factory=ApiOmitted,
     )
 
     @classmethod
     def from_internal(cls, value: tuple[Literal["authPriv"], str, str, str, str, str]) -> Self:
         return cls(
-            type=value[0],
+            type="v3_auth_privacy",
             auth_protocol=AuthProtocolConverter.from_checkmk(value[1]),
             security_name=value[2],
-            auth_password=value[3],
+            auth_password=ApiOmitted(),
             privacy_protocol=PrivacyProtocolConverter.from_checkmk(value[4]),
-            privacy_password=value[5],
+            privacy_password=ApiOmitted(),
         )
 
     def to_internal(self) -> tuple[Literal["authPriv"], str, str, str, str, str]:
+        if isinstance(self.auth_password, ApiOmitted) or isinstance(
+            self.privacy_password, ApiOmitted
+        ):
+            missing = [
+                name
+                for name, value in (
+                    ("auth_password", self.auth_password),
+                    ("privacy_password", self.privacy_password),
+                )
+                if isinstance(value, ApiOmitted)
+            ]
+            raise ProblemException(
+                status=HTTPStatus.BAD_REQUEST,
+                title="Missing SNMPv3 pass phrase(s).",
+                detail=f"The following field(s) are required for SNMPv3 authPriv credentials: {', '.join(missing)}.",
+            )
         return (
-            self.type,
+            "authPriv",
             AuthProtocolConverter.to_checkmk(self.auth_protocol),
             self.security_name,
             self.auth_password,
@@ -169,7 +260,7 @@ class SNMPv3AuthPrivacyModel:
         )
 
 
-SNMPCredentialsModel = (
+type SNMPCredentialsModel = (
     SNMPCommunityModel
     | SNMPv3NoAuthNoPrivacyModel
     | SNMPv3AuthNoPrivacyModel
@@ -183,13 +274,13 @@ class SNMPCredentialsConverter:
         if isinstance(value, str):
             return SNMPCommunityModel(
                 type="v1_v2_community",
-                community=value,
+                community=ApiOmitted(),
             )
 
         match value[0]:
             case "noAuthNoPriv":
                 return SNMPv3NoAuthNoPrivacyModel.from_internal(value)
-            case "authPriv":
+            case "authNoPriv":
                 return SNMPv3AuthNoPrivacyModel.from_internal(value)
             case "authPriv":
                 return SNMPv3AuthPrivacyModel.from_internal(value)
@@ -200,6 +291,12 @@ class SNMPCredentialsConverter:
     def to_internal(field: SNMPCredentialsModel) -> str | tuple:
         match field:
             case SNMPCommunityModel():
+                if isinstance(field.community, ApiOmitted):
+                    raise ProblemException(
+                        status=HTTPStatus.BAD_REQUEST,
+                        title="Missing SNMP community.",
+                        detail="The 'community' field is required for SNMP v1/v2 credentials.",
+                    )
                 return field.community
             case SNMPv3NoAuthNoPrivacyModel():
                 return field.to_internal()
@@ -213,25 +310,25 @@ class SNMPCredentialsConverter:
 
 @api_model
 class IPAddressRangeModel:
-    type: Literal["ip_range"] = api_field(description="Select a range of IP addresses")
+    type: Literal["address_range"] = api_field(description="Select a range of IP addresses")
     from_address: IPv4String = api_field(description="The first IPv4 address of this range.")
     to_address: IPv4String = api_field(description="The last IPv4 address of this range.")
 
     @classmethod
     def from_internal(cls, value: tuple[Literal["ip_range"], tuple[str, str]]) -> Self:
         return cls(
-            type=value[0],
+            type="address_range",
             from_address=IPv4String(value[1][0]),
             to_address=IPv4String(value[1][1]),
         )
 
     def to_internal(self) -> tuple[Literal["ip_range"], tuple[str, str]]:
-        return self.type, (str(self.from_address), str(self.to_address))
+        return "ip_range", (str(self.from_address), str(self.to_address))
 
 
 @api_model
 class IPNetworkModel:
-    type: Literal["ip_network"] = api_field(description="Select an entire network")
+    type: Literal["network_range"] = api_field(description="Select an entire network")
     network: IPv4Network = api_field(
         description="A IPv4 network in CIDR notation. Minimum prefix length is 8 bit, maximum prefix length is 30 bit.\n\nValid examples:\n\n * `192.168.0.0/24`\n * `192.168.0.0/255.255.255.0`"
     )
@@ -240,33 +337,35 @@ class IPNetworkModel:
     def from_internal(cls, value: tuple[Literal["ip_network"], tuple[str, int]]) -> Self:
         network, mask = value[1]
         return cls(
-            type=value[0],
+            type="network_range",
             network=IPv4Network(f"{network}/{mask}"),
         )
 
     def to_internal(self) -> tuple[Literal["ip_network"], tuple[str, int]]:
-        return self.type, (str(self.network.network_address), self.network.prefixlen)
+        return "ip_network", (str(self.network.network_address), self.network.prefixlen)
 
 
 @api_model
 class IPAddressesModel:
-    type: Literal["ip_list"] = api_field(description="Select multiple explicit IP addresses")
+    type: Literal["explicit_addresses"] = api_field(
+        description="Select multiple explicit IP addresses"
+    )
     addresses: list[IPv4String] = api_field(description="List of IPv4 addresses")
 
     @classmethod
     def from_internal(cls, value: tuple[Literal["ip_list"], Sequence[HostAddress]]) -> Self:
         return cls(
-            type=value[0],
+            type="explicit_addresses",
             addresses=[IPv4String(x) for x in value[1]],
         )
 
     def to_internal(self) -> tuple[Literal["ip_list"], Sequence[HostAddress]]:
-        return self.type, [HostAddress(x) for x in self.addresses]
+        return "ip_list", [HostAddress(x) for x in self.addresses]
 
 
 @api_model
 class IPRegexpModel:
-    type: Literal["ip_regex_list"] = api_field(description="Deselect IP addresses with regexes")
+    type: Literal["exclude_by_regexp"] = api_field(description="Deselect IP addresses with regexes")
     regexp_list: list[RegexString] = api_field(
         description="A list of regular expressions which are matched against the found IP addresses. The matches will be excluded from the result."
     )
@@ -274,12 +373,12 @@ class IPRegexpModel:
     @classmethod
     def from_internal(cls, value: tuple[Literal["ip_regex_list"], Sequence[str]]) -> Self:
         return cls(
-            type=value[0],
+            type="exclude_by_regexp",
             regexp_list=[RegexString(x) for x in value[1]],
         )
 
     def to_internal(self) -> tuple[Literal["ip_regex_list"], Sequence[str]]:
-        return self.type, [str(x) for x in self.regexp_list]
+        return "ip_regex_list", [str(x) for x in self.regexp_list]
 
 
 IPRangeModel = IPAddressRangeModel | IPNetworkModel | IPAddressesModel
@@ -452,28 +551,28 @@ class TranslateNamesModel:
         return value
 
     @classmethod
-    def from_internal(cls, value: TranslationOptionsSpec) -> "TranslateNamesModel":
+    def from_internal(cls, value: TranslationOptions) -> TranslateNamesModel:
         return cls(
             case=TranslateNamesModel.case_from_internal(value.get("case")),
             drop_domain=value["drop_domain"] if "drop_domain" in value else ApiOmitted(),
-            regex=[RegexpRewritesModel.from_internal(entry) for entry in value["regex"]],
-            mapping=[DirectMappingModel.from_internal(entry) for entry in value["mapping"]],
+            regex=[RegexpRewritesModel.from_internal(entry) for entry in value["regex"]]
+            if "regex" in value
+            else ApiOmitted(),
+            mapping=[DirectMappingModel.from_internal(entry) for entry in value["mapping"]]
+            if "mapping" in value
+            else ApiOmitted(),
         )
 
-    def to_internal(self) -> TranslationOptionsSpec:
-        if not isinstance(self.regex, ApiOmitted):
-            regex = [entry.to_internal() for entry in self.regex]
-        else:
-            regex = []
-        if not isinstance(self.mapping, ApiOmitted):
-            mapping = [entry.to_internal() for entry in self.mapping]
-        else:
-            mapping = []
-        spec = TranslationOptionsSpec(
-            case=TranslateNamesModel.case_to_internal(self.case),
-            regex=regex,
-            mapping=mapping,
-        )
+    def to_internal(self) -> TranslationOptions:
+        spec = TranslationOptions(case=TranslateNamesModel.case_to_internal(self.case))
+        if not isinstance(self.regex, ApiOmitted) and (
+            regex := [entry.to_internal() for entry in self.regex]
+        ):
+            spec["regex"] = regex
+        if not isinstance(self.mapping, ApiOmitted) and (
+            mapping := [entry.to_internal() for entry in self.mapping]
+        ):
+            spec["mapping"] = mapping
         if not isinstance(self.drop_domain, ApiOmitted):
             spec["drop_domain"] = self.drop_domain
 
@@ -499,12 +598,13 @@ class NetworkScanModel:
         description="Only execute the discovery during this time range each day."
     )
     set_ipaddress: bool = api_field(
+        serialization_alias="set_ip_address",
         description="When set, the found IPv4 address is set on the discovered host.",
         # default=True
     )
-    max_parallel_pings: Annotated[int, Interval(ge=1, le=200)] = api_field(
+    max_parallel_pings: Annotated[int, Interval(ge=1, le=200)] | ApiOmitted = api_field(
         description="Set the maximum number of concurrent pings sent to target IP addresses.",
-        # default=100,
+        default_factory=ApiOmitted,
     )
     run_as: (
         Annotated[
@@ -529,21 +629,21 @@ class NetworkScanModel:
     )
 
     @classmethod
-    def from_internal(cls, value: NetworkScanSpec) -> "NetworkScanModel":
+    def from_internal(cls, value: NetworkScanSpec) -> NetworkScanModel:
         return cls(
             ip_ranges=[IPRangeConverter.from_internal(entry) for entry in value["ip_ranges"]],
             exclude_ranges=[
                 IPRangeConverter.from_internal_exclude(entry) for entry in value["exclude_ranges"]
             ]
-            if "exclude_ranges" in value
+            if "exclude_ranges" in value  # type: ignore[redundant-expr]
             else ApiOmitted(),
-            scan_interval=value["scan_interval"],
+            scan_interval=value.get("scan_interval", ApiOmitted()),
             time_allowed=[
                 TimeAllowedRangeModel.from_internal(entry) for entry in value["time_allowed"]
             ],
             set_ipaddress=value["set_ipaddress"],
-            max_parallel_pings=value["max_parallel_pings"],
-            run_as=value["run_as"],
+            max_parallel_pings=value.get("max_parallel_pings", ApiOmitted()),
+            run_as=value.get("run_as", ApiOmitted()),
             tag_criticality=value["tag_criticality"]
             if "tag_criticality" in value
             else ApiOmitted(),
@@ -576,8 +676,9 @@ class NetworkScanModel:
         )
         if not isinstance(self.tag_criticality, ApiOmitted):
             spec["tag_criticality"] = self.tag_criticality
-        if not isinstance(self.max_parallel_pings, ApiOmitted):
-            spec["max_parallel_pings"] = self.max_parallel_pings
+        spec["max_parallel_pings"] = (
+            100 if isinstance(self.max_parallel_pings, ApiOmitted) else self.max_parallel_pings
+        )
         if not isinstance(self.translate_names, ApiOmitted):
             spec["translate_names"] = self.translate_names.to_internal()
 
@@ -590,10 +691,10 @@ class IPMIParametersModel:  # TODO: this is dumb (or at least the IPMICredential
     password: str | ApiOmitted = api_field(description="IPMI password", default_factory=ApiOmitted)
 
     @classmethod
-    def from_internal(cls, value: IPMICredentials) -> "IPMIParametersModel":
+    def from_internal(cls, value: IPMICredentials) -> IPMIParametersModel:
         return cls(
             username=value.get("username", ApiOmitted()),
-            password=value.get("password", ApiOmitted()),
+            password=ApiOmitted(),
         )
 
     def to_internal(self) -> IPMICredentials:
@@ -605,12 +706,17 @@ class IPMIParametersModel:  # TODO: this is dumb (or at least the IPMICredential
         return spec
 
 
+# Render UTC timestamps as "...+00:00" (via isoformat) rather than pydantic's default "...Z",
+# matching the previous implementation's output.
+_IsoDateTime = Annotated[dt.datetime, PlainSerializer(lambda v: v.isoformat(), return_type=str)]
+
+
 @api_model
 class NetworkScanResultModel:
-    start: dt.datetime | None = api_field(
+    start: _IsoDateTime | None = api_field(
         description="When the scan started",
     )
-    end: dt.datetime | None | ApiOmitted = api_field(
+    end: _IsoDateTime | None | ApiOmitted = api_field(
         description="When the scan finished. Will be Null if not yet run.",
         default_factory=ApiOmitted,
     )
@@ -624,16 +730,18 @@ class NetworkScanResultModel:
         return "succeeded" if value else "failed"
 
     @classmethod
-    def from_internal(cls, value: NetworkScanResult) -> "NetworkScanResultModel":
+    def from_internal(cls, value: NetworkScanResult) -> NetworkScanResultModel:
         end_time: dt.datetime | None | ApiOmitted
         if (end_time_internal := value.get("end")) is True:
             end_time = ApiOmitted()
         elif end_time_internal is not None:
-            end_time = dt.datetime.fromtimestamp(end_time_internal)
+            end_time = dt.datetime.fromtimestamp(end_time_internal, tz=dt.UTC)
         else:
             end_time = None
         return cls(
-            start=dt.datetime.fromtimestamp(start) if (start := value.get("start")) else None,
+            start=dt.datetime.fromtimestamp(start, tz=dt.UTC)
+            if (start := value.get("start"))
+            else None,
             end=end_time,
             state=NetworkScanResultModel.state_from_internal(value.get("state")),
             output=value.get("output", ""),
@@ -642,11 +750,11 @@ class NetworkScanResultModel:
 
 @api_model
 class MetaDataModel:
-    created_at: dt.datetime | ApiOmitted = api_field(
+    created_at: _IsoDateTime | ApiOmitted = api_field(
         description="When has this object been created.",
         default_factory=ApiOmitted,
     )
-    updated_at: dt.datetime | ApiOmitted = api_field(
+    updated_at: _IsoDateTime | ApiOmitted = api_field(
         description="When this object was last changed.",
         default_factory=ApiOmitted,
     )
@@ -658,13 +766,19 @@ class MetaDataModel:
     @classmethod
     def from_internal(cls, value: MetaData) -> Self:
         return cls(
-            created_at=dt.datetime.fromtimestamp(value["created_at"])
-            if "created_at" in value
-            else ApiOmitted(),
-            updated_at=dt.datetime.fromtimestamp(value["updated_at"])
-            if "updated_at" in value
-            else ApiOmitted(),
-            created_by=value["created_by"] if "created_by" in value else ApiOmitted(),
+            created_at=(
+                dt.datetime.fromtimestamp(value["created_at"], tz=dt.UTC)
+                if value.get("created_at") is not None
+                else ApiOmitted()
+            ),
+            updated_at=(
+                dt.datetime.fromtimestamp(value["updated_at"], tz=dt.UTC)
+                if value.get("updated_at") is not None
+                else ApiOmitted()
+            ),
+            created_by=(
+                value["created_by"] if value.get("created_by") is not None else ApiOmitted()
+            ),
         )
 
 
@@ -684,17 +798,21 @@ class LockedByModel:
             instance_id=value[2],
         )
 
-    def to_internal(self) -> Sequence[str]:
-        # for some godforsaken reason, the locked_by attribute is a list and not a tuple
-        return [self.site_id, self.program_id, self.instance_id]
+    def to_internal(self) -> tuple[str, str, str]:
+        # The internal hosts.mk representation of locked_by is a tuple (site_id, program, instance).
+        return (self.site_id, self.program_id, self.instance_id)
 
 
 @api_model
 class FolderCustomHostAttributesAndTagGroupsModel(WithDynamicFields):
     """Class for custom host attributes and tag groups."""
 
-    # TODO: validate the attribute key as well as value possibly with Annotated?
-    dynamic_fields: dict[str, str] = api_field(
+    # ``None`` is allowed so a custom tag group can be unset (matching the previous
+    # implementation, which used ``allow_none=True``). The keys/values are validated against the
+    # configured custom attributes and tag groups by `validate_custom_attributes_and_tag_groups`,
+    # which is called from the input models only (the read-only view must keep rendering
+    # attributes of since-deleted custom attributes).
+    dynamic_fields: dict[str, str | None] = api_field(
         description=(
             "The property name must be\n\n"
             " * A custom host attribute\n"
@@ -703,57 +821,193 @@ class FolderCustomHostAttributesAndTagGroupsModel(WithDynamicFields):
     )
 
 
-@dataclass(slots=True)
-class _LabelValidator:
-    kind: Literal["key", "value"]
+def validate_custom_attributes_and_tag_groups(dynamic_fields: Mapping[str, str | None]) -> None:
+    """Validate custom host attributes and tag groups passed as dynamic fields.
 
-    def __call__(self, value: str) -> str:
-        """Validate a label key or value.
+    Mirrors the behaviour of the previous marshmallow implementation: each key must be either a
+    host attribute that is editable through the REST API (a configured custom attribute or a
+    built-in/edition-specific attribute such as ``relay``) or a custom tag group (``tag_<id>``);
+    the value of a tag group must be one of its tags. Unknown keys - including internal,
+    non-editable attributes such as ``meta_data`` - are rejected. Raises ``ValueError`` (reported
+    as a 400) on the first problem."""
+    if not dynamic_fields:
+        return
 
-        Examples:
-            >>> _LabelValidator(kind="key")("my_label")
-            'my_label'
-            >>> _LabelValidator(kind="value")("my_value")
-            'my_value'
-            >>> _LabelValidator(kind="key")("error:")
-            Traceback (most recent call last):
-                ...
-            ValueError: Invalid label key: 'error:'
-            >>> _LabelValidator(kind="value")("error:")
-            Traceback (most recent call last):
-                ...
-            ValueError: Invalid label value: 'error:'
-        """
-        if ":" in value:
-            raise ValueError(f"Invalid label {self.kind}: {value!r}")
+    host_attributes = all_host_attributes(
+        active_config.wato_host_attrs, active_config.tags.get_tag_groups_by_topic()
+    )
+    tag_group_config = load_tag_config_read_only()
 
-        return value
+    for name, value in dynamic_fields.items():
+        if (tag_group := tag_group_config.get_tag_group(TagGroupID(name[4:]))) is not None:
+            if value not in tag_group.get_tag_ids():
+                raise ValueError(f"Invalid value for tag-group {tag_group.title!r}: {value!r}")
+        elif (host_attribute := _custom_host_attribute(host_attributes, name)) is not None:
+            # Validate the attribute is settable; the value itself is validated when the host is
+            # saved. We deliberately do not call ``validate_input`` here: some attributes (e.g.
+            # ``relay``) read request form/query vars in their validation, which are not populated
+            # for JSON request bodies in this framework.
+            if not isinstance(value, str):
+                raise ValueError(f"Attribute {host_attribute.name()!r} must be a string.")
+        else:
+            raise ValueError(f"Unknown Attribute: {name!r}: {value!r}")
+
+
+def _custom_host_attribute(
+    attributes: dict[str, ABCHostAttribute], name: str
+) -> ABCHostAttribute | None:
+    # ``openapi_editable`` covers both user-defined custom attributes and built-in/edition-specific
+    # attributes that are settable via the REST API but have no dedicated model field (e.g.
+    # ``relay``). Internal, read-only attributes (e.g. ``meta_data``) return ``False`` and are
+    # therefore rejected.
+    attribute = attributes.get(name)
+    if attribute is None or not attribute.openapi_editable():
+        return None
+    return attribute
+
+
+def _validate_label_key(value: str) -> str:
+    """Validate a label key.
+
+    Label keys may not contain ``:`` since the character is used as the
+    separator between key and value. Label values, on the other hand, may
+    contain ``:`` (for example ``net:ip:v4``).
+
+    Examples:
+        >>> _validate_label_key("my_label")
+        'my_label'
+        >>> _validate_label_key("error:")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid label key: 'error:'
+    """
+    if ":" in value:
+        raise ValueError(f"Invalid label key: {value!r}")
+
+    return value
 
 
 HostLabels = dict[
-    Annotated[str, AfterValidator(_LabelValidator(kind="key"))],
+    Annotated[str, AfterValidator(_validate_label_key)],
     Annotated[
         str,
-        AfterValidator(_LabelValidator(kind="value")),
         WithJsonSchema({"type": "string", "description": "The host label value"}),
     ],
 ]
 
 
 @api_model
-class OTelMetricsAssociationFilterModel:
-    attribute_type: Literal["resource", "scope", "data_point"] = api_field(
-        description="Type of the target attribute to filter on (resource, scope or data point)."
+class MetricsAssociationFilterGroupModel:
+    attribute_filter: EditorAttributeFilter = api_field(
+        description="Selects the OpenTelemetry data of this rule: an OR of ANDs of optionally "
+        "negated conditions. An empty AND selects no data.",
+        example={
+            "type": "and",
+            "conjuncts": [
+                {
+                    "type": "equals",
+                    "key": {"kind": "resource", "name": "service.name"},
+                    "value": "frontend",
+                }
+            ],
+        },
     )
-    attribute_key: str = api_field(description="Target attribute key to filter on.")
-    attribute_value: str = api_field(description="Target attribute value to match.")
 
 
 @api_model
-class OTelMetricsAssociationEnabledModel:
-    attribute_filters: Sequence[OTelMetricsAssociationFilterModel] = api_field(
-        description="A list of filters. All filters must match (logical AND)."
+class MetricsAssociationEnabledModel:
+    host_name_lookup_rules: Annotated[Sequence[MetricsAssociationFilterGroupModel], MinLen(1)] = (
+        api_field(
+            description="One entry per host name lookup rule that produced this host. The host's "
+            "series are the union of all rules (logical OR across rules, logical AND within each "
+            "rule)."
+        )
     )
 
 
-OTelMetricsAssociationModel = Literal["disabled"] | OTelMetricsAssociationEnabledModel
+# Mirrors the internal representation (and the previous marshmallow tuple): the status and the
+# config are correlated, so "enabled" always carries the config and "disabled" always carries None.
+MetricsAssociationModel = (
+    tuple[Literal["enabled"], MetricsAssociationEnabledModel] | tuple[Literal["disabled"], None]
+)
+
+
+def render_view_site(value: str) -> str:
+    """Render a site for read-only responses.
+
+    Unknown sites (e.g. an object configured for a site that no longer exists) are rendered as
+    ``Unknown Site: <id>`` rather than failing, matching the previous implementation."""
+    if value not in active_config.sites:
+        return f"Unknown Site: {value}"
+    return value
+
+
+def snmp_community_or_none(value: str | tuple | None) -> SNMPCredentialsModel | None:
+    """Convert an internal SNMP credential to its model, preserving an explicit ``None``.
+
+    The ``HostAttributes`` TypedDict types the value as non-optional, but at runtime it can be
+    ``None`` (e.g. effective attributes of an object without SNMP configured)."""
+    if value is None:
+        return None
+    return SNMPCredentialsConverter.from_internal(value)
+
+
+def ipmi_credentials_or_none(value: IPMICredentials | None) -> IPMIParametersModel | None:
+    if value is None:
+        return None
+    return IPMIParametersModel.from_internal(value)
+
+
+_WIRE_FILTER_ADAPTER: TypeAdapter[WireAttributeFilter] = TypeAdapter(
+    Annotated[WireAttributeFilter, Discriminator("type")]
+)
+
+
+def _lookup_rule_to_internal(
+    rule: MetricsAssociationFilterGroupModel,
+) -> MetricsAssociationHostNameLookupRule:
+    return MetricsAssociationHostNameLookupRule(
+        attribute_filter=asdict(rule.attribute_filter.to_internal())
+    )
+
+
+def metrics_association_to_internal(
+    model: MetricsAssociationModel,
+) -> tuple[Literal["disabled"], None] | tuple[Literal["enabled"], MetricsAssociationEnabled]:
+    _status, config = model
+    if config is None:
+        return ("disabled", None)
+    return (
+        "enabled",
+        MetricsAssociationEnabled(
+            host_name_lookup_rules=[
+                _lookup_rule_to_internal(rule) for rule in config.host_name_lookup_rules
+            ]
+        ),
+    )
+
+
+def _lookup_rule_from_internal(
+    rule: MetricsAssociationHostNameLookupRule,
+) -> MetricsAssociationFilterGroupModel:
+    return MetricsAssociationFilterGroupModel(
+        attribute_filter=attribute_filter_from_internal(
+            _WIRE_FILTER_ADAPTER.validate_python(rule["attribute_filter"])
+        )
+    )
+
+
+def metrics_association_from_internal(
+    value: tuple[Literal["enabled"], MetricsAssociationEnabled] | tuple[Literal["disabled"], None],
+) -> MetricsAssociationModel:
+    _status, config = value
+    if config is None:
+        return ("disabled", None)
+    return (
+        "enabled",
+        MetricsAssociationEnabledModel(
+            host_name_lookup_rules=[
+                _lookup_rule_from_internal(rule) for rule in config["host_name_lookup_rules"]
+            ]
+        ),
+    )

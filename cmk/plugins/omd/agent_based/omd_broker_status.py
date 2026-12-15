@@ -4,6 +4,8 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 #
 
+# mypy: disable-error-code="explicit-any"
+
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any
@@ -32,7 +34,9 @@ from .libbroker import (
 
 
 def parse_omd_broker_status(node: dict[str, Any]) -> tuple[str, BrokerStatus]:
-    return node_to_site(str(node["name"])), BrokerStatus(memory=int(node["mem_used"]))
+    if (mem_used := node.get("mem_used")) is not None:
+        return node_to_site(str(node["name"])), BrokerStatus(memory=int(mem_used))
+    return node_to_site(str(node["name"])), BrokerStatus(memory=None)
 
 
 agent_section_omd_broker_status = AgentSection(
@@ -55,8 +59,8 @@ agent_section_omd_broker_shovels = AgentSection(
 
 def discover_omd_broker_status(
     section_omd_broker_status: SectionStatus | None,
-    section_omd_broker_shovels: SectionShovels | None,
-    section_omd_broker_queues: SectionQueues | None,
+    section_omd_broker_shovels: SectionShovels | None,  # noqa: ARG001
+    section_omd_broker_queues: SectionQueues | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if section_omd_broker_status:
         yield from (Service(item=site) for site in section_omd_broker_status)
@@ -104,12 +108,13 @@ def check_omd_broker_status(
     if not section_omd_broker_status or (status := section_omd_broker_status.get(item)) is None:
         return
 
-    yield from check_levels(
-        status.memory,
-        metric_name="mem_used",
-        label="Memory",
-        render_func=render.bytes,
-    )
+    if status.memory:
+        yield from check_levels(
+            status.memory,
+            metric_name="mem_used",
+            label="Memory",
+            render_func=render.bytes,
+        )
 
     if section_omd_broker_queues:
         yield from _check_queues(item, section_omd_broker_queues)

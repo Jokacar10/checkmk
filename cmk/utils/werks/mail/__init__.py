@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+
 import argparse
 import datetime
 import difflib
@@ -10,6 +12,7 @@ import json
 import logging
 import re
 import sys
+import tempfile
 import textwrap
 from collections.abc import Sequence
 from email.headerregistry import Address
@@ -18,6 +21,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from git.exc import BadName, GitCommandError
+from git.objects.base import IndexObject
 from git.objects.blob import Blob
 from git.objects.commit import Commit
 from git.repo import Repo
@@ -25,9 +29,10 @@ from jinja2 import Environment, PackageLoader, select_autoescape, StrictUndefine
 
 from cmk.ccc.version import Version
 from cmk.utils.mail import MailString, send_mail_sendmail, set_mail_headers
-from cmk.werks import load_werk
-from cmk.werks.models import Class, Level, Werk
-from cmk.werks.utils import WerkTranslator
+from cmk.werks.flavor.cmk import load_werk
+from cmk.werks.flavor.cmk.models import Class, WerkV3
+from cmk.werks.flavor.cmk.translator import WerkTranslator
+from cmk.werks.flavor.cmk.version import version_from_defines_make
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +52,7 @@ class Args(NamedTuple):
     do_add_notes: bool
 
     @classmethod
-    def new(cls, args: argparse.Namespace) -> "Args":
+    def new(cls, args: argparse.Namespace) -> Args:
         return Args(
             repo_path=args.repo_path.absolute(),
             branch=args.branch,
@@ -63,23 +68,6 @@ class Args(NamedTuple):
 
 
 DOMAIN = "lists.checkmk.com"
-LEVEL1_ADDRESS = Address(
-    domain=DOMAIN,
-    username="checkmk-werks-lvl1",
-    display_name="Checkmk werks level 1",
-)
-
-LEVEL2_ADDRESS = Address(
-    domain=DOMAIN,
-    username="checkmk-werks-lvl2",
-    display_name="Checkmk werks level 2",
-)
-
-LEVEL3_ADDRESS = Address(
-    domain=DOMAIN,
-    username="checkmk-werks-lvl3",
-    display_name="Checkmk werks level 3",
-)
 SEC_ADDRESS = Address(
     domain=DOMAIN,
     username="checkmk-werks-sec",
@@ -87,24 +75,15 @@ SEC_ADDRESS = Address(
 )
 
 
-def get_default_addresses(werk: Werk) -> list[Address]:
-    addresses = []
-    if werk.class_ == Class.SECURITY:
-        addresses.append(SEC_ADDRESS)
-    if werk.level == Level.LEVEL_1:
-        addresses.append(LEVEL1_ADDRESS)
-    if werk.level == Level.LEVEL_2:
-        addresses.extend([LEVEL1_ADDRESS, LEVEL2_ADDRESS])
-    if werk.level == Level.LEVEL_3:
-        addresses.extend([LEVEL1_ADDRESS, LEVEL2_ADDRESS, LEVEL3_ADDRESS])
-    assert addresses, f"Default address list cannot be empty! {werk.class_=}, {werk.level=}"
-    return addresses
+def get_default_addresses(werk: WerkV3) -> list[Address]:
+    """Only security werks are sent, the mailing lists of the werk levels are retired"""
+    return [SEC_ADDRESS] if werk.class_ == Class.SECURITY else []
 
 
 def replace_default_address(default: Address, mail: Address) -> Address:
     """
-    >>> str(replace_default_address(LEVEL1_ADDRESS, Address(addr_spec="timi@wf.com")))
-    'Checkmk werks level 1 <timi+checkmk-werks-lvl1%lists.checkmk.com@wf.com>'
+    >>> str(replace_default_address(SEC_ADDRESS, Address(addr_spec="timi@wf.com")))
+    'Checkmk werks security <timi+checkmk-werks-sec%lists.checkmk.com@wf.com>'
     """
     return Address(
         username=f"{mail.username}+{default.username}%{default.domain}",
@@ -113,7 +92,7 @@ def replace_default_address(default: Address, mail: Address) -> Address:
     )
 
 
-def build_mail_addresses(werk: Werk, args: Args) -> Sequence[Address]:
+def build_mail_addresses(werk: WerkV3, args: Args) -> Sequence[Address]:
     addresses = get_default_addresses(werk)
 
     if args.mail:
@@ -129,10 +108,7 @@ class File(NamedTuple):
     content: str
 
     @classmethod
-    def new(cls, path: str | None, blob: Blob | None) -> "File":
-        # TODO: Fix None handling at call sites
-        assert path is not None
-        assert blob is not None
+    def new(cls, path: str, blob: IndexObject) -> File:
         return File(
             name=Path(path).name,
             path=path,
@@ -173,7 +149,7 @@ class WerkCommit(NamedTuple):
     commit: Commit
 
 
-def load_werk_fixup(werk_commit: WerkCommit, change: WerkChange, repo: Repo, args: Args) -> Werk:
+def load_werk_fixup(werk_commit: WerkCommit, change: WerkChange, repo: Repo, args: Args) -> WerkV3:
     try:
         if args.do_fetch_git_notes:
             git_notes_fetch(repo, args.ref_fixup, force=True)
@@ -200,83 +176,98 @@ can be safely removed or rewritten.
     return load_werk(file_content=werk_content, file_name=change.file.name)
 
 
-def _is_werks_path(path: str | None) -> bool:
-    if path is None:
-        return False
+def _is_werks_path(path: str) -> bool:
     return re.match(r".werks/\d+", path) is not None
 
 
-def get_change(commit: Commit) -> WerkCommit | None:
-    def _collect():
-        for diff in commit.parents[0].diff(commit):
-            a_is_werk = _is_werks_path(diff.a_path)
-            b_is_werk = _is_werks_path(diff.b_path)
-            if not a_is_werk and not b_is_werk:
-                continue
+def _werk_change(repo: Repo, meta: str, path: str) -> WerkChange:
+    """Return the change of a werk from a line of git's raw diff format and its path."""
 
-            if diff.renamed_file:
-                if a_is_werk:
-                    yield WerkRemoved(File.new(diff.a_path, diff.a_blob))  # type: ignore[arg-type]
-                if b_is_werk:
-                    yield WerkAdded(File.new(diff.b_path, diff.b_blob))  # type: ignore[arg-type]
-            elif diff.deleted_file:
-                if a_is_werk:
-                    yield WerkRemoved(File.new(diff.a_path, diff.a_blob))  # type: ignore[arg-type]
-            elif diff.new_file:
-                if b_is_werk:
-                    yield WerkAdded(File.new(diff.b_path, diff.b_blob))  # type: ignore[arg-type]
-            elif diff.copied_file:
-                if b_is_werk:
-                    yield WerkAdded(File.new(diff.b_path, diff.b_blob))  # type: ignore[arg-type]
-            else:
-                assert diff.b_path == diff.a_path
-                # TODO: Fix None handling for real
-                assert diff.a_blob is not None
-                assert diff.b_blob is not None
-                werk_diff = "\n".join(
-                    difflib.ndiff(
-                        diff.a_blob.data_stream.read().decode("utf-8").split("\n"),
-                        diff.b_blob.data_stream.read().decode("utf-8").split("\n"),
-                    )
-                )
-                yield WerkModified(File.new(diff.b_path, diff.b_blob), werk_diff)  # type: ignore[arg-type]
+    def blob(object_id: str) -> Blob:
+        # By its ID: Looking a path up in a tree reads the whole directory.
+        return Blob(repo, bytes.fromhex(object_id))
 
-    werk_changes = list(_collect())
-    if werk_changes:
-        return WerkCommit(werk_changes, commit)
-    return None
+    _old_mode, _new_mode, old_id, new_id, status = meta.split()
+    if status == "A":
+        return WerkAdded(File.new(path, blob(new_id)))
+    if status == "D":
+        return WerkRemoved(File.new(path, blob(old_id)))
+    file = File.new(path, blob(new_id))
+    werk_diff = "\n".join(
+        difflib.ndiff(
+            blob(old_id).data_stream.read().decode("utf-8").split("\n"),
+            file.content.split("\n"),
+        )
+    )
+    return WerkModified(file, werk_diff)
 
 
-def _is_same_commit(repo: Repo, commit: Commit, commit_hash: str) -> bool:
-    return commit == repo.commit(commit_hash)
+def _werk_changes(commits: Sequence[Commit]) -> dict[str, list[WerkChange]]:
+    """Return the werk changes of the commits, by commit ID."""
+    # Not GitPython's diff: It reads git's output in a thread of its own, which only logs its
+    # errors, and it misreads some paths, so werks could silently get no mail. A renamed werk
+    # is removed and added. One git process for all commits: Starting one per commit takes
+    # longer than the diffs.
+    changes: dict[str, list[WerkChange]] = {}
+    if not commits:
+        return changes
+    repo = commits[0].repo
+    with tempfile.TemporaryFile() as stdin:
+        # Each commit against its first parent, merges, too
+        stdin.write("".join(f"{c.hexsha} {c.parents[0].hexsha}\n" for c in commits).encode())
+        stdin.seek(0)
+        # --always lists every commit, also one without changes, so that a commit git leaves
+        # out without an error is noticed below.
+        output = repo.git.diff_tree(
+            "--stdin", "--always", "-r", "-z", "--no-renames", "--", ".werks/", istream=stdin
+        )
+    fields = iter(output.split("\0"))
+    commit_changes: list[WerkChange] = []
+    for field in fields:
+        if not field:  # The output ends with a NUL.
+            continue
+        if not field.startswith(":"):  # The ID of the next commit
+            changes[field] = commit_changes = []
+            continue
+        path = next(fields)
+        if _is_werks_path(path):
+            commit_changes.append(_werk_change(repo, field, path))
+    if missing := {commit.hexsha for commit in commits} - changes.keys():
+        raise RuntimeError(f"git diff-tree left out the commits {sorted(missing)}")
+    return changes
 
 
-def has_note(repo: Repo, commit: Commit, args: Args) -> bool:
-    # normally we check if the git commit has a note, but for testing purposes
-    # we also want to ignore all notes, and specify the first commit with note
-    # via git hash:
-    if args.assume_no_notes_but:
-        return _is_same_commit(repo, commit, args.assume_no_notes_but)
+def get_changes(commits: Sequence[Commit]) -> list[WerkCommit]:
+    """Return the werk changes of the commits that have some, in the order of the commits."""
+    changes = _werk_changes(commits)
+    return [
+        WerkCommit(werk_changes, commit)
+        for commit in commits
+        if (werk_changes := changes.get(commit.hexsha))
+    ]
 
-    try:
-        repo.git.notes(f"--ref={args.ref}", "show", commit)
-    except GitCommandError:
-        return False
-    return True
+
+def _noted_commits(repo: Repo, ref: str) -> set[str]:
+    """Return the IDs of the objects with a note in ref."""
+    # A line "<note> <annotated object>" per note
+    return {line.split()[1] for line in repo.git.notes(f"--ref={ref}", "list").splitlines()}
 
 
 def add_note(repo: Repo, commit: Commit, args: Args) -> None:
     now = datetime.datetime.now(datetime.UTC)
     note = f"Mail sent: {now.isoformat()}"
     repo.git.notes(f"--ref={args.ref}", "add", "-m", note, commit.hexsha)
-    logger.info("added note to commit %s: %s", commit.hexsha, note)
+    logger.info(
+        "added note to commit %(hexsha)s: %(note)s", {"hexsha": commit.hexsha, "note": note}
+    )
 
 
 def get_werk_commits(repo: Repo, branch_name: str, args: Args) -> Sequence[WerkCommit]:
     # first we have to check if there are notes at all, otherwise we might send
-    # mails for all existing commits if we forgot to fetch the notes.
-
-    if not repo.git.notes(f"--ref={args.ref}", "list") and not args.assume_no_notes_but:
+    # mails for all existing commits if we forgot to fetch the notes. All notes at once:
+    # Asking git for the note of each commit takes longer than the walk.
+    noted = _noted_commits(repo, args.ref)
+    if not noted and not args.assume_no_notes_but:
         raise RuntimeError(
             f"Could not find any notes with ref={args.ref}. "
             "You may use --do-fetch-git-notes to fetch them from remote. "
@@ -289,33 +280,31 @@ def get_werk_commits(repo: Repo, branch_name: str, args: Args) -> Sequence[WerkC
         # make sure that assume_no_notes_but passes some sanity checks, otherwise we
         # might have a typo in assume_no_notes_but and send mails for all commits.
         try:
-            repo.commit(args.assume_no_notes_but)
+            assumed = repo.commit(args.assume_no_notes_but)
         except (KeyError, BadName) as e:
             raise RuntimeError(f"could not find commit {args.assume_no_notes_but}") from e
+        # normally we check if the git commit has a note, but for testing purposes
+        # we also want to ignore all notes, and specify the first commit with note
+        # via git hash:
+        noted = {assumed.hexsha}
 
         for commit in repo.iter_commits(branch_name):
             # there are faster ways to do this, but we want to have the same logic as in the main loop
             # TODO: think about adding a sanity check about the number of commits you have to step though?
-            if _is_same_commit(repo, commit, args.assume_no_notes_but):
+            if commit.hexsha in noted:
                 logger.info("assume_no_notes_but sanity check passed")
                 break
         else:
             raise RuntimeError(f"{args.assume_no_notes_but} is not part of {branch_name}")
 
-    werk_changes = []
-
+    unnoted = []
     for commit in repo.iter_commits(branch_name):
-        logger.debug("checking commit %s", commit)
-        if has_note(repo, commit, args):
+        logger.debug("checking commit %(commit)s", {"commit": commit})
+        if commit.hexsha in noted:
             # found a note -> we already sent mails for this change, so we assume
             # all changes before this change are covered, we can stop searching for more.
             break
-
-        # no note for this commit, so let's see if werks have been changed
-        change = get_change(commit)
-        if change:
-            logger.debug("commit %s contains werk changes", commit)
-            werk_changes.append(change)
+        unnoted.append(commit)
     else:
         raise RuntimeError(
             "Could not find any commit that has git notes attached to it.\n"
@@ -323,6 +312,8 @@ def get_werk_commits(repo: Repo, branch_name: str, args: Args) -> Sequence[WerkC
             f"Manually add a git notes, otherwise this script would send mails for every werk change made on branch {branch_name}."
         )
 
+    # no note for these commits, so let's see if werks have been changed
+    werk_changes = get_changes(unnoted)
     werk_changes.reverse()
     return werk_changes
 
@@ -334,6 +325,7 @@ def git_notes_fetch(repo: Repo, notes_ref: str, force: bool = False) -> None:
     except Exception as e:
         local = repo.git.show_ref("--", notes_ref)
         remote = repo.git.ls_remote("origin", f"refs/notes/{notes_ref}")
+        assert isinstance(remote, str)
         raise RuntimeError(
             f"""Could not fetch notes {notes_ref} from remote.
 Maybe there were local changes to refs/notes/{notes_ref}, that were not pushed to the remote, but the
@@ -359,13 +351,13 @@ def git_notes_push(repo: Repo, args: Args) -> None:
 
 
 def send_mail(
-    werk: Werk,
+    werk: WerkV3,
+    base_version: str,
     change: WerkChange,
     template: Template,
     translator: WerkTranslator,
     args: Args,
 ) -> None:
-    base_version = str(Version.from_str(werk.version).base)
 
     mail_addresses = build_mail_addresses(werk, args)
 
@@ -395,18 +387,28 @@ def send_mail(
             send_mail_sendmail(mail, MailString(str(mail_address)), MailString(""))
         else:
             sys.stdout.write(
-                textwrap.indent(mail.as_string(), "DRY RUN: ", lambda line: True) + "\n"
+                textwrap.indent(mail.as_string(), "DRY RUN: ", lambda line: True) + "\n"  # noqa: ARG005
             )
+
+
+def _load_base_version(commit: Commit) -> str:
+    defines_make = commit.tree / "defines.make"
+    defines_make_version = version_from_defines_make(defines_make.data_stream.read())
+    if defines_make_version is None:
+        raise RuntimeError(f"Could not load version from defines.make in commit {commit}")
+    # the version we read from defines.make is not the version this werk will be released with.
+    # we can only use the baseversion of this version! everything else would be a lie!
+    return str(Version.from_str(defines_make_version).base)
 
 
 def main(argparse_args: argparse.Namespace) -> None:
     args = Args.new(argparse_args)
 
     logging.basicConfig(level=logging.INFO)
-    logger.info("repo_path=%s", args.repo_path)
-    logger.info("branch=%s", args.branch)
-    logger.info("ref=%s", args.ref)
-    logger.info("ref_fixup=%s", args.ref_fixup)
+    logger.info("repo_path=%(repo_path)s", {"repo_path": args.repo_path})
+    logger.info("branch=%(branch)s", {"branch": args.branch})
+    logger.info("ref=%(ref)s", {"ref": args.ref})
+    logger.info("ref_fixup=%(ref_fixup)s", {"ref_fixup": args.ref_fixup})
 
     env = Environment(
         loader=PackageLoader("cmk.utils.werks.mail", "templates"),
@@ -431,22 +433,32 @@ def main(argparse_args: argparse.Namespace) -> None:
         change_with_werk = []
         for change in werk_commit.changes:
             logger.info(
-                "Detected werk change in commit %s: %s %s",
-                werk_commit.commit,
-                change.file.name,
-                change.__class__.__name__,
+                "Detected werk change in commit %(commit)s: %(file_name)s %(change_type)s",
+                {
+                    "commit": werk_commit.commit,
+                    "file_name": change.file.name,
+                    "change_type": change.__class__.__name__,
+                },
             )
+            if not isinstance(change, WerkAdded):
+                # Only new werks are announced. Modifications, e.g. burning the version after a
+                # release, would otherwise send a mail for every werk of that release again.
+                logger.info("Not sending a mail, only added werks are sent")
+                continue
             try:
                 werk = load_werk(file_content=change.file.content, file_name=change.file.name)
             except Exception:
-                logging.exception(
-                    "Werk parsing failed for werk %s on branch %s on commit %s, will try to load fixup",
-                    change.file.path,
-                    args.branch,
-                    werk_commit.commit,
+                logger.exception(
+                    "Werk parsing failed for werk %(werk_path)s on branch %(branch)s "
+                    "on commit %(commit)s, will try to load fixup",
+                    {
+                        "werk_path": change.file.path,
+                        "branch": args.branch,
+                        "commit": werk_commit.commit,
+                    },
                 )
                 werk = load_werk_fixup(werk_commit, change, repo, args)
-                logging.info("Successfully loaded fixup")
+                logger.info("Successfully loaded fixup")
 
             change_with_werk.append((change, werk))
 
@@ -459,7 +471,11 @@ def main(argparse_args: argparse.Namespace) -> None:
             sys.stdout.write(f"DRY RUN: add note to commit {werk_commit.commit}\n")
 
         for change, werk in change_with_werk:
-            send_mail(werk, change, template, translator, args)
+            if (werk_version := werk.version) is not None:
+                base_version = str(Version.from_str(werk_version).base)
+            else:
+                base_version = _load_base_version(werk_commit.commit)
+            send_mail(werk, base_version, change, template, translator, args)
 
         if args.do_push_git_notes:
             git_notes_push(repo, args)

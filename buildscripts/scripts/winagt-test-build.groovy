@@ -2,7 +2,7 @@
 
 /// file: winagt-test-build.groovy
 
-def main() {
+void main() {
     def windows = load("${checkout_dir}/buildscripts/scripts/utils/windows.groovy");
     def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
 
@@ -19,8 +19,8 @@ def main() {
                 credentialsId: "CI_TEST_SQL_DB_ENDPOINT",
                 variable:"CI_TEST_SQL_DB_ENDPOINT"),
             string(
-                credentialsId: "CI_ORA2_DB_TEST",
-                variable:"CI_ORA2_DB_TEST"),
+                credentialsId: "CI_ORA_TEST_PASSWORD",
+                variable:"CI_ORA_TEST_PASSWORD"),
         ]) {
             windows.build(
                 TARGET: 'agent_no_sign'

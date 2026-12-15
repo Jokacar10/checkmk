@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithoutItem,
@@ -22,7 +23,7 @@ bvip_link_states = [
 ]
 
 
-def _parameter_valuespec_bvip_link():
+def _parameter_valuespec_bvip_link() -> Dictionary:
     return Dictionary(
         title=_("Update State"),
         elements=[
@@ -37,7 +38,7 @@ def _parameter_valuespec_bvip_link():
             (
                 "warn_states",
                 ListChoice(
-                    title=_("States which result in Warning"),
+                    title=_("States which result in WARNING"),
                     choices=bvip_link_states,
                     default_value=[7],
                 ),
@@ -61,6 +62,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersEnvironment,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_bvip_link,
-        title=lambda: _("Allowed Network states on Bosch IP Cameras"),
+        title=lambda: _("Allowed network states on Bosch IP cameras"),
     )
 )

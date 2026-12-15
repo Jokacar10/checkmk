@@ -1,0 +1,18 @@
+
+
+per-file check_cmk_inv.py=file:/component_owners/hw_sw_inventory/OWNERS_DEFINITION
+per-file check_cmk_inv.py=set noparent
+per-file configlib/inventory.py=file:/component_owners/hw_sw_inventory/OWNERS_DEFINITION
+per-file configlib/inventory.py=set noparent
+per-file inventory.py=file:/component_owners/hw_sw_inventory/OWNERS_DEFINITION
+per-file inventory.py=set noparent
+per-file notify.py=file:/component_owners/notifications/OWNERS_DEFINITION
+per-file notify.py=set noparent
+
+# Please
+#  - don't add individual owners here but provide a reference to an OWNERS_DEFINITION file instead
+#  - consider a `per-file <PATH>=set noparent` line for each `per-file` rule
+#
+# Find information about code-owners (+ find-owners syntax) here:
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners-cookbook.html
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners.html#syntax

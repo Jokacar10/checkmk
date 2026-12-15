@@ -4,28 +4,30 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import CmkAlertBoxDeprecated from 'cmk-ui-library/components/CmkAlertBoxDeprecated.vue'
+import CmkButton from 'cmk-ui-library/components/CmkButton'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import CmkParagraph from 'cmk-ui-library/components/typography/CmkParagraph.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
 import { onBeforeUnmount, ref, useTemplateRef } from 'vue'
 
-import usei18n from '@/lib/i18n'
-import type { HistoryEntry } from '@/lib/unified-search/searchHistory'
-
-import CmkButton from '@/components/CmkButton.vue'
-import CmkIcon from '@/components/CmkIcon.vue'
-
-import { getSearchUtils } from '../../providers/search-utils'
-import UnifiedSearchRecentlyViewed from './UnifiedSearchRecentlyViewed.vue'
-
-const maxRecentlyViewed = 5
+import type { UnifiedSearchError } from '@/unified-search/lib/unified-search'
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
 
 const { _t } = usei18n()
+
+defineProps<{
+  error?: UnifiedSearchError | undefined
+}>()
+
 const searchUtils = getSearchUtils()
-const recentlyViewed = ref<HistoryEntry[]>(
-  searchUtils.history?.getEntries(null, 'date', maxRecentlyViewed) || []
-)
 
 const resetButton = useTemplateRef('reset-button')
 const currentlySelected = ref<number>(-1)
 searchUtils.input?.onSetFocus(() => {
+  currentlySelected.value = -1
+})
+searchUtils.onResetSearch(() => {
   currentlySelected.value = -1
 })
 
@@ -53,19 +55,18 @@ function calcCurrentlySelected(d: number, set: boolean = false) {
       currentlySelected.value += d
     }
 
-    if (currentlySelected.value === 0) {
-      resetButton.value?.$el.focus()
-    }
-
-    if (currentlySelected.value === -1 || currentlySelected.value > recentlyViewed.value.length) {
+    if (currentlySelected.value > 0) {
       currentlySelected.value = -1
-      searchUtils.input?.setFocus()
-      return
     }
 
-    if (currentlySelected.value < 0) {
-      currentlySelected.value = recentlyViewed.value.length
-      return
+    if (currentlySelected.value < -1) {
+      currentlySelected.value = 0
+    }
+
+    if (currentlySelected.value === -1) {
+      searchUtils.input?.setFocus()
+    } else {
+      resetButton.value?.$el.focus()
     }
   }
 }
@@ -77,19 +78,22 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="unified-search-empty-results">
-    <div class="shruggy">{{ _t('¯\\_(ツ)_/¯') }}</div>
-    <div>
-      {{ _t('No results found for your search') }}
-    </div>
+    <CmkAlertBoxDeprecated v-if="error" class="unified-search-empty-results__error" variant="error">
+      <!-- eslint-disable-next-line vue/no-v-html -->
+      <div v-html="error.message"></div>
+    </CmkAlertBoxDeprecated>
+    <template v-else>
+      <div class="shruggy">{{ _t('¯\\_(ツ)_/¯') }}</div>
+      <CmkParagraph>
+        {{ _t('No results found for your search') }}
+      </CmkParagraph>
+    </template>
+
     <CmkButton ref="reset-button" class="reset-button" @click.stop="searchUtils.resetSearch()">
       <CmkIcon name="reload"></CmkIcon>
       {{ _t('Reset search') }}
     </CmkButton>
   </div>
-  <UnifiedSearchRecentlyViewed
-    :focus="currentlySelected - 1"
-    :history-entries="recentlyViewed"
-  ></UnifiedSearchRecentlyViewed>
 </template>
 
 <style scoped>
@@ -97,6 +101,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
+
+  .unified-search-empty-results__error {
+    margin: var(--spacing-double);
+  }
 
   /* stylelint-disable-next-line checkmk/vue-bem-naming-convention */
   .shruggy {

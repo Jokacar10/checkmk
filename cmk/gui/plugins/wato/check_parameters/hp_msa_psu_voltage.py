@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _item_spec_hp_msa_psu_voltage():
+def _item_spec_hp_msa_psu_voltage() -> TextInput:
     return TextInput(title=_("Power supply name"), help=_("The identifier of the power supply."))
 
 
-def _parameter_valuespec_hp_msa_psu_voltage():
+def _parameter_valuespec_hp_msa_psu_voltage() -> Dictionary:
     return Dictionary(
-        help=_("Here you can configure the 3.3V and 12V voltage levels for each power supply."),
+        help=_("Here, you can configure the 3.3V and 12V voltage levels for each power supply."),
         elements=[
             (
                 "levels_33v_lower",

@@ -17,14 +17,14 @@ AS_DISCOVERED = "as_discovered"
 STATES_DURING_DISC_KEY = "states_during_discovery"
 
 
-def _item_spec_wut_webio():
+def _item_spec_wut_webio() -> TextInput:
     return TextInput(
         title=_("Input channel"),
         help=_("Name of the input channel, e.g. WEBIO-094849 Input 0"),
     )
 
 
-def _valuespec_wut_webio_check():
+def _valuespec_wut_webio_check() -> Dictionary:
     return Dictionary(
         title=_("W&T WebIO"),
         ignored_keys=[STATE_EVAL_KEY, STATES_DURING_DISC_KEY],
@@ -70,7 +70,7 @@ def _valuespec_wut_webio_check():
                                 (
                                     "Unknown",
                                     MonitoringState(
-                                        title=_("State if input is Unknown"), default_value=3
+                                        title=_("State if input is UNKNOWN"), default_value=3
                                     ),
                                 ),
                             ],

@@ -20,7 +20,7 @@ from cmk.gui.valuespec import (
 )
 
 
-def _parameter_valuespec_rabbitmq_nodes_filedesc():
+def _parameter_valuespec_rabbitmq_nodes_filedesc() -> Dictionary:
     return Dictionary(
         elements=[
             (

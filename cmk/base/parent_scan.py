@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import os
 import socket
 import subprocess
@@ -12,12 +14,11 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Literal
 
-import cmk.ccc.debug
 from cmk.automations.results import Gateway, GatewayResult
 from cmk.ccc import tty
 from cmk.ccc.exceptions import MKGeneralException, MKIPAddressLookupError
 from cmk.ccc.hostaddress import HostAddress, HostName, Hosts
-from cmk.utils.caching import cache_manager, DictCache
+from cmk.utils.caching import cache_manager
 from cmk.utils.ip_lookup import IPStackConfig
 from cmk.utils.log import console
 
@@ -53,6 +54,7 @@ def scan_parents_of(
     settings: dict[str, int] | None = None,
     *,
     lookup_ip_address: _IpAddressLookup,
+    debug: bool,
 ) -> Sequence[GatewayResult]:
     if settings is None:
         settings = {}
@@ -84,7 +86,7 @@ def scan_parents_of(
                 socket.AddressFamily.AF_INET,
             )
             if ip is None:
-                raise RuntimeError()
+                raise RuntimeError
             command = [
                 "traceroute",
                 "-w",
@@ -112,7 +114,7 @@ def scan_parents_of(
                 )
             )
         except Exception as e:
-            if cmk.ccc.debug.enabled():
+            if debug:
                 raise
             procs.append((host, None, "ERROR: %s" % e))
 
@@ -133,7 +135,7 @@ def scan_parents_of(
         else:
             exitstatus = proc_or_error.wait()
             if proc_or_error.stdout is None:
-                raise RuntimeError()
+                raise RuntimeError
             lines = [l.strip() for l in proc_or_error.stdout.readlines()]
 
         if exitstatus:
@@ -153,9 +155,9 @@ def scan_parents_of(
             continue
 
         if len(lines) == 0:
-            if cmk.ccc.debug.enabled():
+            if debug:
                 raise MKGeneralException(
-                    "Cannot execute %s. Is traceroute installed? Are you root?" % command
+                    "Cannot execute %s. Is traceroute installed? Are you root?" % command  # type: ignore[possibly-undefined]
                 )
             dot(tty.red, "!")
             continue
@@ -237,11 +239,10 @@ def scan_parents_of(
                 continue
             # Do (optional) PING check in order to determine if that
             # gateway can be monitored via the standard host check
-            if ping_probes:
-                if not gateway_reachable_via_ping(r, ping_probes):
-                    console.verbose(f"(not using {r}, not reachable)", file=sys.stderr)
-                    skipped_gateways += 1
-                    continue
+            if ping_probes and not gateway_reachable_via_ping(r, ping_probes):
+                console.verbose(f"(not using {r}, not reachable)", file=sys.stderr)
+                skipped_gateways += 1
+                continue
             this_route = r
             break
         if not this_route:
@@ -271,16 +272,33 @@ def scan_parents_of(
     return gateways
 
 
-def gateway_reachable_via_ping(ip: HostAddress, probes: int) -> bool:
-    return (
-        subprocess.call(
-            ["ping", "-q", "-i", "0.2", "-l", "3", "-c", "%d" % probes, "-W", "5", ip],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-        )
-        == 0
+def _run_ping(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+        env={**os.environ, "LC_ALL": "C"},
     )
+
+
+def gateway_reachable_via_ping(
+    ip: HostAddress,
+    probes: int,
+    run_ping: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_ping,
+) -> bool:
+    # ping also counts echo replies to another process with the same ICMP
+    # identifier, and they can end it before the gateway answers. A second
+    # ping runs with a new identifier.
+    for _attempt in range(2):
+        completed = run_ping(
+            ["ping", "-n", "-i", "0.2", "-l", "3", "-c", "%d" % probes, "-W", "5", ip]
+        )
+        if completed.returncode != 0:
+            return False
+        if f"bytes from {ip}:" in completed.stdout:
+            return True
+    return False
 
 
 def _ip_to_hostname(
@@ -301,7 +319,7 @@ def _ip_to_hostname(
 
 
 def _fill_ip_to_hostname_cache(
-    cache: DictCache,
+    cache: dict[HostAddress | None, HostName],
     scan_config: Mapping[HostName, ScanConfig],
     hosts_config: Hosts,
     *,
@@ -317,10 +335,8 @@ def _fill_ip_to_hostname_cache(
     }:
         if scan_config[host].ip_stack_config is IPStackConfig.NO_IP:
             continue
-        try:
+        with suppress(MKIPAddressLookupError):
             cache[lookup_ip_address(host, socket.AddressFamily.AF_INET)] = host
-        except MKIPAddressLookupError:
-            pass
 
 
 def _ip_to_dnsname(ip: HostAddress) -> HostName | None:

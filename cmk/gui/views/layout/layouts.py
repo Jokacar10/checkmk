@@ -3,28 +3,34 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import abc
 import re
-from collections.abc import Hashable, Iterator, Sequence
-from functools import partial
+import time
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import Any, override
 
 from cmk.ccc.exceptions import MKGeneralException
-from cmk.gui import utils
 from cmk.gui.config import active_config
 from cmk.gui.data_source import row_id
-from cmk.gui.exporter import output_csv_headers
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
+from cmk.gui.http import ContentDispositionType, Request, request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.painter.v0 import Cell, EmptyCell
-from cmk.gui.painter.v1.helpers import is_stale
+from cmk.gui.painter import Cell, EmptyCell
+from cmk.gui.painter.helpers import is_stale
 from cmk.gui.painter_options import PainterOptions
 from cmk.gui.table import init_rowselect, table_element
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import GroupSpec, Row, Rows, ViewSpec
+from cmk.gui.type_defs import GroupSpec, Row, Rows, ViewSpec, VisualLinkSpec
+from cmk.gui.utils.misc import saveint
+from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.visual_link import render_link_to_view
+from cmk.web.utils.html import HTML
 
 from .base import Layout
 from .helpers import group_value
@@ -59,7 +65,7 @@ def render_group_checkbox_th() -> None:
         type_="button",
         class_="checkgroup",
         name="_toggle_group",
-        onclick="cmk.selection.toggle_group_rows(this);",
+        **ClickAction(action="selection_toggle_group_rows").data_attributes(),
         value="X",
     )
     html.close_th()
@@ -94,8 +100,10 @@ class LayoutSingleDataset(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        link_renderer = partial(render_link_to_view, request=request)
+        link_renderer = make_link_renderer(request, user_permissions)
+
         html.open_table(class_="data single")
         rownum = 0
         odd = "odd"
@@ -112,7 +120,7 @@ class LayoutSingleDataset(Layout):
                     html.td(cell.title(use_short=False), class_="left")
 
                 for row in thispart:
-                    cell.paint(row, link_renderer, user=user)
+                    cell.paint(row, link_renderer, user=user, writer=html)
 
                 if len(thispart) < num_columns:
                     html.td(
@@ -129,7 +137,7 @@ class LayoutSingleDataset(Layout):
 class GroupedBoxesLayout(Layout):
     @abc.abstractmethod
     def _css_class(self) -> str | None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @override
     def render(
@@ -140,6 +148,7 @@ class GroupedBoxesLayout(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
         # N columns. Each should contain approx the same number of entries
         groups: list[tuple[Hashable, list[tuple[str, Row]]]] = []
@@ -150,36 +159,40 @@ class GroupedBoxesLayout(Layout):
                 last_group = this_group
                 current_group: list[tuple[str, Row]] = []
                 groups.append((this_group, current_group))
-            current_group.append((row_id(view["datasource"], row), row))
+            current_group.append((row_id(view["datasource"], row), row))  # type: ignore[possibly-undefined]
 
-        # Create empty columns
         columns: list[list[tuple[Hashable, list[tuple[str, Row]]]]] = []
-        for _x in range(num_columns):
-            columns.append([])
 
-        # First put everything into the first column
-        for group in groups:
-            columns[0].append(group)
+        groups_per_column, first_non_full_column_index = divmod(len(groups), num_columns)
+        start = 0
 
-        # Shift from left to right as long as useful
-        did_something = True
-        while did_something:
-            did_something = False
-            for i in range(0, num_columns - 1):
-                if self._balance(columns[i], columns[i + 1]):
-                    did_something = True
+        for i in range(num_columns):
+            size = groups_per_column + (1 if i < first_non_full_column_index else 0)
+            columns.append(groups[start : start + size])
+            start += size
 
         classes = ["boxlayout"]
         if box_class := self._css_class():
             classes.append(box_class)
 
         # render table
-        html.open_table(class_=classes)
+        if group_cells:
+            # The group headers may take several lines (e.g. host labels), so the column headers
+            # below each of them need to know its actual height to stick right below it.
+            html.open_ts_container(
+                container="table",
+                function_name="sync_box_column_header_offsets",
+                class_=classes,
+            )
+        else:
+            html.open_table(class_=classes)
         html.open_tr()
         for column in columns:
             html.open_td(class_="boxcolumn")
             for _header, rows_with_ids in column:
-                self._render_group(rows_with_ids, view, group_cells, cells, show_checkboxes)
+                self._render_group(
+                    rows_with_ids, view, group_cells, cells, show_checkboxes, user_permissions
+                )
             html.close_td()
         html.close_tr()
         html.close_table()
@@ -191,11 +204,14 @@ class GroupedBoxesLayout(Layout):
         group_cells: Sequence[Cell],
         cells: Sequence[Cell],
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        repeat_heading_every = 20  # in case column_headers is "repeat"
+        # A sticky element is released at the end of its parent, so the box releases the group
+        # header at the end of its group.
+        html.open_div(class_="boxgroup")
 
         if group_cells:
-            self._show_group_header_table(group_cells, rows_with_ids[0][1])
+            self._show_group_header_table(group_cells, rows_with_ids[0][1], user_permissions)
 
         html.open_table(class_="data table")
         odd = "odd"
@@ -208,20 +224,15 @@ class GroupedBoxesLayout(Layout):
             rows_with_ids, row_group_cells=None
         )
 
-        visible_row_number = 0
+        link_renderer = make_link_renderer(request, user_permissions)
         group_hidden, num_grouped_rows = None, 0
         for index, row in rows_with_ids:
-            if view.get("column_headers") == "repeat":
-                if visible_row_number > 0 and visible_row_number % repeat_heading_every == 0:
-                    self._show_header_line(cells, show_checkboxes)
-            visible_row_number += 1
-
             odd = "even" if odd == "odd" else "odd"
 
             # state = row.get("service_state", row.get("aggr_state"))
-            state = utils.saveint(row.get("service_state"))
+            state = saveint(row.get("service_state"))
             if state is None:
-                state = utils.saveint(row.get("host_state", 0))
+                state = saveint(row.get("host_state", 0))  # type: ignore[unreachable]
                 if state > 0:
                     state += 1  # 1 is critical for hosts
 
@@ -236,7 +247,7 @@ class GroupedBoxesLayout(Layout):
 
             css_classes = []
 
-            if is_stale(row, config=active_config):
+            if is_stale(row, active_config.staleness_threshold):
                 css_classes.append("stale")
 
             hide = ""
@@ -257,13 +268,13 @@ class GroupedBoxesLayout(Layout):
             if show_checkboxes:
                 render_checkbox_td(view, row, num_cells)
 
-            link_renderer = partial(render_link_to_view, request=request)
             for cell in cells:
-                cell.paint(row, link_renderer, user=user)
+                cell.paint(row, link_renderer, user=user, writer=html)
 
             html.close_tr()
 
         html.close_table()
+        html.close_div()
         # Don't make rows selectable when no commands can be fired
         # Ignore "C" display option here. Otherwise the rows will not be selectable
         # after view reload.
@@ -272,16 +283,22 @@ class GroupedBoxesLayout(Layout):
 
         init_rowselect(_get_view_name(view))
 
-    def _show_group_header_table(self, group_cells: Sequence[Cell], first_row: Row) -> None:
+    def _show_group_header_table(
+        self, group_cells: Sequence[Cell], first_row: Row, user_permissions: UserPermissions
+    ) -> None:
         html.open_table(class_="groupheader", cellspacing="0", cellpadding="0", border="0")
+        html.open_thead()
         html.open_tr(class_="groupheader")
         painted = False
-        link_renderer = partial(render_link_to_view, request=request)
+
+        link_renderer = make_link_renderer(request, user_permissions)
+
         for cell in group_cells:
             if painted:
                 html.td(",&nbsp;")
-            painted = cell.paint(first_row, link_renderer, user=user)
+            painted = cell.paint(first_row, link_renderer, user=user, writer=html)
         html.close_tr()
+        html.close_thead()
         html.close_table()
 
     def _show_header_line(self, cells: Sequence[Cell], show_checkboxes: bool) -> None:
@@ -289,30 +306,9 @@ class GroupedBoxesLayout(Layout):
         if show_checkboxes:
             render_group_checkbox_th()
         for cell in cells:
-            cell.paint_as_header()
+            cell.paint_as_header(html)
             html.write_text_permissive("\n")
         html.close_tr()
-
-    def _balance(
-        self,
-        src: list[tuple[Hashable, list[tuple[str, Row]]]],
-        dst: list[tuple[Hashable, list[tuple[str, Row]]]],
-    ) -> bool:
-        # shift from src to dst, if useful
-        if len(src) == 0:
-            return False
-        hsrc = self._height_of(src)
-        hdst = self._height_of(dst)
-        shift = len(src[-1][1]) + 2
-        if max(hsrc, hdst) > max(hsrc - shift, hdst + shift):
-            dst[0:0] = [src[-1]]
-            del src[-1]
-            return True
-        return False
-
-    def _height_of(self, groups: list[tuple[Hashable, list[tuple[str, Row]]]]) -> int:
-        # compute total space needed. I count the group header like two rows.
-        return sum(len(rows_with_ids) for _header, rows_with_ids in groups) + 2 * len(groups)
 
 
 def grouped_row_title(
@@ -324,11 +320,14 @@ def grouped_row_title(
     )
     html.open_td(
         colspan=num_cells,
-        onclick="cmk.views.toggle_grouped_rows('grouped_rows', '%s', this, %d)" % (index, num_rows),
+        **ClickAction(
+            action="views_toggle_grouped_rows",
+            arguments={"tree": "grouped_rows", "id": index, "num_rows": str(num_rows)},
+        ).data_attributes(),
     )
 
     html.img(
-        theme.url("images/tree_closed.svg"),
+        theme.detect_icon_path("tree_closed", "icon_"),
         align="absbottom",
         class_=["treeangle", "nform", "open" if is_open else "closed"],
     )
@@ -375,17 +374,14 @@ def calculate_view_grouping_of_services(
                 group_id = rid
                 last_row_group = this_row_group
 
-        if current_group is None:
-            group_id = rid
-
-        elif current_group != group_spec:
+        if current_group is None or current_group != group_spec:
             group_id = rid
 
         groups.setdefault(group_id, (group_spec, []))
 
         # When the service is not OK and should not be grouped, move it's row
         # in front of the group.
-        if row.get("service_state", -1) != 0 or is_stale(row, config=active_config):
+        if row.get("service_state", -1) != 0 or is_stale(row, active_config.staleness_threshold):
             if current_group is None or current_group != group_spec:
                 continue  # skip grouping first row
 
@@ -509,10 +505,12 @@ class LayoutTiled(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
         html.open_table(class_="data tiled")
 
-        link_renderer = partial(render_link_to_view, request=request)
+        link_renderer = make_link_renderer(request, user_permissions)
+
         last_group = None
         group_open = False
         for row in rows:
@@ -533,7 +531,7 @@ class LayoutTiled(Layout):
                     for cell in group_cells:
                         if painted:
                             html.td(",&nbsp;")
-                        painted = cell.paint(row, link_renderer, user=user)
+                        painted = cell.paint(row, link_renderer, user=user, writer=html)
 
                     html.close_tr()
                     html.close_table()
@@ -558,10 +556,7 @@ class LayoutTiled(Layout):
                     sclass = "hhstatep"
             else:
                 hbc = row.get("service_has_been_checked", 1)
-                if hbc:
-                    sclass = "sstate%d" % state
-                else:
-                    sclass = "sstatep"
+                sclass = "sstate%d" % state if hbc else "sstatep"
 
             if not group_open:
                 html.open_tr()
@@ -654,10 +649,18 @@ class LayoutTable(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
-        repeat_heading_every = 20  # in case column_headers is "repeat"
-
-        html.open_table(class_="data table")
+        if group_cells:
+            # The group headers may take several lines (e.g. host labels), so the column headers
+            # following each of them need to know its actual height to stick right below it.
+            html.open_ts_container(
+                container="table",
+                function_name="sync_column_header_offsets",
+                class_="data table",
+            )
+        else:
+            html.open_table(class_="data table")
         last_group = None
         odd = "odd"
         column = 1
@@ -674,7 +677,7 @@ class LayoutTable(Layout):
             rows_with_ids, row_group_cells=group_cells
         )
 
-        link_renderer = partial(render_link_to_view, request=request)
+        link_renderer = make_link_renderer(request, user_permissions)
         visible_row_number = 0
         group_hidden, num_grouped_rows = None, 0
         for index, row in rows_with_ids:
@@ -715,7 +718,7 @@ class LayoutTable(Layout):
                         for cell in group_cells:
                             if painted:
                                 html.td(",&nbsp;")
-                            painted = cell.paint(row, link_renderer, user=user)
+                            painted = cell.paint(row, link_renderer, user=user, writer=html)
 
                         html.close_tr()
                         html.close_table()
@@ -735,9 +738,6 @@ class LayoutTable(Layout):
 
             # At the beginning of the line? Beginn new line
             if column == 1:
-                if view.get("column_headers") == "repeat":
-                    if visible_row_number > 0 and visible_row_number % repeat_heading_every == 0:
-                        self._show_header_line(cells, num_columns, show_checkboxes)
                 visible_row_number += 1
 
                 # In one-column layout we use the state of the service
@@ -790,14 +790,15 @@ class LayoutTable(Layout):
                 render_checkbox_td(view, row, num_cells)
 
             for cell in cells:
-                cell.paint(row, link_renderer, user=user)
+                cell.paint(row, link_renderer, user=user, writer=html)
 
             column += 1
 
-        if group_open:
-            for _i in range(column - 1, num_columns):
-                html.td("", class_="gap")
-                html.td("", class_="fillup", colspan=num_cells)
+        if column > 1:
+            if group_open:
+                for _i in range(column - 1, num_columns):
+                    html.td("", class_="gap")
+                    html.td("", class_="fillup", colspan=num_cells)
             html.close_tr()
         html.close_table()
         if not user.may("general.act"):
@@ -817,7 +818,7 @@ class LayoutTable(Layout):
                     html.th("")
 
             for cell in cells:
-                cell.paint_as_header()
+                cell.paint_as_header(html)
 
             if n < num_columns:
                 html.td("", class_="gap")
@@ -857,9 +858,21 @@ class LayoutMatrix(Layout):
 
     @override
     def csv_export(
-        self, rows: Rows, view: ViewSpec, group_cells: Sequence[Cell], cells: Sequence[Cell]
+        self,
+        rows: Rows,
+        view: ViewSpec,
+        group_cells: Sequence[Cell],
+        cells: Sequence[Cell],
+        user_permissions: UserPermissions,
+        *,
+        table_row_limit: int,
     ) -> None:
-        output_csv_headers(view)
+        filename = "{}-{}.csv".format(
+            view["name"],
+            time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(time.time())),
+        )
+        response.set_content_type("text/csv")
+        response.set_content_disposition(ContentDispositionType.ATTACHMENT, filename)
 
         groups, unique_row_ids, matrix_cells = list(
             create_matrices(rows, group_cells, cells, num_columns=None)
@@ -867,8 +880,8 @@ class LayoutMatrix(Layout):
         value_counts, _row_majorities = self._matrix_find_majorities(rows, cells)
 
         painter_options = PainterOptions.get_instance()
-        with table_element(output_format="csv") as table:
-            link_renderer = partial(render_link_to_view, request=request)
+        link_renderer = make_link_renderer(request, user_permissions)
+        with table_element(output_format="csv", limit=table_row_limit) as table:
             for cell_nr, cell in enumerate(group_cells):
                 table.row()
                 table.cell("", cell.title(use_short=False))
@@ -912,12 +925,13 @@ class LayoutMatrix(Layout):
         cells: Sequence[Cell],
         num_columns: int,
         show_checkboxes: bool,
+        user_permissions: UserPermissions,
     ) -> None:
         header_majorities = self._matrix_find_majorities_for_header(rows, group_cells)
         value_counts, row_majorities = self._matrix_find_majorities(rows, cells)
 
         painter_options = PainterOptions.get_instance()
-        link_renderer = partial(render_link_to_view, request=request)
+        link_renderer = make_link_renderer(request, user_permissions)
         for groups, unique_row_ids, matrix_cells in create_matrices(
             rows, group_cells, cells, num_columns
         ):
@@ -1097,3 +1111,14 @@ def create_matrices(
 
     if col_num:
         yield (groups, unique_row_ids, matrix_cells)
+
+
+def make_link_renderer(
+    request: Request, user_permissions: UserPermissions
+) -> Callable[[str | HTML, Row, VisualLinkSpec], str | HTML]:
+    def link_renderer(content: str | HTML, row: Row, link_spec: VisualLinkSpec) -> str | HTML:
+        return render_link_to_view(
+            content, row, link_spec, request=request, user_permissions=user_permissions
+        )
+
+    return link_renderer

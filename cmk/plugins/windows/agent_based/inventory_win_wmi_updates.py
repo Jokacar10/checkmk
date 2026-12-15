@@ -57,8 +57,9 @@ def _parse_install_date(install_date_str: str) -> float | None:
     # - 20170523
     # - 23-10-2013
     # - 5/23/2017
+    # - 10.16.2025
     # - 01ce83596afd20a7
-    for format_ in ["%Y%m%d", "%m/%d/%Y", "%d-%m-%Y"]:
+    for format_ in ["%Y%m%d", "%m/%d/%Y", "%d-%m-%Y", "%m.%d.%Y"]:
         try:
             return time.mktime(time.strptime(install_date_str, format_))
         except ValueError:
@@ -81,7 +82,7 @@ agent_section_win_wmi_updates = AgentSection(
 )
 
 
-def inventory_win_wmi_updates(section: Section) -> InventoryResult:
+def inventorize_win_wmi_updates(section: Section) -> InventoryResult:
     for package in section:
         yield TableRow(
             path=["software", "packages"],
@@ -100,5 +101,5 @@ def inventory_win_wmi_updates(section: Section) -> InventoryResult:
 
 inventory_plugin_win_wmi_updates = InventoryPlugin(
     name="win_wmi_updates",
-    inventory_function=inventory_win_wmi_updates,
+    inventory_function=inventorize_win_wmi_updates,
 )

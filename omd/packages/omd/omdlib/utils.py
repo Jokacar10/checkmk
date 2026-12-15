@@ -8,9 +8,7 @@ import enum
 import os
 import pwd
 import shutil
-import sys
 from pathlib import Path
-from typing import NoReturn
 
 from omdlib.skel_permissions import get_skel_permissions, Permissions
 from omdlib.type_defs import Replacements
@@ -21,6 +19,7 @@ def is_containerized() -> bool:
         os.path.exists("/.dockerenv")
         or os.path.exists("/run/.containerenv")
         or os.environ.get("CMK_CONTAINERIZED") == "TRUE"
+        or bool(os.environ.get("POD_LABEL"))
     )
 
 
@@ -46,16 +45,16 @@ def get_editor() -> str:
     return editor
 
 
-class SiteDistributedSetup(str, enum.Enum):
+class SiteDistributedSetup(enum.StrEnum):
     DISTRIBUTED_REMOTE = "distributed_remote"
     NOT_DISTRIBUTED = "not_distributed"
     UNKNOWN = "unknown"
 
 
 def get_site_distributed_setup() -> SiteDistributedSetup:
-    file_vars: dict = {}
+    file_vars: dict[str, object] = {}
     if (distr_wato_filepath := Path("~/etc/omd/distributed.mk").expanduser()).exists():
-        exec(  # nosec B102 # BNS:aee528
+        exec(  # noqa: S102
             distr_wato_filepath.read_text(),
             file_vars,
             file_vars,
@@ -70,10 +69,10 @@ def get_site_distributed_setup() -> SiteDistributedSetup:
 def chown_tree(directory: str, user: str) -> None:
     uid = pwd.getpwnam(user).pw_uid
     gid = pwd.getpwnam(user).pw_gid
-    os.chown(directory, uid, gid)
-    for dirpath, dirnames, filenames in os.walk(directory):
+    os.lchown(directory, uid, gid)
+    for _, dirnames, filenames, dir_fd in os.fwalk(directory):
         for entry in dirnames + filenames:
-            os.lchown(dirpath + "/" + entry, uid, gid)
+            os.chown(entry, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
 
 
 def create_skeleton_file(
@@ -131,30 +130,6 @@ def replace_tags(content: bytes, replacements: Replacements) -> bytes:
     return content
 
 
-def exec_other_omd(version: str) -> NoReturn:
-    """Rerun current omd command with other version"""
-    omd_path = "/omd/versions/%s/bin/omd" % version
-    if not os.path.exists(omd_path):
-        sys.exit("Version '%s' is not installed." % version)
-
-    # Prevent inheriting environment variables from this versions/site environment
-    # into the executed omd call. The omd call must import the python version related
-    # modules and libraries. This only works when PYTHONPATH and LD_LIBRARY_PATH are
-    # not already set when calling omd.
-    try:
-        del os.environ["PYTHONPATH"]
-    except KeyError:
-        pass
-
-    try:
-        del os.environ["LD_LIBRARY_PATH"]
-    except KeyError:
-        pass
-
-    os.execv(omd_path, sys.argv)
-    sys.exit("Cannot run bin/omd of version %s." % version)
-
-
 # TODO: move to sites.py, this is currently not possible due to circular import
 def site_exists(site_dir: Path) -> bool:
     # In container environments the tmpfs may be managed by the container runtime (when
@@ -162,11 +137,4 @@ def site_exists(site_dir: Path) -> bool:
     # created as parent of the tmp directory to mount the tmpfs during
     # container initialization. Detect this situation and don't treat the
     # site as existing in that case.
-    if is_containerized():
-        if not os.path.exists(site_dir):
-            return False
-        if os.listdir(site_dir) == ["tmp"]:
-            return False
-        return True
-
-    return os.path.exists(site_dir)
+    return os.path.exists(site_dir) and not (is_containerized() and os.listdir(site_dir) == ["tmp"])

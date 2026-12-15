@@ -3,16 +3,16 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="comparison-overlap"
+
 
 from dataclasses import asdict, dataclass
 from typing import override, TypedDict
 
-from livestatus import BrokerConnection, BrokerConnections, BrokerSite, ConnectionId
-
 from cmk.ccc import store
 from cmk.ccc.site import SiteId
 from cmk.gui.watolib.simple_config_file import ConfigFileRegistry, WatoSingleConfigFile
+from cmk.livestatus_client import BrokerConnection, BrokerConnections, BrokerSite, ConnectionId
 from cmk.utils import paths
 
 
@@ -37,7 +37,7 @@ class BrokerConnectionsConfigFile(WatoSingleConfigFile[BrokerConnections]):
                 lock=lock,
             )
         ) is None:
-            return BrokerConnections({})
+            return BrokerConnections({})  # type: ignore[unreachable]
 
         return BrokerConnections(
             {

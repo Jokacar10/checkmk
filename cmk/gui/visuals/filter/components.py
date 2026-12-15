@@ -6,13 +6,14 @@
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, override
 
 from cmk.gui.htmllib.html import html
 from cmk.gui.query_filters import AllLabelGroupsQuery
-from cmk.gui.type_defs import ChoiceMapping, Choices, FilterHTTPVariables
-from cmk.gui.utils.autocompleter_config import AutocompleterConfig
+from cmk.gui.type_defs import ChoiceMapping, FilterHTTPVariables
 from cmk.gui.valuespec import DualListChoice, LabelGroups
+from cmk.web.utils.autocompleter_config import AutocompleterConfig
+from cmk.web.utils.choices import Choice
 
 
 @dataclass(kw_only=True, slots=True)
@@ -26,22 +27,31 @@ class BaseComponent(ABC):
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         pass
 
+    @abstractmethod
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        """Whether this component holds a value the filter can use."""
+
 
 @dataclass(kw_only=True, slots=True)
 class HorizontalGroup(BaseComponent):
     component_type: Literal["horizontal_group"] = "horizontal_group"
-    components: list["FilterComponent"]
+    components: list[FilterComponent]
 
     def __post_init__(self) -> None:
         if not self.components:
             raise ValueError("Must contain at least one component")
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         self.components[0].render_html(filter_id, current_values)
         for component in self.components[1:]:
             html.open_nobr()
             component.render_html(filter_id, current_values)
             html.close_nobr()
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return all(component.is_configured(current_values) for component in self.components)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -61,6 +71,7 @@ class Dropdown(BaseComponent):
                 f"Default value {self.default_value!r} is not in the choices: {self.choices!r}"
             )
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         if self.label:
             html.write_text_permissive(self.label)
@@ -73,6 +84,10 @@ class Dropdown(BaseComponent):
         if self.label:
             html.close_nobr()
 
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return current_values.get(self.id, "") != "" or "" in self.choices
+
 
 @dataclass(kw_only=True, slots=True)
 class DynamicDropdown(BaseComponent):
@@ -81,6 +96,7 @@ class DynamicDropdown(BaseComponent):
     autocompleter: AutocompleterConfig
     has_validation: bool = False
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         current_value = current_values.get(self.id, "")
         choices = [(current_value, current_value)] if current_value else []
@@ -95,9 +111,14 @@ class DynamicDropdown(BaseComponent):
         )
 
         if self.has_validation:
-            html.javascript(
-                f"cmk.valuespecs.init_on_change_validation('{self.id}', '{filter_id}');"
+            html.call_ts_function(
+                function_name="init_on_change_validation",
+                arguments={"varname": self.id, "filter_ident": filter_id},
             )
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return current_values.get(self.id, "") != ""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -107,9 +128,14 @@ class Checkbox(BaseComponent):
     label: str
     default_value: bool = False
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         current_value = bool(current_values.get(self.id, self.default_value))
         html.checkbox(self.id, deflt=current_value, label=self.label)
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -130,6 +156,7 @@ class CheckboxGroup(BaseComponent):
         if not self.choices:
             raise ValueError("Choices must not be empty")
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         html.begin_checkbox_group()
         if self.label:
@@ -138,6 +165,10 @@ class CheckboxGroup(BaseComponent):
         for var, text in self.choices.items():
             html.checkbox(var, bool(current_values.get(var, checkbox_default)), label=text)
         html.end_checkbox_group()
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -148,12 +179,55 @@ class TextInput(BaseComponent):
     suffix: str | None = None
     """Suffix to be placed directly after the input field, e.g. a unit like 'ms' or '%'"""
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         if self.label:
             html.write_text_permissive(self.label)
-        html.text_input(self.id, default_value=current_values.get(self.id, ""))
+        html.text_input(varname=self.id, default_value=current_values.get(self.id, ""))
         if self.suffix:
             html.write_text_permissive(self.suffix)
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return current_values.get(self.id, "") != ""
+
+
+@dataclass(kw_only=True, slots=True)
+class MultiselectWithFreeText(BaseComponent):
+    """A multi-select whose values may also be typed rather than picked.
+
+    One input offers what the autocompleter knows and accepts anything else as
+    typed, so a filter can suggest the values worth picking without refusing a
+    value it cannot know about - a range, or a host that stopped reporting.
+    Chosen values accumulate into the one htmlvar, joined by the separator, and
+    match as alternatives.
+
+    The legacy HTML rendering falls back to a plain text field; the picker
+    exists only in the Vue filter UI.
+    """
+
+    component_type: Literal["multiselect_with_free_text"] = "multiselect_with_free_text"
+    id: str
+    autocompleter: AutocompleterConfig
+    label: str | None = None
+    separator: str = ","
+    """Separator joining the picked and typed values within the one htmlvar."""
+    pick_hint: str | None = None
+    """Placeholder for the input, e.g. "Select an application…"."""
+
+    def __post_init__(self) -> None:
+        if not self.separator:
+            raise ValueError("Separator must not be empty")
+
+    @override
+    def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
+        if self.label:
+            html.write_text_permissive(self.label)
+        html.text_input(varname=self.id, default_value=current_values.get(self.id, ""))
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -172,12 +246,17 @@ class RadioButton(BaseComponent):
                 f"Default value {self.default_value!r} is not in the choices: {self.choices!r}"
             )
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         pick = current_values.get(self.id, self.default_value)
         html.begin_radio_group(horizontal=True)
         for state, text in self.choices.items():
             html.radiobutton(self.id, state, pick == state, text + " &nbsp; ")
         html.end_radio_group()
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -206,6 +285,7 @@ class Slider(BaseComponent):
             if value % self.step != 0:
                 raise ValueError(f"{name} value {value} must be divisible by step {self.step}")
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         filter_value = str(current_values.get(self.id))
         actual_value = filter_value if filter_value.isnumeric() else self.default_value
@@ -213,24 +293,25 @@ class Slider(BaseComponent):
         html.open_table()
         html.tr("", id_=self.id, css=["range_input"])
         html.close_table()
-        html.javascript(
-            "cmk.nodevis.utils.render_input_range(cmk.d3.select(%s), %s, %s)"
-            % (
-                json.dumps(f"#{self.id}"),
-                json.dumps(
-                    {
-                        "id": self.id,
-                        "title": "",
-                        "step": self.step,
-                        "min": self.min_value,
-                        "max": self.max_value,
-                        "default_value": self.default_value,
-                    },
-                ),
-                json.dumps(actual_value),
-            ),
-            data_cmk_execute_after_replace="",
+        html.call_ts_function(
+            function_name="render_input_range",
+            arguments={
+                "selector": f"#{self.id}",
+                "range_options": {
+                    "id": self.id,
+                    "title": "",
+                    "step": self.step,
+                    "min": self.min_value,
+                    "max": self.max_value,
+                    "default_value": self.default_value,
+                },
+                "value": actual_value,
+            },
         )
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -240,8 +321,13 @@ class StaticText(BaseComponent):
     component_type: Literal["static_text"] = "static_text"
     text: str
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         html.write_text_permissive(self.text)
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -250,8 +336,13 @@ class Hidden(BaseComponent):
     id: str
     value: str
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         html.hidden_field(self.id, self.value, add_var=True)
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -265,10 +356,15 @@ class DualList(BaseComponent):
         if not self.choices:
             raise ValueError("Choices must not be empty")
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
         choices = [(name, folder) for name, folder in self.choices.items()]
         selected = current_values.get(self.id, "").split("|")
         DualListChoice(choices=choices, rows=4, enlarge_active=True).render_input(self.id, selected)
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -279,11 +375,16 @@ class LabelGroupFilterComponent(BaseComponent):
     id: str
     object_type: Literal["host", "service"]
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
-        LabelGroups().render_input(
+        LabelGroups(object_type=self.object_type).render_input(
             self.id,
             AllLabelGroupsQuery(object_type=self.object_type).parse_value(current_values),
         )
+
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
 
 
 @dataclass(kw_only=True, slots=True)
@@ -300,8 +401,9 @@ class TagFilterComponent(BaseComponent):
         if not self.variable_prefix:
             raise ValueError("Variable prefix must not be empty")
 
+    @override
     def render_html(self, filter_id: str, current_values: FilterHTTPVariables) -> None:
-        operators: Choices = [
+        operators: list[Choice] = [
             ("is", "="),
             ("isnot", "≠"),
         ]
@@ -368,6 +470,10 @@ class TagFilterComponent(BaseComponent):
             html.close_tr()
         html.close_table()
 
+    @override
+    def is_configured(self, current_values: FilterHTTPVariables) -> bool:
+        return True
+
 
 type FilterComponent = (
     HorizontalGroup
@@ -376,6 +482,7 @@ type FilterComponent = (
     | Checkbox
     | CheckboxGroup
     | TextInput
+    | MultiselectWithFreeText
     | RadioButton
     | Slider
     | StaticText

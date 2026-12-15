@@ -1,0 +1,1 @@
+FROM int-registry.lan.checkmk.net/ci-build-images/debian@sha256:15240f250faa7ff110558c0e10c8deae4372f1a6c931c35dc130b28356ac8b0d

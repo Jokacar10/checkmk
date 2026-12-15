@@ -38,6 +38,59 @@ create_system_apache_config() {
     echo -e "# Redirect top level requests to the sites base url\\nRedirectMatch 302 ^/$ /$CMK_SITE_ID/\\n" >>"$APACHE_DOCKER_CFG"
 }
 
+# Listed by name: secrets in other AWS_* variables must not end up in the
+# plaintext etc/environment.
+AWS_CREDENTIAL_CHAIN_VARIABLES=(
+    AWS_CONTAINER_CREDENTIALS_FULL_URI
+    AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+    AWS_ROLE_ARN
+    AWS_WEB_IDENTITY_TOKEN_FILE
+    AWS_ROLE_SESSION_NAME
+    AWS_REGION
+    AWS_DEFAULT_REGION
+    AWS_STS_REGIONAL_ENDPOINTS
+)
+
+# A value is written only if it consists of these characters, which omd and
+# the site user's .profile both read literally. Anything else, such as a quote,
+# "$" or a backtick, could break the file or, since .profile evals it, run
+# shell code at login.
+SITE_ENVIRONMENT_SAFE_VALUE='^[][A-Za-z0-9_.,:/@+%?&~=-]+$'
+AWS_CREDENTIAL_CHAIN_BEGIN="# BEGIN AWS credential chain, rewritten from the container's environment on every start"
+AWS_CREDENTIAL_CHAIN_END="# END AWS credential chain"
+
+pass_aws_credential_chain_to_site() {
+    local env_file="/opt/omd/sites/$CMK_SITE_ID/etc/environment"
+    local name value
+    local lines=()
+    for name in "${AWS_CREDENTIAL_CHAIN_VARIABLES[@]}"; do
+        value="${!name-}"
+        if [ -z "$value" ]; then
+            continue
+        fi
+        if [[ ! "$value" =~ $SITE_ENVIRONMENT_SAFE_VALUE ]]; then
+            echo "WARNING: Not passing $name to the site: its value may only contain letters, digits and _.,:/@+%?&~=-[]"
+            continue
+        fi
+        lines+=("${name}=\"${value}\"")
+        echo "Passing $name to the site"
+    done
+
+    # Remove the block an earlier start wrote: the site volume outlives the
+    # container, and the variables may have changed since. Lines outside the
+    # block were written by the admin and are kept.
+    sed -i "/^${AWS_CREDENTIAL_CHAIN_BEGIN}\$/,/^${AWS_CREDENTIAL_CHAIN_END}\$/d" "$env_file"
+    if [ ${#lines[@]} -eq 0 ]; then
+        return
+    fi
+    # Do not glue the block to a last line without a newline.
+    if [ -s "$env_file" ] && [ -n "$(tail -c 1 "$env_file")" ]; then
+        echo >>"$env_file"
+    fi
+    printf '%s\n' "$AWS_CREDENTIAL_CHAIN_BEGIN" "${lines[@]}" "$AWS_CREDENTIAL_CHAIN_END" >>"$env_file"
+}
+
 exec_hook pre-entrypoint
 
 if [ -z "$CMK_SITE_ID" ]; then
@@ -98,9 +151,9 @@ fi
 if ! getent passwd "$CMK_SITE_ID" >/dev/null; then
     useradd -u 1000 -d "/omd/sites/$CMK_SITE_ID" -c "OMD site $CMK_SITE_ID" -g "$CMK_SITE_ID" -G omd -s /bin/bash "$CMK_SITE_ID"
 fi
-if [ ! -f "/omd/apache/$CMK_SITE_ID.conf" ]; then
-    echo "Include /omd/sites/$CMK_SITE_ID/etc/apache/mode.conf" >"/omd/apache/$CMK_SITE_ID.conf"
-fi
+# No system Apache serves the site in the container, so the hook omd writes for
+# it does not apply. Replace it, so it is not checked against the site settings.
+echo "Include /omd/sites/$CMK_SITE_ID/etc/apache/mode.conf" >"/omd/apache/$CMK_SITE_ID.conf"
 
 # In case the version symlink is dangling we are in an update situation: The
 # volume was previously attached to a container with another Checkmk version.
@@ -111,10 +164,13 @@ if [ ! -e "/omd/sites/$CMK_SITE_ID/version" ]; then
     exec_hook pre-update
     create_system_apache_config
     omd -f update --conflict=install "$CMK_SITE_ID"
-    # Even if the system apache hook is not needed in containerized Checkmk, we
-    # still create it for consistency
-    omd update-apache-config "$CMK_SITE_ID"
     exec_hook post-update
+fi
+
+# The entrypoint writes to the site's etc/environment as root. A missing file would
+# then be created owned by root, and the site user could no longer edit it.
+if [ ! -e "/opt/omd/sites/$CMK_SITE_ID/etc/environment" ]; then
+    install -o "$CMK_SITE_ID" -g "$CMK_SITE_ID" -m 640 /dev/null "/opt/omd/sites/$CMK_SITE_ID/etc/environment"
 fi
 
 # Save the timezone configured at container level to the site environment
@@ -129,6 +185,8 @@ if [ -n "$TZ" ]; then
 
     echo "Site timezone set to ${TZ}"
 fi
+
+pass_aws_credential_chain_to_site
 
 # When a command is given via "docker run" use it instead of this script
 if [ -n "$1" ]; then

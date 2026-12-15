@@ -6,17 +6,20 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from datetime import datetime
+from collections.abc import Iterator
+from datetime import datetime, UTC
 from enum import StrEnum
 from typing import final
 
-from cmk.agent_receiver.log import logger
+from cmk.agent_receiver.lib.log import logger
 from cmk.agent_receiver.relay.lib.shared_types import (
     RelayID,
+    Serial,
     TaskID,
     TaskNotFoundError,
     TooManyTasksError,
 )
+from cmk.relay_protocols import tasks as tasks_protocol
 
 
 class TaskStatus(StrEnum):
@@ -25,20 +28,44 @@ class TaskStatus(StrEnum):
     FAILED = "FAILED"
 
 
-class TaskType(StrEnum):
-    RELAY_CONFIG = "RELAY_CONFIG"
-    FETCH_AD_HOC = "FETCH_AD_HOC"
-
-
 class ResultType(StrEnum):
     OK = "OK"
     ERROR = "ERROR"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class Task:
-    type: TaskType
+class FetchSpec:
     payload: str
+    timeout: float
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RelayConfigSpec:
+    serial: Serial
+    tar_data: bytes
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ActiveCheckSpec:
+    host: str
+    command: str
+    timeout: float
+    # The site's pending passwords and CAs for a check run from the service discovery
+    # page; None for a forced check, which uses the relay's applied configuration.
+    site_stores: tasks_protocol.AdHocSiteStores | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CertRotationSpec:
+    additional_ca_cert: str | None = None
+
+
+Spec = FetchSpec | RelayConfigSpec | ActiveCheckSpec | CertRotationSpec
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class RelayTask:
+    spec: Spec
     creation_timestamp: datetime
     update_timestamp: datetime
     result_type: ResultType | None = None
@@ -56,10 +83,14 @@ class Task:
 GLOBAL_TASKS: dict[RelayID, TimedTaskStore] = {}
 
 
+def _query_store(store: TimedTaskStore, status: TaskStatus) -> Iterator[RelayTask]:
+    return (t for t in store if t.status == status)
+
+
 @dataclasses.dataclass(slots=True, frozen=True)
 class TasksRepository:
     ttl_seconds: float
-    max_tasks_per_relay: int
+    max_pending_tasks_per_relay: int
 
     def __post_init__(self) -> None:
         if self.ttl_seconds <= 0:
@@ -71,26 +102,29 @@ class TasksRepository:
             GLOBAL_TASKS[relay_id] = TimedTaskStore(ttl_seconds=self.ttl_seconds)
         return GLOBAL_TASKS[relay_id]
 
-    def get_tasks(self, relay_id: RelayID) -> list[Task]:
+    def get_tasks(self, relay_id: RelayID) -> list[RelayTask]:
         try:
             tasks = GLOBAL_TASKS[relay_id]
             # _TimedTaskStore automatically handles expiration when calling values()
             return tasks.values()
         except KeyError:
-            logger.warning("Relay with ID %s not found", relay_id)
+            logger.debug("No tasks for relay with ID %(relay_id)s found", {"relay_id": relay_id})
             return []
 
-    def get_task(self, relay_id: RelayID, task_id: TaskID) -> Task:
+    def get_task(self, relay_id: RelayID, task_id: TaskID) -> RelayTask:
         try:
             return GLOBAL_TASKS[relay_id][task_id]
         except KeyError:
             raise TaskNotFoundError(task_id)
 
-    def store_task(self, relay_id: RelayID, task: Task) -> Task:
-        tasks = self._get_or_create_storage(relay_id)
-        if len(tasks) >= self.max_tasks_per_relay:
-            raise TooManyTasksError(self.max_tasks_per_relay)
-        tasks[task.id] = task
+    def store_task(self, relay_id: RelayID, task: RelayTask) -> RelayTask:
+        store = self._get_or_create_storage(relay_id)
+        if (
+            len(list(_query_store(store, status=TaskStatus.PENDING)))
+            >= self.max_pending_tasks_per_relay
+        ):
+            raise TooManyTasksError(self.max_pending_tasks_per_relay)
+        store[task.id] = task
         return task
 
     def update_task(
@@ -101,11 +135,14 @@ class TasksRepository:
         result_type: ResultType,
         result_payload: str,
         status: TaskStatus,
-    ) -> Task:
+    ) -> RelayTask:
         try:
             task = GLOBAL_TASKS[relay_id][task_id]
         except KeyError as exc:
-            logger.warning("Relay %s: Task with ID %s not found", relay_id, task_id)
+            logger.warning(
+                "Relay %(relay_id)s: Task with ID %(task_id)s not found",
+                {"relay_id": relay_id, "task_id": task_id},
+            )
             raise TaskNotFoundError(task_id) from exc
 
         new_task = dataclasses.replace(
@@ -113,7 +150,7 @@ class TasksRepository:
             result_type=result_type,
             result_payload=result_payload,
             status=status,
-            update_timestamp=datetime.now(),
+            update_timestamp=datetime.now(UTC),
         )
         GLOBAL_TASKS[relay_id][task_id] = new_task
         return new_task
@@ -125,11 +162,11 @@ class TimedTaskStore:
 
     def __init__(self, ttl_seconds: float):
         self.ttl_seconds = ttl_seconds
-        self._tasks: dict[TaskID, Task] = {}
+        self._tasks: dict[TaskID, RelayTask] = {}
 
-    def _is_expired(self, task: Task) -> bool:
+    def _is_expired(self, task: RelayTask) -> bool:
         """Check if a task has expired based on its update_timestamp."""
-        now = datetime.now()
+        now = datetime.now(UTC)
         return (now - task.update_timestamp).total_seconds() > self.ttl_seconds
 
     def _cleanup_expired(self) -> None:
@@ -137,20 +174,23 @@ class TimedTaskStore:
         expired_task_ids = [
             task_id for task_id, task in self._tasks.items() if self._is_expired(task)
         ]
-        logger.debug("Expiring Tasks: %s", expired_task_ids)
+        logger.debug("Expiring Tasks: %(task_ids)s", {"task_ids": expired_task_ids})
 
         for task_id in expired_task_ids:
             del self._tasks[task_id]
 
-    def __getitem__(self, key: TaskID) -> Task:
+    def __iter__(self) -> Iterator[RelayTask]:
+        return iter(self._tasks.values())
+
+    def __getitem__(self, key: TaskID) -> RelayTask:
         self._cleanup_expired()
         return self._tasks[key]
 
-    def __setitem__(self, key: TaskID, value: Task) -> None:
+    def __setitem__(self, key: TaskID, value: RelayTask) -> None:
         self._cleanup_expired()
         self._tasks[key] = value
 
-    def values(self) -> list[Task]:
+    def values(self) -> list[RelayTask]:
         """Return all non-expired tasks."""
         self._cleanup_expired()
         return list(self._tasks.values())
@@ -158,6 +198,3 @@ class TimedTaskStore:
     def __contains__(self, key: TaskID) -> bool:
         self._cleanup_expired()
         return key in self._tasks
-
-    def __len__(self) -> int:
-        return len(self._tasks)

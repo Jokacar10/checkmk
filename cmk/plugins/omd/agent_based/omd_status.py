@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """
 <<<omd_status>>>
 [kaputt]
@@ -104,7 +107,7 @@ def discovery_omd_status(
     ...     print(service)
     Service(item='heute')
     """
-    for site in (section_omd_status or {}).keys():
+    for site in section_omd_status or {}:
         # if we have omd_info we want to ensure that checks are only executed for sites
         # that do have autostart enabled
         if (section_omd_info or {}).get("sites", {}).get(site, {}).get("autostart") != "0":
@@ -112,7 +115,7 @@ def discovery_omd_status(
 
 
 def _check_omd_status(
-    item: str,
+    item: str,  # noqa: ARG001
     site_services: Mapping[str, Any],
     others_running: bool,
     extra_text: str,
@@ -147,7 +150,7 @@ def _check_omd_status(
 def check_omd_status(
     item: str,
     section_omd_status: Section | None,
-    section_omd_info: Section | None,
+    section_omd_info: Section | None,  # noqa: ARG001
 ) -> CheckResult:
     """
     >>> for result in check_omd_status(
@@ -168,7 +171,7 @@ def check_omd_status(
 def cluster_check_omd_status(
     item: str,
     section_omd_status: Mapping[str, Section | None],
-    section_omd_info: Mapping[str, Section | None],
+    section_omd_info: Mapping[str, Section | None],  # noqa: ARG001
 ) -> CheckResult:
     """
     >>> for result in cluster_check_omd_status(

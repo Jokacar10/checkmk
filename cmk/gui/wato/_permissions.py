@@ -20,12 +20,12 @@ def register(
         Permission(
             section=PERMISSION_SECTION_WATO,
             name="use",
-            title=_l("Use WATO"),
+            title=_l("Use Setup"),
             description=_l(
-                "This permissions allows users to use Setup - Checkmk's "
-                "Web Administration Tool. Without this "
-                "permission all references to Setup (buttons, links, "
-                "snap-ins) will be invisible."
+                "This permission allows users to use Setup - the "
+                "web administration tool of Checkmk. Without this permission all "
+                "references to Setup (buttons, links, snap-ins) will "
+                "be invisible."
             ),
             defaults=["admin", "user"],
         )
@@ -70,6 +70,21 @@ def register(
                 "This permission is needed for activating the "
                 "current configuration (and thus rewriting the "
                 "monitoring configuration and restart the monitoring daemon.)"
+            ),
+            defaults=["admin", "user"],
+        )
+    )
+
+    permission_registry.register(
+        Permission(
+            section=PERMISSION_SECTION_WATO,
+            name="see_pending_changes",
+            title=_l("See pending changes"),
+            description=_l(
+                "Allows listing the pending changes through the REST API without the "
+                "permission to activate them. Users who may activate changes can always list "
+                "them. The GUI shows pending changes to every user with access to Setup, "
+                "regardless of this permission."
             ),
             defaults=["admin", "user"],
         )
@@ -168,22 +183,6 @@ def register(
                 "Modify the properties of existing hosts. Please note: "
                 "for the management of services (inventory) there is "
                 "a separate permission (see below)"
-            ),
-            defaults=["admin", "user"],
-        )
-    )
-
-    permission_registry.register(
-        Permission(
-            section=PERMISSION_SECTION_WATO,
-            name="parentscan",
-            title=_l("Perform network parent scan"),
-            description=_l(
-                "This permission is necessary for performing automatic "
-                "scans for network parents of hosts (making use of traceroute). "
-                "Please note, that for actually modifying the parents via the "
-                "scan and for the creation of gateway hosts proper permissions "
-                "for host and folders are also necessary."
             ),
             defaults=["admin", "user"],
         )
@@ -404,10 +403,11 @@ def register(
         Permission(
             section=PERMISSION_SECTION_WATO,
             name="rulesets",
-            title=_l("Rulesets"),
+            title=_l("Rule sets"),
             description=_l(
-                "Access to the module for managing Checkmk rules. Please note that a user can only "
-                "manage rules in folders he has permissions to."
+                "Access to the module for managing Checkmk rules. Please "
+                "note that users can only manage rules in folders they "
+                "have permissions to."
             ),
             defaults=["admin", "user"],
         )
@@ -451,8 +451,7 @@ def register(
             name="automation",
             title=_l("Site remote automation"),
             description=_l(
-                "This permission is needed for a remote administration of the site "
-                "as a distributed Setup slave."
+                "This permission is needed for a remote administration of the site as a distributed Setup remote site."
             ),
             defaults=["admin"],
         )
@@ -465,7 +464,7 @@ def register(
             title=_l("User management"),
             description=_l(
                 "This permission is needed for the modules <b>Users</b>, "
-                "<b>Roles</b> and <b>Contact groups</b>"
+                "<b>Roles</b>, <b>Contact groups</b> and <b>OAuth sessions</b>"
             ),
             defaults=["admin"],
         )
@@ -508,20 +507,6 @@ def register(
     permission_registry.register(
         Permission(
             section=PERMISSION_SECTION_WATO,
-            name="snapshots",
-            title=_l("Manage snapshots"),
-            description=_l(
-                "Access to the module <i>Snapshots</i>. Please note: a user with "
-                "write access to this module "
-                "can make arbitrary changes to the configuration by restoring uploaded snapshots."
-            ),
-            defaults=["admin"],
-        )
-    )
-
-    permission_registry.register(
-        Permission(
-            section=PERMISSION_SECTION_WATO,
             name="backups",
             title=_l("Backup & restore"),
             description=_l(
@@ -537,8 +522,8 @@ def register(
         Permission(
             section=PERMISSION_SECTION_WATO,
             name="pattern_editor",
-            title=_l("Logfile pattern analyzer"),
-            description=_l("Access to the module for analyzing and validating logfile patterns."),
+            title=_l("Log file pattern analyzer"),
+            description=_l("Access to the module for analyzing and validating log file patterns."),
             defaults=["admin", "user"],
         )
     )
@@ -567,10 +552,9 @@ def register(
         Permission(
             section=PERMISSION_SECTION_WATO,
             name="download_agents",
-            title=_l("Monitoring Agents"),
+            title=_l("Monitoring agents"),
             description=_l(
-                "Download the default Checkmk monitoring agents for Linux, "
-                "Windows and other operating systems."
+                "Download the default Checkmk monitoring agents for Linux, Windows and other operating systems."
             ),
             defaults=["admin", "user"],
         )
@@ -623,12 +607,26 @@ def register(
     permission_registry.register(
         Permission(
             section=PERMISSION_SECTION_WATO,
+            name="performance_profiles",
+            title=_l("Access the performance profiles"),
+            description=_l(
+                "View and manage stored performance profiles and their interactive "
+                "flamegraphs. This also allows uploading cProfile dumps, which are "
+                "deserialised server-side."
+            ),
+            defaults=["admin"],
+        )
+    )
+
+    permission_registry.register(
+        Permission(
+            section=PERMISSION_SECTION_WATO,
             name="add_or_modify_executables",
             title=_l("Add or modify executables"),
             description=_l(
                 "There are different places in Checkmk where an admin can use the GUI to add "
-                "executable code to a Checkmk site or agent. For example when configuring "
-                "datasource programs, the user inserts a command line for gathering monitoring data. "
+                "executable code to a Checkmk site or agent. For example, when configuring "
+                "data source programs, the user inserts a command line for gathering monitoring data. "
                 "This command line is then executed during monitoring by Checkmk. Another example is "
                 "the upload of extension packages (MKPs). All these functions have in "
                 "common that the user provides data that is executed by Checkmk or the agent. "
@@ -636,7 +634,7 @@ def register(
                 "into your Checkmk installation, you only need to remove this permission for them. "
                 "This permission is needed in addition to the other component related permissions. "
                 "For example you need the <tt>wato.rulesets</tt> permission together with this "
-                "permission to be able to configure rulesets where bare command lines are "
+                "permission to be able to configure rule sets where bare command lines are "
                 "configured."
             ),
             defaults=["admin"],

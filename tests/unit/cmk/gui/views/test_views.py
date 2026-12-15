@@ -3,159 +3,60 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: ARG001  # Unused fixtures are needed for setup side effects
 
-from typing import Any
+
+from collections.abc import Mapping
+from http import HTTPStatus
 
 import pytest
 
-import cmk.ccc.version as cmk_version
-import cmk.gui.plugins.views
 import cmk.gui.views
 from cmk.ccc.site import SiteId
-from cmk.gui.config import active_config
+from cmk.gui.config import active_config, Config
 from cmk.gui.data_source import ABCDataSource, RowTable
-from cmk.gui.display_options import display_options
-from cmk.gui.exporter import exporter_registry
-from cmk.gui.http import request, response
+from cmk.gui.exceptions import MKUserError
+from cmk.gui.graphing import vs_graph_render_option_elements
 from cmk.gui.logged_in import user
-from cmk.gui.painter.v0 import (
+from cmk.gui.painter import (
     all_painters,
     Cell,
-    Painter,
+    CellDrilldown,
+    InternalPainter,
     PainterRegistry,
     register_painter,
 )
-from cmk.gui.painter.v0 import registry as painter_registry_module
-from cmk.gui.painter.v0.helpers import RenderLink
-from cmk.gui.painter_options import painter_option_registry, PainterOptions
-from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import ColumnSpec, SorterSpec
+from cmk.gui.painter import registry as painter_registry_module
+from cmk.gui.painter_options import painter_option_registry
+from cmk.gui.type_defs import ColumnSpec, Row, SorterSpec
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.valuespec import ValueSpec
 from cmk.gui.view import View
 from cmk.gui.views import command
-from cmk.gui.views.command import command_group_registry, command_registry
 from cmk.gui.views.command import group as group_module
 from cmk.gui.views.command import registry as registry_module
-from cmk.gui.views.inventory.registry import inventory_displayhints
-from cmk.gui.views.layout import layout_registry
+from cmk.gui.views.graph import _LEGACY_ONLY_RENDER_OPTIONS
 from cmk.gui.views.page_show_view import get_limit
 from cmk.gui.views.store import multisite_builtin_views
-from cmk.utils import paths
-from cmk.utils.livestatus_helpers.testing import MockLiveStatusConnection
-from tests.unit.cmk.web_test_app import WebTestAppForCMK
+from cmk.livestatus_client.testing import MockLiveStatusConnection
+from cmk.web.htmllib.builder import HtmlBuilder
+from cmk.web.utils.request_cache import RequestCache
+from tests.testlib.unit.gui.web_test_app import WebTestAppForCMK
+from tests.unit.cmk.gui.helpers.painter_context_test_helper import make_painter_context
 
 
-def test_registered_painter_options(request_context: None) -> None:
-    expected = [
-        "aggr_expand",
-        "aggr_onlyproblems",
-        "aggr_treetype",
-        "aggr_wrap",
-        "matrix_omit_uniform",
-        "pnp_timerange",
-        "show_internal_tree_paths",
-        "ts_date",
-        "ts_format",
-        "graph_render_options",
-        "refresh",
-        "num_columns",
-        "show_internal_graph_and_metric_ids",
-    ]
-
-    names = painter_option_registry.keys()
-    assert sorted(expected) == sorted(names)
-
+@pytest.mark.usefixtures("request_context")
+def test_painter_options_provide_valuespec() -> None:
     for cls in painter_option_registry.values():
-        vs = cls.valuespec
+        vs = cls.valuespec(Config())
         assert isinstance(vs, ValueSpec)
 
 
-def test_registered_layouts() -> None:
-    expected = [
-        "boxed",
-        "boxed_graph",
-        "dataset",
-        "matrix",
-        "mobiledataset",
-        "mobilelist",
-        "mobiletable",
-        "table",
-        "tiled",
-    ]
-
-    names = layout_registry.keys()
-    assert sorted(expected) == sorted(names)
-
-
-def test_layout_properties() -> None:
-    expected = {
-        "boxed": {"checkboxes": True, "title": "Balanced boxes"},
-        "boxed_graph": {"checkboxes": True, "title": "Balanced graph boxes"},
-        "dataset": {"checkboxes": False, "title": "Single dataset"},
-        "matrix": {
-            "checkboxes": False,
-            "has_csv_export": True,
-            "options": ["matrix_omit_uniform"],
-            "title": "Matrix",
-        },
-        "mobiledataset": {"checkboxes": False, "title": "Mobile: Dataset"},
-        "mobilelist": {"checkboxes": False, "title": "Mobile: List"},
-        "mobiletable": {"checkboxes": False, "title": "Mobile: Table"},
-        "table": {"checkboxes": True, "title": "Table"},
-        "tiled": {"checkboxes": True, "title": "Tiles"},
+def test_legacy_only_render_options_name_existing_options() -> None:
+    # A stale key would silently stop excluding anything from the graph views' display options.
+    assert set(_LEGACY_ONLY_RENDER_OPTIONS) <= {
+        key for key, _vs in vs_graph_render_option_elements()
     }
-
-    for ident, spec in expected.items():
-        plugin = layout_registry[ident]()
-        assert isinstance(plugin.title, str)
-        assert spec["title"] == plugin.title
-        assert spec["checkboxes"] == plugin.can_display_checkboxes
-        assert spec.get("has_csv_export", False) == plugin.has_individual_csv_export
-
-
-def test_get_layout_choices() -> None:
-    choices = layout_registry.get_choices()
-    assert sorted(choices) == sorted(
-        [
-            ("matrix", "Matrix"),
-            ("boxed_graph", "Balanced graph boxes"),
-            ("dataset", "Single dataset"),
-            ("tiled", "Tiles"),
-            ("table", "Table"),
-            ("boxed", "Balanced boxes"),
-            ("mobiledataset", "Mobile: Dataset"),
-            ("mobiletable", "Mobile: Table"),
-            ("mobilelist", "Mobile: List"),
-        ]
-    )
-
-
-def test_registered_exporters() -> None:
-    expected = [
-        "csv",
-        "csv_export",
-        "json",
-        "json_export",
-        "jsonp",
-        "python",
-        "python-raw",
-    ]
-    names = exporter_registry.keys()
-    assert sorted(expected) == sorted(names)
-
-
-def test_registered_command_groups() -> None:
-    expected = [
-        "acknowledge",
-        "aggregations",
-        "downtimes",
-        "fake_check",
-        "various",
-    ]
-
-    names = command_group_registry.keys()
-    assert sorted(expected) == sorted(names)
 
 
 def test_legacy_register_command_group(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -171,148 +72,13 @@ def test_legacy_register_command_group(monkeypatch: pytest.MonkeyPatch) -> None:
     assert group.sort_index == 123
 
 
-def test_registered_commands() -> None:
-    expected: dict[str, dict[str, Any]] = {
-        "acknowledge": {
-            "group": "acknowledge",
-            "permission": "action.acknowledge",
-            "tables": ["host", "service", "aggr"],
-            "title": "Acknowledge problems",
-        },
-        "freeze_aggregation": {
-            "group": "aggregations",
-            "permission": "action.aggregation_freeze",
-            "tables": ["aggr"],
-            "title": "Freeze aggregations",
-        },
-        "ec_custom_actions": {
-            "permission": "mkeventd.actions",
-            "tables": ["event"],
-            "title": "Custom action",
-        },
-        "remove_acknowledgments": {
-            "group": "acknowledge",
-            "permission": "action.acknowledge",
-            "tables": ["host", "service", "aggr"],
-            "title": "Remove acknowledgments",
-        },
-        "remove_comments": {
-            "permission": "action.addcomment",
-            "tables": ["comment"],
-            "title": "Delete comments",
-        },
-        "remove_downtimes_hosts_services": {
-            "permission": "action.downtimes",
-            "tables": ["host", "service"],
-            "title": "Remove downtimes",
-        },
-        "remove_downtimes": {
-            "permission": "action.downtimes",
-            "tables": ["downtime"],
-            "title": "Remove downtimes",
-        },
-        "schedule_downtimes": {
-            "permission": "action.downtimes",
-            "tables": ["host", "service", "aggr"],
-            "title": "Schedule downtimes",
-        },
-        "ec_archive_events_of_host": {
-            "permission": "mkeventd.archive_events_of_hosts",
-            "tables": ["service"],
-            "title": "Archive events of hosts",
-        },
-        "ec_change_state": {
-            "permission": "mkeventd.changestate",
-            "tables": ["event"],
-            "title": "Change state",
-        },
-        "clear_modified_attributes": {
-            "permission": "action.clearmodattr",
-            "tables": ["host", "service"],
-            "title": "Reset modified attributes",
-        },
-        "send_custom_notification": {
-            "permission": "action.customnotification",
-            "tables": ["host", "service"],
-            "title": "Send custom notification",
-        },
-        "ec_archive_event": {
-            "permission": "mkeventd.delete",
-            "tables": ["event"],
-            "title": "Archive event",
-        },
-        "add_comment": {
-            "permission": "action.addcomment",
-            "tables": ["host", "service"],
-            "title": "Add comment",
-        },
-        "toggle_passive_checks": {
-            "permission": "action.enablechecks",
-            "tables": ["host", "service"],
-            "title": "Enable/Disable passive checks",
-        },
-        "toggle_active_checks": {
-            "permission": "action.enablechecks",
-            "tables": ["host", "service"],
-            "title": "Enable/Disable active checks",
-        },
-        "fake_check_result": {
-            "group": "fake_check",
-            "permission": "action.fakechecks",
-            "tables": ["host", "service"],
-            "title": "Fake check results",
-        },
-        "notifications": {
-            "permission": "action.notifications",
-            "tables": ["host", "service"],
-            "title": "Enable/disable notifications",
-        },
-        "reschedule": {
-            "permission": "action.reschedule",
-            "row_stats": True,
-            "tables": ["host", "service"],
-            "title": "Reschedule active checks",
-        },
-        "ec_update_event": {
-            "permission": "mkeventd.update",
-            "tables": ["event"],
-            "title": "Update & acknowledge",
-        },
-        "delete_crash_reports": {
-            "permission": "action.delete_crash_report",
-            "tables": ["crash"],
-            "title": "Delete crash reports",
-        },
-    }
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected.update(
-            {
-                "edit_downtimes": {
-                    "permission": "action.downtimes",
-                    "tables": ["downtime"],
-                    "title": "Edit downtimes",
-                },
-            }
-        )
-
-    names = command_registry.keys()
-    assert sorted(expected.keys()) == sorted(names)
-
-    for cmd in command_registry.values():
-        cmd_spec = expected[cmd.ident]
-        assert cmd.title == cmd_spec["title"]
-        assert cmd.tables == cmd_spec["tables"], cmd.ident
-        assert cmd.permission.name == cmd_spec["permission"]
-
-
 def test_legacy_register_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry_module, "command_registry", registry := command.CommandRegistry())
 
     def render() -> None:
         pass
 
-    def action():
+    def action() -> None:
         pass
 
     command.register_legacy_command(
@@ -332,28 +98,20 @@ def test_legacy_register_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cmd.permission == cmk.gui.default_permissions.PermissionGeneralUse
 
 
-def test_painter_export_title(monkeypatch: pytest.MonkeyPatch, view: View) -> None:
+@pytest.mark.usefixtures("monkeypatch", "view")
+def test_painter_export_title() -> None:
     registered_painters = all_painters(active_config.tags.tag_groups)
     user_permissions = UserPermissions({}, {}, {}, [])
-    painters: list[Painter] = [
-        painter_class(
-            config=active_config,
-            request=request,
-            painter_options=PainterOptions.get_instance(),
-            theme=theme,
-            url_renderer=RenderLink(request, response, display_options),
-            user_permissions=user_permissions,
-        )
-        for painter_class in registered_painters.values()
-    ]
-    painters_and_cells: list[tuple[Painter, Cell]] = [
+    painters: list[InternalPainter] = list(registered_painters.values())
+    painters_and_cells: list[tuple[InternalPainter, Cell]] = [
         (
             painter,
             Cell(
                 ColumnSpec(name=painter.ident),
                 None,
                 registered_painters,
-                user_permissions,
+                make_painter_context(user_permissions),
+                RequestCache(Config()),
             ),
         )
         for painter in painters
@@ -361,17 +119,18 @@ def test_painter_export_title(monkeypatch: pytest.MonkeyPatch, view: View) -> No
 
     dummy_ident: str = "einszwo"
     for painter, cell in painters_and_cells:
-        cell._painter_params = {"ident": dummy_ident}
+        cell._painter_params = {"ident": dummy_ident}  # noqa: SLF001
         expected_title: str = painter.ident
         if painter.ident in ["host_custom_variable", "service_custom_variable"]:
             expected_title += "_%s" % dummy_ident
         assert painter.export_title(cell) == expected_title
 
 
-def test_legacy_register_painter(monkeypatch: pytest.MonkeyPatch, view: View) -> None:
+@pytest.mark.usefixtures("view")
+def test_legacy_register_painter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(painter_registry_module, "painter_registry", PainterRegistry())
 
-    def rendr(row):
+    def rendr(row: Row) -> tuple[str, str]:
         return ("abc", "xyz")
 
     register_painter(
@@ -389,31 +148,40 @@ def test_legacy_register_painter(monkeypatch: pytest.MonkeyPatch, view: View) ->
     )
 
     registered_painters = all_painters(active_config.tags.tag_groups)
-    painter = registered_painters["abc"](
-        config=active_config,
-        request=request,
-        painter_options=PainterOptions.get_instance(),
-        theme=theme,
-        url_renderer=RenderLink(request, response, display_options),
-        user_permissions=(user_permissions := UserPermissions({}, {}, {}, [])),
+    painter = registered_painters["abc"]
+    dummy_cell = Cell(
+        ColumnSpec(name=painter.ident),
+        None,
+        registered_painters,
+        make_painter_context(UserPermissions({}, {}, {}, [])),
+        None,
     )
-    dummy_cell = Cell(ColumnSpec(name=painter.ident), None, registered_painters, user_permissions)
-    assert isinstance(painter, Painter)
+    context = dummy_cell.painter_context()
+    assert isinstance(painter, InternalPainter)
     assert painter.ident == "abc"
-    assert painter.title(dummy_cell) == "A B C"
-    assert painter.short_title(dummy_cell) == "ABC"
+    assert painter.title(dummy_cell, context) == "A B C"
+    assert painter.short_title(dummy_cell, context) == "ABC"
     assert painter.columns == ["x"]
     assert painter.sorter == "aaaa"
     assert painter.painter_options == ["opt1"]
     assert painter.printable is False
-    assert painter.render(row={}, cell=dummy_cell, user=user) == ("abc", "xyz")
-    assert painter.group_by(row={}, cell=dummy_cell) == "xyz"
+    assert painter.render(row={}, cell=dummy_cell, acting_user=user, context=context) == (
+        "abc",
+        "xyz",
+    )
+    assert painter.group_by(row={}, cell=dummy_cell, context=context) == "xyz"
 
 
 def test_create_view_basics() -> None:
     view_name = "allhosts"
     view_spec = multisite_builtin_views[view_name]
-    view = View(view_name, view_spec, view_spec.get("context", {}), UserPermissions({}, {}, {}, []))
+    view = View(
+        view_name,
+        view_spec,
+        view_spec.get("context", {}),
+        make_painter_context(UserPermissions({}, {}, {}, [])),
+        RequestCache(Config()),
+    )
 
     assert view.name == view_name
     assert view.spec == view_spec
@@ -425,6 +193,42 @@ def test_create_view_basics() -> None:
     assert view.only_sites is None
 
 
+def test_a_view_on_an_unknown_data_source_names_it() -> None:
+    view_spec = multisite_builtin_views["allhosts"].copy()
+    view_spec["datasource"] = "no_such_data_source"
+    view = View(
+        "allhosts",
+        view_spec,
+        {},
+        make_painter_context(UserPermissions({}, {}, {}, [])),
+        RequestCache(Config()),
+    )
+
+    with pytest.raises(MKUserError, match="data source 'no_such_data_source' can not be rendered"):
+        _ = view.datasource
+
+
+@pytest.mark.usefixtures("request_context")
+def test_view_row_cells_hands_a_drilldown_to_its_painters_cell_past_a_skipped_painter() -> None:
+    view_spec = multisite_builtin_views["allhosts"].copy()
+    view_spec["painters"] = [ColumnSpec("not_a_registered_painter"), ColumnSpec("alias")]
+    drilldown = CellDrilldown(columns=["host_name"], url=lambda _row: "", includes_time_range=False)
+    view = View(
+        "allhosts",
+        view_spec,
+        {},
+        make_painter_context(UserPermissions({}, {}, {}, [])),
+        RequestCache(Config()),
+        column_drilldowns={1: drilldown},
+    )
+
+    cells = view.row_cells
+
+    assert [(cell.painter_name(), cell.needed_columns({})) for cell in cells] == [
+        ("alias", {"host_alias", "host_name"})
+    ]
+
+
 def test_view_row_limit(view: View) -> None:
     assert view.row_limit is None
     view.row_limit = 101
@@ -432,26 +236,34 @@ def test_view_row_limit(view: View) -> None:
 
 
 @pytest.mark.parametrize(
-    "limit,ignore_soft_limit,ignore_hard_limit,result",
+    "spec_limit,limit,ignore_soft_limit,ignore_hard_limit,result",
     [
-        (None, False, False, 1000),
-        ("soft", False, False, 1000),
-        ("hard", False, False, 1000),
-        ("none", False, False, 1000),
-        ("soft", True, False, 1000),
-        ("hard", True, False, 5000),
+        (0, None, False, False, 1000),
+        (0, "soft", False, False, 1000),
+        (0, "hard", False, False, 1000),
+        (0, "none", False, False, 1000),
+        (0, "soft", True, False, 1000),
+        (0, "hard", True, False, 5000),
         # Strange. Shouldn't this stick to the hard limit?
-        ("none", True, False, 1000),
-        ("soft", True, True, 1000),
-        ("hard", True, True, 5000),
-        ("none", True, True, None),
+        (0, "none", True, False, 1000),
+        (0, "soft", True, True, 1000),
+        (0, "hard", True, True, 5000),
+        (0, "none", True, True, None),
+        (10, None, False, False, 10),
+        (10, "none", True, True, 10),
+        (10, "hard", True, False, 10),
     ],
 )
 def test_gui_view_row_limit(
-    limit: str, ignore_soft_limit: bool, ignore_hard_limit: bool, result: int | None
+    spec_limit: int,
+    limit: str,
+    ignore_soft_limit: bool,
+    ignore_hard_limit: bool,
+    result: int | None,
 ) -> None:
     assert (
         get_limit(
+            view_spec_row_limit=spec_limit,
             request_limit_mode=limit,
             soft_query_limit=1000,
             may_ignore_soft_limit=ignore_soft_limit,
@@ -480,25 +292,18 @@ def test_view_want_checkboxes(view: View) -> None:
     assert view.want_checkboxes is True
 
 
-def test_get_inventory_display_hint() -> None:
-    hint = inventory_displayhints.get(".software.packages:*.summary")
-    assert isinstance(hint, dict)
+def _all_hosts_page(
+    wsgi_app: WebTestAppForCMK, live: MockLiveStatusConnection, query: str = ""
+) -> str:
+    """The 'All hosts' view of one host, as the browser receives it."""
 
-
-@pytest.mark.usefixtures("suppress_license_expiry_header", "patch_theme", "suppress_license_banner")
-def test_view_page(
-    logged_in_admin_wsgi_app: WebTestAppForCMK, mock_livestatus: MockLiveStatusConnection
-) -> None:
-    wsgi_app = logged_in_admin_wsgi_app
-
-    def _prepend(prefix, dict_):
-        d = {}
+    def _prepend(prefix: str, dict_: Mapping[str, object]) -> dict[str, object]:
+        d: dict[str, object] = {}
         for key, value in dict_.items():
             d[key] = value
             d[prefix + key] = value
         return d
 
-    live: MockLiveStatusConnection = mock_livestatus
     live.set_sites(["NO_SITE", "remote"])
     live.add_table(
         "hosts",
@@ -511,6 +316,7 @@ def test_view_page(
                     "action_url_expanded": "",
                     "active_checks_enabled": 1,
                     "address": "127.0.0.1",
+                    "alias": "heute",
                     "check_command": "check-mk-host-smart",
                     "check_type": 0,
                     "comments_with_extra_info": "",
@@ -563,7 +369,7 @@ def test_view_page(
     live.expect_query(
         "GET hosts\n"
         "Columns: host_accept_passive_checks host_acknowledged host_action_url_expanded "
-        "host_active_checks_enabled host_address host_check_command host_check_type "
+        "host_active_checks_enabled host_address host_alias host_check_command host_check_type "
         "host_comments_with_extra_info host_custom_variable_names host_custom_variable_values "
         "host_downtimes host_downtimes_with_extra_info host_filename host_has_been_checked "
         "host_icon_image host_in_check_period host_in_notification_period host_in_service_period "
@@ -575,7 +381,36 @@ def test_view_page(
     )
     live.expect_query("GET hosts\nColumns: filename\nStats: state >= 0")
     with live():
-        resp = wsgi_app.get("/NO_SITE/check_mk/view.py?view_name=allhosts", status=200)
-        assert "heute" in resp.text
-        assert "query=null" not in resp.text
-        assert str(resp).count("/domain-types/host/collections/all") == 1
+        return wsgi_app.get(
+            f"/NO_SITE/check_mk/view.py?view_name=allhosts{query}", status=HTTPStatus.OK
+        ).text
+
+
+@pytest.mark.usefixtures("suppress_license_expiry_header", "patch_theme", "suppress_license_banner")
+def test_view_page(
+    logged_in_admin_wsgi_app: WebTestAppForCMK, mock_livestatus: MockLiveStatusConnection
+) -> None:
+    page = _all_hosts_page(logged_in_admin_wsgi_app, mock_livestatus)
+
+    assert "heute" in page
+    assert "query=null" not in page
+
+
+@pytest.mark.usefixtures("suppress_license_expiry_header", "patch_theme", "suppress_license_banner")
+def test_view_page_offers_the_way_back_to_the_page_a_drill_down_came_from(
+    logged_in_admin_wsgi_app: WebTestAppForCMK, mock_livestatus: MockLiveStatusConnection
+) -> None:
+    page = _all_hosts_page(logged_in_admin_wsgi_app, mock_livestatus, "&_drilled_from=Overview")
+
+    assert (
+        str(HtmlBuilder.render_vue_component("cmk-drill-up-button", {"title": "Overview"})) in page
+    )
+
+
+@pytest.mark.usefixtures("suppress_license_expiry_header", "patch_theme", "suppress_license_banner")
+def test_view_page_offers_no_way_back_without_a_drill_down(
+    logged_in_admin_wsgi_app: WebTestAppForCMK, mock_livestatus: MockLiveStatusConnection
+) -> None:
+    page = _all_hosts_page(logged_in_admin_wsgi_app, mock_livestatus)
+
+    assert "<cmk-drill-up-button" not in page

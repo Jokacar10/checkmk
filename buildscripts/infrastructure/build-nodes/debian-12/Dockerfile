@@ -4,12 +4,17 @@ ARG DISTRO_IMAGE_BASE
 # Create base image
 FROM ${DISTRO_IMAGE_BASE} AS base
 
-SHELL ["/bin/bash", "-c"]
+# kaniko is based on alpine, only shipping /bin/sh instead of /bin/bash
+SHELL ["/bin/sh", "-c"]
 ENV \
     DEBIAN_FRONTEND=noninteractive \
     LC_ALL=C.UTF-8 \
     LANG=C.UTF-8 \
     PATH="/opt/bin:${PATH}"
+
+# Fix for ITSD-5837, using our internal apt mirror
+# The debian-security endpoint will not be changed
+RUN sed -i "s|http://deb.debian.org/debian$|http://apt.lan.checkmk.net/debian|g" /etc/apt/sources.list.d/debian.sources
 
 RUN apt-get update
 
@@ -21,6 +26,7 @@ RUN apt-get install -y \
     python3-pip \
     strace \
     sudo \
+    systemd \
     vim
 
 RUN apt-get install -y --fix-missing \
@@ -36,6 +42,7 @@ RUN apt-get install -y --fix-missing \
     gettext \
     git-buildpackage \
     gtk-doc-tools \
+    iproute2 \
     iputils-ping \
     joe \
     jq \
@@ -46,12 +53,14 @@ RUN apt-get install -y --fix-missing \
     libfreeradius-dev \
     libgd-dev \
     libglib2.0-dev \
+    libgmpxx4ldbl \
     libgnutls28-dev \
     libgsf-1-dev \
     libkrb5-dev \
     libldap2-dev \
     libltdl-dev \
     libmcrypt-dev \
+    libmpfr-dev \
     libncurses5-dev \
     libpango1.0-dev \
     libpcap-dev \
@@ -62,10 +71,14 @@ RUN apt-get install -y --fix-missing \
     libssl-dev \
     libxml2-dev \
     libxmlsec1-dev \
+    libzstd-dev \
     netcat-openbsd \
     openssh-client \
     patch \
     rpcbind \
+    # rpm provides rpmbuild, which Bazel uses to build the agent .rpm
+    # (//agents:check-mk-agent-rpm) on every distro, the .deb ones too.
+    rpm \
     rsync \
     smbclient \
     texinfo \
@@ -78,7 +91,7 @@ RUN rm /etc/cron.daily/apt-compat
 
 # Install our standard tool chain for building in seperate container
 # - gnu-toolchain is needed for compiling all the C++ stuff
-# - cmake is needed for e.g. building re2
+# - cmake is needed for pip's source builds of e.g. ninja and pybind11
 # - openssl is needed by Python 3.7+
 # - python is needed by our build / test chain
 FROM base AS builder
@@ -121,8 +134,6 @@ RUN /opt/install-protobuf-cpp.sh
 COPY install-openssl.sh /opt/
 RUN /opt/install-openssl.sh
 
-COPY install-python.sh /opt/
-RUN /opt/install-python.sh
 
 # install GDB after Python as it requires shared object files, see CMK-15854
 COPY install-gdb.sh /opt/
@@ -130,8 +141,8 @@ RUN /opt/install-gdb.sh
 
 # Now shrink all the binaries and libraries we produced to build a small image
 # in the next step
-COPY strip_binaries /opt/
-RUN /opt/strip_binaries /opt
+COPY strip_binaries.sh /opt/
+RUN /opt/strip_binaries.sh /opt
 
 # Run this AFTER strip_binaries!!
 COPY install-bazel.sh /opt/
@@ -155,7 +166,6 @@ RUN /opt/install-gnu-toolchain.sh link-only
 RUN /opt/install-valgrind.sh link-only
 RUN /opt/install-cmake.sh link-only
 RUN /opt/install-protobuf-cpp.sh --link-only
-RUN /opt/install-python.sh link-only
 RUN /opt/install-bazel.sh link-only
 
 # Install non cached dependencies
@@ -170,13 +180,11 @@ COPY ci.bazelrc /etc/
 RUN <<EOF cat >> /etc/ci.bazelrc
 common:ci --@cmk//distro="debian-12"
 common:ci --action_env=DISTRO=${DISTRO}
-common:ci --action_env=BRANCH_VERSION=${BRANCH_VERSION}
 # We encountered false cache hits with remote caching due to environment variables
 # not being propagated to external dependeny builds
 # In that case "--host_action_env=..." (in addition to "--action_env") might help
 # Currently we don't use any external dependencies though.
 common:ci --host_action_env=DISTRO=${DISTRO}
-common:ci --host_action_env=BRANCH_VERSION=${BRANCH_VERSION}
 EOF
 
 ARG VERS_TAG

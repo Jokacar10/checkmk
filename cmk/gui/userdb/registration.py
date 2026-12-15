@@ -5,15 +5,17 @@
 
 from datetime import timedelta
 
-from cmk.gui.background_job import BackgroundJobRegistry
+from cmk.gui.background_job.job import BackgroundJobRegistry
+from cmk.gui.config import Config
 from cmk.gui.cron import CronJob, CronJobRegistry
 from cmk.gui.pages import PageEndpoint, PageRegistry
-from cmk.gui.watolib.groups import ContactGroupUsageFinderRegistry
+from cmk.gui.watolib.groups_io import ContactGroupUsageFinderRegistry
 from cmk.gui.watolib.timeperiods import TimeperiodUsageFinderRegistry
 
 from . import user_attributes
 from ._connector import UserConnectorRegistry
 from ._find_usage import find_timeperiod_usage_in_users, find_usages_of_contact_group_in_users
+from ._ldap_quarantine_cleanup import execute_ldap_quarantine_cleanup_job
 from ._user_attribute import UserAttributeRegistry
 from ._user_profile_cleanup import execute_user_profile_cleanup_job
 from .htpasswd import HtpasswdUserConnector
@@ -34,7 +36,7 @@ def register(
     user_attributes.register(user_attribute_registry)
 
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_userdb_job",
             callable=execute_userdb_job,
             interval=timedelta(minutes=1),
@@ -42,9 +44,18 @@ def register(
     )
 
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_user_profile_cleanup_job",
             callable=execute_user_profile_cleanup_job,
+            interval=timedelta(hours=1),
+            run_in_thread=True,
+        )
+    )
+
+    cron_job_registry.register(
+        CronJob(
+            name="execute_ldap_quarantine_cleanup_job",
+            callable=execute_ldap_quarantine_cleanup_job,
             interval=timedelta(hours=1),
             run_in_thread=True,
         )

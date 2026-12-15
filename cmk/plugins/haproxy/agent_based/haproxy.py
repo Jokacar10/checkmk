@@ -3,9 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
 from time import time
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, NamedTuple
 
 from cmk.agent_based.v2 import (
     AgentSection,
@@ -83,10 +85,9 @@ def status_result(
         )
 
 
-T = TypeVar("T", HAProxyServerStatus, HAProxyFrontendStatus)
-
-
-def status_to_enum(status: str, _enum: type[T]) -> T | str:
+def status_to_enum[T: (HAProxyServerStatus, HAProxyFrontendStatus)](
+    status: str, _enum: type[T]
+) -> T | str:
     try:
         return _enum(status)
     except ValueError:
@@ -155,7 +156,7 @@ agent_section_haproxy = AgentSection(
 
 
 def discover_haproxy_backend(section: Section) -> DiscoveryResult:
-    for key in section.backends.keys():
+    for key in section.backends:
         yield Service(item=key)
 
 
@@ -184,7 +185,7 @@ check_plugin_haproxy_backend = CheckPlugin(
 
 
 def discover_haproxy_frontend(section: Section) -> DiscoveryResult:
-    for key in section.frontends.keys():
+    for key in section.frontends:
         yield Service(item=key)
 
 
@@ -220,7 +221,7 @@ check_plugin_haproxy_frontend = CheckPlugin(
 
 
 def discover_haproxy_server(section: Section) -> DiscoveryResult:
-    for key in section.servers.keys():
+    for key in section.servers:
         yield Service(item=key)
 
 
@@ -259,10 +260,7 @@ def haproxy_result(
     if uptime is not None:
         stateStr = "UP"
         if isinstance(data, Backend):
-            if isinstance(status, HAProxyServerStatus):
-                stateStr = status.value
-            else:
-                stateStr = status
+            stateStr = status.value if isinstance(status, HAProxyServerStatus) else status
 
         yield Result(
             state=State.OK,

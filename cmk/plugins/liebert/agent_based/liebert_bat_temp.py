@@ -15,7 +15,7 @@ from cmk.agent_based.v2 import (
     SNMPTree,
     StringTable,
 )
-from cmk.plugins.lib.lgp import DETECT_LGP
+from cmk.plugins.lgp.lib import DETECT_LGP
 from cmk.plugins.lib.temperature import check_temperature, TempParamType
 
 Section = Mapping[str, int]
@@ -24,7 +24,7 @@ Section = Mapping[str, int]
 def parse_liebert_bat_temp(string_table: StringTable) -> Section:
     try:
         return {"Battery": int(string_table[0][0])}
-    except (ValueError, IndexError):
+    except ValueError, IndexError:
         return {}
 
 

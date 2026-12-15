@@ -8,17 +8,27 @@ import dataclasses
 import os
 from pathlib import Path
 
+import pytest
+
+from omdlib.options import CommandOptions
+from omdlib.type_defs import Skeleton
 from omdlib.update import (
     _restore_version_meta_dir,
     _store_version_meta_dir,
+    ensure_skel_is_intact,
     file_type,
+    get_conflict_mode_update,
+    get_edition,
     ManagedTypes,
     ManageUpdate,
+    PreFlight,
     restore,
     store,
     walk_in_DFS_order,
     walk_managed,
 )
+
+from cmk.ccc import version
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,7 +63,6 @@ def read_all(path: Path) -> Entry | None:
             return Symlink(path=path, content=path.readlink())
         case ManagedTypes.missing | ManagedTypes.unknown:
             return None
-    return None
 
 
 CONTENTS = [b"a", b"abc", b"a\nb\nc\n"]
@@ -79,7 +88,7 @@ def remove(root: Path, relpath: Path | str) -> None:
         case ManagedTypes.directory:
             target.rmdir()
         case _:
-            raise NotImplementedError()
+            raise NotImplementedError
 
 
 ####
@@ -297,15 +306,65 @@ def test_backup_remove(tmp_path: Path) -> None:
 
     save = _list_non_backup_files(site_dir)
 
-    with contextlib.suppress(TBaseException):
-        with ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel):
-            assert save == _list_non_backup_files(site_dir)
-            for relpath in reversed(list(walk_managed(old_skel))):
-                with contextlib.suppress(OSError):
-                    remove(site_dir, relpath)
-            assert save != _list_non_backup_files(site_dir)
-            raise TBaseException()
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0),
+    ):
+        assert save == _list_non_backup_files(site_dir)
+        for relpath in reversed(list(walk_managed(old_skel))):
+            with contextlib.suppress(OSError):
+                remove(site_dir, relpath)
+        assert save != _list_non_backup_files(site_dir)
+        raise TBaseException
     assert save == _list_non_backup_files(site_dir)
+
+
+def test_no_rollback_once_the_config_is_verified(tmp_path: Path) -> None:
+    new_skel = tmp_path / "new_skel"
+    old_skel = tmp_path / "old_skel"
+    site_dir = tmp_path / "site_dir"
+    new_skel.mkdir()
+    setup_skel(old_skel)
+    setup_skel(site_dir)
+    setup_user(site_dir)
+    save = _list_non_backup_files(site_dir)
+
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate(
+            "heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0
+        ) as mu,
+    ):
+        for relpath in reversed(list(walk_managed(old_skel))):
+            with contextlib.suppress(OSError):
+                remove(site_dir, relpath)
+        mu.config_verified.touch()
+        raise TBaseException
+
+    assert save != _list_non_backup_files(site_dir)
+    assert not mu.backup_dir.exists()
+
+
+def test_failure_after_verification_reports_the_new_version(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    new_skel = tmp_path / "new_skel"
+    new_skel.mkdir()
+    old_skel = tmp_path / "old_skel"
+    old_skel.mkdir()
+    site_dir = tmp_path / "site_dir"
+    site_dir.mkdir()
+
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate(
+            "heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0
+        ) as mu,
+    ):
+        mu.config_verified.touch()
+        raise TBaseException
+
+    assert "The site is on the new version" in capsys.readouterr().out
 
 
 def test_backup_add(tmp_path: Path) -> None:
@@ -318,17 +377,19 @@ def test_backup_add(tmp_path: Path) -> None:
     setup_user(site_dir)
     save = [read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)]
 
-    with contextlib.suppress(TBaseException):
-        with ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel):
-            assert save == [
-                read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
-            ]
-            for relpath in walk_managed(new_skel):
-                restore(site_dir, relpath, new_skel)
-            assert save != [
-                read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
-            ]
-            raise TBaseException()
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0),
+    ):
+        assert save == [
+            read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
+        ]
+        for relpath in walk_managed(new_skel):
+            restore(site_dir, relpath, new_skel)
+        assert save != [
+            read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
+        ]
+        raise TBaseException
     assert save == [
         read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
     ]
@@ -349,17 +410,19 @@ def test_backup_modify(tmp_path: Path) -> None:
     site_dir.chmod(0o751)
     save = [read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)]
 
-    with contextlib.suppress(TBaseException):
-        with ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel):
-            assert save == [
-                read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
-            ]
-            for relpath in walk_managed(new_skel):
-                (site_dir / relpath).chmod(0o754)
-            assert save != [
-                read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
-            ]
-            raise TBaseException()
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0),
+    ):
+        assert save == [
+            read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
+        ]
+        for relpath in walk_managed(new_skel):
+            (site_dir / relpath).chmod(0o754)
+        assert save != [
+            read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
+        ]
+        raise TBaseException
     assert save == [
         read_all(p) for p in walk_in_DFS_order(site_dir) if ".update_backup" not in str(p)
     ]
@@ -373,10 +436,14 @@ def test_backup_prepare_next_run(tmp_path: Path) -> None:
     site_dir = tmp_path / "site_dir"
     site_dir.mkdir()
 
-    with contextlib.suppress(TBaseException):
-        with ManageUpdate("heute", "tmp_directory", site_dir, old_skel, new_skel) as mu:
-            backup_dir = mu.backup_dir
-            assert backup_dir.exists()
+    with (
+        contextlib.suppress(TBaseException),
+        ManageUpdate(
+            "heute", "tmp_directory", site_dir, old_skel, new_skel, lambda _command: 0
+        ) as mu,
+    ):
+        backup_dir = mu.backup_dir
+        assert backup_dir.exists()
     assert not backup_dir.exists()
 
 
@@ -397,3 +464,55 @@ def test_restore_version_meta_dir(tmp_path: Path) -> None:
     assert save != [read_all(p) for p in walk_in_DFS_order(version_metadir)]
     _restore_version_meta_dir(site_dir, backup_dir)
     assert save == [read_all(p) for p in walk_in_DFS_order(version_metadir)]
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({"conflict": "ask"}, (Skeleton.ASK, PreFlight.ASK)),
+        ({}, (Skeleton.ASK, PreFlight.ASK)),
+        ({"conflict": "ignore"}, (Skeleton.INSTALL, PreFlight.IGNORE)),
+        ({"conflict": "keepold"}, (Skeleton.KEEPOLD, PreFlight.IGNORE)),
+        ({"conflict": "install"}, (Skeleton.INSTALL, PreFlight.IGNORE)),
+        ({"conflict": "abort"}, (Skeleton.ABORT, PreFlight.ABORT)),
+        ({"skeleton": "ask"}, (Skeleton.ASK, PreFlight.ASK)),
+        ({"skeleton": "abort"}, (Skeleton.ABORT, PreFlight.ASK)),
+        ({"skeleton": "keepold"}, (Skeleton.KEEPOLD, PreFlight.ASK)),
+        ({"skeleton": "install"}, (Skeleton.INSTALL, PreFlight.ASK)),
+        ({"pre-flight": "ask"}, (Skeleton.ASK, PreFlight.ASK)),
+        ({"pre-flight": "ignore"}, (Skeleton.ASK, PreFlight.IGNORE)),
+        ({"pre-flight": "abort", "skeleton": "install"}, (Skeleton.INSTALL, PreFlight.ABORT)),
+    ],
+)
+def test_get_conflict_mode_update(
+    options: CommandOptions, expected: tuple[Skeleton, PreFlight]
+) -> None:
+    assert get_conflict_mode_update(options) == expected
+
+
+@pytest.mark.parametrize("edition", list(version.Edition))
+def test_get_edition(edition: version._EditionValue) -> None:
+    assert get_edition(f"1.2.3.{edition.long}") == edition.long
+
+
+def test_ensure_skel_is_intact_ok(tmp_path: Path) -> None:
+    skel = tmp_path / "skel"
+    (skel / "etc" / "sub").mkdir(parents=True)
+    random_file(skel / "etc" / "sub" / "1.file")
+    (skel / "var").mkdir()
+    ensure_skel_is_intact(skel)  # must not raise
+
+
+@pytest.mark.parametrize("present", [[], ["etc"], ["var"]])
+def test_ensure_skel_is_intact_incomplete(tmp_path: Path, present: list[str]) -> None:
+    skel = tmp_path / "skel"
+    skel.mkdir()
+    for directory in present:
+        (skel / directory).mkdir()
+    with pytest.raises(SystemExit, match="skeleton hierarchy .* is incomplete"):
+        ensure_skel_is_intact(skel)
+
+
+def test_ensure_skel_is_intact_missing_root(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="is incomplete"):
+        ensure_skel_is_intact(tmp_path / "does-not-exist")

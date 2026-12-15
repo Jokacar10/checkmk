@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Alternative, Dictionary, FixedValue, Tuple
 
 
-def _vs_fortinet_signatures(title):
+def _vs_fortinet_signatures(title: str) -> Alternative:
     return Alternative(
         title=title,
         elements=[
@@ -34,7 +34,7 @@ def _vs_fortinet_signatures(title):
     )
 
 
-def _parameter_valuespec_fortinet_signatures():
+def _parameter_valuespec_fortinet_signatures() -> Dictionary:
     return Dictionary(
         elements=[
             ("av_age", _vs_fortinet_signatures(_("Age of Anti-Virus signature"))),
@@ -42,11 +42,11 @@ def _parameter_valuespec_fortinet_signatures():
                 "av_ext_age",
                 _vs_fortinet_signatures(_("Age of Anti-Virus signature extended database")),
             ),
-            ("ips_age", _vs_fortinet_signatures(_("Age of Intrusion Prevention signature"))),
+            ("ips_age", _vs_fortinet_signatures(_("Age of intrusion prevention signature"))),
             (
                 "ips_ext_age",
                 _vs_fortinet_signatures(
-                    _("Age of Intrusion Prevention signature extended database")
+                    _("Age of intrusion prevention signature extended database")
                 ),
             ),
         ],
@@ -59,6 +59,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersNetworking,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fortinet_signatures,
-        title=lambda: _("Fortigate Signatures"),
+        title=lambda: _("FortiGate signatures"),
     )
 )

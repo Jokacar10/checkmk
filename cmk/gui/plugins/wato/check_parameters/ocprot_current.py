@@ -9,25 +9,22 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersEnvironment,
 )
-from cmk.gui.valuespec import Dictionary, Float, Migrate, TextInput, Tuple
+from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _parameter_valuespec_ocprot_current():
-    return Migrate(
-        Dictionary(
-            elements=[
-                (
-                    "levels",
-                    Tuple(
-                        elements=[
-                            Float(title=_("Warning at"), unit="A", default_value=14.0),
-                            Float(title=_("Critical at"), unit="A", default_value=15.0),
-                        ],
-                    ),
+def _parameter_valuespec_ocprot_current() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "levels",
+                Tuple(
+                    elements=[
+                        Float(title=_("Warning at"), unit="A", default_value=14.0),
+                        Float(title=_("Critical at"), unit="A", default_value=15.0),
+                    ],
                 ),
-            ],
-        ),
-        migrate=lambda p: p if isinstance(p, dict) else {"levels": p},
+            ),
+        ],
     )
 
 
@@ -37,6 +34,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersEnvironment,
         item_spec=lambda: TextInput(title=_("The Index of the Overcurrent Protector")),
         parameter_valuespec=_parameter_valuespec_ocprot_current,
-        title=lambda: _("Electrical Current of Overcurrent Protectors"),
+        title=lambda: _("Electrical current of overcurrent protectors"),
     )
 )

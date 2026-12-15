@@ -2,6 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """Module to hold shared code for filesystem check parameter module internals"""
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -48,7 +52,9 @@ class FilesystemElements(Enum):
 # -- available absolute,   negative int   (-2, -4)
 # -- available percentage, negative float (-2.0, -4.0)
 # (4 alternatives)
-def match_dual_level_type(value):
+def match_dual_level_type(
+    value: list[tuple[object, tuple[float, float]]] | tuple[float, float],
+) -> int:
     if isinstance(value, list):
         for entry in value:
             if entry[1][0] < 0 or entry[1][1] < 0:
@@ -78,13 +84,13 @@ def _get_free_used_dynamic_valuespec(
             title=_("Percentage"),
             elements=[
                 Percentage(
-                    title=_("Warning if %s") % course,
+                    title=_("Warning if %(course)s") % {"course": course},
                     unit="%",
                     minvalue=0.0 if level_perspective == "used" else 0.0001,
                     maxvalue=None,
                 ),
                 Percentage(
-                    title=_("Critical if %s") % course,
+                    title=_("Critical if %(course)s") % {"course": course},
                     unit="%",
                     minvalue=0.0 if level_perspective == "used" else 0.0001,
                     maxvalue=None,
@@ -98,25 +104,25 @@ def _get_free_used_dynamic_valuespec(
                 title=_("Absolute"),
                 elements=[
                     Integer(
-                        title=_("Warning if %s") % course,
-                        unit=_("MB"),
+                        title=_("Warning if %(course)s") % {"course": course},
+                        unit=_("MiB"),
                         minvalue=0 if level_perspective == "used" else 1,
                     ),
                     Integer(
-                        title=_("Critical if %s") % course,
-                        unit=_("MB"),
+                        title=_("Critical if %(course)s") % {"course": course},
+                        unit=_("MiB"),
                         minvalue=0 if level_perspective == "used" else 1,
                     ),
                 ],
             )
         )
 
-    def validate_dynamic_levels(value, varprefix):
+    def validate_dynamic_levels(value: Sequence[Any], varprefix: str) -> None:
         if [v for v in value if v[0] < 0]:
             raise MKUserError(varprefix, _("You need to specify levels of at least 0 bytes."))
 
     return Alternative(
-        title=_("Levels for %s") % title,
+        title=_("Levels for %(title)s") % {"title": title},
         show_alternative_title=True,
         default_value=default_value,
         elements=vs_subgroup
@@ -141,7 +147,9 @@ def _tuple_convert(val: tuple[float, ...]) -> tuple[float, ...]:
     return tuple(-x for x in val)
 
 
-def _transform_filesystem_free(value):
+def _transform_filesystem_free(
+    value: tuple[Any, ...] | list[Any],
+) -> tuple[float, ...] | list[tuple[Any, tuple[Any, ...]]]:
     if isinstance(value, tuple):
         return _tuple_convert(value)
 
@@ -210,10 +218,11 @@ def _filesystem_reserved_elements() -> list[DictionaryEntry]:
             "show_reserved",
             DropdownChoice(
                 title=_("Show space reserved for the <tt>root</tt> user"),
+                # astrein: disable=localization-named-placeholder
                 help=_(
                     # xgettext: no-python-format
                     "Checkmk treats space that is reserved for the <tt>root</tt> user on Linux and Unix as "
-                    "used space. Usually, 5% are being reserved for root when a new filesystem is being created. "
+                    "used space. Usually, 5% are being reserved for root when a new file system is being created. "
                     "With this option you can have Checkmk display the current amount of reserved but yet unused "
                     "space."
                 ),
@@ -229,10 +238,11 @@ def _filesystem_reserved_elements() -> list[DictionaryEntry]:
                 title=_(
                     "Exclude space reserved for the <tt>root</tt> user from calculation of used space"
                 ),
+                # astrein: disable=localization-named-placeholder
                 help=_(
                     # xgettext: no-python-format
-                    "By default Checkmk treats space that is reserved for the <tt>root</tt> user on Linux and Unix as "
-                    "used space. Usually, 5% are being reserved for root when a new filesystem is being created. "
+                    "By default, Checkmk treats space that is reserved for the <tt>root</tt> user on Linux and Unix as "
+                    "used space. Usually, 5% are being reserved for root when a new file system is being created. "
                     "With this option you can have Checkmk exclude the current amount of reserved but yet unused "
                     "space from the calculations regarding the used space percentage."
                 ),
@@ -265,8 +275,8 @@ def _filesystem_inodes_elements() -> list[DictionaryEntry]:
             Alternative(
                 title=_("Levels for Inodes"),
                 help=_(
-                    "The number of remaining inodes on the filesystem. "
-                    "Please note that this setting has no effect on some filesystem checks."
+                    "The number of remaining inodes on the file system. "
+                    "Please note that this setting has no effect on some file system checks."
                 ),
                 elements=[
                     Tuple(
@@ -328,7 +338,7 @@ def _filesystem_magic_elements() -> list[DictionaryEntry]:
         (
             "magic",
             Float(
-                title=_("Magic factor (automatic level adaptation for large filesystems)"),
+                title=_("Magic factor (automatic level adaptation for large file systems)"),
                 default_value=0.8,
                 minvalue=0.1,
                 maxvalue=1.0,
@@ -340,7 +350,7 @@ def _filesystem_magic_elements() -> list[DictionaryEntry]:
                 title=_("Reference size for magic factor"),
                 default_value=20,
                 minvalue=1,
-                unit=_("GB"),
+                unit=_("GiB"),
             ),
         ),
         (
@@ -348,13 +358,14 @@ def _filesystem_magic_elements() -> list[DictionaryEntry]:
             Tuple(
                 title=_("Minimum levels if using magic factor"),
                 help=_(
-                    "The filesystem levels will never fall below these values, when using "
-                    "the magic factor and the filesystem is very small."
+                    "The file system levels will never fall below these values, when you use "
+                    "the magic factor and the file system is very small."
                 ),
                 elements=[
                     Percentage(
                         title=_("Warning at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% usage"),
                         allow_int=True,
                         default_value=50,
@@ -362,6 +373,7 @@ def _filesystem_magic_elements() -> list[DictionaryEntry]:
                     Percentage(
                         title=_("Critical at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% usage"),
                         allow_int=True,
                         default_value=60,
@@ -377,7 +389,7 @@ def size_trend_elements() -> list[DictionaryEntry]:
         (
             "trend_range",
             Integer(
-                title=_("Time Range for trend computation"),
+                title=_("Time range for trend computation"),
                 default_value=24,
                 minvalue=1,
                 unit=_("hours"),
@@ -414,7 +426,7 @@ def size_trend_elements() -> list[DictionaryEntry]:
         (
             "trend_shrinking_bytes",
             Tuple(
-                title=_("Levels on decreasing trends in MB per time range"),
+                title=_("Levels on decreasing trends in MiB per time range"),
                 elements=[
                     Filesize(title=_("Warning at"), default_value=1 * 1024**3),
                     Filesize(title=_("Critical at"), default_value=4 * 1024**3),
@@ -472,8 +484,8 @@ def size_trend_elements() -> list[DictionaryEntry]:
         (
             "trend_perfdata",
             Checkbox(
-                title=_("Trend performance data"),
-                label=_("Enable generation of performance data from trends"),
+                title=_("Trend metrics"),
+                label=_("Enable generation of metrics from trends"),
             ),
         ),
     ]
@@ -513,7 +525,7 @@ def vs_filesystem(
         ]
 
     dictionary_valuespec_elements = [
-        elem for elems in [FILESYSTEM_ELEMENTS_SELECTOR[e]() for e in elements] for elem in elems
+        *elems for elems in [FILESYSTEM_ELEMENTS_SELECTOR[e]() for e in elements]
     ] + extra_elements
 
     if ignored_keys is None:

@@ -3,12 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
 
 import pytest
 
 from cmk.agent_based.v2 import CheckResult, Metric, StringTable
-from cmk.plugins.collection.agent_based import cisco_ie_temp
-from cmk.plugins.collection.agent_based.cisco_ie_temp import Section, SensorId
+from cmk.plugins.cisco.agent_based import cisco_ie_temp
+from cmk.plugins.cisco.agent_based.cisco_ie_temp import Section, SensorId
 from cmk.plugins.lib.temperature import TempParamDict
 
 OK = 25
@@ -75,7 +76,13 @@ def test_discovery(sensors_count: int, section: Section) -> None:
     assert len(list(cisco_ie_temp.discover(section))) == sensors_count
 
 
-@pytest.mark.usefixtures("initialised_item_state")
+@pytest.fixture
+def empty_value_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = dict[str, object]()
+    monkeypatch.setattr(cisco_ie_temp, "get_value_store", lambda: store)
+
+
+@pytest.mark.usefixtures("empty_value_store")
 def test_check_result_includes_metric(check_result: CheckResult) -> None:
     assert any(isinstance(m, Metric) for m in check_result)
 

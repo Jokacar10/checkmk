@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_netscaler_vserver():
+def _parameter_valuespec_netscaler_vserver() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -28,15 +29,15 @@ def _parameter_valuespec_netscaler_vserver():
             (
                 "cluster_status",
                 DropdownChoice(
-                    title=_("Cluster behaviour"),
+                    title=_("Cluster behavior"),
                     help=_(
-                        "Here you can choose the cluster behaviour. The best state "
-                        "of all nodes is the default. This means, if  you have at "
-                        "least one node in status UP the check returns OK. Health levels "
+                        "Here, you can choose the cluster behavior. The best state "
+                        "of all nodes is the default. This means that if you have at "
+                        "least one node in status UP, the check returns OK. Health levels "
                         "should be the same on each node. If you choose worst, the check "
                         "will return CRIT if at least one node is in a state other than OK. "
-                        "Health levels should be the same on each node, so only the first "
-                        "node the health-levels are checked."
+                        "Health levels should be the same on each node, so only for the first "
+                        "node the health levels have to be checked."
                     ),
                     choices=[
                         ("best", _("best state")),
@@ -56,6 +57,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Name of VServer")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_netscaler_vserver,
-        title=lambda: _("Netscaler VServer States"),
+        title=lambda: _("NetScaler VServer states"),
     )
 )

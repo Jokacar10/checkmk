@@ -10,47 +10,40 @@
 /// Other artifacts: ???
 /// Depends on: image aliases for upstream OS images on Nexus, ???
 
-def main() {
+void main() {
     check_environment_variables([
         "NEXUS_ARCHIVES_URL",
     ]);
 
     def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
 
-    def safe_branch_name = versioning.safe_branch_name();
     def branch_version = versioning.get_branch_version(checkout_dir);
+    def safe_branch_name = versioning.safe_branch_name();
 
     print(
         """
         |===== CONFIGURATION ===============================
-        |safe_branch_name:...............(local)  │${safe_branch_name}│
-        |branch_version:.................(local)  │${branch_version}│
+        |branch_version:............. │${branch_version}│
+        |safe_branch_name:........... │${safe_branch_name}│
         |===================================================
         """.stripMargin());
 
-    withCredentials([
-        usernamePassword(
-            credentialsId: 'nexus',
-            usernameVariable: 'USERNAME',
-            passwordVariable: 'PASSWORD')
-    ]) {
+    withNexusCredentials {
         def DOCKER_ARGS = (
             " --no-cache" +
             " --build-arg NEXUS_ARCHIVES_URL='$NEXUS_ARCHIVES_URL'" +
-            " --build-arg NEXUS_USERNAME='$USERNAME'" +
-            " --build-arg NEXUS_PASSWORD='$PASSWORD'" +
+            " --build-arg NEXUS_USERNAME='$NEXUS_USERNAME'" +
+            " --build-arg NEXUS_PASSWORD='$NEXUS_PASSWORD'" +
             " --build-arg CI=1"
         );
-        // no support for 20.04, sorry
-        // python2 would be required, and the system Python does not support typing in "strip_binaries"
-        def ubuntu_versions = ["22.04", "24.04"];
+        def ubuntu_versions = ["24.04"];
 
         dir("${checkout_dir}") {
             sh("""
                 cp \
                     .bazelversion \
                     defines.make \
-                    omd/strip_binaries \
+                    omd/strip_binaries.sh \
                     omd/distros/*.mk \
                     package_versions.bzl \
                 buildscripts/infrastructure/build-nodes/scripts

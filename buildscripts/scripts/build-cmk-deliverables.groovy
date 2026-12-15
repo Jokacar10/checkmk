@@ -9,27 +9,27 @@
 
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils
 
-
 /// Builds all artifacts used for a given Checkmk edition
-def main() {
+// groovylint-disable MethodSize
+void main() {
     check_job_parameters([
-        ["EDITION", true],
-        ["VERSION", true],  // should be deprecated
-        ["OVERRIDE_DISTROS", false],
-        ["USE_CASE", true],
         ["CIPARAM_OVERRIDE_DOCKER_TAG_BUILD", false],
         ["CIPARAM_REMOVE_RC_CANDIDATES", false],
-        ["SKIP_DEPLOY_TO_WEBSITE", false],
         ["DISABLE_CACHE", false],
-        ["FAKE_WINDOWS_ARTIFACTS", false],
+        ["EDITION", true],
+        ["FAKE_ARTIFACTS", false],
+        ["OVERRIDE_DISTROS", false],
+        ["SKIP_DEPLOY_TO_WEBSITE", false],
+        ["USE_CASE", true],
+        ["VERSION", true],  // should be deprecated
     ]);
 
     check_environment_variables([
-        "INTERNAL_DEPLOY_URL",
+        "ARTIFACT_STORAGE",
+        "CONTAINER_REGISTRY",
         "INTERNAL_DEPLOY_DEST",
         "INTERNAL_DEPLOY_PORT",
-        "ARTIFACT_STORAGE",
-        "DOCKER_REGISTRY",
+        "INTERNAL_DEPLOY_URL",
     ]);
 
     def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
@@ -37,25 +37,29 @@ def main() {
     def package_helper = load("${checkout_dir}/buildscripts/scripts/utils/package_helper.groovy");
     def bazel_logs = load("${checkout_dir}/buildscripts/scripts/utils/bazel_logs.groovy");
 
-    /// Might also be taken from editions.yml - there we also have "saas" and "raw" but
-    /// AFAIK there is no way to extract the editions we want to test generically, so we
-    /// hard-code these:
-    def all_distros = versioning.get_distros(override: "all");
-    def selected_distros = versioning.get_distros(
-        edition: params.EDITION,
-        use_case: params.USE_CASE,
-        override: params.OVERRIDE_DISTROS);
-    def safe_branch_name = versioning.safe_branch_name();
-    def branch_version = versioning.get_branch_version(checkout_dir);
-
     /// This will get us the location to e.g. "checkmk/master" or "Testing/<name>/checkmk/master"
-    def branch_base_folder = package_helper.branch_base_folder(with_testing_prefix: true);
-
+    def branch_base_folder = package_helper.branch_base_folder(true);
+    def branch_version = versioning.get_branch_version(checkout_dir);
+    def safe_branch_name = versioning.safe_branch_name();
     def cmk_version_rc_aware = versioning.get_cmk_version(safe_branch_name, branch_version, params.VERSION);
     def cmk_version = versioning.strip_rc_number_from_version(cmk_version_rc_aware);
-    def relative_deliverables_dir = "deliverables/${cmk_version_rc_aware}";
-    def deliverables_dir = "${WORKSPACE}/deliverables/${cmk_version_rc_aware}";
+
+    def force_build = params.DISABLE_JENKINS_CACHE == true;
+
+    /// Might also be taken from editions.yml - there we also have "cloud" and "community" but
+    /// AFAIK there is no way to extract the editions we want to test generically, so we
+    /// hard-code these:
+    def all_distros = [];
     def bazel_log_prefix = "bazel_log_";
+    def deliverables_dir = "${WORKSPACE}/deliverables/${cmk_version_rc_aware}";
+    def exclude_pattern = "";
+    def selected_distros = [];
+    def relative_deliverables_dir = "deliverables/${cmk_version_rc_aware}";
+    /// In order to ensure a fixed order for stages executed in parallel,
+    /// we wait an increasing amount of time (N * 1s).
+    /// Without this we end up with a capped build overview matrix in the job view (Jenkins doesn't
+    /// like changing order or amount of stages, which will happen with stages started `via parallel()`
+    def timeOffsetForOrder = 0;
 
     def upload_to_testbuilds = ! (branch_base_folder.startsWith("Testing"));
     def deploy_to_website = (
@@ -65,75 +69,49 @@ def main() {
         && (! params.DISABLE_CACHE)
     );
 
+    inside_container_minimal(safe_branch_name: safe_branch_name) {
+        // run everything requiring python in this container
+        all_distros = versioning.get_distros(override: "all");
+        selected_distros = versioning.get_distros(
+            edition: params.EDITION,
+            use_case: params.USE_CASE,
+            override: params.OVERRIDE_DISTROS);
+        exclude_pattern = versioning.get_internal_artifacts_pattern();
+    }
+
     print(
         """
         |===== CONFIGURATION ===============================
         |all_distros:....................... │${all_distros}│
-        |selected_distros:.................. │${selected_distros}│
-        |EDITION:........................... │${params.EDITION}│
-        |VERSION:........................... │${params.VERSION}│
-        |USE_CASE:.......................... │${params.USE_CASE}│
+        |branch_base_folder:................ │${branch_base_folder}│
         |CIPARAM_REMOVE_RC_CANDIDATES:...... │${params.CIPARAM_REMOVE_RC_CANDIDATES}│
         |CIPARAM_OVERRIDE_DOCKER_TAG_BUILD:. │${params.CIPARAM_OVERRIDE_DOCKER_TAG_BUILD}│
-        |FAKE_WINDOWS_ARTIFACTS:............ │${params.FAKE_WINDOWS_ARTIFACTS}│
         |cmk_version:....................... │${cmk_version}│
         |cmk_version_rc_aware:.............. │${cmk_version_rc_aware}│
-        |relative_deliverables_dir:......... │${relative_deliverables_dir}│
-        |upload_to_testbuilds:.............. │${upload_to_testbuilds}│
+        |deliverables_dir:.................. │${deliverables_dir}│
         |deploy_to_website:................. │${deploy_to_website}│
-        |branch_base_folder:................ │${branch_base_folder}│
+        |EDITION:........................... │${params.EDITION}│
+        |FAKE_ARTIFACTS:.................... │${params.FAKE_ARTIFACTS}│
+        |force_build:....................... │${force_build}│
+        |relative_deliverables_dir:......... │${relative_deliverables_dir}│
+        |safe_branch_name:.................. │${safe_branch_name}│
+        |selected_distros:.................. │${selected_distros}│
+        |USE_CASE:.......................... │${params.USE_CASE}│
+        |upload_to_testbuilds:.............. │${upload_to_testbuilds}│
+        |VERSION:........................... │${params.VERSION}│
         |===================================================
         """.stripMargin());
 
-    // All following jobs (source package and distro specific packages)
-    // require a BOM file. We create this first to ensure that it is
-    // built before we attempt to build our packages.
-    inside_container_minimal(safe_branch_name: safe_branch_name) {
-        smart_stage(
-                name: "Build BOM",
-                raiseOnError: false,
-            ) {
-            def build_instance = null;
-
-            build_instance = smart_build(
-                // see global-defaults.yml, needs to run in minimal container
-                use_upstream_build: true,
-                relative_job_name: "${branch_base_folder}/builders/build-cmk-bom",
-                build_params: [
-                    CUSTOM_GIT_REF: effective_git_ref,
-                    VERSION: params.VERSION,
-                    EDITION: params.EDITION,
-                    DISABLE_CACHE: params.DISABLE_CACHE,
-                ],
-                build_params_no_check: [
-                    CIPARAM_OVERRIDE_BUILD_NODE: params.CIPARAM_OVERRIDE_BUILD_NODE,
-                    CIPARAM_CLEANUP_WORKSPACE: params.CIPARAM_CLEANUP_WORKSPACE,
-                    CIPARAM_BISECT_COMMENT: params.CIPARAM_BISECT_COMMENT,
-                ],
-                no_remove_others: true, // do not delete other files in the dest dir
-                download: false,    // use copyArtifacts to avoid nested directories
-            );
-
-            if (build_instance) {
-                copyArtifacts(
-                    projectName: "${branch_base_folder}/builders/build-cmk-bom",
-                    selector: specific(build_instance.getId()),
-                    target: relative_deliverables_dir,
-                    fingerprintArtifacts: true,
-                );
-            }
+    stage(name: "Cleanup leftovers in deliverables_dir") {
+        dir("${deliverables_dir}") {
+            cleanup_directory("${deliverables_dir}");
         }
     }
 
-    /// In order to ensure a fixed order for stages executed in parallel,
-    /// we wait an increasing amount of time (N * 100ms).
-    /// Without this we end up with a capped build overview matrix in the job view (Jenkins doesn't
-    /// like changing order or amount of stages, which will happen with stages started `via parallel()`
-    def timeOffsetForOrder = 0;
-
     def stages = [
         "Build source package": {
-            sleep(0.1 * timeOffsetForOrder++);
+            sleep(1 * timeOffsetForOrder++);
+            // groovylint-disable-next-line UnusedVariable
             def build_instance = null;
 
             smart_stage(
@@ -143,13 +121,14 @@ def main() {
                 build_instance = smart_build(
                     // see global-defaults.yml, needs to run in minimal container
                     use_upstream_build: true,
+                    force_build: force_build,
                     relative_job_name: "${branch_base_folder}/builders/build-cmk-source_tgz",
                     build_params: [
                         CUSTOM_GIT_REF: effective_git_ref,
                         VERSION: params.VERSION,
                         EDITION: params.EDITION,
                         DISABLE_CACHE: params.DISABLE_CACHE,
-                        FAKE_WINDOWS_ARTIFACTS: params.FAKE_WINDOWS_ARTIFACTS,
+                        FAKE_ARTIFACTS: params.FAKE_ARTIFACTS,
                     ],
 
                     build_params_no_check: [
@@ -158,32 +137,22 @@ def main() {
                         CIPARAM_BISECT_COMMENT: params.CIPARAM_BISECT_COMMENT,
                     ],
                     no_remove_others: true, // do not delete other files in the dest dir
-                    download: false,    // use copyArtifacts to avoid nested directories
+                    download: true,
+                    dest: deliverables_dir,
                 );
-            }
-            smart_stage(
-                name: "Copy artifacts",
-                condition: build_instance,
-                raiseOnError: false,
-            ) {
-                copyArtifacts(
-                    projectName: "${branch_base_folder}/builders/build-cmk-source_tgz",
-                    selector: specific(build_instance.getId()),
-                    target: relative_deliverables_dir,
-                    fingerprintArtifacts: true,
-                )
             }
         }
     ];
 
     stages += all_distros.collectEntries { distro ->
         [("${distro}") : {
-            sleep(0.1 * timeOffsetForOrder++);
+            sleep(1 * timeOffsetForOrder++);
             def run_condition = distro in selected_distros;
+            // groovylint-disable-next-line UnusedVariable
             def build_instance = null;
 
             /// this makes sure the whole parallel thread is marked as skipped
-            if (! run_condition){
+            if (! run_condition) {
                 Utils.markStageSkippedForConditional("${distro}");
             }
 
@@ -195,7 +164,8 @@ def main() {
                 build_instance = smart_build(
                     // see global-defaults.yml, needs to run in minimal container
                     use_upstream_build: true,
-                    relative_job_name: "${branch_base_folder}/builders/build-cmk-distro-package",
+                    force_build: force_build,
+                    relative_job_name: "${branch_base_folder}/builders/trigger-cmk-distro-package",
                     build_params: [
                         CUSTOM_GIT_REF: effective_git_ref,
                         VERSION: params.VERSION,
@@ -203,7 +173,7 @@ def main() {
                         DISTRO: distro,
                         DISABLE_CACHE: params.DISABLE_CACHE,
                         CIPARAM_OVERRIDE_DOCKER_TAG_BUILD: params.CIPARAM_OVERRIDE_DOCKER_TAG_BUILD,
-                        FAKE_WINDOWS_ARTIFACTS: params.FAKE_WINDOWS_ARTIFACTS,
+                        FAKE_ARTIFACTS: params.FAKE_ARTIFACTS,
                     ],
                     build_params_no_check: [
                         CIPARAM_OVERRIDE_BUILD_NODE: params.CIPARAM_OVERRIDE_BUILD_NODE,
@@ -211,19 +181,8 @@ def main() {
                         CIPARAM_BISECT_COMMENT: params.CIPARAM_BISECT_COMMENT,
                     ],
                     no_remove_others: true, // do not delete other files in the dest dir
-                    download: false,    // use copyArtifacts to avoid nested directories
-                );
-            }
-            smart_stage(
-                name: "Copy artifacts",
-                condition: run_condition && build_instance,
-                raiseOnError: false,
-            ) {
-                copyArtifacts(
-                    projectName: "${branch_base_folder}/builders/build-cmk-distro-package",
-                    selector: specific(build_instance.getId()),
-                    target: relative_deliverables_dir,
-                    fingerprintArtifacts: true,
+                    download: true,
+                    dest: deliverables_dir,
                 );
             }
         }]
@@ -233,83 +192,118 @@ def main() {
         currentBuild.result = parallel(stages).values().every { it } ? "SUCCESS" : "FAILURE";
     }
 
-    smart_stage(
-        name: "Upload artifacts",
-        condition: upload_to_testbuilds && (! currentBuild.fullProjectName.contains("/cv/")),
-    ) {
-        dir("${deliverables_dir}") {
-            /// BOM shall have a unique name, see CMK-16483
-            // TODO: We should really let bazel generate the correct file name - we're already passing edition and version to bazel build
-            sh("""
-                cp omd/bill-of-materials.json check-mk-${params.EDITION}-${cmk_version}-bill-of-materials.json
-                cp omd/bill-of-materials.csv check-mk-${params.EDITION}-${cmk_version}-bill-of-materials.csv
-            """);
-        }
-
-        /// File.eachFileRecurse works on Jenkins master node only, so we have to build it
-        /// on our own..
-        def files_to_upload = {
+    inside_container_minimal(safe_branch_name: safe_branch_name) {
+        smart_stage(
+            name: "Upload artifacts",
+            condition: upload_to_testbuilds && (! currentBuild.fullProjectName.contains("/cv/")),
+        ) {
             dir("${deliverables_dir}") {
-                cmd_output("ls *.{deb,rpm,cma,tar.gz} *bill-of-materials.{json,csv} || true").split().toList();
+                /// BOM shall have a unique name, see CMK-16483
+                // TODO: We should really let bazel generate the correct file name
+                // we're already passing edition and version to bazel build
+                sh("""
+                    cp bill-of-materials.json check-mk-${params.EDITION}-${cmk_version}-bill-of-materials.json
+                    cp bill-of-materials.csv check-mk-${params.EDITION}-${cmk_version}-bill-of-materials.csv
+                """);
+                // What the agents bring to monitored hosts is the same in all editions
+                // that have it, but each BOM gets its own serial and timestamp. Only
+                // one edition uploads them, so that a published file and its hash
+                // file always match. ultimatemt is the edition the security team
+                // collects the site's BOMs from. build-cmk-source_tgz builds them
+                // (its agent_boms are the only list of them) except for fake
+                // artifacts, and assert_build_artifacts.py checks that all of them
+                // are published.
+                if (params.EDITION == "ultimatemt" && !params.FAKE_ARTIFACTS) {
+                    sh("""
+                        for bom in *-bill-of-materials.json; do
+                            case "\${bom}" in check-mk-*) continue ;; esac
+                            mv "\${bom}" "check-mk-\${bom%-bill-of-materials.json}-${cmk_version}-bill-of-materials.json"
+                        done
+                    """);
+                } else {
+                    sh("""
+                        for bom in *-bill-of-materials.json; do
+                            case "\${bom}" in check-mk-*) continue ;; esac
+                            rm -f "\${bom}"
+                        done
+                    """);
+                }
             }
-        }();
-        print("Found files to upload: ${files_to_upload}");
 
-        files_to_upload.each { filename ->
-            artifacts_helper.upload_via_rsync(
-                "${WORKSPACE}/deliverables",
-                "${cmk_version_rc_aware}",
-                "${filename}",
-                "${INTERNAL_DEPLOY_DEST}",
-                INTERNAL_DEPLOY_PORT,
-                exclude_pattern="{${bazel_log_prefix}*}"
-            );
-        }
+            /// File.eachFileRecurse works on Jenkins master node only, so we have to build it
+            /// on our own..
+            def files_to_upload = {
+                dir("${deliverables_dir}") {
+                    cmd_output("""
+                        ls *.{deb,rpm,cma,tar.gz} *bill-of-materials.{json,csv} || true
+                    """).split().toList();
+                }
+            }();
+            print("Found files to upload: ${files_to_upload}");
 
-        currentBuild.description += """\
-            <p><a href='${INTERNAL_DEPLOY_URL}/${cmk_version}'>Download Artifacts</a></p>
-            """.stripIndent();
+            files_to_upload.each { filename ->
+                artifacts_helper.upload_via_rsync(
+                    "${WORKSPACE}/deliverables",
+                    "${cmk_version_rc_aware}",
+                    "${filename}",
+                    "${INTERNAL_DEPLOY_DEST}",
+                    INTERNAL_DEPLOY_PORT,
+                    "{${bazel_log_prefix}*}",
+                );
+            }
 
-        // this must not be called from within the container (results in yaml package missing)
-        def exclude_pattern = versioning.get_internal_artifacts_pattern();
-        files_to_upload.each { filename ->
-            artifacts_helper.upload_via_rsync(
-                "${WORKSPACE}/deliverables",
-                "${cmk_version_rc_aware}",
-                "${filename}",
-                WEB_DEPLOY_DEST,
-                WEB_DEPLOY_PORT,
-                exclude_pattern=exclude_pattern,
-            );
-        }
+            currentBuild.description += """\
+                <p><a href='${INTERNAL_DEPLOY_URL}/${cmk_version}'>Download Artifacts</a></p>
+                """.stripIndent();
 
-        if (EDITION.toLowerCase() == "saas" && versioning.is_official_release(cmk_version_rc_aware)) {
-            // uploads distro packages, source.tar.gz and hashes
-            artifacts_helper.upload_files_to_nexus(
-                "${deliverables_dir}/check-mk-saas-${cmk_version}*",
-                "${ARTIFACT_STORAGE}/repository/saas-patch-releases/",
-            );
+            // this must not be called from within the container (results in yaml package missing)
+            // Cloud edition packages must not be uploaded to the public download server
+            if (params.EDITION.toLowerCase() != "cloud") {
+                files_to_upload.each { filename ->
+                    artifacts_helper.upload_via_rsync(
+                        "${WORKSPACE}/deliverables",
+                        "${cmk_version_rc_aware}",
+                        "${filename}",
+                        WEB_DEPLOY_DEST,
+                        WEB_DEPLOY_PORT,
+                        exclude_pattern,
+                    );
+                }
+            }
+
+            if (params.EDITION.toLowerCase() == "cloud" && versioning.is_official_release(cmk_version_rc_aware)) {
+                // uploads distro packages, source.tar.gz and hashes
+                artifacts_helper.upload_files_to_nexus(
+                    "${deliverables_dir}/check-mk-cloud-${cmk_version}*",
+                    "${ARTIFACT_STORAGE}/repository/cloud-patch-releases/",
+                );
+            }
         }
     }
 
-    smart_stage(
-        name: "Deploy to website",
-        condition: deploy_to_website,
-    ) {
-        smart_build(
-            job: "${branch_base_folder}/deploy-to-website",
-            parameters: [
-                stringParam(name: "VERSION", value: params.VERSION),
-                booleanParam(name: "CIPARAM_REMOVE_RC_CANDIDATES", value: params.CIPARAM_REMOVE_RC_CANDIDATES),
-
-                // default parameters
-                stringParam(name: "CUSTOM_GIT_REF", value: effective_git_ref),
-                booleanParam(name: "DISABLE_CACHE", value: params.DISABLE_CACHE),
-                stringParam(name: "CIPARAM_OVERRIDE_BUILD_NODE", value: params.CIPARAM_OVERRIDE_BUILD_NODE),
-                stringParam(name: "CIPARAM_CLEANUP_WORKSPACE", value: params.CIPARAM_CLEANUP_WORKSPACE),
-                stringParam(name: "CIPARAM_BISECT_COMMENT", value: params.CIPARAM_BISECT_COMMENT),
-            ]
-        );
+    inside_container_minimal(safe_branch_name: safe_branch_name) {
+        smart_stage(
+            name: "Deploy to website",
+            condition: deploy_to_website,
+        ) {
+            smart_build(
+                use_upstream_build: true,
+                force_build: force_build,
+                relative_job_name: "${branch_base_folder}/deploy-to-website",
+                build_params: [
+                    VERSION: params.VERSION,
+                    CIPARAM_REMOVE_RC_CANDIDATES: params.CIPARAM_REMOVE_RC_CANDIDATES,
+                    CUSTOM_GIT_REF: effective_git_ref,
+                    DISABLE_CACHE: params.DISABLE_CACHE,
+                ],
+                build_params_no_check: [
+                    CIPARAM_OVERRIDE_BUILD_NODE: params.CIPARAM_OVERRIDE_BUILD_NODE,
+                    CIPARAM_CLEANUP_WORKSPACE: params.CIPARAM_CLEANUP_WORKSPACE,
+                    CIPARAM_BISECT_COMMENT: params.CIPARAM_BISECT_COMMENT,
+                ],
+                download: false,
+            );
+        }
     }
 
     smart_stage(name: "Plot cache hits") {
@@ -330,6 +324,7 @@ def main() {
                 archiveArtifacts(
                     artifacts: "${bazel_log_prefix}*",
                     fingerprint: true,
+                    allowEmptyArchive: true,
                 );
             }
         }

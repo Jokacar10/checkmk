@@ -11,29 +11,24 @@ import omdlib
 class VersionInfo:
     """Provides OMD version/platform specific infos"""
 
-    def __init__(self, version: str) -> None:
-        self._version = version
-
+    def __init__(
+        self, info_dir: Path = Path("/omd/versions", omdlib.__version__, "share/omd")
+    ) -> None:
         # Register all relevant vars
         self.USERADD_OPTIONS = ""
         self.APACHE_USER = ""
         self.ADD_USER_TO_GROUP = ""
-        self.MOUNT_OPTIONS = ""
         self.INIT_CMD = ""
         self.APACHE_CTL = ""
         self.APACHE_INIT_NAME = ""
         self.OMD_PHYSICAL_BASE = ""
-        self.APACHE_CONF_DIR = ""
         self.DISTRO_CODE = ""
 
-    def load(self) -> None:
-        """Update vars with real values from info file"""
-        for k, v in self._read_info().items():
+        for k, v in self._read_info(info_dir).items():
             setattr(self, k, v)
 
-    def _read_info(self) -> dict[str, str]:
+    def _read_info(self, info_dir: Path) -> dict[str, str]:
         info: dict[str, str] = {}
-        info_dir = Path("/omd", "versions", omdlib.__version__, "share", "omd")
         for f in info_dir.iterdir():
             if f.suffix == ".info":
                 with f.open() as opened_file:

@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import math
 from typing import Literal
 
@@ -24,6 +26,7 @@ from cmk.gui.valuespec import (
     TextInput,
     Transform,
     Tuple,
+    ValueSpec,
 )
 
 _IEC_UNITS = Literal["B", "KiB", "MiB", "GiB", "TiB"]
@@ -82,7 +85,7 @@ def _absolute_level_common(title: str, default_value: int) -> Transform:
     )
 
 
-def db_levels_common():
+def db_levels_common() -> list[tuple[str, ValueSpec]]:
     return [
         (
             "levels",
@@ -96,11 +99,13 @@ def db_levels_common():
                             Percentage(
                                 title=_("Warning if below"),
                                 # xgettext: no-python-format
+                                # astrein: disable=localization-named-placeholder
                                 unit=_("% free"),
                             ),
                             Percentage(
                                 title=_("Critical if below"),
                                 # xgettext: no-python-format
+                                # astrein: disable=localization-named-placeholder
                                 unit=_("% free"),
                             ),
                         ],
@@ -126,11 +131,13 @@ def db_levels_common():
                                                 Percentage(
                                                     title=_("Warning if below"),
                                                     # xgettext: no-python-format
+                                                    # astrein: disable=localization-named-placeholder
                                                     unit=_("% free"),
                                                 ),
                                                 Percentage(
                                                     title=_("Critical if below"),
                                                     # xgettext: no-python-format
+                                                    # astrein: disable=localization-named-placeholder
                                                     unit=_("% free"),
                                                 ),
                                             ],
@@ -177,6 +184,7 @@ def db_levels_common():
                     Percentage(
                         title=_("Maximum warning level"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% free"),
                         allow_int=True,
                         default_value=60.0,
@@ -184,6 +192,7 @@ def db_levels_common():
                     Percentage(
                         title=_("Maximum critical level"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% free"),
                         allow_int=True,
                         default_value=50.0,
@@ -194,7 +203,7 @@ def db_levels_common():
     ]
 
 
-def _item_spec_db2_tablespaces():
+def _item_spec_db2_tablespaces() -> TextInput:
     return TextInput(
         title=_("Instance"),
         help=_(
@@ -204,12 +213,12 @@ def _item_spec_db2_tablespaces():
     )
 
 
-def _parameter_valuespec_db2_tablespaces():
+def _parameter_valuespec_db2_tablespaces() -> Dictionary:
     return Dictionary(
         help=_(
             "A tablespace is a container for segments (tables, indexes, etc). A "
             "database consists of one or more tablespaces, each made up of one or "
-            "more data files. Tables and indexes are created within a particular "
+            "more datafiles. Tables and indexes are created within a particular "
             "tablespace. "
             "This rule allows you to define checks on the size of tablespaces."
         ),
@@ -224,6 +233,6 @@ rulespec_registry.register(
         item_spec=_item_spec_db2_tablespaces,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_db2_tablespaces,
-        title=lambda: _("DB2 Tablespaces"),
+        title=lambda: _("DB2 tablespaces"),
     )
 )

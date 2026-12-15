@@ -2,6 +2,7 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 """Common code for reading and offering notification scripts and alert handlers.
 
 # Example header of a notification script:
@@ -16,14 +17,16 @@
 # attached graphs and such neat stuff. Sweet!
 """
 
+import contextlib
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, TypeAlias, TypedDict
+from typing import TypedDict
 
 import cmk.utils.paths
 from cmk.gui.i18n import _u
-from cmk.gui.permissions import declare_permission
+from cmk.gui.permissions import Permission, permission_section_registry
 
 
 class UserScriptInfo(TypedDict):
@@ -31,7 +34,7 @@ class UserScriptInfo(TypedDict):
     title: str
 
 
-NotificationUserScripts: TypeAlias = dict[str, UserScriptInfo]
+type NotificationUserScripts = dict[str, UserScriptInfo]
 
 
 def load_user_scripts(what: str) -> NotificationUserScripts:
@@ -40,26 +43,22 @@ def load_user_scripts(what: str) -> NotificationUserScripts:
         if what == "notifications"
         else (cmk.utils.paths.share_dir / what)
     )
-    try:
+    with contextlib.suppress(Exception):
         scripts.update(
             _load_user_scripts_from(cmk.utils.paths.omd_root / "local/share/check_mk" / what)
         )
-    except Exception:
-        pass
 
     return scripts
 
 
-def _load_user_scripts_from(directory: Path) -> dict[str, Any]:
+def _load_user_scripts_from(directory: Path) -> NotificationUserScripts:
     adir = str(directory)
-    scripts: dict[str, Any] = {}
+    scripts: NotificationUserScripts = {}
     if os.path.exists(adir):
         for entry in os.listdir(adir):
-            if entry == ".f12":
-                continue
             path = adir + "/" + entry
             if os.path.isfile(path) and os.access(path, os.X_OK):
-                info = {"title": entry, "bulk": False}
+                info: UserScriptInfo = {"title": entry, "bulk": False}
                 try:
                     with Path(path).open(encoding="utf-8") as lines:
                         next(lines)
@@ -87,24 +86,38 @@ def load_notification_scripts() -> NotificationUserScripts:
     return load_user_scripts("notifications")
 
 
-# The permissions need to be loaded dynamically instead of only when the plug-ins are loaded because
-# the user may have placed new notification plug-ins in the local hierarchy.
-def declare_notification_plugin_permissions() -> None:
+# The permissions need to be computed dynamically instead of only when the plug-ins are loaded
+# because the user may have placed new notification plug-ins in the local hierarchy.
+def notification_plugin_permissions() -> Iterator[Permission]:
+    section = permission_section_registry["notification_plugin"]
     for name, attrs in load_notification_scripts().items():
         if name[0] == ".":
             continue
 
-        declare_permission(
-            "notification_plugin.%s" % name, _u(attrs["title"]), "", ["admin", "user"]
+        yield Permission(
+            section=section,
+            name=name,
+            title=_u(attrs["title"]),
+            description="",
+            defaults=["admin", "user"],
         )
 
 
 def user_script_choices(what: str) -> list[tuple[str, str]]:
     scripts = load_user_scripts(what)
-    choices = [(name, info["title"]) for (name, info) in scripts.items()]
+    choices = [
+        (name, info["title"])
+        for (name, info) in scripts.items()
+        if name not in ("asciimail", "mail")
+    ]
     choices = [(k, _u(v)) for k, v in sorted(choices, key=lambda x: x[1])]
+    # The "mail" and "asciimail" scripts should be shown at the top and bottom of the list respectively.
+    if "mail" in scripts:
+        choices.insert(0, ("mail", _u(scripts["mail"]["title"])))
+    if "asciimail" in scripts:
+        choices.append(("asciimail", _u(scripts["asciimail"]["title"])))
     return choices
 
 
-def user_script_title(what, name):
+def user_script_title(what: str, name: str) -> str:
     return dict(user_script_choices(what)).get(name, name)

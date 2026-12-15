@@ -4,16 +4,17 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 """Initialize the Checkmk default configuration in case it is necessary."""
 
-# pylint: disable=cmk-module-layer-violation
-
 import argparse
 import sys
 
+from cmk.ccc.version import edition
 from cmk.gui import main_modules
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils.script_helpers import gui_context
+from cmk.gui.config import active_config
+from cmk.gui.session_context import SuperUserContext
+from cmk.gui.watolib.hosts_and_folders import make_folder_tree
 from cmk.gui.watolib.sample_config import init_wato_datastructures
-from cmk.utils import log
+from cmk.gui.wsgi.app import gui_context
+from cmk.utils import log, paths
 
 
 def parse_arguments(args: list[str]) -> argparse.Namespace:
@@ -34,9 +35,16 @@ def main(args: list[str]) -> int:
     log.setup_console_logging()
     log.logger.setLevel(log.verbosity_to_log_level(arguments.verbose))
 
-    main_modules.load_plugins()
+    main_modules.register(edition(paths.omd_root), debug=False)
+
+    if errors := main_modules.get_failed_plugins():
+        log.logger.error(
+            "The following errors occurred during plug-in loading: %(errors)r", {"errors": errors}
+        )
+        return 1
+
     with gui_context(), SuperUserContext():
-        init_wato_datastructures()
+        init_wato_datastructures(make_folder_tree(active_config))
     return 0
 
 

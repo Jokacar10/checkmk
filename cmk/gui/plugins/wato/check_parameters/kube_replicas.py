@@ -13,10 +13,10 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary
 
 
-def _parameter_valuespec():
+def _parameter_valuespec() -> Dictionary:
     return Dictionary(
         help=_(
-            "This ruleset is relevant for Kubernetes replicas. You can set "
+            "This rule set is relevant for Kubernetes replicas. You can set "
             "a maximum allowed duration during which replicas may be in a not "
             "ready, not available or not up-to-date state. For DaemonSets, you may "
             "additionally specify the duration for which there may be a "
@@ -32,6 +32,10 @@ def _parameter_valuespec():
             (
                 "misscheduled_duration",
                 age_levels_dropdown(_("Misscheduled duration (DaemonSet only)")),
+            ),
+            (
+                "terminating_duration",
+                age_levels_dropdown(_("Terminating duration (Deployment only)")),
             ),
         ],
     )

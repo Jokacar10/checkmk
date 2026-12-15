@@ -5,7 +5,7 @@
 
 from abc import abstractmethod
 from collections.abc import Iterator, Mapping
-from typing import TypeVar
+from typing import override, TypeVar
 
 _VT = TypeVar("_VT")
 
@@ -26,21 +26,6 @@ class Registry(Mapping[str, _VT]):
     Objects can be added or removed with the register and unregister methods.
 
     Objects can be retrieved from the registry with a dictionary like syntax.
-
-    Examples:
-
-        >>> from cmk.ccc.plugin_registry import Registry
-        >>> class A:
-        ...     def __init__(self, name: str) -> None:
-        ...         self.name = name
-        >>> class MyRegistry(Registry[A]):
-        ...     def plugin_name(self, instance: A) -> str:
-        ...         return instance.name
-        >>> my_registry = MyRegistry()
-        >>> my_a = A('my_a')
-        >>> _ = my_registry.register(my_a)
-        >>> assert my_registry['my_a'] == my_a
-
     """
 
     def __init__(self) -> None:
@@ -49,7 +34,7 @@ class Registry(Mapping[str, _VT]):
 
     @abstractmethod
     def plugin_name(self, instance: _VT) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def registration_hook(self, instance: _VT) -> None:
         pass
@@ -62,12 +47,15 @@ class Registry(Mapping[str, _VT]):
     def unregister(self, name: str) -> None:
         del self._entries[name]
 
+    @override
     def __getitem__(self, key: str) -> _VT:
         return self._entries.__getitem__(key)
 
+    @override
     def __len__(self) -> int:
         return self._entries.__len__()
 
+    @override
     def __iter__(self) -> Iterator[str]:
         return self._entries.__iter__()
 

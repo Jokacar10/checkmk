@@ -140,6 +140,7 @@ pub struct ClientBuilder<'a> {
     database: Option<String>,
     certificate: Option<CertPath>,
     trust_server_certificate: bool,
+    known_edition: Option<Edition>,
 }
 
 impl Default for ClientBuilder<'_> {
@@ -149,6 +150,7 @@ impl Default for ClientBuilder<'_> {
             database: None,
             certificate: None,
             trust_server_certificate: config::defines::defaults::TRUST_SERVER_CERTIFICATE,
+            known_edition: None,
         }
     }
 }
@@ -166,9 +168,8 @@ impl<'a> ClientBuilder<'a> {
     ) -> Self {
         log::info!(
             "Logon at port `{}:{}`",
-            &host,
-            &port
-                .clone()
+            host,
+            port.as_ref()
                 .map(|p| p.value().to_string())
                 .unwrap_or_default()
         );
@@ -191,8 +192,10 @@ impl<'a> ClientBuilder<'a> {
         let p = browser_port.map(|p| p.into());
         log::info!(
             "Browse connection at port `{}:{}`",
-            &host,
-            &p.clone().map(|p| p.value().to_string()).unwrap_or_default()
+            host,
+            p.as_ref()
+                .map(|p| p.value().to_string())
+                .unwrap_or_default()
         );
         let i = NamedConnection {
             host: host.to_owned(),
@@ -210,13 +213,12 @@ impl<'a> ClientBuilder<'a> {
             port,
         };
         log::info!(
-            "Local connection by port `{}:{}`",
-            &local_connection.host,
-            &local_connection
+            "Local connection by port `{}:{:?}`",
+            local_connection.host,
+            local_connection
                 .port
                 .as_ref()
                 .map(|p| p.value().to_string())
-                .unwrap_or_default()
         );
         self.client_connection = Some(ClientConnection::Local(local_connection));
         self
@@ -234,6 +236,17 @@ impl<'a> ClientBuilder<'a> {
 
     pub fn trust_server_certificate(mut self, trust: bool) -> Self {
         self.trust_server_certificate = trust;
+        self
+    }
+
+    /// The edition of the server this connection goes to, when it is already
+    /// known from an earlier connection to the same instance.
+    ///
+    /// Every connection otherwise costs an extra `SERVERPROPERTY('Edition')`
+    /// round trip, and the answer is the same for every database of an
+    /// instance. Passing it here skips that probe.
+    pub fn edition(mut self, edition: Option<Edition>) -> Self {
+        self.known_edition = edition;
         self
     }
 
@@ -298,12 +311,19 @@ impl<'a> ClientBuilder<'a> {
 
     pub async fn build(self) -> Result<UniClient> {
         let tiberius_config = self.make_config()?;
-        match self.client_connection {
-            Some(ClientConnection::Remote(_)) => create_remote_client(tiberius_config).await,
+        let known_edition = self.known_edition.as_ref();
+        match &self.client_connection {
+            Some(ClientConnection::Remote(_)) => {
+                create_remote_client(tiberius_config, known_edition).await
+            }
             #[cfg(windows)]
-            Some(ClientConnection::Named(_)) => create_named_instance_client(tiberius_config).await,
+            Some(ClientConnection::Named(_)) => {
+                create_named_instance_client(tiberius_config, known_edition).await
+            }
             #[cfg(windows)]
-            Some(ClientConnection::Local(_)) => connect_via_tcp(tiberius_config).await,
+            Some(ClientConnection::Local(_)) => {
+                connect_via_tcp(tiberius_config, known_edition).await
+            }
             _ => anyhow::bail!("No client connection provided"),
         }
     }
@@ -321,7 +341,10 @@ pub async fn connect_main_endpoint(endpoint: &Endpoint) -> Result<UniClient> {
     connect_custom_endpoint(endpoint, endpoint.port()).await
 }
 
-pub async fn connect_custom_endpoint(endpoint: &Endpoint, port: Port) -> Result<UniClient> {
+pub async fn connect_custom_endpoint(
+    endpoint: &Endpoint,
+    some_port: Option<Port>,
+) -> Result<UniClient> {
     let (auth, conn) = endpoint.split();
     let map_elapsed_to_anyhow = |e: tokio::time::error::Elapsed| {
         anyhow::anyhow!(
@@ -329,13 +352,27 @@ pub async fn connect_custom_endpoint(endpoint: &Endpoint, port: Port) -> Result<
             conn.timeout()
         )
     };
+    let mut use_port = if some_port.is_some() {
+        some_port
+    } else if endpoint.port().is_some() {
+        endpoint.port().clone()
+    } else {
+        Some(Port(defaults::STANDARD_PORT))
+    };
+    if use_port == Some(Port::from(0)) {
+        log::warn!(
+            "Port 0 is not valid for connection, switch to default port {}",
+            defaults::STANDARD_PORT,
+        );
+        use_port = Some(Port(defaults::STANDARD_PORT))
+    };
     let client = match auth.auth_type() {
         AuthType::SqlServer | AuthType::Windows => {
             if let Some(credentials) = obtain_config_credentials(auth) {
                 tokio::time::timeout(
                     conn.timeout(),
                     ClientBuilder::new()
-                        .logon_on_port(&conn.hostname(), Some(port), credentials)
+                        .logon_on_port(&conn.hostname(), use_port, credentials)
                         .certificate(conn.tls().map(|t| t.client_certificate().to_owned()))
                         .trust_server_certificate(conn.trust_server_certificate())
                         .build(),
@@ -351,7 +388,7 @@ pub async fn connect_custom_endpoint(endpoint: &Endpoint, port: Port) -> Result<
         AuthType::Integrated => tokio::time::timeout(
             conn.timeout(),
             ClientBuilder::new()
-                .local_by_port(Some(port), Some(conn.hostname()))
+                .local_by_port(use_port, Some(conn.hostname()))
                 .certificate(conn.tls().map(|t| t.client_certificate().to_owned()))
                 .trust_server_certificate(conn.trust_server_certificate())
                 .build(),
@@ -414,7 +451,7 @@ pub async fn connect_custom_instance(
     client
 }
 
-pub fn obtain_config_credentials(auth: &config::ms_sql::Authentication) -> Option<Credentials> {
+pub fn obtain_config_credentials(auth: &config::ms_sql::Authentication) -> Option<Credentials<'_>> {
     match auth.auth_type() {
         AuthType::SqlServer => Some(Credentials::SqlServer {
             user: auth.username(),
@@ -430,10 +467,13 @@ pub fn obtain_config_credentials(auth: &config::ms_sql::Authentication) -> Optio
 }
 
 /// Create client for remote MS SQL
-async fn create_remote_client(tiberius_config: Config) -> Result<UniClient> {
+async fn create_remote_client(
+    tiberius_config: Config,
+    known_edition: Option<&Edition>,
+) -> Result<UniClient> {
     let mut config = tiberius_config.clone();
     config.encryption(tiberius::EncryptionLevel::Required);
-    match connect_via_tcp(config).await {
+    match connect_via_tcp(config, known_edition).await {
         Ok(client) => Ok(client),
         #[cfg(unix)]
         Err(err) => {
@@ -443,7 +483,7 @@ async fn create_remote_client(tiberius_config: Config) -> Result<UniClient> {
             );
             let mut config = tiberius_config.clone();
             config.encryption(tiberius::EncryptionLevel::NotSupported);
-            Ok(connect_via_tcp(config).await?)
+            Ok(connect_via_tcp(config, known_edition).await?)
         }
         #[cfg(windows)]
         Err(err) => {
@@ -458,7 +498,10 @@ async fn create_remote_client(tiberius_config: Config) -> Result<UniClient> {
 
 /// Create client for `named` MS SQL `instance`
 #[cfg(windows)]
-async fn create_named_instance_client(config: Config) -> anyhow::Result<UniClient> {
+async fn create_named_instance_client(
+    config: Config,
+    known_edition: Option<&Edition>,
+) -> anyhow::Result<UniClient> {
     log::info!("Named connection to addr {}", config.get_addr());
 
     // This will create a new `TcpStream` from `async-std`, connected to the
@@ -473,11 +516,11 @@ async fn create_named_instance_client(config: Config) -> anyhow::Result<UniClien
         .await
         .map_err(|e| anyhow::anyhow!("Failed to access SQL Browser {}", e))
         .map(|c| UniClient::Std(Box::new(StdClient::new(c))))?;
-    update_edition(&mut client).await;
+    apply_edition(&mut client, known_edition).await;
     Ok(client)
 }
 
-async fn connect_via_tcp(config: Config) -> Result<UniClient> {
+async fn connect_via_tcp(config: Config, known_edition: Option<&Edition>) -> Result<UniClient> {
     log::info!("Connecting to addr '{}'...", config.get_addr());
     let tcp = TcpStream::connect(config.get_addr()).await.map_err(|e| {
         anyhow::anyhow!(
@@ -507,8 +550,19 @@ async fn connect_via_tcp(config: Config) -> Result<UniClient> {
             edition: Edition::Normal,
         }))
     })?;
-    update_edition(&mut client).await;
+    apply_edition(&mut client, known_edition).await;
     Ok(client)
+}
+
+/// Set the edition of a freshly opened connection.
+///
+/// Probing costs a round trip, so it is only done when no edition is known yet:
+/// every database of an instance reports the same one.
+pub async fn apply_edition(client: &mut UniClient, known_edition: Option<&Edition>) {
+    match known_edition {
+        Some(edition) => client.set_edition(edition.clone()),
+        None => update_edition(client).await,
+    }
 }
 
 pub async fn update_edition(client: &mut UniClient) {
@@ -582,6 +636,88 @@ mssql:
         // in linux connection is too fast, no chance for timeout check
         #[cfg(unix)]
         assert!(s.contains("Connection refused"), "{s}");
+    }
+
+    #[test]
+    fn test_odbc_client_edition() {
+        const CONN_STRING: &str = "DSN=test";
+        let mut client = OdbcClient::new(CONN_STRING);
+        assert_eq!(client.conn_string(), CONN_STRING);
+        assert_eq!(client.get_edition(), Edition::Undefined);
+        client.set_edition(Edition::Azure);
+        assert_eq!(client.get_edition(), Edition::Azure);
+    }
+
+    #[test]
+    fn test_uni_client_edition() {
+        let mut client = UniClient::Odbc(OdbcClient::new("DSN=test"));
+        assert_eq!(client.get_edition(), Edition::Undefined);
+        client.set_edition(Edition::Azure);
+        assert_eq!(client.get_edition(), Edition::Azure);
+    }
+
+    /// A client that can not be queried must end up as `Normal`, not stay undefined.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_update_edition_falls_back_to_normal() {
+        let mut client = UniClient::Odbc(OdbcClient::new("DSN=missing"));
+        update_edition(&mut client).await;
+        assert_eq!(client.get_edition(), Edition::Normal);
+    }
+
+    /// A known edition is taken as is: the server is never asked for it.
+    /// `DSN=missing` can not answer a query, so probing would yield `Normal`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_apply_edition_uses_known_edition() {
+        let mut client = UniClient::Odbc(OdbcClient::new("DSN=missing"));
+        apply_edition(&mut client, Some(&Edition::Azure)).await;
+        assert_eq!(client.get_edition(), Edition::Azure);
+    }
+
+    /// Without a known edition the server is probed, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_apply_edition_probes_when_unknown() {
+        let mut client = UniClient::Odbc(OdbcClient::new("DSN=missing"));
+        apply_edition(&mut client, None).await;
+        assert_eq!(client.get_edition(), Edition::Normal);
+    }
+
+    #[test]
+    fn test_client_builder_edition_defaults_to_unknown() {
+        assert_eq!(ClientBuilder::new().known_edition, None);
+        assert_eq!(
+            ClientBuilder::new()
+                .edition(Some(Edition::Azure))
+                .known_edition,
+            Some(Edition::Azure)
+        );
+    }
+
+    /// Port 0 is never valid and must be replaced by the standard port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_connect_custom_endpoint_replaces_port_zero() {
+        let config = make_config_with_auth_type("sql_server");
+        let error = connect_custom_endpoint(&config.endpoint(), Some(Port::from(0)))
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(!error.contains("address:localhost:0"), "{error}");
+    }
+
+    #[test]
+    fn test_client_builder_database_and_config() {
+        let builder = ClientBuilder::new()
+            .logon_on_port(
+                &HostName::from("host".to_owned()),
+                Some(123u16.into()),
+                Credentials::SqlServer {
+                    user: "u",
+                    password: "p",
+                },
+            )
+            .database(Some("db"));
+        assert_eq!(builder.database.as_deref(), Some("db"));
+        assert_eq!(builder.make_config().unwrap().get_addr(), "host:123");
     }
 
     #[test]

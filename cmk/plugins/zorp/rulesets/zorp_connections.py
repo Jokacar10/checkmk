@@ -16,7 +16,7 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import CheckParameters, HostCondition, Topic
 
 
-def _parameter_valuespec_zorp_connections():
+def _parameter_valuespec_zorp_connections() -> Dictionary:
     return Dictionary(
         elements={
             "levels": DictElement(

@@ -2,7 +2,11 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
 # mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
 
 """Wrapper layer between WSGI and GUI application code"""
 
@@ -11,9 +15,10 @@ import json
 import time
 import urllib.parse
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from enum import auto, StrEnum
-from typing import Any, cast, Literal, overload, Protocol, TypeVar
+from typing import Any, cast, Literal, overload, Protocol
 
 import flask
 from flask import request as flask_request
@@ -25,13 +30,86 @@ from cmk.ccc.site import url_prefix
 from cmk.gui.ctx_stack import request_local_attr
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
-from cmk.utils.urls import is_allowed_url
+from cmk.web.utils.urls import is_allowed_url
 
 UploadedFile = tuple[str, str, bytes]
-T = TypeVar("T")
-Value = TypeVar("Value")
+HTTPMethod = Literal["get", "put", "post", "delete", "patch"]
 
-HTTPMethod = Literal["get", "put", "post", "delete"]
+
+CSPDirective = Literal[
+    "default-src",
+    "script-src",
+    "script-src-attr",
+    "style-src",
+    "img-src",
+    "connect-src",
+    "frame-ancestors",
+    "base-uri",
+    "form-action",
+    "object-src",
+    "worker-src",
+]
+
+
+@dataclass(frozen=True)
+class ContentSecurityPolicy:
+    """A complete Content-Security-Policy for a single HTTP response.
+
+    ``LEGACY_CONTENT_SECURITY_POLICY`` is the policy Checkmk ships; a page can
+    opt into a stricter one via ``Response.set_content_security_policy``. See
+    CMK-31353.
+    """
+
+    directives: Mapping[CSPDirective, str]
+
+    def serialize(self) -> str:
+        return "; ".join(f"{name} {value}" for name, value in self.directives.items())
+
+    def with_extra_source(self, directive: CSPDirective, source: str) -> ContentSecurityPolicy:
+        """Return a copy with ``source`` appended to ``directive``.
+
+        ``source`` must be a single source expression; whitespace/``;``/``,``
+        are rejected to prevent CSP injection."""
+        if not source or any(c.isspace() for c in source) or ";" in source or "," in source:
+            raise ValueError(f"Invalid CSP source expression: {source!r}")
+        directives = dict(self.directives)
+        existing = directives.get(directive, "")
+        directives[directive] = f"{existing} {source}".strip()
+        return ContentSecurityPolicy(directives=directives)
+
+
+# The policy Checkmk shipped before CMK-31353. Applied by default so nothing
+# regresses while pages are migrated to the strict policy.
+LEGACY_CONTENT_SECURITY_POLICY = ContentSecurityPolicy(
+    directives={
+        "default-src": "'self' 'unsafe-inline' 'unsafe-eval' ssh: rdp:",
+        "img-src": "'self' data: https://*.tile.openstreetmap.org/",
+        "connect-src": "'self' https://crash.checkmk.com/",
+        "frame-ancestors": "'self'",
+        "base-uri": "'self'",
+        "form-action": "'self' javascript: 'unsafe-inline'",
+        "object-src": "'self'",
+        "worker-src": "'self' blob:",
+    }
+)
+
+# Target policy of CMK-31353: no inline scripts/handlers, no eval. A page may
+# opt into it once free of inline JavaScript.
+STRICT_CONTENT_SECURITY_POLICY = ContentSecurityPolicy(
+    directives={
+        "default-src": "'self'",
+        "script-src": "'self'",
+        # Vue style bindings need inline styles (far lower risk than scripts).
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: https://*.tile.openstreetmap.org/",
+        "connect-src": "'self' https://crash.checkmk.com/",
+        "frame-ancestors": "'self'",
+        "base-uri": "'self'",
+        "form-action": "'self'",
+        "object-src": "'none'",
+        "worker-src": "'self' blob:",
+    }
+)
 
 
 class ContentDispositionType(StrEnum):
@@ -63,20 +141,16 @@ FILE_EXTENSIONS = {
     "text/csv": [".csv"],
     "text/plain": [".txt"],
     "application/x-pem-file": [".pem"],
+    "application/x-shellscript": [".sh"],
 }
 
 
 class ValidatedClass(Protocol):
     """Classes like int, UserId, etc..."""
 
-    def __new__(cls, value: str) -> "ValidatedClass":
+    def __new__(cls, value: str) -> ValidatedClass:
         # must raise ValueErrors if value is not valid
         ...
-
-
-Validation_T = TypeVar("Validation_T", bound=ValidatedClass)
-
-Model_T = TypeVar("Model_T", bound=BaseModel)
 
 
 class LegacyVarsMixin:
@@ -97,7 +171,9 @@ class LegacyVarsMixin:
 
     def set_var(self, varname: str, value: str) -> None:
         if not isinstance(value, str):
-            raise TypeError(_("Only str and unicode values are allowed, got %s") % type(value))
+            raise TypeError(
+                _("Only str and unicode values are allowed, got %(type)s") % {"type": type(value)}
+            )
 
         self.legacy_vars[varname] = value
 
@@ -284,9 +360,11 @@ class LegacyDeprecatedMixin:
         return self.is_secure  # type: ignore[attr-defined]
 
 
-def mandatory_parameter(varname: str, value: T | None) -> T:
+def mandatory_parameter[T](varname: str, value: T | None) -> T:
     if value is None:
-        raise MKUserError(varname, _('The parameter "%s" is missing.') % varname)
+        raise MKUserError(
+            varname, _('The parameter "%(varname)s" is missing.') % {"varname": varname}
+        )
     return value
 
 
@@ -308,8 +386,8 @@ class Request(
     request_timeout = 110
 
     # TODO investigate why there are so many form_parts
-    max_form_parts = 20000
-    max_form_memory_size = 20 * 1024 * 1024
+    max_form_parts = 200000  # type: ignore[mutable-override]
+    max_form_memory_size = 200 * 1024 * 1024  # type: ignore[mutable-override]
     meta: dict[str, Any]
 
     def __init__(self, environ: dict, populate_request: bool = True, shallow: bool = False) -> None:
@@ -359,7 +437,7 @@ class Request(
     def get_str_input_mandatory(self, varname: str, deflt: str | None = None) -> str:
         return mandatory_parameter(varname, self.get_str_input(varname, deflt))
 
-    def get_model_mandatory(
+    def get_model_mandatory[Model_T: BaseModel](
         self,
         model: type[Model_T],
         varname: str,
@@ -368,10 +446,12 @@ class Request(
         try:
             return model.model_validate_json(mandatory_parameter(varname, self.var(varname)))
         except ValueError as exception:
-            raise MKUserError(varname, _("The value is not valid: '%s'") % exception)
+            raise MKUserError(
+                varname, _("The value is not valid: '%(exception)s'") % {"exception": exception}
+            )
 
     @overload
-    def get_validated_type_input(
+    def get_validated_type_input[Validation_T: ValidatedClass](
         self,
         type_: type[Validation_T],
         varname: str,
@@ -380,7 +460,7 @@ class Request(
     ) -> Validation_T | None: ...
 
     @overload
-    def get_validated_type_input(
+    def get_validated_type_input[Validation_T: ValidatedClass](
         self,
         type_: type[Validation_T],
         varname: str,
@@ -390,7 +470,7 @@ class Request(
     ) -> Validation_T | None: ...
 
     @overload
-    def get_validated_type_input(
+    def get_validated_type_input[Validation_T: ValidatedClass](
         self,
         type_: type[Validation_T],
         varname: str,
@@ -399,7 +479,7 @@ class Request(
         empty_is_none: bool = False,
     ) -> Validation_T: ...
 
-    def get_validated_type_input(
+    def get_validated_type_input[Validation_T: ValidatedClass](
         self,
         type_: type[Validation_T],
         varname: str,
@@ -426,9 +506,11 @@ class Request(
         try:
             return type_(raw_value)
         except ValueError as exception:
-            raise MKUserError(varname, _("The value is not valid: '%s'") % exception)
+            raise MKUserError(
+                varname, _("The value is not valid: '%(exception)s'") % {"exception": exception}
+            )
 
-    def get_validated_type_input_mandatory(
+    def get_validated_type_input_mandatory[Validation_T: ValidatedClass](
         self,
         type_: type[Validation_T],
         varname: str,
@@ -457,7 +539,11 @@ class Request(
     ) -> str:
         value = mandatory_parameter(varname, self.get_ascii_input(varname, deflt))
         if allowed_values is not None and value not in allowed_values:
-            raise MKUserError(varname, _("Value must be one of '%s'") % "', '".join(allowed_values))
+            raise MKUserError(
+                varname,
+                _("Value must be one of '%(allowed_values)s'")
+                % {"allowed_values": "', '".join(allowed_values)},
+            )
         return value
 
     def get_binary_input(self, varname: str, deflt: bytes | None = None) -> bytes | None:
@@ -477,7 +563,9 @@ class Request(
         try:
             return int(value)
         except ValueError:
-            raise MKUserError(varname, _('The parameter "%s" is not an integer.') % varname)
+            raise MKUserError(
+                varname, _('The parameter "%(varname)s" is not an integer.') % {"varname": varname}
+            )
 
     def get_integer_input_mandatory(self, varname: str, deflt: int | None = None) -> int:
         return mandatory_parameter(varname, self.get_integer_input(varname, deflt))
@@ -490,17 +578,23 @@ class Request(
         try:
             return float(value)
         except ValueError:
-            raise MKUserError(varname, _('The parameter "%s" is not a float.') % varname)
+            raise MKUserError(
+                varname, _('The parameter "%(varname)s" is not a float.') % {"varname": varname}
+            )
 
     def get_float_input_mandatory(self, varname: str, deflt: float | None = None) -> float:
         return mandatory_parameter(varname, self.get_float_input(varname, deflt))
 
-    def get_item_input(self, varname: str, collection: Mapping[str, Value]) -> tuple[Value, str]:
+    def get_item_input[Value](
+        self, varname: str, collection: Mapping[str, Value]
+    ) -> tuple[Value, str]:
         """Helper to get an item from the given collection
         Raises a MKUserError() in case the requested item is not available."""
         item = self.get_ascii_input(varname)
         if item not in collection:
-            raise MKUserError(varname, _("The requested item %s does not exist") % item)
+            raise MKUserError(
+                varname, _("The requested item %(item)s does not exist") % {"item": item}
+            )
         assert item is not None
         return collection[item], item
 
@@ -520,7 +614,9 @@ class Request(
         if not self.has_var(varname):
             if deflt is not None:
                 return deflt
-            raise MKUserError(varname, _('The parameter "%s" is missing.') % varname)
+            raise MKUserError(
+                varname, _('The parameter "%(varname)s" is missing.') % {"varname": varname}
+            )
 
         url = self.var(varname)
         assert url is not None
@@ -528,7 +624,9 @@ class Request(
         if not is_allowed_url(url):
             if deflt:
                 return deflt
-            raise MKUserError(varname, _('The parameter "%s" is not a valid URL.') % varname)
+            raise MKUserError(
+                varname, _('The parameter "%(varname)s" is not a valid URL.') % {"varname": varname}
+            )
 
         return url
 
@@ -559,10 +657,8 @@ class Request(
         self.environ["QUERY_STRING"] = self.query_string
         # We remove the form entry. As this entity is never copied it will be modified within
         # its cache.
-        try:
+        with suppress(KeyError):
             dict.pop(self.form, varname)
-        except KeyError:
-            pass
         # We remove the __dict__ entries to allow @cached_property to reload them from
         # the environment. The rest of the request object stays the same.
         self.__dict__.pop("args", None)
@@ -589,7 +685,9 @@ class Request(
                 request_ = ast.literal_eval(python_request)
             except (SyntaxError, ValueError) as e:
                 raise MKUserError(
-                    "request", _("Failed to parse Python request: '%s': %s") % (python_request, e)
+                    "request",
+                    _("Failed to parse Python request: '%(python_request)s': %(exception)s")
+                    % {"python_request": python_request, "exception": e},
                 )
         else:
             json_request = self.var("request", "{}")
@@ -599,7 +697,9 @@ class Request(
                 request_["request_format"] = "json"
             except ValueError as e:  # Python3: json.JSONDecodeError
                 raise MKUserError(
-                    "request", _("Failed to parse JSON request: '%s': %s") % (json_request, e)
+                    "request",
+                    _("Failed to parse JSON request: '%(json_request)s': %(exception)s")
+                    % {"json_request": json_request, "exception": e},
                 )
 
         for key, val in self.itervars():
@@ -613,11 +713,21 @@ class Response(flask.Response):
     # NOTE: Currently we rely on a *relative* Location header in redirects!
     autocorrect_location_header = False
 
-    default_mimetype = "text/html"
+    default_mimetype = "text/html"  # type: ignore[mutable-override]
 
-    def set_http_cookie(self, key: str, value: str, *, secure: bool) -> None:
+    _content_security_policy: ContentSecurityPolicy | None = None
+
+    def set_http_cookie(
+        self, key: str, value: str, *, secure: bool, max_age: int | None = None
+    ) -> None:
         super().set_cookie(
-            key, value, path=url_prefix(), secure=secure, httponly=True, samesite="Lax"
+            key,
+            value,
+            path=url_prefix(),
+            secure=secure,
+            httponly=True,
+            samesite="Lax",
+            max_age=max_age,
         )
 
     def unset_http_cookie(self, key: str) -> None:
@@ -626,14 +736,27 @@ class Response(flask.Response):
     def set_content_type(self, mime_type: str) -> None:
         self.headers["Content-type"] = get_content_type(mime_type, "utf-8")
 
-    def set_csp_form_action(self, form_action: str) -> None:
-        """If you have a form action that is not within the site, the
-        Content-Security-Policy will block it. So you can add it here, Apache
-        will then take this value and complete the CSP"""
+    def add_csp_source(self, directive: CSPDirective, source: str) -> None:
+        """Append an extra source to a Content-Security-Policy directive.
 
-        self.headers["Content-Security-Policy"] = (
-            f"form-action 'self' javascript: 'unsafe-inline' {form_action};"
-        )
+        For example ``add_csp_source("form-action", idp_url)`` to allow an
+        external SAML IdP as a form target. Extends the policy already set on
+        this response; if none has been set yet, it extends the legacy policy -
+        so a page that wants a stricter policy must set it first (via
+        set_content_security_policy) and then call this."""
+        base = self._content_security_policy or LEGACY_CONTENT_SECURITY_POLICY
+        self.set_content_security_policy(base.with_extra_source(directive, source))
+
+    def set_content_security_policy(self, policy: ContentSecurityPolicy) -> None:
+        """Set a complete Content-Security-Policy for this response.
+
+        Use this to opt a page into a stricter policy than the default. See
+        cmk.gui.http.STRICT_CONTENT_SECURITY_POLICY and CMK-31353."""
+        self._content_security_policy = policy
+        self.headers["Content-Security-Policy"] = policy.serialize()
+
+    def has_content_security_policy(self) -> bool:
+        return "Content-Security-Policy" in self.headers
 
     def set_content_disposition(self, header_type: ContentDispositionType, filename: str) -> None:
         """Define the Content-Disposition header here, this HTTP header controls how

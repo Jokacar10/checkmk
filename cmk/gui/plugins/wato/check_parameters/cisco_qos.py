@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Sequence
 
 from cmk.gui.i18n import _
@@ -31,12 +33,14 @@ def _bandwidth_alternatives() -> Sequence[Tuple]:
                     title=_("Warning at"),
                     maxvalue=1000,
                     # xgettext: no-python-format
+                    # astrein: disable=localization-named-placeholder
                     label=_("% of port speed"),
                 ),
                 Percentage(
                     title=_("Critical at"),
                     maxvalue=1000,
                     # xgettext: no-python-format
+                    # astrein: disable=localization-named-placeholder
                     label=_("% of port speed"),
                 ),
             ],
@@ -70,7 +74,7 @@ def _parameter_valuespec_cisco_qos() -> Dictionary:
                 "unit",
                 DropdownChoice(
                     title=_("Measurement unit"),
-                    help=_("Here you can specifiy the measurement unit of the network interface"),
+                    help=_("Here, you can specify the measurement unit of the network interface."),
                     default_value="bit",
                     choices=[
                         ("bit", _("Bits")),

@@ -3,20 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 from collections.abc import Mapping
-from typing import NewType, NotRequired, TypedDict, TypeGuard
+from typing import NewType, NotRequired, override, TypedDict, TypeGuard
 
 from cmk.gui.hooks import request_memoize
 from cmk.gui.watolib.simple_config_file import ConfigFileRegistry, WatoSingleConfigFile
 from cmk.gui.watolib.utils import multisite_dir
-from cmk.utils.global_ident_type import GlobalIdent, PROGRAM_ID_QUICK_SETUP
+from cmk.utils.global_ident_type import GlobalIdent, PROGRAM_IDS_LOCKED_BY_CONF_BUNDLE
 
 BundleId = NewType("BundleId", str)
 
 
-def is_locked_by_quick_setup(
+def is_locked_by_config_bundle(
     ident: GlobalIdent | None, *, check_reference_exists: bool = True
 ) -> TypeGuard[GlobalIdent]:
-    """Check if the given ident of a config object is locked by the quick setup program.
+    """Check if the given ident of a config object is locked by a configuration bundle.
 
     Args:
         ident:
@@ -30,16 +30,11 @@ def is_locked_by_quick_setup(
             this case. We still want to show the user that the object is part of a bundle while
             unlocking it. Defaults to True since the reference should normally exist.
     """
-    if ident is None:
-        return False
-
-    if ident["program_id"] != PROGRAM_ID_QUICK_SETUP:
-        return False
-
-    if check_reference_exists and ident["instance_id"] not in load_configuration_bundles():
-        return False
-
-    return True
+    return (
+        ident is not None
+        and ident["program_id"] in PROGRAM_IDS_LOCKED_BY_CONF_BUNDLE
+        and (not check_reference_exists or ident["instance_id"] in load_configuration_bundles())
+    )
 
 
 class ConfigBundle(TypedDict):
@@ -59,7 +54,7 @@ class ConfigBundle(TypedDict):
     owned_by: NotRequired[str | None]  # user id, not set = admin
     group: str  # e.g. rulespec_name    # special_agent:aws
     program_id: str  # PROGRAM_ID_QUICK_SETUP
-    customer: NotRequired[str]  # CME specific
+    customer: NotRequired[str]  # multi-tenancy specific
 
 
 class ConfigBundleStore(WatoSingleConfigFile[dict[BundleId, ConfigBundle]]):
@@ -69,6 +64,16 @@ class ConfigBundleStore(WatoSingleConfigFile[dict[BundleId, ConfigBundle]]):
             config_variable="configuration_bundles",
             spec_class=dict[BundleId, ConfigBundle],
         )
+
+    @override
+    def save(self, cfg: dict[BundleId, ConfigBundle], pprint_value: bool) -> None:
+        super().save(cfg, pprint_value)
+        # is_locked_by_config_bundle looks the bundles up via load_configuration_bundles, which
+        # caches them for the rest of the request. Without clearing that cache, an object locked by
+        # a bundle created after the cache was filled would not count as locked, e.g.
+        # Ruleset.append_rule would not put its rule among the locked rules at the top of the
+        # folder.
+        load_configuration_bundles.cache_clear()  # type: ignore[attr-defined]
 
 
 def load_group_bundles(bundle_group: str) -> Mapping[BundleId, ConfigBundle]:

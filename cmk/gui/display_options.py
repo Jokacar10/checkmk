@@ -3,7 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from cmk.gui.ctx_stack import request_local_attr
 from cmk.gui.htmllib.html import HTMLGenerator
@@ -90,11 +89,15 @@ class DisplayOptions:
         # not be added to the URLs. So the real parameters need to be preserved for this case.
         self.title_options = request.get_ascii_input("display_options")
 
-        # If display option 'M' is set, then all links are targetet to the 'main'
-        # frame. Also the display options are removed since the view in the main
-        # frame should be displayed in standard mode.
+        # If display option 'M' is set, then all links break out to the top
+        # frame. Also the display options are removed since the view in the
+        # top frame should be displayed in standard mode. (Pre-iframe-removal
+        # this targeted the named 'main' iframe; that frame no longer exists,
+        # so links from embedded views, e.g. dashlet widget iframes, must use
+        # '_top' to navigate the surrounding page instead of opening a blank
+        # window named 'main'.)
         if self.disabled(self.M):
-            html.link_target = "main"
+            html.link_target = "_top"
             request.del_var("display_options")
 
     # If all display_options are upper case assume all not given values default

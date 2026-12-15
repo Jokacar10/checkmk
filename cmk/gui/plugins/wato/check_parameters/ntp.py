@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -13,6 +15,7 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersOperatingSystem,
 )
 from cmk.gui.valuespec import Age, Dictionary, DropdownChoice, Float, Integer, TextInput, Tuple
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _valuespec_ntp_rules() -> Dictionary:
@@ -39,13 +42,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="ntp_discovery",
+        name=RuleGroup.DiscoveryParameters("ntp_discovery"),
         valuespec=_valuespec_ntp_rules,
     )
 )
 
 
-def _ntp_params():
+def _ntp_params() -> Tuple:
     return Tuple(
         title=_("Thresholds for quality of time"),
         elements=[
@@ -60,7 +63,7 @@ def _ntp_params():
                 title=_("Warning at"),
                 unit=_("ms"),
                 default_value=200.0,
-                help=_("The offset in ms at which a warning state is triggered."),
+                help=_("The offset in ms at which a WARNING state is triggered."),
             ),
             Float(
                 title=_("Critical at"),
@@ -81,7 +84,7 @@ def _parameter_valuespec_ntp_peer() -> Dictionary:
     )
 
 
-def _item_spec_ntp_peer():
+def _item_spec_ntp_peer() -> TextInput:
     return TextInput(title=_("Name of the peer"))
 
 
@@ -131,6 +134,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersOperatingSystem,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_ntp_time,
-        title=lambda: _("State of NTP time synchronisation"),
+        title=lambda: _("State of NTP time synchronization"),
     )
 )

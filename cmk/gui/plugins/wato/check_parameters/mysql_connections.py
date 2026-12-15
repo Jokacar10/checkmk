@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _item_spec_mysql_connections():
+def _item_spec_mysql_connections() -> TextInput:
     return TextInput(
         title=_("Instance"),
         default_value="mysql",
@@ -20,7 +21,7 @@ def _item_spec_mysql_connections():
     )
 
 
-def _parameter_valuespec_mysql_connections():
+def _parameter_valuespec_mysql_connections() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -31,7 +32,7 @@ def _parameter_valuespec_mysql_connections():
                         "Compares the maximum number of connections that have been "
                         "in use simultaneously since the server started with the maximum simultaneous "
                         "connections allowed by the configuration of the server. This threshold "
-                        "raises warning/critical states if the percentage is equal to "
+                        "raises WARNING/CRITICAL states if the percentage is equal to "
                         "or above the configured levels."
                     ),
                     elements=[
@@ -47,7 +48,7 @@ def _parameter_valuespec_mysql_connections():
                     help=_(
                         "Compares the number of currently open connections to the server "
                         "with the maximum simultaneous connections allowed by the configuration "
-                        "of the server. This threshold raises warning/critical states if the "
+                        "of the server. This threshold raises WARNING/CRITICAL states if the "
                         "percentage is equal to or above the configured levels."
                     ),
                     elements=[

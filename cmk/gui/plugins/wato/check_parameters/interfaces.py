@@ -2,7 +2,11 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Mapping
+from typing import Any
 
 from cmk.gui import ifaceoper
 from cmk.gui.exceptions import MKUserError
@@ -29,7 +33,6 @@ from cmk.gui.valuespec import (
     ListChoice,
     ListOf,
     ListOfStrings,
-    Migrate,
     MonitoringState,
     Optional,
     OptionalDropdownChoice,
@@ -39,29 +42,22 @@ from cmk.gui.valuespec import (
     Transform,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _transform_discards(v: tuple[float, float] | Mapping[str, object]) -> Mapping[str, object]:
-    if isinstance(v, dict):
-        return v
-
-    (warn, crit) = v
-    # old discards abs levels have been float but target is int, so cast to int
-    return {"both": ("abs", (int(warn), int(crit)))}
-
-
-def _vs_item_appearance(title, help_txt):
+def _vs_item_appearance(title: str, help_txt: str) -> DropdownChoice[str]:
     return DropdownChoice(
         title=title,
         choices=[
             ("index", _("Use index")),
             ("descr", _("Use description")),
             ("alias", _("Use alias")),
+            ("name", _("Use name")),
         ],
         default_value="index",
         help=help_txt
         + _(
-            "<br> <br>  "
+            "<br><br>"
             "<b>Important note</b>: When changing this option, the services "
             "need to be removed and rediscovered to apply the changes. "
             "Otherwise there is a risk of mismatch between the discovered "
@@ -70,7 +66,7 @@ def _vs_item_appearance(title, help_txt):
     )
 
 
-def _vs_labels_conditions():
+def _vs_labels_conditions() -> ListOf[dict[str, Any]]:
     return ListOf(
         title=_("Generate service labels for discovered matching interfaces"),
         help=_(
@@ -95,6 +91,10 @@ def _vs_labels_conditions():
                                 "match_desc",
                                 _vs_regex_matching("description"),
                             ),
+                            (
+                                "match_name",
+                                _vs_regex_matching("name"),
+                            ),
                         ],
                     ),
                 ),
@@ -111,7 +111,7 @@ def _vs_labels_conditions():
     )
 
 
-def _vs_single_discovery():
+def _vs_single_discovery() -> CascadingDropdown:
     return CascadingDropdown(
         title=_("Configure discovery of single interfaces"),
         choices=[
@@ -125,8 +125,8 @@ def _vs_single_discovery():
                             _vs_item_appearance(
                                 _("Appearance of network interface"),
                                 _(
-                                    "This option makes checkmk use either the interface description, "
-                                    "alias or port number as item."
+                                    "This option makes Checkmk use either the interface description, "
+                                    "alias, name or port number as item."
                                 ),
                             ),
                         ),
@@ -176,7 +176,7 @@ def _vs_single_discovery():
     )
 
 
-def _vs_grouping():
+def _vs_grouping() -> CascadingDropdown:
     return CascadingDropdown(
         title=_("Configure grouping of interfaces"),
         help=_(
@@ -218,8 +218,8 @@ def _vs_grouping():
                                                 _("Appearance of group members in service output"),
                                                 _(
                                                     "When listing the group members in the output of the service "
-                                                    "monitoring the group, this option makes checkmk use either "
-                                                    "the interface description, alias or port number."
+                                                    "monitoring the group, this option makes Checkmk use either "
+                                                    "the interface description, alias, name or port number."
                                                 ),
                                             ),
                                         ),
@@ -252,14 +252,14 @@ def _vs_grouping():
     )
 
 
-def _vs_regex_matching(match_obj):
+def _vs_regex_matching(match_obj: str) -> ListOfStrings:
     return ListOfStrings(
-        title=_("Match interface %s (regex)") % match_obj,
+        title=_("Match interface %(match_obj)s (regex)") % {"match_obj": match_obj},
         help=_(
-            "Apply this rule only to interfaces whose %s matches one of the configured regular "
-            "expressions. The match is done on the beginning of the %s."
+            "Apply this rule only to interfaces whose %(match_obj)s matches one of the configured regular "
+            "expressions. The match is done on the beginning of the %(match_obj)s."
         )
-        % (match_obj, match_obj),
+        % {"match_obj": match_obj},
         orientation="horizontal",
         valuespec=RegExp(
             size=32,
@@ -268,7 +268,7 @@ def _vs_regex_matching(match_obj):
     )
 
 
-def _note_for_admin_state_options():
+def _note_for_admin_state_options() -> str:
     return _(
         # xgettext: no-python-format
         "Note: The admin state is in general only available for the 64-bit SNMP interface check. "
@@ -281,7 +281,7 @@ def _note_for_admin_state_options():
     )
 
 
-def _admin_states():
+def _admin_states() -> dict[str | int, str]:
     return {
         1: _("up"),
         2: _("down"),
@@ -289,12 +289,12 @@ def _admin_states():
     }
 
 
-def _vs_matching_conditions():
+def _vs_matching_conditions() -> CascadingDropdown:
     return CascadingDropdown(
         title=_("Conditions for this rule to apply"),
         help=_(
             "Here, you can define conditions for applying this rule. These conditions are evaluated "
-            "on a per-interface basis. When discovering an interface, checkmk will first find all "
+            "on a per-interface basis. When discovering an interface, Checkmk will first find all "
             "rules whose conditions match this interface. Then, these rules are merged together, "
             "whereby rules from subfolders overwrite rules from the main directory. Within a "
             "directory, the order of the rules matters, i.e., rules further below in the list are "
@@ -382,6 +382,10 @@ def _vs_matching_conditions():
                             "match_desc",
                             _vs_regex_matching("description"),
                         ),
+                        (
+                            "match_name",
+                            _vs_regex_matching("name"),
+                        ),
                     ],
                 ),
             ),
@@ -390,7 +394,7 @@ def _vs_matching_conditions():
     )
 
 
-def _validate_valuespec_inventory_if_rules(value, varprefix):
+def _validate_valuespec_inventory_if_rules(value: Mapping[str, object], varprefix: str) -> None:
     if "grouping" not in value and "discovery_single" not in value:
         raise MKUserError(
             varprefix,
@@ -405,14 +409,14 @@ def _valuespec_inventory_if_rules() -> Dictionary:
         title=_("Network interface and switch port discovery"),
         help=_(
             "Configure the discovery of services monitoring network interfaces and switch "
-            "ports. Note that this rule is a somewhat special case compared to most other "
-            "rules in checkmk. Usually, the conditions for applying a rule are configured "
+            "ports. Note that this rule is a somehow special case compared to most other "
+            "rules in Checkmk. Usually, the conditions for applying a rule are configured "
             "exclusively below in the section 'Conditions'. However, here, you can define "
             "additional conditions using the options offered by 'Conditions for this rule to "
             "apply'. These conditions are evaluated on a per-interface basis and allow for "
             "configuring the discovery of the corresponding services very finely. For example, "
-            "you can make checkmk discover only interfaces whose alias matches the regex 'eth' "
-            "or exclude certain port types or states from being discoverd. Note that saving a "
+            "you can make Checkmk discover only interfaces whose alias matches the regex 'eth' "
+            "or exclude certain port types or states from being discovered. Note that saving a "
             "rule which has only conditions specified is not allowed and will result in an "
             "error. The reason is that such a rule would have no effect."
         ),
@@ -440,7 +444,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="inventory_if_rules",
+        name=RuleGroup.DiscoveryParameters("inventory_if_rules"),
         valuespec=_valuespec_inventory_if_rules,
     )
 )
@@ -503,7 +507,7 @@ def _valuespec_if_groups() -> Alternative:
     return Alternative(
         title=_("Network interface groups"),
         help=_(
-            "Normally the Interface checks create a single service for interface. "
+            "Normally, the interface checks create a single service for interface. "
             "By defining if-group patterns multiple interfaces can be combined together. "
             "A single service is created for this interface group showing the total traffic amount "
             "of its members. You can configure if interfaces which are identified as group interfaces "
@@ -557,11 +561,11 @@ rulespec_registry.register(
 )
 
 
-def _help_if_disable_if64_hosts():
+def _help_if_disable_if64_hosts() -> str:
     return _(
-        "A couple of switches with broken firmware report that they support 64 bit "
-        "counters but do not output any actual data in those counters. Listing those "
-        "hosts in this rule forces them to use the interface check with 32 bit counters "
+        "A couple of switches with broken firmware report that they support 64-bit "
+        "counters, but do not output any actual data in those counters. Listing those "
+        "hosts in this rule forces them to use the interface check with 32-bit counters "
         "instead."
     )
 
@@ -606,6 +610,41 @@ def _vs_packet_levels(
                 ),
             ),
             (
+                "perc_min_traffic",
+                _("Percentual levels, if minimum traffic reached") + percent_detail,
+                Tuple(
+                    orientation="float",
+                    show_titles=False,
+                    elements=[
+                        Percentage(
+                            label=_("Warning at"),
+                            default_value=percent_levels[0],
+                        ),
+                        Percentage(
+                            label=_("Critical at"),
+                            default_value=percent_levels[1],
+                        ),
+                        Percentage(
+                            label=_("Minimum traffic"),
+                            help=_(
+                                "The levels are only applied if the used bandwidth, in relation "
+                                "to the operating speed of the interface, reaches at least this "
+                                "value. On interfaces with little traffic, a few packets can "
+                                "already account for a large share of the overall traffic, which "
+                                "makes percentual levels fire even though the absolute traffic "
+                                "volume is negligible. If the operating speed of the "
+                                "interface is unknown, the used bandwidth cannot be related "
+                                "to it at all and the levels are not applied either. If only "
+                                "the traffic counters are missing, the levels are applied as "
+                                "usual."
+                            ),
+                            maxvalue=100.0,
+                            default_value=5.0,
+                        ),
+                    ],
+                ),
+            ),
+            (
                 "abs",
                 _("Absolute levels") + abs_detail,
                 Tuple(
@@ -621,7 +660,7 @@ def _vs_packet_levels(
     )
 
 
-def _item_spec_if():
+def _item_spec_if() -> TextInput:
     return TextInput(title=_("Port"), allow_empty=False)
 
 
@@ -632,7 +671,7 @@ PERC_PKG_LEVELS = (10.0, 20.0)
 
 def _vs_alternative_levels(
     title: str,
-    help: str,
+    help: str,  # noqa: A002
     percent_levels: tuple[float, float] = (0.0, 0.0),
     percent_detail: str = "",
     abs_detail: str = "",
@@ -802,10 +841,10 @@ def _parameter_valuespec_if() -> Dictionary:
                 _vs_alternative_levels(
                     title=_("Levels for error rates"),
                     help=_(
-                        "These levels make the check go warning or critical whenever the "
+                        "These levels change the status of a check to WARNING or CRITICAL whenever the "
                         "<b>percentual error rate</b> or the <b>absolute error rate</b> of the monitored interface reaches "
                         "the given bounds. The percentual error rate is computed by "
-                        "the formula <b>(errors / (unicast + non-unicast + errors))*100</b> "
+                        "the formula <b>(errors / (unicast + non-unicast + errors))*100</b>. "
                     ),
                     percent_levels=PERC_ERROR_LEVELS,
                     percent_detail=_(" (in relation to all packets (successful + error))"),
@@ -817,7 +856,7 @@ def _parameter_valuespec_if() -> Dictionary:
                 OptionalDropdownChoice(
                     title=_("Operating speed"),
                     help=_(
-                        "If you use this parameter then the check goes warning if the "
+                        "If you use this parameter then the check goes WARNING if the "
                         "interface is not operating at the expected speed (e.g. it "
                         "is working with 100Mbit/s instead of 1Gbit/s.<b>Note:</b> "
                         "some interfaces do not provide speed information. In such cases "
@@ -939,7 +978,7 @@ def _parameter_valuespec_if() -> Dictionary:
                 "unit",
                 DropdownChoice(
                     title=_("Measurement unit"),
-                    help=_("Here you can specifiy the measurement unit of the network interface"),
+                    help=_("Here, you can specify the measurement unit of the network interface."),
                     default_value="byte",
                     choices=[
                         ("bit", _("Bits")),
@@ -973,7 +1012,7 @@ def _parameter_valuespec_if() -> Dictionary:
                         title=_("Direction"),
                         orientation="horizontal",
                         choices=[
-                            ("both", _("In / Out"), vs_interface_traffic()),
+                            ("both", _("In / out"), vs_interface_traffic()),
                             ("in", _("In"), vs_interface_traffic()),
                             ("out", _("Out"), vs_interface_traffic()),
                         ],
@@ -1027,18 +1066,15 @@ def _parameter_valuespec_if() -> Dictionary:
             ),
             (
                 "nucasts",
-                Migrate(
-                    valuespec=_vs_alternative_levels(
-                        title=_("Non-Unicast packet rates"),
-                        help=_(
-                            "Setting levels on non-unicast packet rates is optional. This may help "
-                            "to detect broadcast storms and other unwanted traffic."
-                        ),
-                        percent_levels=PERC_PKG_LEVELS,
-                        percent_detail=_(" (in relation to all successful packets)"),
-                        abs_detail=_(" (in packets per second)"),
+                _vs_alternative_levels(
+                    title=_("Non-Unicast packet rates"),
+                    help=_(
+                        "Setting levels on non-unicast packet rates is optional. This may help "
+                        "to detect broadcast storms and other unwanted traffic."
                     ),
-                    migrate=_transform_discards,
+                    percent_levels=PERC_PKG_LEVELS,
+                    percent_detail=_(" (in relation to all successful packets)"),
+                    abs_detail=_(" (in packets per second)"),
                 ),
             ),
             (
@@ -1046,11 +1082,11 @@ def _parameter_valuespec_if() -> Dictionary:
                 _vs_alternative_levels(
                     title=_("Unicast packet rates"),
                     help=_(
-                        "These levels make the check go warning or critical whenever the "
+                        "These levels change the status of a check to WARNING or CRITICAL whenever the "
                         "<b>percentual packet rate</b> or the <b>absolute packet "
                         "rate</b> of the monitored interface reaches the given "
                         "bounds. The percentual packet rate is computed by "
-                        "the formula <b>(unicast / (unicast + non-unicast))*100</b>"
+                        "the formula <b>(unicast / (unicast + non-unicast))*100</b>."
                     ),
                     percent_levels=PERC_PKG_LEVELS,
                     percent_detail=_(" (in relation to all successful packets)"),
@@ -1062,11 +1098,11 @@ def _parameter_valuespec_if() -> Dictionary:
                 _vs_alternative_levels(
                     title=_("Multicast packet rates"),
                     help=_(
-                        "These levels make the check go warning or critical whenever the "
+                        "These levels change the status of a check to WARNING or CRITICAL whenever the "
                         "<b>percentual packet rate</b> or the <b>absolute packet "
                         "rate</b> of the monitored interface reaches the given "
                         "bounds. The percentual packet rate is computed by "
-                        "the formula <b>(multicast / (unicast + non-unicast))*100</b>"
+                        "the formula <b>(multicast / (unicast + non-unicast))*100</b>."
                     ),
                     percent_levels=PERC_PKG_LEVELS,
                     percent_detail=_(" (in relation to all successful packets)"),
@@ -1078,11 +1114,11 @@ def _parameter_valuespec_if() -> Dictionary:
                 _vs_alternative_levels(
                     title=_("Broadcast packet rates"),
                     help=_(
-                        "These levels make the check go warning or critical whenever the "
+                        "These levels change the status of a check to WARNING or CRITICAL whenever the "
                         "<b>percentual packet rate</b> or the <b>absolute packet "
                         "rate</b> of the monitored interface reaches the given "
                         "bounds. The percentual packet rate is computed by "
-                        "the formula <b>(broadcast / (unicast + non-unicast))*100</b>"
+                        "the formula <b>(broadcast / (unicast + non-unicast))*100</b>."
                     ),
                     percent_levels=PERC_PKG_LEVELS,
                     percent_detail=_(" (in relation to all successful packets)"),
@@ -1091,20 +1127,17 @@ def _parameter_valuespec_if() -> Dictionary:
             ),
             (
                 "discards",
-                Migrate(
-                    valuespec=_vs_alternative_levels(
-                        title=_("Levels for discards rates"),
-                        help=_(
-                            "These levels make the check go warning or critical whenever the "
-                            "<b>percentual discards rate</b> or the <b>absolute discards rate</b> of the monitored interface reaches "
-                            "the given bounds. The percentual discards rate is computed by "
-                            "the formula <b>(discards / (unicast + non-unicast + discards))*100</b> "
-                        ),
-                        percent_levels=PERC_DISCARD_LEVELS,
-                        percent_detail=_(" (in relation to all packets (successful + discard))"),
-                        abs_detail=_(" (in discards per second)"),
+                _vs_alternative_levels(
+                    title=_("Levels for discards rates"),
+                    help=_(
+                        "These levels change the status of a check to WARNING or CRITICAL whenever the "
+                        "<b>percentual discards rate</b> or the <b>absolute discards rate</b> of the monitored interface reaches "
+                        "the given bounds. The percentual discards rate is computed by "
+                        "the formula <b>(discards / (unicast + non-unicast + discards))*100</b>. "
                     ),
-                    migrate=_transform_discards,
+                    percent_levels=PERC_DISCARD_LEVELS,
+                    percent_detail=_(" (in relation to all packets (successful + discard))"),
+                    abs_detail=_(" (in discards per second)"),
                 ),
             ),
             (
@@ -1127,7 +1160,7 @@ def _parameter_valuespec_if() -> Dictionary:
                 DropdownChoice(
                     title=_("Speed of interface groups (Netapp only)"),
                     help=_(
-                        "Choose the behaviour for different interface speeds in "
+                        "Choose the behavior for different interface speeds in "
                         'interface groups. The default is "Check and WARN". This '
                         "feature is currently only supported by the check "
                         "netapp_api_if."
@@ -1145,9 +1178,9 @@ def _parameter_valuespec_if() -> Dictionary:
                 DropdownChoice(
                     title=_("Is-Home state (Netapp only)"),
                     help=_(
-                        "Choose the behaviour when the current port is not the "
+                        "Choose the behavior when the current port is not the "
                         "home port of the respective interface. The default is "
-                        '"Check and Display". This feature is currently only '
+                        '"Check and display". This feature is currently only '
                         "supported by the check netapp_api_if."
                     ),
                     choices=[

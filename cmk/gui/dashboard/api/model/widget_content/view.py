@@ -2,14 +2,18 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 from collections.abc import Iterable, Mapping
 from typing import Annotated, Literal, override, Self
 
 from pydantic import AfterValidator
 from pydantic_core import ErrorDetails
 
-from cmk.gui.dashboard import LinkedViewDashletConfig
-from cmk.gui.dashboard.dashlet.dashlets.view import EmbeddedViewDashletConfig
+from cmk.gui.dashboard.type_defs import (
+    DashletConfig,
+    EmbeddedViewDashletConfig,
+    LinkedViewDashletConfig,
+)
 from cmk.gui.data_source import data_source_registry
 from cmk.gui.openapi.framework import ApiContext
 from cmk.gui.openapi.framework.model import api_field, api_model
@@ -87,7 +91,7 @@ class EmbeddedViewContent(BaseWidgetContent):
             type="embedded_view",
             embedded_id=config["name"],
             datasource=config["datasource"],
-            restricted_to_single=list(config["single_infos"]),
+            restricted_to_single=list(config.get("single_infos", [])),
         )
 
     @override
@@ -99,12 +103,14 @@ class EmbeddedViewContent(BaseWidgetContent):
             single_infos=self.restricted_to_single,
         )
 
+    @override
     def iter_validation_errors(
         self,
         location: tuple[str | int, ...],
         context: ApiContext,
         *,
         embedded_views: Mapping[str, DashboardEmbeddedViewSpec],
+        stored_widget: DashletConfig | None,
     ) -> Iterable[ErrorDetails]:
         if self.embedded_id not in embedded_views:
             yield ErrorDetails(

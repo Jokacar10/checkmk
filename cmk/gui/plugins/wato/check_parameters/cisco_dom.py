@@ -20,6 +20,7 @@ from cmk.gui.valuespec import (
     TextInput,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _vs_cisco_dom(which_levels: str) -> tuple[str, Alternative]:
@@ -29,7 +30,7 @@ def _vs_cisco_dom(which_levels: str) -> tuple[str, Alternative]:
         elif which_levels == "lower":
             text = _("Warning below")
         else:
-            raise ValueError()
+            raise ValueError
         return text
 
     def _button_text_crit(which_levels: str) -> str:
@@ -38,7 +39,7 @@ def _vs_cisco_dom(which_levels: str) -> tuple[str, Alternative]:
         elif which_levels == "lower":
             text = _("Critical below")
         else:
-            raise ValueError()
+            raise ValueError
         return text
 
     return (
@@ -94,7 +95,7 @@ rulespec_registry.register(
 )
 
 
-def _valuespec_discovery_cisco_dom_rules():
+def _valuespec_discovery_cisco_dom_rules() -> Dictionary:
     return Dictionary(
         title=_("Cisco DOM discovery"),
         elements=[
@@ -119,7 +120,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="discovery_cisco_dom_rules",
+        name=RuleGroup.DiscoveryParameters("discovery_cisco_dom_rules"),
         valuespec=_valuespec_discovery_cisco_dom_rules,
     )
 )

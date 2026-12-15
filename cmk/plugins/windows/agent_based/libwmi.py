@@ -2,9 +2,13 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, MutableSequence, Sequence
 from math import ceil
+from typing import override
 
 from cmk.agent_based.v2 import (
     check_levels,
@@ -13,7 +17,9 @@ from cmk.agent_based.v2 import (
     get_rate,
     get_value_store,
     LevelsT,
+    Result,
     Service,
+    State,
     StringTable,
 )
 
@@ -36,6 +42,10 @@ from cmk.agent_based.v2 import (
 #   |                     |_|   \__,_|_|  |___/\___|                       |
 #   |                                                                      |
 #   '----------------------------------------------------------------------'
+
+
+class WMIInvalidFrequencyError(Exception):
+    pass
 
 
 class WMIQueryTimeoutError(Exception):
@@ -95,6 +105,7 @@ class WMITable:
             for row in rows:
                 self.add_row(row)
 
+    @override
     def __repr__(self) -> str:
         key_field = None
         if self.__key_index is not None:
@@ -106,11 +117,13 @@ class WMITable:
 
         return f"{self.__class__.__name__}({self.__name!r}, {headers!r}, {key_field!r}, {self.__timestamp!r}, {self.__frequency!r}, {self.__rows!r})"
 
+    @override
     def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return self.__dict__ == other.__dict__
         return False
 
+    @override
     def __ne__(self, other: object) -> bool:
         return not self == other
 
@@ -159,10 +172,7 @@ class WMITable:
         row: str | int,
         column: str | int,
     ) -> str | None:
-        if isinstance(row, int):
-            row_index = row
-        else:
-            row_index = self.__row_lookup[row]
+        row_index = row if isinstance(row, int) else self.__row_lookup[row]
 
         if isinstance(column, int):
             col_index = column
@@ -210,8 +220,6 @@ WMISection = Mapping[str, WMITable]
 def parse_wmi_table(
     string_table: StringTable,
     key: str = "Name",
-    # Needed in check_legacy_includes/wmi.py
-    table_type: type[WMITable] = WMITable,
 ) -> WMISection:
     parsed: MutableMapping[str, WMITable] = {}
     info_iter = iter(string_table)
@@ -246,7 +254,6 @@ def parse_wmi_table(
                 key,
                 timestamp,
                 frequency,
-                table_type,
             )
 
             # read table content
@@ -254,7 +261,7 @@ def parse_wmi_table(
             while not line[0].startswith("["):
                 current_table.add_row(line + ["OK"] * bool(missing_wmi_status))
                 line = next(info_iter)
-    except (StopIteration, ValueError):
+    except StopIteration, ValueError:
         # regular end of block
         pass
 
@@ -268,8 +275,6 @@ def _prepare_wmi_table(
     key: str | None,
     timestamp: int | None,
     frequency: int | None,
-    # Needed in check_legacy_includes/wmi.py
-    table_type: type[WMITable],
 ) -> tuple[bool, WMITable]:
     # Possibilities:
     # #1 Agent provides extra column for WMIStatus; since 1.5.0p14
@@ -312,7 +317,7 @@ def _prepare_wmi_table(
 
     current_table = parsed.setdefault(
         tablename,
-        table_type(
+        WMITable(
             tablename,
             header,
             key,
@@ -342,7 +347,9 @@ def get_wmi_time(table: WMITable, row: str | int, *, raise_on_timeout: bool = Fa
     assert timestamp is not None
     if not frequency:
         frequency = 1
-    return float(timestamp) / float(frequency)
+    if not (ticks_per_second := float(frequency)):
+        raise WMIInvalidFrequencyError(f"the host reported a counter frequency of {frequency}")
+    return float(timestamp) / ticks_per_second
 
 
 def discover_wmi_table_instances(
@@ -514,11 +521,6 @@ def check_wmi_raw_persec(
     levels_lower: LevelsT | None = None,
     render_func: Callable[[float], str] | None = None,
 ) -> CheckResult:
-    if table is None:
-        # This case may be when a check was discovered with a table which subsequently disappeared again.
-        # We expect to get `None` in this case.
-        return
-
     if row == "":
         row = 0
 
@@ -528,10 +530,16 @@ def check_wmi_raw_persec(
     except KeyError:
         return
 
+    try:
+        sample_time = get_wmi_time(table, row)
+    except WMIInvalidFrequencyError as exc:
+        yield Result(state=State.UNKNOWN, summary=f"{label}: cannot compute a rate, {exc}")
+        return
+
     rate = get_rate(
         get_value_store(),
         f"{column}_{table.name}",
-        get_wmi_time(table, row),
+        sample_time,
         int(value),
         raise_overflow=True,
     )

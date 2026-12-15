@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 # README: HISTORICAL HINT
 # This inventory plug-in used to be split-up into the inventory plugins "livestatus_status",
 # "omd_status" and "omd_info". As the new CheckAPI enables subscribing onto multiple
@@ -12,8 +15,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any, assert_never, Literal
 
 from cmk.agent_based.v2 import Attributes, InventoryPlugin, InventoryResult, TableRow
+from cmk.plugins.lib.livestatus_status import LivestatusStatusSection
 
-_Edition = Literal["cre", "cee", "cce", "cme", "cse"]
+_Edition = Literal["community", "pro", "ultimate", "ultimatemt", "cloud"]
 
 
 def _service_status(
@@ -40,9 +44,18 @@ def _service_status(
 
 
 def _get_sites_edition(site_info: Mapping[str, object]) -> _Edition:
+    # Keep the legacy edition names: the monitored host may run sites of any Checkmk version.
     match str(site_info["used_version"]).rsplit(".", 1)[-1]:
-        case "cre" | "cee" | "cce" | "cme" | "cse" as edition:
-            return edition
+        case "cre" | "community":
+            return "community"
+        case "cee" | "pro":
+            return "pro"
+        case "cce" | "ultimate":
+            return "ultimate"
+        case "cme" | "ultimatemt":
+            return "ultimatemt"
+        case "cse" | "cloud":
+            return "cloud"
         case other:
             raise ValueError(other)
 
@@ -58,16 +71,16 @@ def _make_edition_specific_services(edition: _Edition) -> Sequence[str]:
         "xinetd",
     ]
     match edition:
-        case "cre":
+        case "community":
             return ["nagios", "npcd", *common_services]
-        case "cee" | "cce" | "cme" | "cse":
+        case "pro" | "ultimate" | "ultimatemt" | "cloud":
             return ["cmc", "dcd", "liveproxyd", "mknotifyd", *common_services]
         case other:
             assert_never(other)
 
 
 def merge_sections(
-    section_livestatus_status: Mapping[str, Mapping[str, str]],
+    section_livestatus_status: LivestatusStatusSection,
     section_omd_status: Mapping[str, Mapping],
     section_omd_info: Mapping[str, Mapping[str, Mapping]],
 ) -> dict[str, dict]:
@@ -89,12 +102,14 @@ def merge_sections(
 
         helper_usage_generic = float(status["helper_usage_generic"]) * 100
         livestatus_usage = float(status["livestatus_usage"]) * 100
+        num_hosts = int(status["num_hosts"])
+        num_services = int(status["num_services"])
 
         merged_section["sites"].setdefault(site, {"status_columns": {}, "inventory_columns": {}})[
             "status_columns"
         ] = {
-            "num_hosts": status["num_hosts"],
-            "num_services": status["num_services"],
+            "num_hosts": num_hosts,
+            "num_services": num_services,
             "check_helper_usage": helper_usage_generic,
             "fetcher_helper_usage": helper_usage_fetcher,
             "checker_helper_usage": helper_usage_checker,
@@ -178,8 +193,8 @@ def generate_inventory(merged_sections: dict[str, Any]) -> InventoryResult:
     )
 
 
-def inventory_checkmk(
-    section_livestatus_status: dict[str, dict[str, str]] | None,
+def inventorize_checkmk(
+    section_livestatus_status: LivestatusStatusSection | None,
     section_omd_status: dict[str, dict] | None,
     section_omd_info: dict[str, dict[str, dict]] | None,
 ) -> InventoryResult:
@@ -191,8 +206,8 @@ def inventory_checkmk(
     yield from generate_inventory(merged_sections)
 
 
-inventory_plugin_inventory_checkmk = InventoryPlugin(
-    name="inventory_checkmk",
-    inventory_function=inventory_checkmk,
+inventory_plugin_inventorize_checkmk = InventoryPlugin(
+    name="inventorize_checkmk",
+    inventory_function=inventorize_checkmk,
     sections=["livestatus_status", "omd_status", "omd_info"],
 )

@@ -3,6 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+# mypy: disable-error-code="type-arg"
+
 """Edit global settings of the visual"""
 
 import copy
@@ -12,9 +17,10 @@ from urllib.parse import unquote
 
 from cmk.ccc.user import UserId
 from cmk.gui import forms
+from cmk.gui.config import Config, RequestCacheConfig
 from cmk.gui.default_name import unique_default_name_suggestion
 from cmk.gui.exceptions import HTTPRedirect, MKAuthException, MKUserError
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
@@ -28,19 +34,14 @@ from cmk.gui.pagetypes import (
 )
 from cmk.gui.type_defs import (
     FilterName,
-    HTTPVariables,
     InfoName,
     SingleInfos,
     VisualContext,
     VisualName,
     VisualTypeName,
 )
-from cmk.gui.user_async_replication import user_profile_async_replication_page
-from cmk.gui.utils.flashed_messages import flash
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.roles import is_user_with_publish_permissions, UserPermissions
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import file_name_and_query_vars_from_url, makeuri_contextless
 from cmk.gui.validate import validate_id
 from cmk.gui.valuespec import (
     Checkbox,
@@ -56,17 +57,24 @@ from cmk.gui.valuespec import (
 )
 from cmk.gui.visuals.info import visual_info_registry
 from cmk.gui.visuals.type import visual_type_registry, VisualType
+from cmk.gui.watolib.profile_replication import start_profile_replication_job
+from cmk.web.utils.flashed_messages import flash
+from cmk.web.utils.html import HTML
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.urls import file_name_and_query_vars_from_url, HTTPVariable, makeuri_contextless
 
 from ._breadcrumb import visual_page_breadcrumb
 from ._filter_valuespecs import VisualFilterList
-from ._store import available, delete_local_file, move_visual_to_local, save, TVisual
+from ._store import delete_local_file, move_visual_to_local, save, TVisual
 
 
-def page_edit_visual(  # type: ignore[no-untyped-def]
+def page_edit_visual(
     what: VisualTypeName,
     all_visuals: dict[tuple[UserId, VisualName], TVisual],
     user_permissions: UserPermissions,
+    config: Config,
     custom_field_handler=None,
+    custom_fields_after_context: bool = False,
     create_handler=None,
     info_handler=None,
     sub_pages: SubPagesSpec | None = None,
@@ -77,7 +85,10 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
 
     visual_type = visual_type_registry[what]()
     if not user.may("general.edit_" + what):
-        raise MKAuthException(_("You are not allowed to edit %s.") % visual_type.plural_title)
+        raise MKAuthException(
+            _("You are not allowed to edit %(plural_title)s.")
+            % {"plural_title": visual_type.plural_title}
+        )
     visual: dict[str, Any] = {
         "link_from": {},
         "context": {},
@@ -94,7 +105,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             return visual
         if mode == "clone":
             return _get_visual("", "builtins")
-        raise MKUserError(mode, _("The %s does not exist.") % visual_type.title)
+        raise MKUserError(mode, _("The %(title)s does not exist.") % {"title": visual_type.title})
 
     back_url = unquote(request.get_url_input("back", "edit_%s.py" % what))
 
@@ -103,13 +114,13 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
         visual = _get_visual(owner_id, mode)
 
         if mode == "edit" and owner_id != "":  # editing built-ins requires copy
-            if owner_id != user.id:
-                if not user.may("general.edit_foreign_%s" % what):
-                    raise MKAuthException(
-                        _("You are not allowed to edit foreign %s.") % visual_type.plural_title
-                    )
+            if owner_id != user.id and not user.may("general.edit_foreign_%s" % what):
+                raise MKAuthException(
+                    _("You are not allowed to edit foreign %(plural_title)s.")
+                    % {"plural_title": visual_type.plural_title}
+                )
             owner_user_id = owner_id
-            title = _("Edit %s") % visual_type.title
+            title = _("Edit %(title)s") % {"title": visual_type.title}
         elif mode == "export":
             move_visual_to_local(
                 request.get_str_input_mandatory("load_name"),
@@ -122,7 +133,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             delete_local_file(what, visualname)
             raise HTTPRedirect(back_url)
         else:  # clone explicit or edit from built-in that needs copy
-            title = _("Clone %s") % visual_type.title
+            title = _("Clone %(title)s") % {"title": visual_type.title}
             visual = copy.deepcopy(visual)
             visual["public"] = False
 
@@ -140,7 +151,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
         single_infos = visual["single_infos"]
 
     else:
-        title = _("Create %s") % visual_type.title
+        title = _("Create %(title)s") % {"title": visual_type.title}
         mode = "create"
         single_infos = []
         single_infos_raw = request.var("single_infos")
@@ -148,7 +159,9 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             single_infos = single_infos_raw.split(",")
             for key in single_infos:
                 if key not in visual_info_registry:
-                    raise MKUserError("single_infos", _("The info %s does not exist.") % key)
+                    raise MKUserError(
+                        "single_infos", _("The info %(key)s does not exist.") % {"key": key}
+                    )
         visual["single_infos"] = single_infos
 
     breadcrumb = visual_page_breadcrumb(what, title, mode)
@@ -163,7 +176,21 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
         form_name="visual",
         visualname=visualname,
     )
-    make_header(html, title, breadcrumb, page_menu)
+    make_header(
+        html,
+        title=title,
+        breadcrumb=breadcrumb,
+        page_menu=page_menu,
+        debug=config.debug,
+        lang=user.language,
+        inject_js_profiling_code=config.inject_js_profiling_code,
+        load_frontend_vue=config.load_frontend_vue,
+        custom_style_sheet=config.custom_style_sheet,
+        screenshotmode=config.screenshotmode,
+        inline_help_as_text=user.inline_help_as_text,
+        hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+        user_role_ids=user.role_ids,
+    )
 
     # A few checkboxes concerning the visibility of the visual. These will
     # appear as boolean-keys directly in the visual dict, but encapsulated
@@ -173,7 +200,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             "hidden",
             FixedValue(
                 value=True,
-                title=_("Hide this %s in the monitor menu") % visual_type.title,
+                title=_("Hide this %(title)s in the monitor menu") % {"title": visual_type.title},
                 totext="",
             ),
         ),
@@ -181,7 +208,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             "hidebutton",
             FixedValue(
                 value=True,
-                title=_("Hide this %s in drop-down menus") % visual_type.title,
+                title=_("Hide this %(title)s in drop-down menus") % {"title": visual_type.title},
                 totext="",
             ),
         ),
@@ -206,11 +233,13 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
                 "public",
                 vs_no_permission_to_publish(
                     type_title=what[:-1],
-                    title=_("Make this %s available for other users") % what[:-1].lower(),
+                    title=_("Make this %(type_title)s available for other users")
+                    % {"type_title": what[:-1].lower()},
                 ),
             )
         )
 
+    assert owner_user_id is not None
     vs_general = _vs_general(
         single_infos,
         unique_default_name_suggestion(
@@ -221,19 +250,15 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
         visibility_elements,
         all_visuals,
         mode,
-        what,
         user_permissions,
+        owner=owner_user_id,
+        edited_name=oldname,
     )
-    if mode == "clone":
-        context_specs = get_context_specs(
-            [],
-            info_handler(visual) if info_handler else list(visual_info_registry.keys()),
-        )
-    else:
-        context_specs = get_context_specs(
-            visual["single_infos"],
-            info_handler(visual) if info_handler else list(visual_info_registry.keys()),
-        )
+    context_specs = get_context_specs(
+        [] if mode == "clone" else visual["single_infos"],
+        info_handler(visual) if info_handler else list(visual_info_registry.keys()),
+        RequestCache(config),
+    )
 
     # handle case of save or try or press on search button
     save_and_go = None
@@ -296,7 +321,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
                     )
 
                 if request.var("save_and_view"):
-                    back_vars: HTTPVariables = []
+                    back_vars: list[HTTPVariable] = []
                     back_url_from_vars = request.var("back")
                     if back_url_from_vars:
                         _file_name, query_vars = file_name_and_query_vars_from_url(
@@ -313,8 +338,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
                         filename=visual_type.show_url,
                     )
 
-                if transactions.check_transaction():
-                    assert owner_user_id is not None
+                if transactions.check_transaction(request):
                     # Since we have no way to parse the raw dictionary and Dictionary is also not
                     # typable, we need to hope here that page_dict fits with TVisual. On the mission to at
                     # least add some typing here, we take this shortcut for now. There are way
@@ -333,12 +357,13 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
                                 varstring + oldname, varstring + visual["name"]
                             )
                     save(what, all_visuals, owner_user_id)
-                    user_profile_async_replication_page(
-                        back_url=request.get_url_input("back", visual_type.show_url)
+                    start_profile_replication_job(
+                        back_url=back_url,
+                        config=config,
                     )
 
                 if not request.var("save_and_view"):
-                    flash(_("Your %s has been saved.") % visual_type.title)
+                    flash(_("Your %(title)s has been saved.") % {"title": visual_type.title})
                 html.reload_whole_page(back_url)
                 html.footer()
                 return
@@ -366,7 +391,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
         )  # default to "other" (in case of empty string)
         vs_general.render_input("general", visual)
 
-        if custom_field_handler and custom_field_handler.__name__ != "dashboard_fields_handler":
+        if custom_field_handler and not custom_fields_after_context:
             custom_field_handler(visual)
 
         render_context_specs(
@@ -380,7 +405,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
             help_text=help_text_context,
         )
 
-        if custom_field_handler and custom_field_handler.__name__ == "dashboard_fields_handler":
+        if custom_field_handler and custom_fields_after_context:
             custom_field_handler(visual)
 
         forms.end()
@@ -393,6 +418,7 @@ def page_edit_visual(  # type: ignore[no-untyped-def]
 def get_context_specs(
     single_infos: Sequence[InfoName],
     info_keys: Sequence[InfoName],
+    request_cache: RequestCache[RequestCacheConfig],
     ignored_context_choices: Sequence[str] = (),
 ) -> list[tuple[InfoName, Transform[dict] | VisualFilterList]]:
     single_info_keys = [key for key in info_keys if key in single_infos]
@@ -412,7 +438,7 @@ def get_context_specs(
     ] + [
         (info_key, spec)
         for info_key in multi_info_keys
-        for spec in [_visual_spec_multi(info_key, ignored_context_choices)]
+        for spec in [_visual_spec_multi(info_key, request_cache, ignored_context_choices)]
         if spec is not None
     ]
 
@@ -449,7 +475,8 @@ def _visual_spec_single(info_key: InfoName) -> Transform[dict]:
         return {
             ident: value
             for ident, vs in single_spec
-            for value in [context.get(ident, {}).get(ident)]
+            if isinstance(filter_vars := context.get(ident), dict)
+            for value in [filter_vars.get(ident)]
             if value
         }
 
@@ -468,11 +495,16 @@ def _visual_spec_single(info_key: InfoName) -> Transform[dict]:
 
 
 def _visual_spec_multi(
-    info_key: InfoName, ignored_context_choices: Sequence[str] = ()
+    info_key: InfoName,
+    request_cache: RequestCache[RequestCacheConfig],
+    ignored_context_choices: Sequence[str] = (),
 ) -> VisualFilterList | None:
     info = visual_info_registry[info_key]()
     filter_list = VisualFilterList(
-        [info_key], title=info.title, ignored_context_choices=ignored_context_choices
+        [info_key],
+        title=info.title,
+        ignored_context_choices=ignored_context_choices,
+        request_cache=request_cache,
     )
     filter_names = filter_list.filter_names()
     # Skip infos which have no filters available
@@ -502,9 +534,9 @@ def render_context_specs(
         return
 
     forms.header(
-        _("Context / Search Filters"),
+        _("Context / search filters"),
         isopen=isopen,
-        show_more_toggle=any(vs.has_show_more() for _title, vs in context_specs if vs is not None),
+        show_more_toggle=any(vs.has_show_more() for _title, vs in context_specs),
         help_text=help_text,
     )
     # Trick: the field "context" contains a dictionary with
@@ -516,7 +548,7 @@ def render_context_specs(
             is_show_more=(
                 spec.has_show_more()
                 if isinstance(spec, Transform)
-                else all(flt.is_show_more for _title, flt in spec.filter_items() if flt is not None)
+                else all(flt.is_show_more for _title, flt in spec.filter_items())
             ),
         )
         ident = "context_" + info_key
@@ -530,8 +562,10 @@ def _vs_general(
     visibility_elements: list[tuple[str, ValueSpec]],
     all_visuals: dict[tuple[UserId, VisualName], TVisual],
     mode: str,
-    what: VisualTypeName,
     user_permissions: UserPermissions,
+    *,
+    owner: UserId,
+    edited_name: VisualName,
 ) -> Dictionary:
     return Dictionary(
         title=_("General properties"),
@@ -590,9 +624,9 @@ def _vs_general(
                         "Dashboards will be visible in the ‘Monitor’ main menu. "
                         "With this option, you can select in which section of the menu this "
                         "dashboard should be accessible. If you want to define a new "
-                        "topic name you can do this <a href='%s'>here</a>."
+                        "topic name you can do this <a href='%(url)s'>here</a>."
                     )
-                    % "pagetype_topics.py",
+                    % {"url": "pagetype_topics.py"},
                     choices=PagetypeTopics.choices(user_permissions),
                 ),
             ),
@@ -602,24 +636,25 @@ def _vs_general(
                     title=_("Sort index"),
                     default_value=99,
                     help=_(
-                        "You can customize the order of the %s by changing "
+                        "You can customize the order of the %(title)s by changing "
                         "this number. Lower numbers will be sorted first. "
                         "Topics with the same number will be sorted alphabetically."
                     )
-                    % visual_type.title,
+                    % {"title": visual_type.title},
                 ),
             ),
             (
                 "is_show_more",
                 Checkbox(
                     title=_("Show more"),
-                    label=_("Only show the %s if show more is active") % visual_type.title,
+                    label=_("Only show the %(title)s if show more is active")
+                    % {"title": visual_type.title},
                     help=_(
                         "The navigation allows to hide items based on a show "
                         "less / show more toggle. You can specify here whether or "
-                        "not this %s should only be shown with show more %s."
+                        "not this %(title)s should only be shown with show more %(title_more)s."
                     )
-                    % (visual_type.title, visual_type.title),
+                    % {"title": visual_type.title, "title_more": visual_type.title},
                 ),
             ),
             (
@@ -628,11 +663,11 @@ def _vs_general(
                     title=_("Icon"),
                     help=_(
                         "This selection is only relevant if under 'User' "
-                        "-> 'Edit Profile' -> 'Mega menue icons' you have selected "
-                        "the options 'Per Entry'. If this is the case, you "
-                        "select here the icon that will be placed next to your "
-                        "Dashboard’s name in the Monitoring menu. You can only "
-                        "select one icon (the colored icon) or one icon that is "
+                        "-> 'Edit profile' -> 'Mega menu icons' you have selected "
+                        "the options 'Per entry'. If this is the case, you "
+                        "select the icon here that will be placed next to your "
+                        "dashboard’s name in the monitoring menu. You can "
+                        "select an icon only (the colored icon) or an icon that is "
                         "complemented with an additional symbol."
                     ),
                 ),
@@ -647,11 +682,8 @@ def _vs_general(
         ],
         validate=validate_id(
             mode,
-            {
-                k: v
-                for k, v in available(what, all_visuals, user_permissions).items()
-                if v["owner"] == user.id
-            },
+            {name: v for (owner_id, name), v in all_visuals.items() if owner_id == owner},
+            edited_name=edited_name,
         ),
     )
 

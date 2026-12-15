@@ -6,9 +6,9 @@
 import { fireEvent, render, screen } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormInteger from '@/form/components/forms/FormInteger.vue'
+import FormInteger from '@/form/private/forms/FormInteger.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const validators: FormSpec.Validator[] = [
   {
@@ -42,6 +42,20 @@ test('FormInteger renders value', () => {
   expect(element.value).toBe('42')
 })
 
+test('FormInteger renders an empty value as an empty field', () => {
+  render(FormInteger, {
+    props: {
+      spec,
+      data: '',
+      backendValidation: []
+    }
+  })
+
+  const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
+
+  expect(element.value).toBe('')
+})
+
 test('FormFloat renders required', () => {
   render(FormInteger, {
     props: {
@@ -55,7 +69,7 @@ test('FormFloat renders required', () => {
 })
 
 test('FormInteger updates data', async () => {
-  const { getCurrentData: currentData } = renderFormWithData({
+  const { getCurrentData: currentData } = await renderForm({
     spec,
     data: 42,
     backendValidation: []
@@ -100,4 +114,28 @@ test('FormInteger renders backend validation messages', async () => {
   await screen.findByText('Backend error message')
   const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
   expect(element.value).toBe('12')
+})
+
+test('FormInteger renders unit', () => {
+  render(FormInteger, {
+    props: {
+      spec,
+      data: 42.5,
+      backendValidation: []
+    }
+  })
+  expect(screen.getByText('fooUnit')).toBeInTheDocument()
+})
+
+test('FormInteger sends a cleared field as an empty value', async () => {
+  const { getCurrentData } = await renderForm({
+    spec,
+    data: 42,
+    backendValidation: []
+  })
+
+  const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
+  await fireEvent.update(element, '')
+
+  expect(getCurrentData()).toBe('""')
 })

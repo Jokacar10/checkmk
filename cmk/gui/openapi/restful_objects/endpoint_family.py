@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from dataclasses import dataclass
 
 from cmk.gui.openapi.restful_objects.type_defs import EndpointFamilyName, OpenAPITag, TagGroup
@@ -38,11 +39,11 @@ class EndpointFamily:
 class EndpointFamilyRegistry:
     """Registry for all endpoint families in the REST API."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._families: dict[str, EndpointFamily] = {}
 
-    def register(self, family: EndpointFamily, *, ignore_duplicates: bool) -> None:
-        if family.name in self._families and not ignore_duplicates:
+    def register(self, family: EndpointFamily) -> None:
+        if family.name in self._families:
             raise ValueError(f"Endpoint family {family.name} already registered")
         self._families[family.name] = family
 

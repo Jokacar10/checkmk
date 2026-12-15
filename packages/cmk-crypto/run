@@ -6,7 +6,7 @@
 set -e
 
 JOBS=6
-readonly ALL_LINTERS=mypy,ruff,bandit,semgrep
+readonly ALL_LINTERS=mypy,ruff
 
 failure() {
     test ${#@} -eq 0 || echo "$(basename "$0"):" "$@" >&2
@@ -33,8 +33,6 @@ parse_options() {
     RUN_CHECK_FORMAT=no
     RUN_MYPY=no
     RUN_RUFF=no
-    RUN_BANDIT=no
-    RUN_SEMGREP=no
     RUN_FORMAT=no
     RUN_DOCUMENTATION=no
 
@@ -73,8 +71,6 @@ parse_options() {
                 RUN_CHECK_FORMAT=yes
                 RUN_MYPY=yes
                 RUN_RUFF=yes
-                RUN_BANDIT=yes
-                RUN_SEMGREP=yes
                 shift
                 ;;
             '-f' | '--format')
@@ -102,7 +98,7 @@ parse_options() {
         esac
     done
 
-    readonly RUN_UNIT_TESTS RUN_CHECK_FORMAT RUN_MYPY RUN_RUFF RUN_BANDIT RUN_SEMGREP RUN_FORMAT RUN_DOCUMENTATION JOBS
+    readonly RUN_UNIT_TESTS RUN_CHECK_FORMAT RUN_MYPY RUN_RUFF RUN_FORMAT RUN_DOCUMENTATION JOBS
 }
 
 setup_venv() {
@@ -124,35 +120,11 @@ run_check_format() {
 }
 
 run_mypy() {
-    bazel build --config=mypy :all
+    bazel build --config=mypy --build_manual_tests :all
 }
 
 run_ruff() {
-    bazel lint --aspect:interactive=false --quiet --diff :all
-}
-
-run_bandit() {
-    setup_venv
-    # We would like to put everything into pyproject.toml, so running just "bandit" would do the
-    # right thing. But bandit is totally obscure & complicated regarding configuration, see several
-    # issues like https://github.com/PyCQA/bandit/issues/606.  :-/
-    bandit --configfile=pyproject.toml --quiet --recursive --severity-level=medium cmk tests
-}
-
-run_semgrep() {
-    # semgrep requires a dedicated venv at the moment. We would rather have semgrep as regular dev
-    # dependency, which would make the run-semgrep wrapper obsolete. See also:
-    #   https://review.lan.tribe29.com/c/check_mk/+/92077
-    #   https://github.com/semgrep/semgrep/issues/10408
-    SEMGREP_DIR="$(bazel info workspace)/tests/semgrep"
-    "${SEMGREP_DIR}"/run-semgrep scan \
-        --config "${SEMGREP_DIR}/rules" \
-        --error \
-        --quiet \
-        --oss-only \
-        --use-git-ignore \
-        --disable-version-check \
-        cmk tests
+    bazel lint --aspect:interactive=false --quiet --diff --fixes=false --build_manual_tests :all
 }
 
 run_format() {
@@ -172,8 +144,6 @@ main() {
     test ${RUN_CHECK_FORMAT} = yes && run_check_format
     test ${RUN_MYPY} = yes && run_mypy
     test ${RUN_RUFF} = yes && run_ruff
-    test ${RUN_BANDIT} = yes && run_bandit
-    test ${RUN_SEMGREP} = yes && run_semgrep
     test ${RUN_DOCUMENTATION} = yes && run_documentation
     test ${RUN_FORMAT} = yes && run_format
     true

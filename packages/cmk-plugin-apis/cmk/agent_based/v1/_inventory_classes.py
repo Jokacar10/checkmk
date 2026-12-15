@@ -15,7 +15,10 @@ _ATTR_DICT_VAL_TYPES = (int, float, str, bool, type(None))
 _VALID_CHARACTERS = set(string.ascii_letters + string.digits + "_-")
 
 
-def _parse_valid_path(path: list[str]) -> list[str]:
+def _parse_valid_path(
+    # We're expecting `list[path]` here, but we also deal with 3rd party bugs
+    path: list[str] | object,
+) -> list[str]:
     if not (path and isinstance(path, list) and all(isinstance(s, str) for s in path)):
         raise TypeError(f"'path' arg expected a non empty list[str], got {path!r}")
     invalid_chars = set("".join(path)) - _VALID_CHARACTERS
@@ -53,7 +56,14 @@ class _AttributesTuple(NamedTuple):
 
 
 class Attributes(_AttributesTuple):
-    """Attributes to be written at a node in the HW/SW Inventory"""
+    """
+    Attributes to be written at a node in the HW/SW Inventory
+
+    Args:
+        path: List of node names leading to a node where these key-value pairs will be inserted.
+        inventory_attributes: Key-value pairs containing static data
+        status_attributes: Key-value pairs containing live/monitoring data
+    """
 
     def __new__(
         cls,
@@ -102,7 +112,15 @@ class _TableRowTuple(NamedTuple):
 
 
 class TableRow(_TableRowTuple):
-    """TableRow to be written into a Table at a node in the HW/SW Inventory"""
+    """
+    TableRow to be written into a Table at a node in the HW/SW Inventory
+
+    Args:
+        path: List of node names leading to a node where these column-value pairs will be inserted.
+        key_columns: Column-value pairs which are used to identify a row
+        inventory_columns: Column-value pairs containing static data
+        status_columns: Column-value pairs containing live/monitoring data
+    """
 
     def __new__(
         cls,

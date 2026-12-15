@@ -201,10 +201,7 @@ translation_apc_symmetra = translations.Translation(
         "OutputLoad": translations.RenameTo("output_load"),
         "batcurr": translations.RenameTo("battery_current"),
         "capacity": translations.RenameTo("battery_capacity"),
-        "runtime": translations.RenameToAndScaleBy(
-            "lifetime_remaining",
-            60,
-        ),
+        "runtime": translations.RenameTo("lifetime_remaining"),
         "systemp": translations.RenameTo("battery_temp"),
     },
 )
@@ -238,9 +235,13 @@ translation_aws_elb_http_elb_aws_elb_http_backend_aws_elbv2_application_http_elb
     name="aws_elb_http_elb_aws_elb_http_backend_aws_elbv2_application_http_elb_aws_s3_requests_http_errors",
     check_commands=[
         translations.PassiveCheck("aws_elb_http_elb"),
+        translations.PassiveCheck("aws_v2_elb_http_elb"),
         translations.PassiveCheck("aws_elb_http_backend"),
+        translations.PassiveCheck("aws_v2_elb_http_backend"),
         translations.PassiveCheck("aws_elbv2_application_http_elb"),
+        translations.PassiveCheck("aws_v2_elbv2_application_http_elb"),
         translations.PassiveCheck("aws_s3_requests_http_errors"),
+        translations.PassiveCheck("aws_v2_s3_requests_http_errors"),
     ],
     translations={
         "http_4xx_perc": translations.RenameTo("aws_http_4xx_perc"),
@@ -312,7 +313,17 @@ translation_cisco_cpu_memory_cisco_sys_mem = translations.Translation(
         translations.PassiveCheck("cisco_cpu_memory"),
         translations.PassiveCheck("cisco_sys_mem"),
     ],
-    translations={"mem_used": translations.RenameTo("mem_used_percent")},
+    translations={
+        "growth": translations.RenameToAndScaleBy(
+            "mem_growth",
+            1048576,
+        ),
+        "mem_used": translations.RenameTo("mem_used_percent"),
+        "trend": translations.RenameToAndScaleBy(
+            "mem_trend",
+            1048576,
+        ),
+    },
 )
 
 translation_cisco_mem_cisco_mem_asa_cisco_mem_asa64 = translations.Translation(
@@ -323,9 +334,15 @@ translation_cisco_mem_cisco_mem_asa_cisco_mem_asa64 = translations.Translation(
         translations.PassiveCheck("cisco_mem_asa64"),
     ],
     translations={
-        "growth": translations.RenameTo("mem_growth"),
+        "growth": translations.RenameToAndScaleBy(
+            "mem_growth",
+            1048576,
+        ),
         "mem_used": translations.RenameTo("mem_used_percent"),
-        "trend": translations.RenameTo("mem_trend"),
+        "trend": translations.RenameToAndScaleBy(
+            "mem_trend",
+            1048576,
+        ),
     },
 )
 
@@ -372,8 +389,8 @@ translation_dell_powerconnect_temp = translations.Translation(
     translations={"temperature": translations.RenameTo("temp")},
 )
 
-translation_df_db2_logsizes_esx_vsphere_datastores_netapp_ontap_aggr_vms_df_vms_diskstat_df_disk_df_netapp_df_netapp32_zfsget_hr_fs_oracle_asm_diskgroup_esx_vsphere_counters_ramdisk_hitachi_hnas_span_hitachi_hnas_volume_hitachi_hnas_volume_virtual_emcvnx_raidgroups_capacity_emcvnx_raidgroups_capacity_contiguous_ibm_svc_mdiskgrp_fast_lta_silent_cubes_capacity_fast_lta_volumes_libelle_business_shadow_archive_dir_netapp_ontap_luns_netapp_ontap_qtree_quota_emc_datadomain_fs_emc_isilon_quota_emc_isilon_ifs_3par_cpgs_usage_3par_capacity_3par_volumes_storeonce_clusterinfo_space_storeonce_servicesets_capacity_storeonce4x_appliances_storage_storeonce4x_cat_stores_numble_volumes_zpool_vnx_quotas_sap_hana_diskusage_fjdarye200_pools_dell_compellent_folder_nimble_volumes_ceph_df_kube_pvc_lvm_vgs_df_netscaler_prism_host_usage_prism_containers_prism_storage_pools_ucd_disk_hp_msa_volume_df = translations.Translation(
-    name="df_db2_logsizes_esx_vsphere_datastores_netapp_ontap_aggr_vms_df_vms_diskstat_df_disk_df_netapp_df_netapp32_zfsget_hr_fs_oracle_asm_diskgroup_esx_vsphere_counters_ramdisk_hitachi_hnas_span_hitachi_hnas_volume_hitachi_hnas_volume_virtual_emcvnx_raidgroups_capacity_emcvnx_raidgroups_capacity_contiguous_ibm_svc_mdiskgrp_fast_lta_silent_cubes_capacity_fast_lta_volumes_libelle_business_shadow_archive_dir_netapp_ontap_luns_netapp_ontap_qtree_quota_emc_datadomain_fs_emc_isilon_quota_emc_isilon_ifs_3par_cpgs_usage_3par_capacity_3par_volumes_storeonce_clusterinfo_space_storeonce_servicesets_capacity_storeonce4x_appliances_storage_storeonce4x_cat_stores_numble_volumes_zpool_vnx_quotas_sap_hana_diskusage_fjdarye200_pools_dell_compellent_folder_nimble_volumes_ceph_df_kube_pvc_lvm_vgs_df_netscaler_prism_host_usage_prism_containers_prism_storage_pools_ucd_disk_hp_msa_volume_df",
+translation_filesystem_storages_df = translations.Translation(
+    name="filesystem_storages_df",
     check_commands=[
         translations.PassiveCheck("df"),
         translations.PassiveCheck("db2_logsizes"),
@@ -391,8 +408,6 @@ translation_df_db2_logsizes_esx_vsphere_datastores_netapp_ontap_aggr_vms_df_vms_
         translations.PassiveCheck("hitachi_hnas_span"),
         translations.PassiveCheck("hitachi_hnas_volume"),
         translations.PassiveCheck("hitachi_hnas_volume_virtual"),
-        translations.PassiveCheck("emcvnx_raidgroups_capacity"),
-        translations.PassiveCheck("emcvnx_raidgroups_capacity_contiguous"),
         translations.PassiveCheck("ibm_svc_mdiskgrp"),
         translations.PassiveCheck("fast_lta_silent_cubes_capacity"),
         translations.PassiveCheck("fast_lta_volumes"),
@@ -432,13 +447,13 @@ translation_df_db2_logsizes_esx_vsphere_datastores_netapp_ontap_aggr_vms_df_vms_
         "fs_used": translations.ScaleBy(1048576),
         "growth": translations.RenameToAndScaleBy(
             "fs_growth",
-            12.136296296296296,
+            1048576,
         ),
         "overprovisioned": translations.ScaleBy(1048576),
         "reserved": translations.ScaleBy(1048576),
         "trend": translations.RenameToAndScaleBy(
             "fs_trend",
-            12.136296296296296,
+            1048576,
         ),
         "trend_hoursleft": translations.ScaleBy(3600),
         "uncommitted": translations.ScaleBy(1048576),
@@ -458,8 +473,11 @@ translation_disk_utilization_check_diskstat_dict = translations.Translation(
         translations.PassiveCheck("diskstat_io_director"),
         translations.PassiveCheck("diskstat_io_volumes"),
         translations.PassiveCheck("aws_ebs"),
+        translations.PassiveCheck("aws_v2_ebs"),
         translations.PassiveCheck("aws_ec2_disk_io"),
+        translations.PassiveCheck("aws_v2_ec2_disk_io"),
         translations.PassiveCheck("aws_rds_disk_io"),
+        translations.PassiveCheck("aws_v2_rds_disk_io"),
         translations.PassiveCheck("cadvisor_diskstat"),
         translations.PassiveCheck("scaleio_storage_pool_totalrw"),
         translations.PassiveCheck("scaleio_storage_pool_rebalancerw"),
@@ -815,9 +833,9 @@ translation_icmp = translations.Translation(
     name="icmp",
     check_commands=[translations.NagiosPlugin("icmp")],
     translations={
-        "~.*rta": translations.ScaleBy(0.001),
-        "~.*rtmax": translations.ScaleBy(0.001),
-        "~.*rtmin": translations.ScaleBy(0.001),
+        "~.*rta": translations.RenameToAndScaleBy("rta", 0.001),
+        "~.*rtmax": translations.RenameToAndScaleBy("rtmax", 0.001),
+        "~.*rtmin": translations.RenameToAndScaleBy("rtmin", 0.001),
     },
 )
 
@@ -825,7 +843,10 @@ translation_ping_exe = translations.Translation(
     name="ping_exe",
     check_commands=[translations.NagiosPlugin("check_ping.exe")],
     translations={
-        "~.*rta": translations.ScaleBy(0.001),
+        # Regex translations must carry an explicit rename target — otherwise the
+        # resolved metric is bucketed under the regex key itself and the graph
+        # (keyed on "rta") never sees the scaled value.
+        "~.*rta": translations.RenameToAndScaleBy("rta", 0.001),
     },
 )
 
@@ -879,12 +900,14 @@ translation_drbd_stats = translations.Translation(
     },
 )
 
-translation_interfaces_aws_ec2_network_io_aws_rds_network_io_cadvisor_if_esx_vsphere_counters_if_esx_vsphere_counters_fritz_fritz_wan_if_hitachi_hnas_fc_if_hpux_if_huawei_osn_if_if64_lnx_if_mcdata_fcport_netapp_ontap_if_winperf_if_gcp_gce_network_azure_vm_network_io_prism_host_networks = translations.Translation(
-    name="interfaces_aws_ec2_network_io_aws_rds_network_io_cadvisor_if_esx_vsphere_counters_if_esx_vsphere_counters_fritz_fritz_wan_if_hitachi_hnas_fc_if_hpux_if_huawei_osn_if_if64_lnx_if_mcdata_fcport_netapp_ontap_if_winperf_if_gcp_gce_network_azure_vm_network_io_prism_host_networks",
+translation_interfaces_aws_ec2_network_io_aws_rds_network_io_cadvisor_if_esx_vsphere_counters_if_esx_vsphere_counters_fritz_fritz_wan_if_hitachi_hnas_fc_if_hpux_if_huawei_osn_if_if64_lnx_if_mcdata_fcport_netapp_ontap_if_winperf_if_gcp_gce_network_azure_vm_network_io_azure_v2_vm_network_io_prism_host_networks = translations.Translation(
+    name="interfaces_aws_ec2_network_io_aws_rds_network_io_cadvisor_if_esx_vsphere_counters_if_esx_vsphere_counters_fritz_fritz_wan_if_hitachi_hnas_fc_if_hpux_if_huawei_osn_if_if64_lnx_if_mcdata_fcport_netapp_ontap_if_winperf_if_gcp_gce_network_azure_vm_network_io_azure_v2_vm_network_io_prism_host_networks",
     check_commands=[
         translations.PassiveCheck("interfaces"),
         translations.PassiveCheck("aws_ec2_network_io"),
+        translations.PassiveCheck("aws_v2_ec2_network_io"),
         translations.PassiveCheck("aws_rds_network_io"),
+        translations.PassiveCheck("aws_v2_rds_network_io"),
         translations.PassiveCheck("cadvisor_if"),
         translations.PassiveCheck("esx_vsphere_counters_if"),
         translations.PassiveCheck("esx_vsphere_counters"),
@@ -900,6 +923,7 @@ translation_interfaces_aws_ec2_network_io_aws_rds_network_io_cadvisor_if_esx_vsp
         translations.PassiveCheck("winperf_if"),
         translations.PassiveCheck("gcp_gce_network"),
         translations.PassiveCheck("azure_vm_network_io"),
+        translations.PassiveCheck("azure_v2_vm_network_io"),
         translations.PassiveCheck("prism_host_networks"),
     ],
     translations={
@@ -1104,7 +1128,6 @@ translation_mem_win = translations.Translation(
             "pagefile_used_avg",
             1048576,
         ),
-        "pagefile_total": translations.ScaleBy(1048576),
     },
 )
 
@@ -1196,35 +1219,44 @@ translation_netapp_ontap_volumes = translations.Translation(
     name="netapp_ontap_volumes",
     check_commands=[translations.PassiveCheck("netapp_ontap_volumes")],
     translations={
-        "cifs_other_latency": translations.ScaleBy(0.001),
         "cifs_read_latency": translations.ScaleBy(0.001),
         "cifs_write_latency": translations.ScaleBy(0.001),
-        "fcp_other_latency": translations.ScaleBy(0.001),
-        "fcp_read_latency": translations.ScaleBy(0.001),
-        "fcp_write_latency": translations.ScaleBy(0.001),
+        # single_volume_metrics() emits the latency of the SAN protocols unconverted: in
+        # milliseconds for the 7-Mode API, in microseconds for the ONTAP REST API. The
+        # difference is corrected here rather than in the check plugin on purpose. A
+        # translation is applied when the RRD is read, so it also corrects the values
+        # recorded before this fix and the graphs stay continuous instead of dropping by a
+        # factor of 1000. The same applies to the iSCSI latencies below.
+        "fcp_read_latency": translations.ScaleBy(1e-06),
+        "fcp_write_latency": translations.ScaleBy(1e-06),
         "fs_free": translations.ScaleBy(1048576),
         "fs_size": translations.ScaleBy(1048576),
         "fs_used": translations.ScaleBy(1048576),
         "growth": translations.RenameToAndScaleBy(
             "fs_growth",
-            12.136296296296296,
+            1048576,
         ),
-        "iscsi_other_latency": translations.ScaleBy(0.001),
-        "iscsi_read_latency": translations.ScaleBy(0.001),
-        "iscsi_write_latency": translations.ScaleBy(0.001),
-        "nfs_other_latency": translations.ScaleBy(0.001),
+        # microseconds, see the fcp latencies above
+        "iscsi_read_latency": translations.ScaleBy(1e-06),
+        "iscsi_write_latency": translations.ScaleBy(1e-06),
         "nfs_read_latency": translations.ScaleBy(0.001),
         "nfs_write_latency": translations.ScaleBy(0.001),
-        "other_latency": translations.ScaleBy(0.001),
         "read_latency": translations.ScaleBy(0.001),
-        "san_other_latency": translations.ScaleBy(0.001),
         "san_read_latency": translations.ScaleBy(0.001),
         "san_write_latency": translations.ScaleBy(0.001),
         "trend": translations.RenameToAndScaleBy(
             "fs_trend",
-            12.136296296296296,
+            1048576,
         ),
         "write_latency": translations.ScaleBy(0.001),
+    },
+)
+
+translation_netscaler_cpu = translations.Translation(
+    name="netscaler_cpu",
+    check_commands=[translations.PassiveCheck("netscaler_cpu")],
+    translations={
+        "load": translations.RenameTo("util"),
     },
 )
 
@@ -1281,6 +1313,8 @@ translation_openvpn_clients = translations.Translation(
     },
 )
 
+# Since Checkmk 3.0.0 the check plug-in emits database_apply_lag itself. This translation only
+# keeps the RRD history recorded under apply_lag in the graphs and can be removed in a few years.
 translation_oracle_dataguard_stats = translations.Translation(
     name="oracle_dataguard_stats",
     check_commands=[translations.PassiveCheck("oracle_dataguard_stats")],
@@ -1365,7 +1399,7 @@ translation_oracle_tablespaces = translations.Translation(
 translation_ping = translations.Translation(
     name="ping",
     check_commands=[translations.NagiosPlugin("ping")],
-    translations={"~.*rta": translations.ScaleBy(0.001)},
+    translations={"~.*rta": translations.RenameToAndScaleBy("rta", 0.001)},
 )
 
 translation_postfix_mailq = translations.Translation(
@@ -1492,14 +1526,14 @@ translation_sansymphony_pool = translations.Translation(
         "fs_used": translations.ScaleBy(1048576),
         "growth": translations.RenameToAndScaleBy(
             "fs_growth",
-            12.136296296296296,
+            1048576,
         ),
         "overprovisioned": translations.ScaleBy(1048576),
         "percent_allocated": translations.RenameTo("fs_used_percent"),
         "reserved": translations.ScaleBy(1048576),
         "trend": translations.RenameToAndScaleBy(
             "fs_trend",
-            12.136296296296296,
+            1048576,
         ),
         "trend_hoursleft": translations.ScaleBy(3600),
         "uncommitted": translations.ScaleBy(1048576),
@@ -1543,14 +1577,13 @@ translation_smart_stats = translations.Translation(
     },
 )
 
-translation_statgrab_disk_ibm_svc_systemstats_diskio_ibm_svc_nodestats_diskio_mysql_innodb_io_emcvnx_disks_netapp_fcpio = translations.Translation(
-    name="statgrab_disk_ibm_svc_systemstats_diskio_ibm_svc_nodestats_diskio_mysql_innodb_io_emcvnx_disks_netapp_fcpio",
+translation_statgrab_disk_ibm_svc_systemstats_diskio_ibm_svc_nodestats_diskio_mysql_innodb_io_netapp_fcpio = translations.Translation(
+    name="statgrab_disk_ibm_svc_systemstats_diskio_ibm_svc_nodestats_diskio_mysql_innodb_io_netapp_fcpio",
     check_commands=[
         translations.PassiveCheck("statgrab_disk"),
         translations.PassiveCheck("ibm_svc_systemstats_diskio"),
         translations.PassiveCheck("ibm_svc_nodestats_diskio"),
         translations.PassiveCheck("mysql_innodb_io"),
-        translations.PassiveCheck("emcvnx_disks"),
         translations.PassiveCheck("netapp_fcpio"),
     ],
     translations={
@@ -1585,7 +1618,7 @@ translation_statgrab_mem_hr_mem_solaris_mem_docker_container_mem_emc_ecs_mem_aix
                 1048576,
             ),
             "memusedavg": translations.RenameToAndScaleBy(
-                "memory_avg",
+                "mem_used_avg",
                 1048576,
             ),
             "pagetables": translations.RenameToAndScaleBy(
@@ -1635,22 +1668,6 @@ translation_tcp_tcp_ldap_host_tcp = translations.Translation(
         translations.HostCheckCommand("host-tcp"),
     ],
     translations={"time": translations.RenameTo("response_time")},
-)
-
-translation_tsm_stagingpools = translations.Translation(
-    name="tsm_stagingpools",
-    check_commands=[translations.PassiveCheck("tsm_stagingpools")],
-    translations={
-        "free": translations.RenameTo("tapes_free"),
-        "tapes": translations.RenameTo("tapes_total"),
-        "util": translations.RenameTo("tapes_util"),
-    },
-)
-
-translation_tsm_storagepools = translations.Translation(
-    name="tsm_storagepools",
-    check_commands=[translations.PassiveCheck("tsm_storagepools")],
-    translations={"used": translations.RenameTo("used_space")},
 )
 
 translation_ups_capacity = translations.Translation(

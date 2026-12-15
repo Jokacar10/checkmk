@@ -2,10 +2,15 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 """Mode for searching hosts"""
 
 from collections.abc import Collection
+from typing import override
 
+from cmk.ccc.version import Edition
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
@@ -13,14 +18,18 @@ from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.page_menu import make_simple_form_page_menu, PageMenu
-from cmk.gui.type_defs import ActionResult, HTTPVariables, PermissionName
-from cmk.gui.utils.csrf_token import check_csrf_token
-from cmk.gui.utils.urls import makeuri_contextless
+from cmk.gui.pages import PageContext
+from cmk.gui.type_defs import ActionResult
+from cmk.gui.utils.session import session
 from cmk.gui.valuespec import TextInput
 from cmk.gui.wato.pages.folders import ModeFolder
 from cmk.gui.watolib.host_attributes import all_host_attributes
-from cmk.gui.watolib.hosts_and_folders import folder_from_request
+from cmk.gui.watolib.hosts_and_folders import folder_from_request, make_folder_tree
 from cmk.gui.watolib.mode import ModeRegistry, redirect, WatoMode
+from cmk.web.utils.csrf_token import check_csrf_token
+from cmk.web.utils.icons import DynamicIconName
+from cmk.web.utils.permission_verification import PermissionName
+from cmk.web.utils.urls import HTTPVariable, makeuri_contextless
 
 from ._host_attributes import configure_attributes
 
@@ -31,21 +40,27 @@ def register(mode_registry: ModeRegistry) -> None:
 
 class ModeSearch(WatoMode):
     @classmethod
+    @override
     def name(cls) -> str:
         return "search"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["hosts"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeFolder
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._folder = folder_from_request(request.var("folder"), request.get_ascii_input("host"))
+    def __init__(self, edition: Edition, ctx: PageContext) -> None:
+        super().__init__(edition, ctx)
+        self._folder = folder_from_request(
+            make_folder_tree(ctx.config), request.var("folder"), request.get_ascii_input("host")
+        )
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return make_simple_form_page_menu(
             _("Search"),
@@ -53,15 +68,17 @@ class ModeSearch(WatoMode):
             form_name="edit_host",
             button_name="_save",
             save_title=_("Submit"),
-            save_icon="search",
+            save_icon=DynamicIconName("search"),
             save_is_enabled=True,
         )
 
+    @override
     def title(self) -> str:
-        return _("Search for hosts below %s") % self._folder.title()
+        return _("Search for hosts below %(folder_title)s") % {"folder_title": self._folder.title()}
 
+    @override
     def action(self, config: Config) -> ActionResult:
-        check_csrf_token()
+        check_csrf_token(session, request, i18n=_)
 
         return redirect(
             makeuri_contextless(
@@ -70,7 +87,7 @@ class ModeSearch(WatoMode):
             )
         )
 
-    def _get_search_vars(self) -> HTTPVariables:
+    def _get_search_vars(self) -> list[HTTPVariable]:
         search_vars = {}
 
         if request.has_var("host_search_host"):
@@ -100,6 +117,7 @@ class ModeSearch(WatoMode):
 
         return list(search_vars.items())
 
+    @override
     def page(self, config: Config) -> None:
         html.help(
             _(

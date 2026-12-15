@@ -3,19 +3,21 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, override
 
 from cmk.gui.groups import GroupSpecs
 from cmk.gui.hooks import request_memoize
 from cmk.gui.i18n import _
-from cmk.gui.type_defs import ChoiceText
 from cmk.gui.valuespec import ElementSelection
 from cmk.gui.watolib.groups_io import (
     load_contact_group_information,
     load_host_group_information,
     load_service_group_information,
 )
+from cmk.web.utils.choices import ChoiceText
 
 
 # TODO: Refactor this and all other children of ElementSelection() to base on
@@ -31,17 +33,18 @@ class _GroupSelection(ElementSelection):
         kwargs.setdefault(
             "empty_text",
             _(
-                "You have not defined any %s group yet. Please "
-                '<a href="wato.py?mode=edit_%s_group">create</a> at least one first.'
+                "You have not defined any %(what)s group yet. Please "
+                '<a href="wato.py?mode=edit_%(what_url)s_group">create</a> at least one first.'
             )
-            % (what, what),
+            % {"what": what, "what_url": what},
         )
         super().__init__(**kwargs)
         self._what = what
         self._choices = choices
         self._no_selection = no_selection
 
-    def get_elements(self):
+    @override
+    def get_elements(self) -> dict[str, str]:
         elements = list(self._choices())
         if self._no_selection:
             # Beware: ElementSelection currently can only handle string

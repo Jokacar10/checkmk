@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, TextInput, Tuple
 
 
-def _item_spec_ups_out_load():
+def _item_spec_ups_out_load() -> TextInput:
     return TextInput(
         title=_("Phase"), help=_("The identifier of the phase the power is related to.")
     )

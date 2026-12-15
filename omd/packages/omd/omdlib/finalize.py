@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+# Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+import enum
+import subprocess
+import sys
+from enum import auto, Enum
+from pathlib import Path
+from uuid import uuid4
+
+import omdlib
+from omdlib.config_api import Config
+from omdlib.config_hooks import config_set_all, report_port_allocations, save_site_conf
+from omdlib.contexts import SiteContext
+from omdlib.core import update_cmk_core_config
+from omdlib.instance_id import create_instance_id
+from omdlib.scripts import call_scripts
+from omdlib.site_paths import SitePaths
+from omdlib.tmpfs import prepare_and_populate_tmpfs
+
+
+class CommandType(Enum):
+    create = auto()
+    move = auto()
+    copy = auto()
+
+    # reuse in options or not:
+    restore_existing_site = auto()
+    restore_as_new_site = auto()
+
+    @property
+    def short(self) -> str:
+        if self is CommandType.create:
+            return "create"
+
+        if self is CommandType.move:
+            return "mv"
+
+        if self is CommandType.copy:
+            return "cp"
+
+        if self in [CommandType.restore_as_new_site, CommandType.restore_existing_site]:
+            return "restore"
+
+        raise TypeError
+
+
+class FinalizeOutcome(enum.Enum):
+    OK = 0
+    ABORTED = 1
+    WARN = 2
+
+
+def finalize_site_as_user(
+    site: SiteContext,
+    config: Config,
+    command_type: CommandType,
+) -> FinalizeOutcome:
+    # Mount and create contents of tmpfs. This must be done as normal
+    # user. We also could do this at 'omd start', but this might confuse
+    # users. They could create files below tmp which would be shadowed
+    # by the mount.
+    site_home = SitePaths.from_site_name(site.name).home
+    skelroot = "/omd/versions/%s/skel" % omdlib.__version__
+    prepare_and_populate_tmpfs(
+        config,
+        site.name,
+        site_home,
+        site.tmp_dir,
+        site.replacements(),
+        site.skel_permissions,
+        skelroot,
+    )
+
+    # Run all hooks in order to setup things according to the
+    # configuration settings
+    # avoid executing hook 'TMPFS' and cleaning an initialized tmp directory
+    # see CMK-3067
+    report_port_allocations()
+    config_set_all(site.name, site.hook_dir, config, ["TMPFS"])
+    save_site_conf(site_home, config)
+
+    if command_type in [CommandType.create, CommandType.copy, CommandType.restore_as_new_site]:
+        create_instance_id(site_home=Path(site_home), instance_id=uuid4())
+
+    call_scripts(site.name, "post-" + command_type.short, open_pty=sys.stdout.isatty())
+    update_cmk_core_config(config)
+    if not _crontab_access():
+        sys.stderr.write("Warning: site user cannot access crontab\n")
+        return FinalizeOutcome.WARN
+    return FinalizeOutcome.OK
+
+
+def _crontab_access() -> bool:
+    return (
+        subprocess.run(
+            ["crontab", "-e"],
+            env={"VISUAL": "true", "EDITOR": "true"},
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )

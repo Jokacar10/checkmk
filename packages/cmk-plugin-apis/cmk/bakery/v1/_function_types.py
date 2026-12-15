@@ -3,11 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 import functools
 import inspect
 import string
 from collections.abc import Callable, Iterator, Sequence
-from typing import Final, NamedTuple, Self
+from typing import Final, NamedTuple, override, Self
 
 from ._artifact_types import (
     Plugin,
@@ -72,12 +75,15 @@ class BakeryPluginName:
         self._value: Final = __str
         self._hash: Final = hash(type(self).__name__ + self._value)
 
+    @override
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self._value!r})"
 
+    @override
     def __str__(self) -> str:
         return self._value
 
+    @override
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, self.__class__):
             raise TypeError(f"cannot compare {self!r} and {other!r}")
@@ -97,6 +103,7 @@ class BakeryPluginName:
     def __ge__(self, other: Self) -> bool:
         return not self < other
 
+    @override
     def __hash__(self) -> int:
         return self._hash
 
@@ -109,7 +116,9 @@ class BakeryPlugin(NamedTuple):
 
 
 def _validate_function(
-    function: _PossibleFunctionType | None, function_name: str, allowed_args: Sequence[str]
+    function: _PossibleFunctionType | None,
+    function_name: str,
+    allowed_args: Sequence[str],
 ) -> None:
     if function is None:
         return
@@ -152,7 +161,7 @@ def _validate_type(
     function_name: str, element: _PossibleReturnType, test_types: Sequence[type]
 ) -> None:
     if isinstance(element, tuple(test_types)):
-        return None
+        return
     article = " one of" if len(test_types) > 1 else ""
     raise TypeError(
         f"{function_name} yields item of unexpected type: Need{article} "
@@ -169,7 +178,9 @@ def _filter_files_function(function: FilesFunction | None) -> FilesFunction:
     return functools.wraps(function)(filtered_function)
 
 
-def _filter_scriptlets_function(function: ScriptletsFunction | None) -> ScriptletsFunction:
+def _filter_scriptlets_function(
+    function: ScriptletsFunction | None,
+) -> ScriptletsFunction:
     if function is None:
         return _noop_scriptlets_function
     filtered_function = _get_function_filter(function, "scriptlets_function", [Scriptlet])

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, DropdownChoice
 
 
-def _parameter_valuespec_raid_summary():
+def _parameter_valuespec_raid_summary() -> Dictionary:
     return Dictionary(
         elements=[
             (

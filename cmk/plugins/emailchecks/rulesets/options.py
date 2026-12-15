@@ -3,10 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 from collections.abc import Callable, Container, Mapping, Sequence
 from typing import Literal
 
+from cmk.rulesets.internal.form_specs import OAuth2Connection
 from cmk.rulesets.v1 import Help, Label, Message, Title
 from cmk.rulesets.v1.form_specs import (
     BooleanChoice,
@@ -30,7 +32,7 @@ def _tuple_do_dict_with_keys(*keys: str) -> Callable[[object], Mapping[str, obje
     def _tuple_to_dict(
         param: object,
     ) -> Mapping[str, object]:
-        match param:
+        match param:  # type: ignore[exhaustive-match]
             case tuple():
                 return dict(zip(keys, param))
             case dict() as already_migrated:
@@ -70,7 +72,7 @@ def smtp() -> Dictionary:
                             parameter_form=Integer(
                                 title=Title("SMTP TCP Port to connect to"),
                                 help_text=Help(
-                                    "The TCP Port the SMTP server is listening on. Defaulting to <tt>25</tt>."
+                                    "The TCP port the SMTP server is listening on. Defaulting to <tt>25</tt>."
                                 ),
                                 prefill=DefaultValue(25),
                                 custom_validate=(validators.NetworkPort(),),
@@ -122,7 +124,7 @@ def _oauth2_options() -> tuple[Sequence[CascadingSingleChoiceElement], Mapping[s
                         "client_secret": DictElement(
                             required=True,
                             parameter_form=Password(
-                                title=Title("Client Secret"), migrate=migrate_to_password
+                                title=Title("Client secret"), migrate=migrate_to_password
                             ),
                         ),
                         "tenant_id": DictElement(
@@ -158,11 +160,11 @@ def common(protocol: str, port_defaults: str) -> Dictionary:
     oauth, email_options = _oauth2_options() if protocol == "EWS" else ((), {})
 
     return Dictionary(
-        title=Title("%s") % protocol,
+        title=Title("%(protocol)s") % {"protocol": protocol},
         elements={
             "server": DictElement(
                 parameter_form=String(
-                    title=Title("%s server") % protocol,
+                    title=Title("%(protocol)s server") % {"protocol": protocol},
                     macro_support=True,
                     help_text=Help(
                         "You can specify a host name or IP address different from the IP "
@@ -190,8 +192,8 @@ def common(protocol: str, port_defaults: str) -> Dictionary:
                         "port": DictElement(
                             parameter_form=Integer(
                                 title=Title("TCP Port"),
-                                label=Label("(default is %r for %s/TLS)")
-                                % (port_defaults, protocol),
+                                label=Label("(default is %(port_defaults)r for %(protocol)s/TLS)")
+                                % {"port_defaults": port_defaults, "protocol": protocol},
                                 custom_validate=(validators.NetworkPort(),),
                             )
                         ),
@@ -205,7 +207,7 @@ def common(protocol: str, port_defaults: str) -> Dictionary:
                     elements=[
                         CascadingSingleChoiceElement(
                             name="basic",
-                            title=Title("Username / Password"),
+                            title=Title("Username / password"),
                             parameter_form=Dictionary(
                                 elements={
                                     "username": DictElement(
@@ -240,9 +242,9 @@ def _validate_common(params: Mapping[str, object]) -> None:
         case {"auth": ("oauth2", _value), **rest} if "email_address" not in rest:
             raise ValueError(
                 Message(
-                    "With authentication type set to 'OAuth2' the option '%s' must be specified."
+                    "With authentication type set to 'OAuth2' the option '%(option)s' must be specified."
                 )
-                % Message("Email address used for account identification")
+                % {"option": Message("Email address used for account identification")}
             )
 
 
@@ -254,12 +256,40 @@ def sending() -> CascadingSingleChoice:
             CascadingSingleChoiceElement(
                 name="EWS", title=Title("EWS"), parameter_form=common("EWS", "80/443")
             ),
+            CascadingSingleChoiceElement(
+                name="GRAPHAPI",
+                title=Title("Microsoft Exchange Online"),
+                parameter_form=Dictionary(
+                    title=Title("Microsoft Exchange Online"),
+                    elements={
+                        "server": DictElement(
+                            required=True,
+                            parameter_form=FixedValue(
+                                title=Title("Microsoft Graph API endpoint"),
+                                help_text=Help(
+                                    "Emails are sent via the Microsoft Graph API. The endpoint "
+                                    "(graph.microsoft.com) will appear as the sending host in "
+                                    "the message headers of forwarded emails by default."
+                                ),
+                                value="graph.microsoft.com",
+                            ),
+                        ),
+                        "auth": DictElement(
+                            required=True,
+                            parameter_form=OAuth2Connection(
+                                title=Title("Microsoft Entra ID connection"),
+                                connector_type="microsoft_entra_id",
+                            ),
+                        ),
+                    },
+                ),
+            ),
         ],
     )
 
 
 def fetching(
-    supported_protocols: Container[Literal["IMAP", "POP3", "EWS"]],
+    supported_protocols: Container[Literal["IMAP", "POP3", "EWS", "GRAPHAPI"]],
 ) -> CascadingSingleChoice:
     return CascadingSingleChoice(
         title=Title("Mail receiving"),
@@ -276,6 +306,34 @@ def fetching(
                 ),
                 CascadingSingleChoiceElement(
                     name="EWS", title=Title("EWS"), parameter_form=common("EWS", "80/443")
+                ),
+                CascadingSingleChoiceElement(
+                    name="GRAPHAPI",
+                    title=Title("Microsoft Exchange Online"),
+                    parameter_form=Dictionary(
+                        title=Title("Microsoft Exchange Online"),
+                        elements={
+                            "server": DictElement(
+                                required=True,
+                                parameter_form=FixedValue(
+                                    title=Title("Microsoft Graph API endpoint"),
+                                    help_text=Help(
+                                        "Emails are sent via the Microsoft Graph API. The endpoint "
+                                        "(graph.microsoft.com) will appear as the sending host in "
+                                        "the message headers of forwarded emails by default."
+                                    ),
+                                    value="graph.microsoft.com",
+                                ),
+                            ),
+                            "auth": DictElement(
+                                required=True,
+                                parameter_form=OAuth2Connection(
+                                    title=Title("Microsoft Entra ID connection"),
+                                    connector_type="microsoft_entra_id",
+                                ),
+                            ),
+                        },
+                    ),
                 ),
             ]
             if e.name in supported_protocols

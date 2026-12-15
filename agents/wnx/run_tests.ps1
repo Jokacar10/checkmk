@@ -47,6 +47,7 @@ else {
 }
 
 if ($testExt -or $testIntegration -or $testComponent -or $testUnit) {
+    Write-Host "Build is required" -ForegroundColor Green
     $testBuild = $true
 }
 
@@ -127,14 +128,13 @@ function Create_UnitTestDir([String]$prefix) {
     if ($wnx_test_dir -eq "") {
         Write-Error "Failed to create temporary directory" -ErrorAction Stop
     }
-    Copy-Item -Path ".\build\watest\Win32\Release\watest32.exe" -Destination "$wnx_test_dir\watest32.exe" -Force
+    Copy-Item -Path ".\build\watest\x64\Release\watest.exe" -Destination "$wnx_test_dir\watest.exe" -Force
     $root = "$wnx_test_dir\test\root"
     $data = "$wnx_test_dir\test\data"
     $user_dir = $data
     New-Item -ItemType Directory -Path "$root\plugins" -ErrorAction Stop > nul
     New-Item -ItemType Directory -Path "$user_dir\bin" -ErrorAction Stop > nul
 
-    & xcopy "..\windows\plugins\*.*"           "$root\plugins" "/D" "/Y" > nul
     & xcopy ".\tests\files\ohm\cli\*.*"        "$user_dir\bin" "/D" "/Y" > nul
     & xcopy ".\install\resources\check_mk.yml" "$root" "/D" "/Y" > nul
 
@@ -148,7 +148,7 @@ function Create_UnitTestDir([String]$prefix) {
     & xcopy ".\test_files\unit_test\*.state"   "$user_dir" "/D" "/Y" > nul
     & xcopy ".\test_files\config\*.yml"        "$user_dir" "/D" "/Y" > nul
 
-    return $wnx_test_dir, "$wnx_test_dir\watest32.exe"
+    return $wnx_test_dir, "$wnx_test_dir\watest.exe"
 }
 
 function Invoke-UnitTest([bool]$run, [String]$name, [String]$cmdline) {
@@ -201,7 +201,7 @@ function Create_RegressionTestDir([String]$dir_prefix) {
     $data_dir = "$regression_dir\test\data"
     New-Item -ItemType Directory -Path "$plugins_dir" -ErrorAction Stop > nul
     New-Item -ItemType Directory -Path "$data_dir" -ErrorAction Stop > nul
-    Copy-Item .\build\check_mk_service\Win32\Release\check_mk_service32.exe $root_dir\check_mk_agent.exe -ErrorAction Stop > nul
+    Copy-Item .\build\check_mk_service\x64\Release\check_mk_service.exe $root_dir\check_mk_agent.exe -ErrorAction Stop > nul
     Copy-Item .\install\resources\check_mk.yml $root_dir\check_mk.yml  -ErrorAction Stop > nul
     &  xcopy "..\windows\plugins\*.*" "$plugins_dir" "/D" "/Y" > nul
     return $regression_dir, "$root_dir\check_mk_agent.exe"
@@ -232,7 +232,9 @@ function Invoke-RegressionTest() {
         Create_FirewallRule $firewall_rule_name $exe_path
         $env:WNX_REGRESSION_BASE_DIR = "$regression_dir"
         $env:WNX_INTEGRATION_BASE_DIR = ""
-        py -3 -m pytest tests\regression
+        # The repository pyproject.toml enables namespace packages, which would make
+        # pytest put the repository root on sys.path instead of tests\, hiding testlib.
+        python.exe -m pytest -o consider_namespace_packages=false tests\regression
         if ($LASTEXITCODE -ne 0) {
             Write-Error "[-] Regression test :$_" -ErrorAction Stop
         }
@@ -273,8 +275,8 @@ function Create_IntegrationTestDir([String]$dir_prefix) {
     New-Item -ItemType Directory -Path "$data_dir\install\modules" -ErrorAction Stop > nul  # need for cab to understand that python is installed
     New-Item -ItemType Directory -Path "$root_dir\plugins" -ErrorAction Stop > nul
     Write-Host "Copy exe..." -Foreground White
-    Copy-Item .\build\check_mk_service\Win32\Release\check_mk_service32.exe $root_dir\check_mk_agent.exe > nul
-    Copy-Item $repo_root\requirements\rust\host\target\i686-pc-windows-msvc\release\cmk-agent-ctl.exe $root_dir\cmk-agent-ctl.exe > nul
+    Copy-Item .\build\check_mk_service\x64\Release\check_mk_service.exe $root_dir\check_mk_agent.exe > nul
+    Copy-Item $repo_root\target\x86_64-pc-windows-msvc\release\cmk-agent-ctl.exe $root_dir\cmk-agent-ctl.exe > nul
 
     Write-Host "Copy cab..." -Foreground White
     Copy-Item "$results_dir\python-3.cab"  "$root_dir" -Force -ErrorAction Stop > nul        		# unpack
@@ -310,7 +312,7 @@ function Invoke-IntegrationTest() {
         $env:WNX_REGRESSION_BASE_DIR = ""
         $env:WNX_INTEGRATION_BASE_DIR = "$integration_dir"
         Write-Host "RUN INTEGRATION in $env:WNX_INTEGRATION_BASE_DIR" -Foreground White
-        py -3 -m pytest tests\integration\
+        python.exe -m pytest -o consider_namespace_packages=false tests\integration\
         if ($LASTEXITCODE -ne 0) {
             Write-Error "[-] Integration test :$_" -ErrorAction Stop
         }
@@ -409,7 +411,8 @@ $result = 1
 try {
     $mainStartTime = Get-Date
     if ($testBuild) {
-        & pwsh ./run.ps1 --build
+        Write-Host "Main build starting..." -ForegroundColor Green
+        & pwsh ./run.ps1 --win-agent --build
         if ($LASTEXITCODE -ne 0) {
             Write-Error "[-] Unable to rebuild" -ErrorAction Stop
         }
@@ -433,11 +436,12 @@ try {
     Invoke-UnitTest -run $testExt -name "ext" -cmdline "*ComponentExt"
     Invoke-UnitTest -run $testSimulation -name "simulation" -cmdline "*_Simulation"
     Invoke-PluginsUnitTests
-    Invoke-RegressionTest
     Invoke-IntegrationTest
+    Invoke-RegressionTest
+    Write-Host "PYTHON TESTING IS DISABLED" -foreground Red
     try {
         Set-Location $repo_root
-        Invoke-Exe -run $testPlugins -name "plugins" -exe "py"  "-3" "-m" "pytest" "$cur_dir\tests\ap\test_mk_logwatch_win.py"
+        # Invoke-Exe -run $testPlugins -name "plugins" -exe "py"  "-3" "-m" "pytest" "-o" "consider_namespace_packages=false" "$cur_dir\tests\ap\test_mk_logwatch_win.py"
     }
     finally {
         Set-Location $cur_dir

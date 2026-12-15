@@ -2,9 +2,11 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 import ipaddress
 import re
 from collections.abc import Iterable
+from typing import override
 
 from marshmallow import ValidationError
 from marshmallow.validate import Validator
@@ -13,7 +15,8 @@ from cmk.ccc.hostaddress import HostAddress
 
 
 class ValidateIPv4(Validator):
-    def __call__(self, value):
+    @override
+    def __call__(self, value: str) -> None:
         try:
             ipaddress.IPv4Address(value)
         except ValueError as exc:
@@ -39,7 +42,8 @@ class ValidateIPv6(Validator):
     ):
         self.allow_unspecified = allow_unspecified
 
-    def __call__(self, value):
+    @override
+    def __call__(self, value: str) -> None:
         try:
             address = ipaddress.IPv6Address(value)
         except ValueError as exc:
@@ -76,7 +80,8 @@ class ValidateIPv4Network(Validator):
         self.min_prefix = min_prefix
         self.max_prefix = max_prefix
 
-    def __call__(self, value):
+    @override
+    def __call__(self, value: str) -> None:
         try:
             network = ipaddress.IPv4Network(value)
         except ValueError as exc:
@@ -90,28 +95,13 @@ class ValidateIPv4Network(Validator):
 
 
 class ValidateAnyOfValidators(Validator):
-    """
-
-    Examples:
-
-        >>> from marshmallow.validate import Length
-        >>> validator = ValidateAnyOfValidators([Length(min=0, max=4), Length(min=6, max=10)])
-
-        >>> validator("foo")
-        >>> validator("barbarbar")
-
-        >>> validator("12345")
-        Traceback (most recent call last):
-        ...
-        marshmallow.exceptions.ValidationError: ['Any of this needs to be true:', \
-'Length must be between 0 and 4.', 'Length must be between 6 and 10.']
-
-    """
+    """Validates that at least one of the given validators passes."""
 
     def __init__(self, validators: Iterable[Validator]) -> None:
         self.validators = validators
 
-    def __call__(self, value):
+    @override
+    def __call__(self, value: object) -> None:
         errors = ["Any of this needs to be true:"]
         for validator in self.validators:
             try:
@@ -139,7 +129,8 @@ class IsValidRegexp(Validator):
 
     """
 
-    def __call__(self, value):
+    @override
+    def __call__(self, value: str) -> None:
         try:
             re.compile(value)
         except re.error as exc:
@@ -172,7 +163,8 @@ class HostNameValidator(Validator):
 
     """
 
-    def __call__(self, hostname):
+    @override
+    def __call__(self, hostname: str) -> None:
         # http://stackoverflow.com/questions/2532053/validate-a-hostname-string/2532344#2532344
         if len(hostname) > 255:
             raise ValidationError("Host name too long")
@@ -195,9 +187,9 @@ class HostNameValidator(Validator):
 
 
 class ValidateHostName(Validator):
-    def __call__(self, value, **kwargs):
+    @override
+    def __call__(self, value: str, **kwargs: object) -> None:
         try:
             HostAddress(value)
-            return True
         except ValueError as exception:
             raise ValidationError(str(exception)) from exception

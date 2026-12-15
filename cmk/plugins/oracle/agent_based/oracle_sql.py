@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import time
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -43,12 +45,12 @@ from cmk.plugins.lib.cache_helper import CacheInfo, render_cache_info
 
 @dataclass
 class Instance:
-    details: list[str] = field(default_factory=lambda: [])
-    metrics: list[Metric] = field(default_factory=lambda: [])
-    long: list[str] = field(default_factory=lambda: [])
+    details: list[str] = field(default_factory=list)
+    metrics: list[Metric] = field(default_factory=list)
+    long: list[str] = field(default_factory=list)
     exit: int = 0
     elapsed: float | None = None
-    parsing_error: dict[tuple[str, str, int], list[str]] = field(default_factory=lambda: {})
+    parsing_error: dict[tuple[str, str, int], list[str]] = field(default_factory=dict)
     cache_info: CacheInfo | None = None
 
 
@@ -178,11 +180,10 @@ def check_oracle_sql(item: str, params: Mapping[str, Any], section: Section) -> 
         yield Result(state=State(data.exit), summary=", ".join(details))
         yield from metrics
 
-    if long := data.long:
-        long_details = "%s" % "\n".join(long[1:])
-        yield Result(
-            state=State.OK, summary=long[0], details=long_details if long_details else None
-        )
+    if (long := data.long) and long[0]:
+        # we use notice here to not show information in the summary
+        # and only show it in the details view of the check output
+        yield Result(state=State.OK, notice="\n".join(long))
 
     if data.cache_info is not None:
         yield Result(state=State.OK, summary=render_cache_info(data.cache_info))

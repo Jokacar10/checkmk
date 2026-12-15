@@ -6,36 +6,26 @@
 import userEvent from '@testing-library/user-event'
 import { findByRole, fireEvent, render, screen, waitFor, within } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
+import { useMswServer } from 'cmk-ui-library/vitest.msw'
 
-import { Response } from '@/components/suggestions'
+import FormLabel from '@/form/private/forms/FormLabels.vue'
 
-import FormLabel from '@/form/components/forms/FormLabels.vue'
+import { restAutocompleter } from '@tests/lib/autocompleters'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const EXISTING_LABEL_KEY = 'existing_key'
 const EXISTING_LABEL_VALUE = 'existing_value'
 const EXISTING_LABEL_CONCAT = `${EXISTING_LABEL_KEY}:${EXISTING_LABEL_VALUE}`
 
-vi.mock(import('@/form/components/utils/autocompleter'), async (importOriginal) => {
-  const mod = await importOriginal() // type is inferred
-  return {
-    ...mod,
-    fetchSuggestions: vi.fn(async (_config: unknown, value: string) => {
-      let firstElement: Array<{ name: string; title: string }> = []
-      if (value && /^.+:.+$/.test(value)) {
-        firstElement = [{ name: value, title: value }]
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      return new Response([
-        ...firstElement,
-        ...[{ name: EXISTING_LABEL_CONCAT, title: EXISTING_LABEL_CONCAT }].filter((item) =>
-          item.name.includes(value)
-        )
-      ])
-    })
-  }
-})
+useMswServer(
+  restAutocompleter(({ value }) => {
+    const typed: Array<[string, string]> = /^.+:.+$/.test(value) ? [[value, value]] : []
+    return EXISTING_LABEL_CONCAT.includes(value)
+      ? [...typed, [EXISTING_LABEL_CONCAT, EXISTING_LABEL_CONCAT]]
+      : typed
+  })
+)
 
 const spec: FormSpec.Labels = {
   type: 'labels',
@@ -44,14 +34,14 @@ const spec: FormSpec.Labels = {
   validators: [],
   max_labels: 10,
   autocompleter: {
-    fetch_method: 'ajax_vs_autocomplete',
+    fetch_method: 'rest_autocomplete',
     data: { ident: 'label', params: { world: 'config' } }
   },
   i18n: {
     remove_label: 'i18n remove_label',
     add_some_labels: 'Add some labels',
     key_value_format_error:
-      'Labels need to be in the format [KEY]:[VALUE]. For example os:windows.',
+      'Labels need to be in the format [KEY]:[VALUE]. For example os:windows or net:ip:v4.',
     max_labels_reached: 'You can only add up to 10 labels.',
     uniqueness_error: 'Labels need to be unique.'
   },
@@ -82,7 +72,7 @@ describe('FormLabels', () => {
   })
 
   test('should add new label on pressing enter key after put a value in input', async () => {
-    const { getCurrentData } = renderFormWithData({
+    const { getCurrentData } = await renderForm({
       spec,
       data: { key1: 'value1', key2: 'value2' },
       backendValidation: []
@@ -93,15 +83,34 @@ describe('FormLabels', () => {
     const labelInput = screen.getByRole('textbox', { name: 'filter' })
     await userEvent.type(labelInput, 'key3:value3')
 
-    await screen.findByText('key3:value3')
+    await screen.findByRole('option', { name: 'key3:value3' })
 
     await userEvent.keyboard('[Enter]')
 
     expect(getCurrentData()).toBe('{"key1":"value1","key2":"value2","key3":"value3"}')
   })
 
+  test('should add new label with a multi-colon value', async () => {
+    const { getCurrentData } = await renderForm({
+      spec,
+      data: {},
+      backendValidation: []
+    })
+
+    const dropdown = screen.getByRole('combobox')
+    await userEvent.click(dropdown)
+    const labelInput = screen.getByRole('textbox', { name: 'filter' })
+    await userEvent.type(labelInput, 'net:ip:v4')
+
+    await screen.findByRole('option', { name: 'net:ip:v4' })
+
+    await userEvent.keyboard('[Enter]')
+
+    expect(getCurrentData()).toBe('{"net":"ip:v4"}')
+  })
+
   test('should remove label on clicking on remove button', async () => {
-    const { getCurrentData } = renderFormWithData({
+    const { getCurrentData } = await renderForm({
       spec,
       data: { key1: 'value1', key2: 'value2' },
       backendValidation: []
@@ -121,7 +130,7 @@ describe('FormLabels', () => {
   })
 
   test('should suggest existing labels', async () => {
-    renderFormWithData({
+    await renderForm({
       spec,
       data: {},
       backendValidation: []
@@ -132,7 +141,7 @@ describe('FormLabels', () => {
     const labelInput = screen.getByRole('textbox', { name: 'filter' })
 
     await fireEvent.update(labelInput, `${EXISTING_LABEL_KEY}:`)
-    await screen.findByText(EXISTING_LABEL_CONCAT)
+    await screen.findByRole('option', { name: EXISTING_LABEL_CONCAT })
   })
 
   test.for([
@@ -140,7 +149,7 @@ describe('FormLabels', () => {
     ['already chosen label', EXISTING_LABEL_CONCAT],
     ['same key prefix', `${EXISTING_LABEL_KEY}:something`]
   ] as Array<[string, string]>)('should suggest nothing for %s', async ([_name, label]) => {
-    renderFormWithData({
+    await renderForm({
       spec,
       data: { [EXISTING_LABEL_KEY]: EXISTING_LABEL_VALUE },
       backendValidation: []
@@ -163,7 +172,7 @@ describe('FormLabels', () => {
   })
 
   test('should allow remove label', async () => {
-    const { getCurrentData } = renderFormWithData({
+    const { getCurrentData } = await renderForm({
       spec,
       data: { key1: 'value1', key2: 'value2' },
       backendValidation: []
@@ -179,7 +188,7 @@ describe('FormLabels', () => {
   })
 
   test('should reset selection input element on add item', async () => {
-    const { getCurrentData } = renderFormWithData({
+    const { getCurrentData } = await renderForm({
       spec,
       data: {},
       backendValidation: []
@@ -189,10 +198,10 @@ describe('FormLabels', () => {
     await userEvent.click(dropdown)
     const labelInput = screen.getByRole('textbox', { name: 'filter' })
     await userEvent.type(labelInput, 'key3:value3')
-    await screen.findByText('key3:value3')
+    await screen.findByRole('option', { name: 'key3:value3' })
     await userEvent.keyboard('[Enter]')
     expect(getCurrentData()).toBe('{"key3":"value3"}')
 
-    expect(dropdown.textContent).toBe('Add some labels')
+    await screen.findByText('Add some labels')
   })
 })

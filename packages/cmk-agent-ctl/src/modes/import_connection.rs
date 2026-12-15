@@ -32,8 +32,8 @@ impl ImportDataProvider for ImportDataFromFile {
         let additional_error_hint = String::new();
         ProxyPullData::load(&self.path).context(format!(
             "Failed to read file {}.{}",
-            &self.path.display(),
-            &additional_error_hint
+            self.path.display(),
+            additional_error_hint
         ))
     }
 }
@@ -47,12 +47,12 @@ impl ImportDataProvider for ImportDataFromStdin {
             .read_line(&mut buffer)
             .context("Failed to read from stdin")?;
         serde_json::from_str(&buffer)
-            .context(format!("Failed to deserialize JSON data:\n{}", &buffer))
+            .context(format!("Failed to deserialize JSON data:\n{}", buffer))
     }
 }
 
 fn _import(
-    registry: &mut config::Registry,
+    registry: &mut config::WritableRegistry,
     import_data_provider: &impl ImportDataProvider,
 ) -> AnyhowResult<()> {
     registry.register_imported_connection(import_data_provider.provide()?.connection);
@@ -60,7 +60,10 @@ fn _import(
     Ok(())
 }
 
-pub fn import(registry: &mut config::Registry, import_opts: &cli::ImportOpts) -> AnyhowResult<()> {
+pub fn import(
+    registry: &mut config::WritableRegistry,
+    import_opts: &cli::ImportOpts,
+) -> AnyhowResult<()> {
     match &import_opts.conn_file {
         Some(path) => _import(
             registry,
@@ -87,7 +90,7 @@ mod tests {
                     uuid: uuid::Uuid::from_str("2da53af5-5c06-4195-ab6f-668875710bec").unwrap(),
                     private_key: String::from("fake private key"),
                     certificate: String::from("fake cert"),
-                    root_cert: String::from("fake root cert"),
+                    root_certs: vec![String::from("fake root cert")],
                 },
             })
         }
@@ -95,8 +98,8 @@ mod tests {
 
     #[test]
     fn test_import() {
-        let mut r = config::test_helpers::TestRegistry::new();
-        let reg = &mut r.registry;
+        let r = config::test_helpers::TestRegistry::new();
+        let reg = &mut r.writable();
         assert!(reg.is_empty());
         assert!(!reg.path().exists());
         assert!(_import(reg, &MockImportDataProvider {}).is_ok());

@@ -2,6 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+
 """Module for managing rule based notifications
 
 The class 'NotificationRule' represents a single rule object that bridges
@@ -15,24 +19,36 @@ A NotificationRule object can be created from an api request
 (APINotificationRule) or from a rule loaded from the notifications.mk
 file (EventRule).
 
-obj = NotificationRule.from_mk_file_format(EventRule)
+obj = NotificationRule.from_mk_file_format(EventRule, PluginNameWithParameters)
 
 obj = NotificationRule.from_api_request(APINotificationRule)
 
 """
 
-from __future__ import annotations
-
+import pprint
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast, NotRequired, override, TypedDict
 
-from cmk.ccc import store
+from cmk.ccc import store, version
 from cmk.ccc.user import UserId
+from cmk.events.notify_types import (
+    EventRule,
+    NotificationParameterGeneralInfos,
+    NotificationParameterID,
+    NotificationParameterItem,
+    NotificationParameterSpec,
+    NotificationRuleID,
+    NotifyBulkType,
+    NotifyPlugin,
+    PluginNameWithParameters,
+)
 from cmk.gui import userdb
+from cmk.gui.config import Config
 from cmk.gui.i18n import _
-from cmk.gui.logged_in import user
+from cmk.gui.logged_in import LoggedInUser
 from cmk.gui.rest_api_types.notifications_rule_types import (
     APIConditions,
     APIContactSelection,
@@ -61,7 +77,8 @@ from cmk.gui.rest_api_types.notifications_types import (
     PluginAdapter,
 )
 from cmk.gui.type_defs import GlobalSettings
-from cmk.gui.watolib.changes import add_change
+from cmk.gui.watolib.config_domain_name import CORE
+from cmk.gui.watolib.pending_changes import Change, ChangeScope, PendingChanges
 from cmk.gui.watolib.simple_config_file import (
     ConfigFileRegistry,
     WatoListConfigFile,
@@ -69,18 +86,7 @@ from cmk.gui.watolib.simple_config_file import (
 )
 from cmk.gui.watolib.user_scripts import load_notification_scripts
 from cmk.gui.watolib.utils import wato_root_dir
-from cmk.utils.notify_types import (
-    EventRule,
-    NotificationParameterGeneralInfos,
-    NotificationParameterID,
-    NotificationParameterItem,
-    NotificationParameterSpec,
-    NotificationPluginNameStr,
-    NotificationRuleID,
-    NotifyBulkType,
-    NotifyPlugin,
-    PluginNameWithParameters,
-)
+from cmk.utils import paths
 
 
 class NotificationRuleConfigFile(WatoListConfigFile[EventRule]):
@@ -114,15 +120,17 @@ class NotificationRuleConfigFile(WatoListConfigFile[EventRule]):
         rules: list[EventRule],
         rule_number: str,
         pprint_value: bool,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
         """Update a notification rule."""
-        add_change(
-            action_name="edit-notification-rule",
-            text=_("Changed notification rule #%s") % rule_number,
-            user_id=user.id,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name="edit-notification-rule",
+                text=_("Changed notification rule #%(rule_number)s") % {"rule_number": rule_number},
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
 
         self.save(rules, pprint_value=pprint_value)
@@ -131,15 +139,17 @@ class NotificationRuleConfigFile(WatoListConfigFile[EventRule]):
         self,
         rules: list[EventRule],
         pprint_value: bool,
-        use_git: bool = True,
+        pending_changes: PendingChanges,
     ) -> None:
         """Create new notification rule."""
-        add_change(
-            action_name="new-notification-rule",
-            text=_("Created new notification rule"),
-            user_id=user.id,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name="new-notification-rule",
+                text=_("Created new notification rule"),
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
         self.save(rules, pprint_value=pprint_value)
 
@@ -148,15 +158,37 @@ class NotificationRuleConfigFile(WatoListConfigFile[EventRule]):
         rules: list[EventRule],
         rule_number: str,
         pprint_value: bool,
-        use_git: bool = True,
+        pending_changes: PendingChanges,
     ) -> None:
         """Delete a notification rule."""
-        add_change(
-            action_name="notification-delete-rule",
-            text=_("Deleted notification rule #%s") % rule_number,
-            user_id=user.id,
-            need_restart=False,
-            use_git=use_git,
+        pending_changes.add(
+            Change(
+                action_name="notification-delete-rule",
+                text=_("Deleted notification rule #%(rule_number)s") % {"rule_number": rule_number},
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
+        )
+        self.save(rules, pprint_value=pprint_value)
+
+    def rule_moved(
+        self,
+        rules: list[EventRule],
+        rule_number: str,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
+    ) -> None:
+        """Move a notification rule to another position."""
+        pending_changes.add(
+            Change(
+                action_name="notification-move-rule",
+                text=_("Changed position of notification rule #%(rule_number)s")
+                % {"rule_number": rule_number},
+                force_restart=False,
+                domains=[CORE],
+            ),
+            ChangeScope.all_activation_sites(),
         )
         self.save(rules, pprint_value=pprint_value)
 
@@ -176,6 +208,33 @@ def load_user_notification_rules() -> Mapping[UserId, list[EventRule]]:
         if user_rules:
             rules[user_id] = user_rules
     return rules
+
+
+def need_notification_read_permissions(user: LoggedInUser) -> None:
+    """The permissions of the Setup pages to view the notification configuration"""
+    user.need_permission("wato.use")
+    if not user.may("wato.seeall"):
+        user.need_permission("wato.notifications")
+
+
+def need_notification_write_permissions(user: LoggedInUser) -> None:
+    """The permissions of the Setup pages to modify the notification configuration"""
+    user.need_permission("wato.use")
+    user.need_permission("wato.edit")
+    user.need_permission("wato.notifications")
+
+
+def may_use_notification_plugin(user: LoggedInUser, plugin_name: str) -> bool:
+    # A plug-in that no longer exists has no permission to check, so it is allowed, like in
+    # the Setup pages.
+    permission_name = f"notification_plugin.{plugin_name}"
+    return not user.permission_exists(permission_name) or user.may(permission_name)
+
+
+def need_notification_plugin_permission(user: LoggedInUser, plugin_name: str) -> None:
+    permission_name = f"notification_plugin.{plugin_name}"
+    if user.permission_exists(permission_name):
+        user.need_permission(permission_name)
 
 
 @dataclass
@@ -206,8 +265,8 @@ class RuleProperties:
     def from_api_request(cls, incoming: APIRuleProperties) -> RuleProperties:
         return cls(
             description=incoming["description"],
-            comment=incoming["comment"],
-            documentation_url=incoming["documentation_url"],
+            comment=incoming.get("comment"),
+            documentation_url=incoming.get("documentation_url"),
             do_not_apply_this_rule=CheckboxWithBoolValue.from_api_request(
                 incoming["do_not_apply_this_rule"]
             ),
@@ -218,15 +277,14 @@ class RuleProperties:
         )
 
     def api_response(self) -> APIRuleProperties:
-        r: APIRuleProperties = {
-            "description": self.description,
-            "comment": "" if self.comment is None else self.comment,
-            "documentation_url": "" if self.documentation_url is None else self.documentation_url,
-            "do_not_apply_this_rule": self.do_not_apply_this_rule.api_response(),
-            "allow_users_to_deactivate": self.allow_users_to_deactivate.api_response(),
-            "user_id": self.user_id,
-        }
-        return r
+        return APIRuleProperties(
+            description=self.description,
+            comment="" if self.comment is None else self.comment,
+            documentation_url="" if self.documentation_url is None else self.documentation_url,
+            do_not_apply_this_rule=self.do_not_apply_this_rule.api_response(),
+            allow_users_to_deactivate=self.allow_users_to_deactivate.api_response(),
+            user_id=self.user_id,
+        )
 
     def to_mk_file_format(self) -> dict[str, Any]:
         r: dict[str, Any] = {"description": self.description}
@@ -294,8 +352,8 @@ class NotificationMethod:
         if (bulk := self.notification_bulking.to_mk_file_format()) is not None:
             if not self._bulking_allowed():
                 raise BulkNotAllowedException(
-                    _("The notification script %s does not allow bulking.")
-                    % self.notify_plugin.plugin_name
+                    _("The notification script %(plugin_name)s does not allow building bulks.")
+                    % {"plugin_name": self.notify_plugin.plugin_name}
                 )
 
             r["bulk"] = bulk
@@ -315,12 +373,14 @@ class ContactSelection:
     all_users_with_an_email_address: CheckboxWithBoolValue
     the_following_users: CheckboxWithListOfStrValues
     members_of_contact_groups: CheckboxWithListOfStrValues
-    explicit_email_addresses: CheckboxWithListOfStrValues
+    explicit_email_addresses: CheckboxWithListOfStrValues | None
     restrict_by_contact_groups: CheckboxWithListOfStrValues
     restrict_by_custom_macros: ContactMatchMacros
 
     @classmethod
     def from_mk_file_format(cls, config: EventRule) -> ContactSelection:
+        is_cloud_edition = version.edition(paths.omd_root) == version.Edition.CLOUD
+
         return cls(
             all_contacts_of_the_notified_object=CheckboxWithBoolValue.from_mk_file_format(
                 config.get("contact_object")
@@ -335,8 +395,10 @@ class ContactSelection:
             members_of_contact_groups=CheckboxWithListOfStrValues.from_mk_file_format(
                 config.get("contact_groups")
             ),
-            explicit_email_addresses=CheckboxWithListOfStrValues.from_mk_file_format(
-                config.get("contact_emails")
+            explicit_email_addresses=(
+                None
+                if is_cloud_edition
+                else CheckboxWithListOfStrValues.from_mk_file_format(config.get("contact_emails"))
             ),
             restrict_by_contact_groups=CheckboxWithListOfStrValues.from_mk_file_format(
                 config.get("contact_match_groups")
@@ -362,8 +424,10 @@ class ContactSelection:
             members_of_contact_groups=CheckboxWithListOfStrValues.from_api_request(
                 incoming["members_of_contact_groups"]
             ),
-            explicit_email_addresses=CheckboxWithListOfStrValues.from_api_request(
-                incoming["explicit_email_addresses"]
+            explicit_email_addresses=(
+                CheckboxWithListOfStrValues.from_api_request(incoming["explicit_email_addresses"])
+                if "explicit_email_addresses" in incoming
+                else None
             ),
             restrict_by_contact_groups=CheckboxWithListOfStrValues.from_api_request(
                 incoming["restrict_by_contact_groups"]
@@ -380,10 +444,11 @@ class ContactSelection:
             "all_users_with_an_email_address": self.all_users_with_an_email_address.api_response(),
             "the_following_users": self.the_following_users.api_response(),
             "members_of_contact_groups": self.members_of_contact_groups.api_response(),
-            "explicit_email_addresses": self.explicit_email_addresses.api_response(),
             "restrict_by_custom_macros": self.restrict_by_custom_macros.api_response(),
             "restrict_by_contact_groups": self.restrict_by_contact_groups.api_response(),
         }
+        if self.explicit_email_addresses is not None:
+            r["explicit_email_addresses"] = self.explicit_email_addresses.api_response()
         return r
 
     def to_mk_file_format(self) -> dict[str, Any]:
@@ -393,7 +458,11 @@ class ContactSelection:
             "contact_all_with_email": self.all_users_with_an_email_address.to_mk_file_format(),
             "contact_users": self.the_following_users.to_mk_file_format(),
             "contact_groups": self.members_of_contact_groups.to_mk_file_format(),
-            "contact_emails": self.explicit_email_addresses.to_mk_file_format(),
+            "contact_emails": (
+                self.explicit_email_addresses.to_mk_file_format()
+                if self.explicit_email_addresses is not None
+                else None
+            ),
             "contact_match_macros": self.restrict_by_custom_macros.to_mk_file_format(),
             "contact_match_groups": self.restrict_by_contact_groups.to_mk_file_format(),
         }
@@ -652,24 +721,54 @@ class Conditions:
         return {k: v for k, v in r.items() if v is not None}
 
 
-def _get_parameters_for_rule_with_id(
-    notify_plugin_name: NotificationPluginNameStr,
-    params_id: NotificationParameterID | None,
+def plugin_with_parameters_of_rule(
+    parameters: Mapping[str, Mapping[NotificationParameterID, NotificationParameterItem]],
+    notify_plugin: NotifyPlugin,
 ) -> PluginNameWithParameters:
+    """The notification method of a rule with its parameters instead of their ID"""
+    notify_plugin_name, params_id = notify_plugin
     if params_id is None:
         return (notify_plugin_name, None)
 
-    all_parameters = NotificationParameterConfigFile().load_for_reading()
-    parameters_for_method = all_parameters.get(notify_plugin_name, {})
+    parameters_for_method = parameters.get(notify_plugin_name, {})
     if params_id not in parameters_for_method:
         return (notify_plugin_name, None)
 
     return (notify_plugin_name, parameters_for_method[params_id]["parameter_properties"])
 
 
-def _create_parameters_for_rule(
-    notify_plugin: PluginNameWithParameters, pprint_value: bool
+def make_parameter_hashable(obj: object) -> object:
+    """Used for notification parameters where there are no other unhashable
+    types expected.  e.g. sets, bytearrays or custom objects"""
+
+    if isinstance(obj, dict):
+        return tuple(sorted((k, make_parameter_hashable(v)) for k, v in obj.items()))
+    if isinstance(obj, list):
+        return tuple(
+            [
+                make_parameter_hashable(x)
+                for x in sorted(
+                    [tuple(sorted(e.items())) if isinstance(e, dict) else e for e in obj],
+                    key=lambda x: (
+                        {tuple: 1, bool: 2, int: 3, float: 4, str: 5}.get(type(x), 6),
+                        str(x),
+                    ),
+                )
+            ]
+        )
+    if isinstance(obj, tuple):
+        return tuple(make_parameter_hashable(x) for x in obj)
+    return obj
+
+
+def save_parameters_for_rule(
+    notify_plugin: PluginNameWithParameters,
+    pprint_value: bool,
 ) -> NotifyPlugin:
+    """Save the parameters of a rule and return the method with the ID of the parameters
+
+    Parameters that are already saved for the method are reused.
+    """
     if notify_plugin[1] is None:
         return (notify_plugin[0], None)
 
@@ -677,7 +776,7 @@ def _create_parameters_for_rule(
     new_params_id = NotificationParameterID(str(uuid.uuid4()))
     new_notification_parameter_item = NotificationParameterItem(
         general=NotificationParameterGeneralInfos(
-            description="",
+            description="Auto-generated during rule creation via the REST API",
             comment="",
             docu_url="",
         ),
@@ -687,6 +786,13 @@ def _create_parameters_for_rule(
     if notify_plugin[0] not in notification_parameters:
         notification_parameters[notify_plugin[0]] = {new_params_id: new_notification_parameter_item}
     else:
+        # If the same parameter configuration already exists, reuse it
+        for params_id, params in notification_parameters[notify_plugin[0]].items():
+            if hash(make_parameter_hashable(params["parameter_properties"])) == hash(
+                make_parameter_hashable(notify_plugin[1])
+            ):
+                return (notify_plugin[0], params_id)
+
         notification_parameters[notify_plugin[0]].update(
             {new_params_id: new_notification_parameter_item}
         )
@@ -704,13 +810,16 @@ class NotificationRule:
     rule_id: NotificationRuleID
 
     @classmethod
-    def from_mk_file_format(cls, config: EventRule) -> NotificationRule:
-        notify_plugin_name, params_id = config["notify_plugin"]
+    def from_mk_file_format(
+        cls,
+        config: EventRule,
+        notify_plugin: PluginNameWithParameters,
+    ) -> NotificationRule:
+        """Build the rule from the saved rule and its notification method with its parameters"""
         return cls(
             rule_properties=RuleProperties.from_mk_file_format(config),
             notification_method=NotificationMethod.from_mk_file_format(
-                _get_parameters_for_rule_with_id(notify_plugin_name, params_id),
-                config.get("bulk"),
+                notify_plugin, config.get("bulk")
             ),
             contact_selection=ContactSelection.from_mk_file_format(config),
             conditions=Conditions.from_mk_file_format(config),
@@ -740,23 +849,29 @@ class NotificationRule:
         }
         return r
 
-    def to_mk_file_format(self, pprint_value: bool) -> EventRule:
+    def plugin_with_parameters(self) -> PluginNameWithParameters:
+        """The notification method of the rule with its parameters
+
+        Raises:
+            BulkNotAllowedException: if the rule builds bulks with a method that cannot
+        """
+        return self.notification_method.to_mk_file_format()["notify_plugin"]
+
+    def to_mk_file_format(self, notify_plugin: NotifyPlugin) -> EventRule:
+        """Build the rule to save with the notification method and the ID of its parameters"""
         r: dict[str, Any] = {"rule_id": self.rule_id}
         notify_method = self.notification_method.to_mk_file_format()
         if "bulk" in notify_method:
             r["bulk"] = notify_method["bulk"]
 
-        r["notify_plugin"] = _create_parameters_for_rule(
-            notify_method["notify_plugin"], pprint_value
-        )
+        r["notify_plugin"] = notify_plugin
 
         r.update(self.rule_properties.to_mk_file_format() | self.conditions.to_mk_file_format())
 
         if self.contact_selection is not None:
             r.update(self.contact_selection.to_mk_file_format())
 
-        er = cast(EventRule, r)
-        return er
+        return cast(EventRule, r)
 
 
 def find_usages_of_contact_group_in_notification_rules(
@@ -772,7 +887,7 @@ def find_usages_of_contact_group_in_notification_rules(
         for rule in user_rules:
             if _used_in_notification_rule(name, rule):
                 title = "{}: {}".format(
-                    _("Notification rules of user %s") % user_id,
+                    _("Notification rules of user %(user_id)s") % {"user_id": user_id},
                     rule.get("description", ""),
                 )
                 used_in.append((title, "wato.py?mode=user_notifications&user=%s" % user_id))
@@ -784,7 +899,9 @@ def _used_in_notification_rule(name: str, rule: EventRule) -> bool:
     return name in rule.get("contact_groups", []) or name in rule.get("match_contactgroups", [])
 
 
-def find_timeperiod_usage_in_notification_rules(time_period_name: str) -> list[tuple[str, str]]:
+def find_timeperiod_usage_in_notification_rules(
+    time_period_name: str, _config: Config
+) -> list[tuple[str, str]]:
     used_in: list[tuple[str, str]] = []
     for index, rule in enumerate(NotificationRuleConfigFile().load_for_reading()):
         used_in += userdb.find_timeperiod_usage_in_notification_rule(time_period_name, index, rule)
@@ -797,4 +914,18 @@ class NotificationParameterConfigFile(WatoSimpleConfigFile[NotificationParameter
             config_file_path=wato_root_dir() / "notification_parameter.mk",
             config_variable="notification_parameter",
             spec_class=NotificationParameterSpec,
+        )
+
+    @override
+    def _save_to_path(
+        self, target_path: Path, cfg: dict[str, NotificationParameterSpec], pprint_value: bool
+    ) -> None:
+        # Unlike the base implementation we must not sort the dict keys so that the
+        # user-defined order of the notification parameters is preserved on disk.
+        target_path.parent.mkdir(mode=0o770, exist_ok=True, parents=True)
+        formatted = pprint.pformat(cfg, sort_dicts=False) if pprint_value else repr(cfg)
+        store.save_mk_file(
+            target_path,
+            f"{store.bootstrap_statement(self._config_variable, '{}')}\n"
+            f"{self._config_variable}.update({formatted})",
         )

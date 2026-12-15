@@ -2,7 +2,7 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-use crate::types::{HostName, InstanceName, Port};
+use crate::types::{ClusterName, HostName, InstanceName, Port};
 
 pub struct Block {
     pub headline: Vec<String>,
@@ -90,33 +90,38 @@ pub fn get_host_tcp_info() -> HostTcpInfo {
 #[derive(Debug, Clone)]
 pub struct InstanceInfo {
     pub name: InstanceName,
+    pub cluster_name: Option<ClusterName>,
     shared_memory: bool,
     pipe: Option<NamedPipe>,
     tcp: Option<Tcp>,
+}
+
+fn first_non_zero_port(first: &Option<Port>, second: &Option<Port>) -> Option<Port> {
+    if let Some(p) = first {
+        if p.value() != 0 {
+            return Some(p.clone());
+        }
+    }
+    if let Some(dp) = second {
+        if dp.value() != 0 {
+            return Some(dp.clone());
+        }
+    }
+    None
 }
 
 impl Tcp {
     pub fn port(&self) -> Option<Port> {
         if !self.listen_all_ips {
             for peer in &self.peers {
-                if peer.port.is_some() && peer.port.as_ref().unwrap().value() != 0 {
-                    return peer.port.clone();
-                }
-                if peer.dynamic_port.is_some() && peer.dynamic_port.as_ref().unwrap().value() != 0 {
-                    return peer.dynamic_port.clone();
+                if let Some(p) = first_non_zero_port(&peer.port, &peer.dynamic_port) {
+                    return Some(p);
                 }
             }
             return None;
         }
 
-        if self.port.is_some() && self.port.as_ref().unwrap().value() != 0 {
-            return self.port.clone();
-        }
-        if self.dynamic_port.is_some() && self.dynamic_port.as_ref().unwrap().value() != 0 {
-            return self.dynamic_port.clone();
-        }
-
-        None
+        first_non_zero_port(&self.port, &self.dynamic_port)
     }
 
     pub fn hostname(&self) -> Option<HostName> {
@@ -125,7 +130,9 @@ impl Tcp {
         }
 
         for peer in &self.peers {
-            if peer.enabled_and_active {
+            if peer.enabled_and_active
+                && first_non_zero_port(&peer.port, &peer.dynamic_port).is_some()
+            {
                 return Some(peer.hostname.clone());
             }
         }
@@ -174,14 +181,54 @@ impl InstanceInfo {
 #[cfg(test)]
 mod tests {
     use crate::{
-        platform::{InstanceInfo, Tcp},
+        platform::{first_non_zero_port, InstanceInfo, Tcp},
         types::{InstanceName, Port},
     };
+
+    #[test]
+    fn test_first_non_zero_port() {
+        // both ports ar non-zero => returns first port
+        assert_eq!(
+            first_non_zero_port(&Some(Port::from(1433)), &Some(Port::from(5000))),
+            Some(Port::from(1433))
+        );
+
+        // first port is zero, second is non-zero => returns second port
+        assert_eq!(
+            first_non_zero_port(&Some(Port::from(0)), &Some(Port::from(5000))),
+            Some(Port::from(5000))
+        );
+        // both are zero => returns None
+        assert_eq!(
+            first_non_zero_port(&Some(Port::from(0)), &Some(Port::from(0))),
+            None
+        );
+
+        // first port is non-zero, second is None => returns first
+        assert_eq!(
+            first_non_zero_port(&Some(Port::from(1433)), &None),
+            Some(Port::from(1433))
+        );
+        // first port is None, second is non-zero => returns second
+        assert_eq!(
+            first_non_zero_port(&None, &Some(Port::from(5000))),
+            Some(Port::from(5000))
+        );
+
+        // first port is zero, second is None => returns None
+        assert_eq!(first_non_zero_port(&Some(Port::from(0)), &None), None);
+        // first is None, second is zero => returns None
+        assert_eq!(first_non_zero_port(&None, &Some(Port::from(0))), None);
+
+        // both are None => returns None
+        assert_eq!(first_non_zero_port(&None, &None), None);
+    }
 
     #[test]
     fn test_instance_final_port() {
         let make_i = |port: Option<u16>, dynamic_port: Option<u16>| InstanceInfo {
             name: InstanceName::from("doesn't-matter".to_owned()),
+            cluster_name: None,
             shared_memory: false,
             pipe: None,
             tcp: Some(Tcp {
@@ -221,6 +268,8 @@ mod tests {
 #[cfg(windows)]
 pub mod odbc {
     use super::Block;
+    use crate::config::ms_sql::{AuthType, Authentication, Endpoint};
+    use crate::types::ClusterName;
     use anyhow::Result;
     use odbc_api::{
         buffers::{ColumnarBuffer, TextColumn, TextRowSet},
@@ -260,24 +309,75 @@ pub mod odbc {
     }
 
     /// creates a local connection string for the ODBC driver
-    /// always SSPI and Trusted connection
+    /// always SSPI = Trusted connection, but TrustServerCertificate depends
     pub fn make_connection_string(
         hostname: Option<&HostName>,
+        cluster_name: Option<&ClusterName>,
         instance: &InstanceName,
         database: Option<&str>,
         driver: Option<&str>,
+        endpoint: &Endpoint,
     ) -> String {
+        let server = match cluster_name {
+            Some(c) => c.to_string(),
+            None => hostname
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "(local)".to_string()),
+        };
         format!(
-            "Driver={{{}}};SERVER={}{};Database={};Integrated Security=SSPI;Trusted_Connection=yes;",
+            "Driver={{{}}};SERVER={}{};Database={};{};Encrypt=yes;TrustServerCertificate={};",
             driver.unwrap_or(&ODBC_DRIVER.clone()),
-            hostname.map(|h| h.to_string()).unwrap_or("(local)".to_string()),
+            server,
             if instance.to_string().to_uppercase() == *"MSSQLSERVER" {
                 "".to_string()
             } else {
                 format!("\\{}", instance)
             },
-            database.unwrap_or("master")
+            database.unwrap_or("master"),
+            make_connection_sub_string(endpoint.auth()),
+            if endpoint.conn().trust_server_certificate() {
+                "yes"
+            } else {
+                "no"
+            }
         )
+    }
+
+    fn make_connection_sub_string(auth: &Authentication) -> String {
+        match auth.auth_type() {
+            AuthType::Windows | AuthType::Integrated => {
+                log::info!("Connection substring {:#?}", auth);
+                "Integrated Security=SSPI;Trusted_Connection=yes".to_string()
+            }
+            AuthType::SqlServer => {
+                log::info!("Connection substring {:#?}", auth);
+                format!(
+                    "UID={};PWD={}",
+                    auth.username(),
+                    auth.password().map(|s| s.as_str()).unwrap_or_default()
+                )
+            }
+            AuthType::Token => format!(
+                "AccessToken={}",
+                auth.access_token().map(|s| s.as_str()).unwrap_or_default()
+            ),
+            AuthType::Undefined => "Integrated Security=SSPI;Trusted_Connection=yes".to_string(),
+        }
+    }
+
+    fn redact_sensitive_key(s: &str, key: &str) -> String {
+        let Some((before, after)) = s.split_once(key) else {
+            return s.to_string();
+        };
+        match after.split_once(';') {
+            Some((_, rest)) => format!("{before}{key}***;{rest}"),
+            None => format!("{before}{key}***"),
+        }
+    }
+
+    fn redact_connection_string(s: &str) -> String {
+        let s = redact_sensitive_key(s, "PWD=");
+        redact_sensitive_key(&s, "AccessToken=")
     }
 
     type BufferType = ColumnarBuffer<TextColumn<u8>>;
@@ -290,7 +390,10 @@ pub mod odbc {
     ) -> Result<Vec<Block>> {
         let env = Environment::new()?;
 
-        log::info!("Connecting with string {}", connection_string);
+        log::info!(
+            "Connecting with string {}",
+            redact_connection_string(connection_string)
+        );
 
         let conn = env.connect_with_connection_string(
             connection_string,
@@ -337,46 +440,128 @@ pub mod odbc {
         let mut rows: Vec<Vec<String>> = Vec::new();
         for row in 0..batch.num_rows() {
             let row: Vec<String> = (0..batch.num_cols())
-                .map(|col_index| {
-                    batch
-                        .at_as_str(col_index, row)
-                        .unwrap_or_default()
-                        .unwrap_or_default()
-                        .to_string()
-                })
+                .map(|col_index| get_batch_field(batch, col_index, row))
                 .collect();
             rows.push(row);
         }
         rows
     }
 
+    pub fn get_batch_field(batch: &BufferType, col_index: usize, row: usize) -> String {
+        if let Ok(some) = batch.at_as_str(col_index, row) {
+            return some.unwrap_or_default().to_string();
+        }
+
+        // can't decode utf8 -> try 1252
+        // TODO(sk): get real encoding of database and use corresponding encoding
+        if let Some(some_bin) = batch.at(col_index, row) {
+            let (val, _, _) = encoding_rs::WINDOWS_1252.decode(some_bin);
+            log::trace!("*** WINDOWS_1252 decode {} @ {}", val, col_index);
+            val.to_string()
+        } else {
+            log::info!("*** can't decode {} binary is absent too", col_index);
+            "<malformed>".to_string()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
+        use crate::config::ms_sql::{Authentication, Connection, Endpoint};
+        use crate::config::yaml::test_tools::create_yaml;
         use crate::platform::odbc::{self, ODBC_DRIVER};
-        use crate::types::{HostName, InstanceName};
+        use crate::types::{ClusterName, HostName, InstanceName};
+        use yaml_rust2::YamlLoader;
+
+        fn make_endpoint(trust_server_certificate: bool) -> Endpoint {
+            let y = create_yaml(&format!(
+                "connection:\n  trust_server_certificate: {} ",
+                if trust_server_certificate {
+                    "yes"
+                } else {
+                    "no"
+                }
+            ));
+            let conn = Connection::from_yaml(&y, None).unwrap_or_default().unwrap();
+            Endpoint::new(&Authentication::default(), &conn)
+        }
 
         #[test]
         fn test_make_connection_string() {
             assert_eq!( odbc::make_connection_string(
                 None,
+                None,
                 &InstanceName::from("SQLEXPRESS_NAME"),
                 None,
-                None),
-                format!("Driver={{{}}};SERVER=(local)\\SQLEXPRESS_NAME;Database=master;Integrated Security=SSPI;Trusted_Connection=yes;", ODBC_DRIVER.clone()));
+                None, &make_endpoint(false)),
+                format!("Driver={{{}}};SERVER=(local)\\SQLEXPRESS_NAME;Database=master;Integrated Security=SSPI;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=no;", ODBC_DRIVER.clone()));
+            let auth_str = "authentication:\n  username: x\n  password: p\n  type: sql_server";
+            let a =
+                Authentication::from_yaml(&YamlLoader::load_from_str(auth_str).unwrap()[0].clone())
+                    .unwrap();
             assert_eq!(
                 odbc::make_connection_string(
                     Some(&HostName::from("host".to_string())),
+                    None,
                     &InstanceName::from("Instance"),
                     Some("db"),
-                    Some("driver")),
-                "Driver={driver};SERVER=host\\Instance;Database=db;Integrated Security=SSPI;Trusted_Connection=yes;"
+                    Some("driver"),
+                    &Endpoint::new(&a, &Connection::default())
+                ),
+                "Driver={driver};SERVER=host\\Instance;Database=db;UID=x;PWD=p;Encrypt=yes;TrustServerCertificate=yes;"
+            );
+            assert_eq!(
+                odbc::make_connection_string(
+                    Some(&HostName::from("host".to_string())),
+                    None,
+                    &InstanceName::from("Instance"),
+                    Some("db"),
+                    Some("driver"),
+                    &make_endpoint(true)
+                ),
+                "Driver={driver};SERVER=host\\Instance;Database=db;Integrated Security=SSPI;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes;"
+            );
+            assert_eq!(
+                odbc::make_connection_string(
+                    Some(&HostName::from("host".to_string())),
+                    Some(&ClusterName::from("cluster".to_string())),
+                    &InstanceName::from("Instance"),
+                    Some("db"),
+                    Some("driver"),
+                    &make_endpoint(true)
+                ),
+                "Driver={driver};SERVER=cluster\\Instance;Database=db;Integrated Security=SSPI;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes;"
             );
             assert_eq!( odbc::make_connection_string(
                 Some(&HostName::from("host".to_string())),
+                None,
                 &InstanceName::from("mssqlserver"),
                     None,
-                    None),
-                    format!("Driver={{{}}};SERVER=host;Database=master;Integrated Security=SSPI;Trusted_Connection=yes;", ODBC_DRIVER.clone()));
+                    None, &make_endpoint(false)),
+                    format!("Driver={{{}}};SERVER=host;Database=master;Integrated Security=SSPI;Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=no;", ODBC_DRIVER.clone()));
+        }
+
+        #[test]
+        fn test_redact_connection_string() {
+            assert_eq!(
+                super::redact_connection_string("Driver={drv};PWD=secret;Server=host;"),
+                "Driver={drv};PWD=***;Server=host;"
+            );
+            assert_eq!(
+                super::redact_connection_string("AccessToken=tok123;Server=host;"),
+                "AccessToken=***;Server=host;"
+            );
+            assert_eq!(
+                super::redact_connection_string("PWD=p;AccessToken=t;X=1;"),
+                "PWD=***;AccessToken=***;X=1;"
+            );
+            assert_eq!(
+                super::redact_connection_string("Driver={drv};Integrated Security=SSPI;"),
+                "Driver={drv};Integrated Security=SSPI;"
+            );
+            assert_eq!(
+                super::redact_connection_string("PWD=trailing_no_semi"),
+                "PWD=***"
+            );
         }
     }
 }
@@ -384,7 +569,7 @@ pub mod odbc {
 #[cfg(windows)]
 pub mod registry {
     use super::{InstanceInfo, NamedPipe, Tcp, TcpPoint};
-    use crate::types::{HostName, InstanceName, Port};
+    use crate::types::{ClusterName, HostName, InstanceName, Port};
     use std::collections::HashMap;
     use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
     const MS_SQL_DEFAULT_BRANCH_LOCATION: &str = r"SOFTWARE\";
@@ -423,17 +608,22 @@ pub mod registry {
 
         names_map
             .iter()
-            .filter_map(|x| get_transport(sql_key, x.0, x.1))
+            .map(|x| instance_info(sql_key, x.0, x.1))
             .collect::<Vec<InstanceInfo>>()
+    }
+
+    fn open_subkey(sub_key: impl AsRef<str>) -> Option<RegKey> {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                sub_key.as_ref(),
+                winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY,
+            )
+            .ok()
     }
 
     fn get_shared_memory(sql_key: &str, key_name: &str) -> bool {
         let instance_sm_key = format!(r"{}{}\MSSQLServer\SuperSocketNetLib\Sm", sql_key, key_name);
-        let root_key = RegKey::predef(HKEY_LOCAL_MACHINE);
-        if let Ok(key) = root_key.open_subkey_with_flags(
-            instance_sm_key,
-            winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY,
-        ) {
+        if let Some(key) = open_subkey(instance_sm_key) {
             key.get_value::<u32, _>("Enabled").unwrap_or_default() != 0
         } else {
             false
@@ -443,11 +633,7 @@ pub mod registry {
     fn get_pipe(sql_key: &str, key_name: &str) -> Option<String> {
         let instance_pipe_key =
             format!(r"{}{}\MSSQLServer\SuperSocketNetLib\Np", sql_key, key_name);
-        let root_key = RegKey::predef(HKEY_LOCAL_MACHINE);
-        if let Ok(key) = root_key.open_subkey_with_flags(
-            instance_pipe_key,
-            winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY,
-        ) {
+        if let Some(key) = open_subkey(instance_pipe_key) {
             let pipe_enabled: u32 = key.get_value("Enabled").unwrap_or_default();
             if pipe_enabled != 0 {
                 key.get_value("PipeName").ok()
@@ -455,6 +641,29 @@ pub mod registry {
                 None
             }
         } else {
+            None
+        }
+    }
+
+    fn cluster_name(sql_key: &str, key_name: &str) -> Option<ClusterName> {
+        let cluster_key = format!(r"{}{}\Cluster", sql_key, key_name);
+        if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+            &cluster_key,
+            winreg::enums::KEY_READ | winreg::enums::KEY_WOW64_64KEY,
+        ) {
+            let value: Option<String> = key.get_value("ClusterName").ok();
+            log::info!(
+                "Read cluster name {:?} instance '{}' from registry",
+                value,
+                key_name
+            );
+            value.map(ClusterName::from)
+        } else {
+            log::trace!(
+                "Can't open cluster key {} instance '{}' from registry",
+                cluster_key,
+                key_name
+            );
             None
         }
     }
@@ -539,18 +748,19 @@ pub mod registry {
         .collect()
     }
 
-    fn get_transport(
+    /// Ctor
+    fn instance_info(
         sql_key: &str,
         instance_name: &str,
         registry_instance_name: &str,
-    ) -> Option<InstanceInfo> {
-        let x = InstanceInfo {
-            name: InstanceName::from(instance_name.to_owned()),
+    ) -> InstanceInfo {
+        InstanceInfo {
+            name: InstanceName::from(instance_name),
+            cluster_name: cluster_name(sql_key, registry_instance_name),
             shared_memory: get_shared_memory(sql_key, registry_instance_name),
             pipe: get_pipe(sql_key, registry_instance_name).map(NamedPipe),
             tcp: get_tcp(sql_key, registry_instance_name),
-        };
-        Some(x)
+        }
     }
 
     #[cfg(test)]
@@ -622,5 +832,133 @@ pub mod registry {
         fn test_get_instances() {
             assert!(get_instances(None).is_empty());
         }
+    }
+}
+
+/// Finds running MS SQL Server instances via the Windows Service Control Manager.
+///
+/// Enumerates all active Win32 services and returns the instance name for every
+/// service whose name is `MSSQLSERVER` (default instance) or `MSSQL$<NAME>`
+/// (named instance).  Only services in the `Running` state are included.
+#[cfg(windows)]
+pub mod processes {
+    use std::mem;
+    use std::ptr::null;
+    use winapi::um::winsvc::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
+    };
+
+    const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+    const SC_ENUM_PROCESS_INFO: u32 = 0;
+    const SERVICE_WIN32: u32 = 0x0030; // OWN_PROCESS | SHARE_PROCESS
+    const SERVICE_ACTIVE: u32 = 0x0001;
+    const SERVICE_RUNNING: u32 = 0x0004;
+
+    pub fn find_running_instances() -> Vec<String> {
+        unsafe {
+            let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE);
+            if scm.is_null() {
+                log::error!(
+                    "OpenSCManagerW failed: {:?}",
+                    std::io::Error::last_os_error()
+                );
+                return vec![];
+            }
+
+            let instances = enum_mssql_services(scm);
+            CloseServiceHandle(scm);
+            instances
+        }
+    }
+
+    unsafe fn enum_mssql_services(scm: winapi::um::winsvc::SC_HANDLE) -> Vec<String> {
+        let mut bytes_needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut resume: u32 = 0;
+
+        let enum_services =
+            |ptr: *mut u8, size: u32, bytes_needed: &mut u32, count: &mut u32, resume: &mut u32| {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_ACTIVE,
+                    ptr,
+                    size,
+                    bytes_needed,
+                    count,
+                    resume,
+                    null(),
+                )
+            };
+
+        enum_services(
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+        );
+
+        if bytes_needed == 0 {
+            log::debug!("No active Win32 services found");
+            return vec![];
+        }
+
+        let stride = mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        let n_elems = (bytes_needed as usize).div_ceil(stride);
+        let mut buf: Vec<ENUM_SERVICE_STATUS_PROCESSW> =
+            (0..n_elems).map(|_| mem::zeroed()).collect();
+        let buf_bytes = (buf.len() * stride) as u32;
+        resume = 0;
+
+        let ok = enum_services(
+            buf.as_mut_ptr() as *mut u8,
+            buf_bytes,
+            &mut bytes_needed,
+            &mut count,
+            &mut resume,
+        );
+
+        if ok == 0 {
+            log::error!(
+                "EnumServicesStatusExW failed: {:?}",
+                std::io::Error::last_os_error()
+            );
+            return vec![];
+        }
+
+        buf.into_iter()
+            .take(count as usize)
+            .filter_map(|entry| {
+                if entry.ServiceStatusProcess.dwCurrentState != SERVICE_RUNNING {
+                    return None;
+                }
+                instance_from_service_name(wide_ptr_to_string(entry.lpServiceName))
+            })
+            .collect()
+    }
+
+    fn instance_from_service_name(name: String) -> Option<String> {
+        let upper = name.to_uppercase();
+        if upper == "MSSQLSERVER" {
+            return Some(upper);
+        }
+        upper
+            .strip_prefix("MSSQL$")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            log::warn!("Null service name pointer");
+            return String::new();
+        }
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     }
 }

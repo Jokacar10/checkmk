@@ -2,11 +2,21 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+from collections.abc import Generator
+
 import pytest
 
-from cmk.gui.form_specs.private import DictionaryExtended, not_empty
-from cmk.gui.form_specs.vue import FormSpecValidationError, RawFrontendData
-from cmk.gui.form_specs.vue.visitors import SingleChoiceVisitor
+from cmk.events.notify_types import (
+    NotificationParameterGeneralInfos,
+    NotificationParameterID,
+    NotificationParameterItem,
+)
+from cmk.gui.form_specs import FormSpecValidationError, RawFrontendData
+from cmk.gui.form_specs.unstable import not_empty
+from cmk.gui.form_specs.visitors.single_choice import SingleChoiceVisitor
+from cmk.gui.logged_in import user
+from cmk.gui.permissions import declare_permission, permission_registry
 from cmk.gui.valuespec import Dictionary as ValueSpecDictionary
 from cmk.gui.watolib.notification_parameter import (
     get_list_of_notification_parameter,
@@ -17,6 +27,7 @@ from cmk.gui.watolib.notification_parameter import (
 )
 from cmk.gui.watolib.notification_parameter._utils import NotificationParameterDescription
 from cmk.gui.watolib.notifications import NotificationParameterConfigFile
+from cmk.rulesets.internal.form_specs import DictionaryExtended
 from cmk.rulesets.v1 import Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
@@ -25,15 +36,11 @@ from cmk.rulesets.v1.form_specs import (
     SingleChoiceElement,
     String,
 )
-from cmk.utils.notify_types import (
-    NotificationParameterGeneralInfos,
-    NotificationParameterID,
-    NotificationParameterItem,
-)
+from tests.testlib.common.utils import reset_registries
 
 
 def spec() -> ValueSpecDictionary:
-    raise NotImplementedError()
+    raise NotImplementedError
 
 
 def form_spec() -> DictionaryExtended:
@@ -60,7 +67,7 @@ def form_spec() -> DictionaryExtended:
 
 
 @pytest.fixture(name="registry")
-def _registry() -> NotificationParameterRegistry:
+def _registry() -> Generator[NotificationParameterRegistry]:
     registry = NotificationParameterRegistry()
     registry.register(
         NotificationParameter(
@@ -70,10 +77,18 @@ def _registry() -> NotificationParameterRegistry:
         )
     )
 
-    return registry
+    with reset_registries([permission_registry]):
+        declare_permission(
+            "notification_plugin.dummy_params",
+            "Use Dummy Notification Parameters",
+            "Allows the user to create and edit notification parameters of type Dummy.",
+            defaults=["admin", "user"],
+        )
+        yield registry
 
 
 @pytest.mark.usefixtures("request_context")
+@pytest.mark.usefixtures("with_admin_login")
 def test_save_notification_params(registry: NotificationParameterRegistry) -> None:
     # WHEN
     save_return = save_notification_parameter(
@@ -86,6 +101,7 @@ def test_save_notification_params(registry: NotificationParameterRegistry) -> No
             }
         ),
         object_id=None,
+        user=user,
         pprint_value=False,
     )
 
@@ -98,6 +114,7 @@ def test_save_notification_params(registry: NotificationParameterRegistry) -> No
 
 
 @pytest.mark.usefixtures("request_context")
+@pytest.mark.usefixtures("with_admin_login")
 @pytest.mark.parametrize(
     "params",
     [
@@ -139,10 +156,12 @@ def test_validation_on_saving_notification_params(
             "dummy_params",
             params,
             object_id=None,
+            user=user,
             pprint_value=False,
         )
 
 
+@pytest.mark.usefixtures("with_admin_login", "registry")
 def test_get_list_of_notification_parameter() -> None:
     # GIVEN
     NotificationParameterConfigFile().save(
@@ -160,7 +179,7 @@ def test_get_list_of_notification_parameter() -> None:
     )
 
     # WHEN
-    params = get_list_of_notification_parameter("dummy_params")
+    params = get_list_of_notification_parameter("dummy_params", user)
 
     # THEN
     assert len(params) == 1
@@ -168,7 +187,7 @@ def test_get_list_of_notification_parameter() -> None:
     assert params[0].description == "foo"
 
 
-@pytest.mark.usefixtures("request_context")
+@pytest.mark.usefixtures("request_context", "with_admin_login")
 def test_get_notification_parameter(registry: NotificationParameterRegistry) -> None:
     # GIVEN
     NotificationParameterConfigFile().save(
@@ -186,7 +205,7 @@ def test_get_notification_parameter(registry: NotificationParameterRegistry) -> 
     )
 
     # WHEN
-    param = get_notification_parameter(registry, NotificationParameterID("some-id"))
+    param = get_notification_parameter(registry, NotificationParameterID("some-id"), user)
 
     # THEN
     assert param.description == "foo"
@@ -195,14 +214,15 @@ def test_get_notification_parameter(registry: NotificationParameterRegistry) -> 
     assert param.data["parameter_properties"]["method_parameters"]["test_param"] == "bar"
 
 
+@pytest.mark.usefixtures("with_admin_login")
 def test_get_notification_parameter_throws_keyerror(
     registry: NotificationParameterRegistry,
 ) -> None:
     with pytest.raises(KeyError):
-        get_notification_parameter(registry, NotificationParameterID("some-id"))
+        get_notification_parameter(registry, NotificationParameterID("some-id"), user)
 
 
-@pytest.mark.usefixtures("request_context")
+@pytest.mark.usefixtures("request_context", "with_admin_login")
 def test_get_notification_parameter_doesnt_just_return_from_disk(
     registry: NotificationParameterRegistry,
 ) -> None:
@@ -225,7 +245,7 @@ def test_get_notification_parameter_doesnt_just_return_from_disk(
     )
 
     # WHEN
-    data = get_notification_parameter(registry, NotificationParameterID("some-id")).data
+    data = get_notification_parameter(registry, NotificationParameterID("some-id"), user).data
 
     # THEN
     # Ignore is needed because every plugin model has different keys (and not "select_param")

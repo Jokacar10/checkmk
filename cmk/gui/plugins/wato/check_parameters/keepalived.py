@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState, TextInput
 
 
-def _parameter_valuespec_keepalived():
+def _parameter_valuespec_keepalived() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -59,7 +59,7 @@ rulespec_registry.register(
         check_group_name="keepalived",
         group=RulespecGroupCheckParametersApplications,
         item_spec=lambda: TextInput(
-            title=_("VRRP Instance"),
+            title=_("VRRP instance"),
         ),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_keepalived,

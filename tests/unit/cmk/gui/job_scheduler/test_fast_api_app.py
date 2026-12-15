@@ -3,14 +3,18 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import logging
 import threading
 from collections import Counter
+from http import HTTPStatus
+from typing import override
 
 from fastapi.testclient import TestClient
 
 import cmk.ccc.resulttype as result
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     BackgroundJob,
     BackgroundProcessInterface,
     HealthResponse,
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 class DummyExecutor(JobExecutor):
     def __init__(self, logger: logging.Logger) -> None: ...
 
+    @override
     def start(
         self,
         type_id: str,
@@ -49,17 +54,21 @@ class DummyExecutor(JobExecutor):
     ) -> result.Result[None, StartupError]:
         return result.OK(None)
 
+    @override
     def terminate(self, job_id: str) -> result.Result[None, StartupError]:
         return result.OK(None)
 
+    @override
     def is_alive(self, job_id: str) -> result.Result[bool, StartupError]:
         return result.OK(True)
 
+    @override
     def all_running_jobs(self) -> dict[str, int]:
         return {
             "job_id": 42,
         }
 
+    @override
     def job_executions(self) -> dict[str, int]:
         return {
             "job_1": 1,
@@ -72,10 +81,12 @@ class HelloJob(BackgroundJob):
     on_scheduler_start_called = False
 
     @classmethod
+    @override
     def gui_title(cls) -> str:
         return "Hello Job"
 
     @classmethod
+    @override
     def on_scheduler_start(cls, executor: JobExecutor, *, debug: bool) -> None:
         HelloJob.on_scheduler_start_called = True
 
@@ -85,6 +96,7 @@ class DummyThread(threading.Thread):
         super().__init__()
         self._is_stopped = is_stopped
 
+    @override
     def is_alive(self) -> bool:
         return not self._is_stopped
 
@@ -157,7 +169,7 @@ def test_start() -> None:
             ).model_dump(mode="json"),
         )
 
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     assert StartResponse.model_validate(resp.json()).success is True
 
 
@@ -167,7 +179,7 @@ def test_terminate() -> None:
             "terminate", json=TerminateRequest(job_id="test").model_dump(mode="json")
         )
 
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     assert resp.text == "null"
 
 
@@ -175,7 +187,7 @@ def test_is_alive() -> None:
     with _get_test_client(loaded_at=1337) as client:
         resp = client.post("is_alive", json=IsAliveRequest(job_id="test").model_dump(mode="json"))
 
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     assert IsAliveResponse.model_validate(resp.json()).is_alive is True
 
 
@@ -183,7 +195,7 @@ def test_health_check() -> None:
     with _get_test_client(loaded_at=(loaded_at := 1337)) as client:
         resp = client.get("health")
 
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     response = HealthResponse.model_validate(resp.json())
     assert response.loaded_at == loaded_at
     assert response.process == ProcessHealth(
@@ -210,5 +222,5 @@ def test_reset_scheduling() -> None:
     with _get_test_client(loaded_at=1337) as client:
         resp = client.post("reset_scheduling", json={"job_id": "foo_bar"})
 
-    assert resp.status_code == 200
+    assert resp.status_code == HTTPStatus.OK
     assert resp.text == "null"

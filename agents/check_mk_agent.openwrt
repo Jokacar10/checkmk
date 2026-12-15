@@ -371,7 +371,7 @@ section_cpu() {
 
 section_checkmk() {
     echo "<<<check_mk>>>"
-    echo "Version: 2.5.0b1"
+    echo "Version: 3.0.0-beta.1"
     echo "AgentOS: openwrt"
     echo "Hostname: $(cat /proc/sys/kernel/hostname)"
 
@@ -490,7 +490,7 @@ section_mounts() {
     # call statfs()). If this lasts more then 2 seconds we
     # consider it as hanging. We need waitmax.
     if inpath waitmax; then
-        STAT_VERSION=$(stat --version | head -1 | cut -d" " -f4)
+        STAT_VERSION=$(stat --version 2>/dev/null | head -1 | cut -d" " -f4)
         STAT_BROKE="5.3.0"
 
         echo '<<<nfsmounts>>>'
@@ -561,13 +561,19 @@ section_lnx_if() {
 
     echo '<<<lnx_if:sep(58)>>>'
     sed 1,2d /proc/net/dev
-    if inpath ethtool; then
-        sed -e 1,2d /proc/net/dev | cut -d':' -f1 | sort | while read -r eth; do
-            echo "[${eth}]"
+    sed -e 1,2d /proc/net/dev | cut -d':' -f1 | sort | while read -r eth; do
+        echo "[${eth}]"
+        if inpath ethtool; then
             ethtool "${eth}" | grep -E '(Speed|Duplex|Link detected|Auto-negotiation):'
-            echo "Address: $(cat "/sys/class/net/${eth}/address")"
-        done
-    fi
+        else
+            speed=$(cat "/sys/class/net/${eth}/speed" 2>/dev/null)
+            if [ -n "${speed}" ] && [ "${speed}" -ge 0 ]; then
+                echo "Speed: ${speed}Mb/s"
+            fi
+        fi
+        echo "Address: $(cat "/sys/class/net/${eth}/address")"
+    done
+
 }
 
 # Current state of bonding interfaces
@@ -575,7 +581,7 @@ section_bonding_interfaces() {
     (
         cd /proc/net/bonding 2>/dev/null || return
         echo '<<<lnx_bonding:sep(58)>>>'
-        head -v -n 1000 ./*
+        [ -n "$(ls)" ] && head -v -n 1000 ./*
     )
 }
 
@@ -927,18 +933,31 @@ section_nullmailer() {
 }
 
 section_omd_status() {
-    if inpath omd; then
-        # 60 is _probably_ the agents polling interval. Why would you use that??
-        _run_cached_internal "omd_status" 60 60 180 120 "echo '<<<omd_status>>>'; ${ROOT_OR_SUDO} omd status --bare || true"
-    fi
+    inpath omd || return
+
+    # 60 is _probably_ the agents polling interval. Why would you use that??
+    _run_cached_internal "omd_status" 60 60 180 120 "echo '<<<omd_status>>>'; ${ROOT_OR_SUDO} omd status --bare || true"
 }
 
 section_omd() {
+    inpath omd || return
+
+    # list of monitoring scripts not to be executed here
+    ignorelist="cmk-monitor-core cmk-monitor-mkbackup"
+
     for sitedir in /omd/sites/*; do
         site_version="$(basename "$(realpath "${sitedir}/version")")"
         site=${sitedir#/omd/sites/}
-        for topic in "broker" "mknotifyd" "apache" "diskusage"; do
-            sudo_or_su "${site}" "/omd/versions/${site_version}/bin/cmk-monitor-${topic}"
+
+        # We want to dynamically pick up all monitoring scripts instead of whitelisting the allowed scripts
+        # If a new script is added, it should be available without having to re-deploy the agent
+        scripts=$(find -L "/omd/versions/${site_version}/bin" -type f -user "root" -executable -name "cmk-monitor-*")
+        for script in ${scripts}; do
+            script_name=$(basename "${script}")
+            if echo "$ignorelist" | grep -qw "$script_name"; then
+                continue
+            fi
+            sudo_or_su "${site}" "${script}"
         done
     done
 
@@ -963,6 +982,9 @@ section_omd() {
         number=${number%.*}
         echo "${version};${number};${edition};${demo}"
     done
+
+    # Stop now if there are no sites. Otherwise the host would be mislabelled with "cmk/check_mk_server:yes"
+    { [ -d /omd/sites/ ] && [ -n "$(ls -A /omd/sites/)" ]; } || return 0
     echo '[sites]'
     echo 'site;used_version;autostart'
     for sitedir in /omd/sites/*; do
@@ -1012,7 +1034,12 @@ section_job() {
         # read file names from stdin and write like `head -n -0 -v file`
         while read -r file; do
             printf "==> %s <==\n" "${file##./}"
-            cat "${file}"
+            # Job files are written by the user that ran the job, so their content is not
+            # trusted: a line the server reads as a section, piggyback or job marker would
+            # let that user inject into the agent output (CMK-38538). Escaping the leading
+            # token keeps such a line plain data. Leading blanks are covered as well, since
+            # the server strips them before it looks for the "==>" record separator.
+            sed -e 's/^[[:space:]]*<<</\\&/' -e 's/^[[:space:]]*==>/\\&/' "${file}"
         done
     }
 
@@ -1219,7 +1246,8 @@ _run_cached_internal() {
     # maximum cache livetime in seconds
 
     OUTPUT_TIMEOUT="${4}"
-    # threshold in seconds for how long the cache file will be output (regardless of whether it is outdated)
+    # DEPRECATED: Previously gated sync output by cache age. Now unused — cache is always output
+    # with a cached() annotation, letting the server decide on staleness. Retained for API compatibility.
 
     CREATION_TIMEOUT="${5}"
     # threshold in seconds for how long the process is allowed to be running before it is killed (see below for details)
@@ -1243,8 +1271,8 @@ HERE
     MTIME="$(get_file_mtime "${CACHEFILE}" 2>/dev/null)" || MTIME=0
 
     if ${MK_RUN_SYNC_PARTS}; then
-        if [ -s "${CACHEFILE}" ] && [ $((NOW - MTIME)) -le "${OUTPUT_TIMEOUT}" ]; then
-            # Output the file (if it is not too outdated)
+        if [ -s "${CACHEFILE}" ]; then
+            # Output the file (the cached annotation tells the server how old it is)
             CACHE_INFO="cached(${MTIME},${MAXAGE})"
             # prefix or insert cache info, unless already present.
             # WATCH OUT: AIX does not allow us to pass this as a single '-e' option!
@@ -1293,7 +1321,7 @@ HERE
         }
 
         # Time to refresh cache file and new job not yet running?
-        if [ $((NOW - MTIME)) -gt "${REFRESH_INTERVAL}" ] && [ ! -e "$(_cfile_in_use)" ]; then
+        if [ $((NOW - MTIME)) -ge "${REFRESH_INTERVAL}" ] && [ ! -e "$(_cfile_in_use)" ]; then
             # Start it. If the command fails the output is thrown away
             cat <<HERE | nohup "${CURRENT_SHELL}" >/dev/null 2>&1 &
                 eval '${MK_DEFINE_LOG_SECTION_TIME}'
@@ -1471,7 +1499,7 @@ run_mrpe() {
     shift
 
     PLUGIN="${1%% *}"
-    OUTPUT="$(eval "${MK_DEFINE_LOG_SECTION_TIME}; _log_section_time $*")"
+    OUTPUT="$(eval "${MK_DEFINE_LOG_SECTION_TIME}; _log_section_time $*" </dev/null)"
     STATUS="$?"
 
     printf "<<<mrpe>>>\n"

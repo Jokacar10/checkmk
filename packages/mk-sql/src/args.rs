@@ -7,7 +7,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Default)]
-#[command(about = "Check SQL plugin.", version = version::VERSION)]
+#[command(name = "mk-sql", about = "Check SQL plugin.", version = version::VERSION)]
 pub struct Args {
     /// Enable verbose output. Use once (-v) for logging level DEBUG and twice (-vv) for logging
     /// level TRACE.
@@ -47,6 +47,12 @@ pub struct Args {
 
     #[arg(long)]
     pub detect_only: bool,
+
+    /// List running MS SQL Server instances discovered via Windows services and exit.
+    /// No config file required.
+    #[cfg(windows)]
+    #[arg(long)]
+    pub active_instances: bool,
 }
 
 impl Args {

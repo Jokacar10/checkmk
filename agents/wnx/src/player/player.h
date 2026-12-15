@@ -21,7 +21,6 @@
 
 namespace cma::player {
 constexpr int kMaxPluginsToExec = 32;
-inline bool SendDataThroughCarrier() {}
 
 // unit to execute one or more executables
 // async
@@ -151,7 +150,9 @@ public:
         DWORD read_in_fact = 0;
         auto count = static_cast<DWORD>(Count);
         auto result = ::ReadFile(h, read_buffer, count, &read_in_fact, nullptr);
-        if (!result) false;
+        if (!result) {
+            return false;
+        }
 
         if (buf_size + read_in_fact != Buf.size()) {
             Buf.resize(buf_size + read_in_fact);
@@ -370,7 +371,7 @@ private:
     friend class PlayerTest;
     FRIEND_TEST(PlayerTest, All);
     FRIEND_TEST(PlayerTest, Extensions);
-    FRIEND_TEST(PlayerTest, RealLifeInventory_Simulation);
+    FRIEND_TEST(PlayerTest, PowerShellPlugin_Simulation);
     FRIEND_TEST(v, StartStop);
 #endif
 };

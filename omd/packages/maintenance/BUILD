@@ -1,11 +1,12 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink", "strip_prefix")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
 
 exports_files(["skel.permissions"])
 
 pkg_files(
     name = "bin_pkg",
     srcs = [
+        "cmk-monitor-diskusage",
         "logrotate",
     ],
     attributes = pkg_attributes(
@@ -18,7 +19,7 @@ pkg_files(
 pkg_files(
     name = "bin_diskspace_pkg",
     srcs = [
-        "diskspace.py",
+        ":diskspace_py",
     ],
     attributes = pkg_attributes(
         mode = "0755",
@@ -43,6 +44,12 @@ pkg_files(
 )
 
 pkg_mkdirs(
+    name = "skel_cache",
+    dirs = ["skel/.cache"],
+    tags = ["manual"],
+)
+
+pkg_mkdirs(
     name = "skel_diskspace",
     dirs = ["skel/local/share/diskspace"],
     tags = ["manual"],
@@ -61,9 +68,28 @@ pkg_tar(
         ":bin_diskspace_pkg",
         ":bin_pkg",
         ":skel",
+        ":skel_cache",
         ":skel_crontab",
         ":skel_diskspace",
     ],
+    stamp = 1,
     tags = ["manual"],
     visibility = ["//omd:__pkg__"],
+)
+
+py_library(
+    name = "diskspace_py",
+    srcs = [
+        "diskspace.py",
+    ],
+    deps = [
+        "//cmk/diskspace",
+        "//cmk/utils:paths",
+        "//omd/packages/omd:omdlib",
+    ],
+)
+
+sh_library(
+    name = "helpers",
+    srcs = ["cmk-monitor-diskusage"],
 )

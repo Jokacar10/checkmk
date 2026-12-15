@@ -5,14 +5,13 @@
 
 import json
 from collections.abc import Iterable, Mapping
-from datetime import datetime, UTC
-from typing import Any
+from datetime import datetime, timedelta, UTC
 from zoneinfo import ZoneInfo
 
 import pytest
 import time_machine
 
-from cmk.agent_based.v2 import CheckResult, Result, Service, State
+from cmk.agent_based.v2 import CheckResult, IgnoreResults, Metric, Result, Service, State
 from cmk.plugins.checkmk.agent_based.checkmk_agent import (
     _check_agent_update,
     _check_cmk_agent_update,
@@ -20,9 +19,10 @@ from cmk.plugins.checkmk.agent_based.checkmk_agent import (
     _check_only_from,
     _check_python_plugins,
     _check_transport,
+    _check_trusted_cas,
     _check_version,
-    _get_error_result,
     check_checkmk_agent,
+    check_plugin_checkmk_agent,
     discover_checkmk_agent,
 )
 from cmk.plugins.checkmk.agent_based.checkmk_agent import (
@@ -35,6 +35,7 @@ from cmk.plugins.checkmk.agent_based.lib import (
     CachedPlugin,
     CachedPluginsSection,
     CachedPluginType,
+    CertInfo,
     CertInfoController,
     CMKAgentUpdateSection,
     Connection,
@@ -42,6 +43,7 @@ from cmk.plugins.checkmk.agent_based.lib import (
     LocalConnectionStatus,
     Plugin,
     PluginSection,
+    TrustedCa,
 )
 
 # TODO: make this more blackboxy once API vialoations are reduced!
@@ -151,6 +153,22 @@ def test_check_version_at_least_daily_build() -> None:
         Result(
             state=State.WARN,
             summary="Version: 1.2.3-2021.02.03 (expected at least 2022.03.04)",
+        )
+    ]
+
+
+def test_check_version_at_least_daily_build_with_release_prefix() -> None:
+    assert [
+        *_check_version(
+            "2.4.0-2025.11.04",
+            "site.version",
+            ("at_least", {"daily_build": "2.4.0-2025.12.04"}),
+            State.WARN,
+        )
+    ] == [
+        Result(
+            state=State.WARN,
+            summary="Version: 2.4.0-2025.11.04 (expected at least 2.4.0-2025.12.04)",
         )
     ]
 
@@ -299,6 +317,7 @@ def test_check_no_check_yet() -> None:
                 "agentupdate": "aghash None last_update None pending_hash None update_url foo last_check None error None"
             },
             None,
+            None,
         )
     ] == [
         Result(state=State.WARN, summary="No successful connect to server yet"),
@@ -310,6 +329,7 @@ def test_check_no_check_yet_pydantic() -> None:
     assert [
         *_check_cmk_agent_update(
             {},
+            None,
             None,
             CMKAgentUpdateSection(
                 aghash=None,
@@ -326,47 +346,149 @@ def test_check_no_check_yet_pydantic() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    "cmk_hostname,agent_updater_hostname,expected_result",
-    (
-        (
-            "some_hostname",
-            "some_hostname",
-            [Result(state=State.OK, notice="Hostname used by cmk-update-agent: some_hostname")],
-        ),
-        (
-            "some_other_hostname",
-            "some_hostname",
-            [
-                Result(state=State.OK, notice="Hostname used by cmk-update-agent: some_hostname"),
-                Result(
-                    state=State.CRIT,
-                    notice="Hostname defined in Checkmk (some_other_hostname) and cmk-update-agent configuration (some_hostname) do not match",
-                ),
-            ],
-        ),
-    ),
+_DEFAULT_PARAMS = check_plugin_checkmk_agent.check_default_parameters or {}
+
+_UPDATER_SECTION = CMKAgentUpdateSection(
+    aghash=None,
+    last_update=None,
+    pending_hash=None,
+    update_url=None,
+    last_check=None,
+    error=None,
+    host_name="updater-name",
 )
-def test_check_cmk_agent_update(
-    cmk_hostname: str,
-    agent_updater_hostname: str,
-    expected_result: list[Result],
-) -> None:
-    assert [
-        *_check_cmk_agent_update(
-            {"host_name": cmk_hostname},
-            None,
-            CMKAgentUpdateSection(
-                aghash=None,
-                last_update=None,
-                pending_hash=None,
-                update_url=None,
-                last_check=None,
-                error=None,
-                host_name=agent_updater_hostname,
-            ),
+
+
+def test_updater_host_name_match_yields_no_mismatch() -> None:
+    params = {**_DEFAULT_PARAMS, "host_name": "updater-name"}
+    assert [*check_checkmk_agent(params, None, None, None, _UPDATER_SECTION, None)] == [
+        Result(state=State.WARN, summary="No successful connect to server yet"),
+        Result(state=State.OK, notice="Hostname used by cmk-update-agent: updater-name"),
+    ]
+
+
+def test_updater_host_name_mismatch_warns_by_default() -> None:
+    params = {**_DEFAULT_PARAMS, "host_name": "checkmk-name"}
+    assert [*check_checkmk_agent(params, None, None, None, _UPDATER_SECTION, None)] == [
+        Result(state=State.WARN, summary="No successful connect to server yet"),
+        Result(state=State.OK, notice="Hostname used by cmk-update-agent: updater-name"),
+        Result(
+            state=State.WARN,
+            summary="Hostname defined in Checkmk (checkmk-name) and cmk-update-agent configuration (updater-name) do not match",
+        ),
+    ]
+
+
+def test_updater_host_name_mismatch_switched_off_is_ok_in_details() -> None:
+    params = {**_DEFAULT_PARAMS, "host_name": "checkmk-name", "updater_host_name_mismatch": 0}
+    assert [*check_checkmk_agent(params, None, None, None, _UPDATER_SECTION, None)] == [
+        Result(state=State.WARN, summary="No successful connect to server yet"),
+        Result(state=State.OK, notice="Hostname used by cmk-update-agent: updater-name"),
+        Result(
+            state=State.OK,
+            notice="Hostname defined in Checkmk (checkmk-name) and cmk-update-agent configuration (updater-name) do not match",
+        ),
+    ]
+
+
+def test_a_linux_agent_without_installation_directory_is_noted_as_classic_layout() -> None:
+    """TC-AU-112"""
+    params = {
+        "agent_version": ("ignore", {}),
+        "agent_version_missmatch": 1,
+        "restricted_address_mismatch": 1,
+        "legacy_pull_mode": 1,
+        "only_from": None,
+        "classic_layout": 0,
+    }
+    section_check_mk = {
+        "version": "3.0.0-2026.11.11",
+        "agentos": "linux",
+    }
+
+    results = [
+        *check_checkmk_agent(
+            params=params,
+            section_check_mk=section_check_mk,
+            section_checkmk_agent_plugins=None,
+            section_cmk_agent_ctl_status=None,
+            section_cmk_update_agent_status=None,
+            section_checkmk_cached_plugins=None,
         )
-    ] == [Result(state=State.WARN, summary="No successful connect to server yet"), *expected_result]
+    ]
+
+    assert results == [
+        Result(state=State.OK, summary="Version: 3.0.0-2026.11.11"),
+        Result(state=State.OK, summary="OS: linux"),
+        Result(state=State.OK, summary="Classic directory layout"),
+    ]
+
+
+@pytest.mark.parametrize("agent_os", ["solaris", "aix"])
+def test_a_solaris_or_aix_agent_without_installation_directory_is_not_noted_as_classic_layout(
+    agent_os: str,
+) -> None:
+    params = {
+        "agent_version": ("ignore", {}),
+        "agent_version_missmatch": 1,
+        "restricted_address_mismatch": 1,
+        "legacy_pull_mode": 1,
+        "only_from": None,
+        "classic_layout": 0,
+    }
+    section_check_mk = {
+        "version": "3.0.0-2026.11.11",
+        "agentos": agent_os,
+    }
+
+    results = [
+        *check_checkmk_agent(
+            params=params,
+            section_check_mk=section_check_mk,
+            section_checkmk_agent_plugins=None,
+            section_cmk_agent_ctl_status=None,
+            section_cmk_update_agent_status=None,
+            section_checkmk_cached_plugins=None,
+        )
+    ]
+
+    assert results == [
+        Result(state=State.OK, summary="Version: 3.0.0-2026.11.11"),
+        Result(state=State.OK, summary=f"OS: {agent_os}"),
+    ]
+
+
+def test_a_linux_agent_with_installation_directory_is_not_noted_as_classic_layout() -> None:
+    """TC-AU-112"""
+    params = {
+        "agent_version": ("ignore", {}),
+        "agent_version_missmatch": 1,
+        "restricted_address_mismatch": 1,
+        "legacy_pull_mode": 1,
+        "only_from": None,
+        "classic_layout": 0,
+    }
+    section_check_mk = {
+        "version": "3.0.0-2026.11.11",
+        "agentos": "linux",
+        "installationdirectory": "/opt/checkmk/agent/default",
+    }
+
+    results = [
+        *check_checkmk_agent(
+            params=params,
+            section_check_mk=section_check_mk,
+            section_checkmk_agent_plugins=None,
+            section_cmk_agent_ctl_status=None,
+            section_cmk_update_agent_status=None,
+            section_checkmk_cached_plugins=None,
+        )
+    ]
+
+    assert results == [
+        Result(state=State.OK, summary="Version: 3.0.0-2026.11.11"),
+        Result(state=State.OK, summary="OS: linux"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -527,7 +649,16 @@ def test_certificate_results(
     )
 
     with time_machine.travel(datetime(2001, 5, 25, 13, 13, 13, tzinfo=ZoneInfo("UTC"))):
-        assert [*_check_cmk_agent_update({}, None, section)] == [
+        assert [
+            *_check_cmk_agent_update(
+                {
+                    "max_time_since_last_update_check": (2 * 3600 * 24, 7 * 3600 * 24),
+                },
+                None,
+                None,
+                section,
+            )
+        ] == [
             Result(state=State.OK, notice="Time since last update check: 2 hours 0 minutes"),
             Result(state=State.OK, notice="Last update check: 2001-05-25 11:13:00"),
             Result(state=State.OK, notice="Update URL: foo"),
@@ -540,7 +671,9 @@ def test_check_warn_upon_old_update_check(duplicate: bool) -> None:
     with time_machine.travel(datetime.fromtimestamp(1645800081.5039608, tz=ZoneInfo("UTC"))):
         actual = list(
             _check_cmk_agent_update(
-                {},
+                {
+                    "max_time_since_last_update_check": (2 * 3600 * 24, 7 * 3600 * 24),
+                },
                 {
                     "agentupdate": " ".join(
                         (1 + duplicate)
@@ -555,6 +688,7 @@ def test_check_warn_upon_old_update_check(duplicate: bool) -> None:
                     )
                 },
                 None,
+                None,
             )
         )
 
@@ -562,11 +696,11 @@ def test_check_warn_upon_old_update_check(duplicate: bool) -> None:
         Result(
             state=State.WARN,
             summary="Update error: 503 Server Error: Service Unavailable",
-            details="503 Server Error: Service Unavailable\nSomething for second line",
+            details="Update error: 503 Server Error: Service Unavailable\nSomething for second line",
         ),
         Result(
-            state=State.WARN,
-            summary="Time since last update check: 9 days 6 hours (warn/crit at 2 days 0 hours/never)",
+            state=State.CRIT,
+            summary="Time since last update check: 9 days 6 hours (warn/crit at 2 days 0 hours/7 days 0 hours)",
         ),
         Result(state=State.OK, notice="Last update check: 2022-02-16 08:28:01"),
         Result(state=State.OK, summary="Last update: 2022-02-16 08:29:41"),
@@ -576,18 +710,406 @@ def test_check_warn_upon_old_update_check(duplicate: bool) -> None:
     ]
 
 
-def test_get_error_result() -> None:
-    assert list(
-        _get_error_result(
-            "agent updates are disabled for host name my-host because it is on the exclusion list",
-            {"error_deployment_disabled_for_hostname": 0},
+_NOW = datetime(2026, 10, 30, 12, tzinfo=UTC)
+_AN_HOUR_AGO = (_NOW - timedelta(hours=1)).timestamp()
+_UPDATE_PARAMS = {**_DEFAULT_PARAMS, "only_from": None, "host_name": "my-host"}
+_CONNECTION = Connection(
+    site_id="server/site",
+    local=LocalConnectionStatus(
+        cert_info=CertInfoController(
+            to=datetime(2036, 1, 1, tzinfo=UTC), issuer="Site 'site' local CA"
         )
-    ) == [
+    ),
+)
+_LEGACY_UPDATER = CMKAgentUpdateSection(
+    last_check=_AN_HOUR_AGO, update_url="https://server/site/check_mk"
+)
+
+
+def _controller(
+    agent_updates: CMKAgentUpdateSection | None, *connections: Connection
+) -> ControllerSection:
+    return ControllerSection(
+        allow_legacy_pull=False, connections=connections, agent_updates=agent_updates
+    )
+
+
+def _update_results(
+    controller: ControllerSection,
+    legacy: CMKAgentUpdateSection | None,
+    params: Mapping[str, object] = _UPDATE_PARAMS,
+) -> list[IgnoreResults | Metric | Result]:
+    with time_machine.travel(_NOW, tick=False):
+        return [*check_checkmk_agent(params, None, None, controller, legacy, None)]
+
+
+def test_without_the_legacy_updater_the_integrated_updater_decides_the_state() -> None:
+    """CMK-39594 AC2"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(
+                last_check=_AN_HOUR_AGO, error="Agent update status request to server/site failed"
+            )
+        ),
+        None,
+    )
+
+    assert results == [
+        Result(
+            state=State.WARN,
+            summary="Update error: Agent update status request to server/site failed",
+        ),
+        Result(state=State.OK, notice="Time since last update check: 1 hour 0 minutes"),
+        Result(state=State.OK, notice="Last update check: 2026-10-30 11:00:00"),
+    ]
+
+
+def _refused_download(refusal_of_the_site: str) -> str:
+    """The error that the agent controller records for a download that the site refused
+
+    The agent receiver puts the title of the refusal in front of its text, and the agent
+    controller puts the request and the status code in front of that.
+    """
+    return (
+        "Agent update download of 0123456789abcdef from server/site failed:"
+        " Request failed with code 403 Forbidden:"
+        f" Agent deployment disabled - Details: {refusal_of_the_site}"
+    )
+
+
+def test_a_globally_disabled_deployment_gets_the_state_of_its_parameter() -> None:
+    """TC-AU-072: the refusal of a download while agent deployment is globally disabled gets the
+    state of its parameter, not the WARN of any other update error"""
+    error = _refused_download(
+        "Agent deployment is currently globally disabled on the deployment server."
+    )
+
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(last_check=_AN_HOUR_AGO, error=error)),
+        None,
+        {**_UPDATE_PARAMS, "error_deployment_globally_disabled": 0},
+    )
+
+    assert Result(state=State.OK, summary=error) in results
+
+
+def test_a_host_excluded_from_deployment_gets_the_state_of_its_parameter() -> None:
+    """TC-AU-073: the refusal of a download for a host that the host selection excludes gets the
+    state of its parameter, not the WARN of any other update error"""
+    error = _refused_download(
+        "Agent updates are disabled for host name my-host:: On host name exclusion list."
+    )
+
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(last_check=_AN_HOUR_AGO, error=error)),
+        None,
+        {**_UPDATE_PARAMS, "error_deployment_disabled_for_hostname": 0},
+    )
+
+    assert Result(state=State.OK, summary=error) in results
+
+
+def test_without_the_legacy_updater_the_details_name_the_stage_of_the_integrated_updater() -> None:
+    """CMK-39594 AC10, TC-AU-102"""
+    results = _update_results(_controller(CMKAgentUpdateSection()), None)
+
+    assert results == [
+        Result(state=State.WARN, summary="No successful connect to server yet"),
+        Result(state=State.OK, notice="Agent Controller: not registered with any site"),
+    ]
+
+
+def test_without_agent_updates_of_the_controller_the_legacy_updater_decides_the_state() -> None:
+    """CMK-39594 AC2"""
+    results = _update_results(_controller(None), _LEGACY_UPDATER)
+
+    assert results == [
+        Result(state=State.OK, notice="Time since last update check: 1 hour 0 minutes"),
+        Result(state=State.OK, notice="Last update check: 2026-10-30 11:00:00"),
+        Result(state=State.OK, notice="Update URL: https://server/site/check_mk"),
+    ]
+
+
+def test_in_fallback_the_legacy_updater_decides_until_the_first_update_check() -> None:
+    """CMK-39594 AC2, AC10, TC-AU-100"""
+    results = _update_results(_controller(CMKAgentUpdateSection()), _LEGACY_UPDATER)
+
+    assert results == [
         Result(
             state=State.OK,
-            summary="agent updates are disabled for host name my-host because it is on the exclusion list",
+            notice="Agent updates: Agent Controller and legacy updater run in parallel",
         ),
+        Result(state=State.OK, notice="Time since last update check: 1 hour 0 minutes"),
+        Result(state=State.OK, notice="Last update check: 2026-10-30 11:00:00"),
+        Result(state=State.OK, notice="Update URL: https://server/site/check_mk"),
+        Result(state=State.OK, notice="Agent Controller: not registered with any site"),
     ]
+
+
+def test_in_fallback_the_integrated_updater_decides_after_its_first_update_check() -> None:
+    """CMK-39594 AC2, AC8, AC10, TC-AU-101"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(last_check=_AN_HOUR_AGO, update_url="https://server:8000/site")
+        ),
+        CMKAgentUpdateSection(
+            error="503 Server Error: Service Unavailable",
+            update_url="https://server/site/check_mk",
+        ),
+    )
+
+    assert results == [
+        Result(
+            state=State.OK,
+            notice="Agent updates: Agent Controller and legacy updater run in parallel",
+        ),
+        Result(state=State.OK, notice="Time since last update check: 1 hour 0 minutes"),
+        Result(state=State.OK, notice="Last update check: 2026-10-30 11:00:00"),
+        Result(state=State.OK, notice="Update URL: https://server:8000/site"),
+        Result(
+            state=State.OK,
+            notice=(
+                "Agent Controller: the setup of agent updates is complete."
+                ' Setting "Activation" to "Enable agent updates with the Agent Controller"'
+                ' in the ruleset "Agent updater (Linux, Windows, Solaris)"'
+                " removes the legacy updater."
+            ),
+        ),
+        Result(
+            state=State.OK,
+            notice="Legacy updater: Update error: 503 Server Error: Service Unavailable",
+        ),
+        Result(state=State.OK, notice="Legacy updater: No successful connect to server yet"),
+        Result(state=State.OK, notice="Legacy updater: Update URL: https://server/site/check_mk"),
+    ]
+
+
+def test_fallback_details_name_a_missing_update_source() -> None:
+    """CMK-39594 AC10, TC-AU-100"""
+    results = _update_results(_controller(CMKAgentUpdateSection(), _CONNECTION), _LEGACY_UPDATER)
+
+    assert (
+        Result(
+            state=State.OK,
+            notice=(
+                "Agent Controller: no update source yet."
+                " cmk-agent-ctl register --automatic-updates sets one, and so does the migration"
+                " of the legacy registration. A registration with the permission for agent"
+                ' updates sets one, depending on "Registration" in the ruleset'
+                ' "Agent updater (Linux, Windows, Solaris)".'
+            ),
+        )
+        in results
+    )
+
+
+def test_fallback_details_name_the_update_source_before_the_first_update_check() -> None:
+    """CMK-39594 AC10, TC-AU-100"""
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(update_url="https://server:8000/site"), _CONNECTION),
+        _LEGACY_UPDATER,
+    )
+
+    assert (
+        Result(
+            state=State.OK,
+            notice=(
+                "Agent Controller: update source https://server:8000/site,"
+                " no successful update check yet"
+            ),
+        )
+        in results
+    )
+
+
+def test_fallback_details_show_an_error_of_the_integrated_updater_as_a_notice() -> None:
+    """CMK-39594 AC10, TC-AU-100"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(error="Agent update status request to server/site failed"),
+            _CONNECTION,
+        ),
+        _LEGACY_UPDATER,
+    )
+
+    assert (
+        Result(
+            state=State.OK,
+            notice="Agent Controller: Update error: Agent update status request to server/site failed",
+        )
+        in results
+    )
+    assert all(result.state is State.OK for result in results if isinstance(result, Result))
+
+
+def test_in_fallback_a_failure_of_the_integrated_updater_determines_the_state() -> None:
+    """CMK-39594 AC2, TC-AU-101"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(
+                last_check=_AN_HOUR_AGO, error="Agent update status request to server/site failed"
+            ),
+            _CONNECTION,
+        ),
+        _LEGACY_UPDATER,
+    )
+
+    assert (
+        Result(
+            state=State.WARN,
+            summary="Update error: Agent update status request to server/site failed",
+        )
+        in results
+    )
+
+
+def test_in_fallback_a_multi_line_error_of_the_legacy_updater_keeps_its_details() -> None:
+    """CMK-39594 AC10, TC-AU-101"""
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(last_check=_AN_HOUR_AGO), _CONNECTION),
+        CMKAgentUpdateSection(error="503 Server Error: Service Unavailable\nRetry later"),
+    )
+
+    assert (
+        Result(
+            state=State.OK,
+            notice="Legacy updater: Update error: 503 Server Error: Service Unavailable\nRetry later",
+        )
+        in results
+    )
+
+
+def test_in_fallback_a_host_name_mismatch_of_the_legacy_updater_keeps_its_state() -> None:
+    """CMK-39594 AC10"""
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(last_check=_AN_HOUR_AGO), _CONNECTION),
+        CMKAgentUpdateSection(last_check=_AN_HOUR_AGO, host_name="other-host"),
+    )
+
+    assert (
+        Result(
+            state=State.WARN,
+            summary="Hostname defined in Checkmk (my-host) and cmk-update-agent configuration (other-host) do not match",
+        )
+        in results
+    )
+
+
+def test_the_integrated_updater_names_no_cmk_update_agent() -> None:
+    """CMK-39594 AC3"""
+    results = _update_results(_controller(CMKAgentUpdateSection(last_check=_AN_HOUR_AGO)), None)
+
+    assert not any(
+        "cmk-update-agent" in result.details for result in results if isinstance(result, Result)
+    )
+
+
+def test_a_successful_update_reports_the_new_version() -> None:
+    """CMK-39594 AC4"""
+    with time_machine.travel(_NOW, tick=False):
+        results = [
+            *check_checkmk_agent(
+                _UPDATE_PARAMS,
+                {
+                    "version": "2.5.0p2",
+                    "agentos": "linux",
+                    "installationdirectory": "/opt/checkmk/agent/default",
+                },
+                None,
+                _controller(
+                    CMKAgentUpdateSection(
+                        last_check=_AN_HOUR_AGO,
+                        last_update=_AN_HOUR_AGO,
+                        aghash="fedcba9876543210",
+                    )
+                ),
+                None,
+                None,
+            )
+        ]
+
+    assert results == [
+        Result(state=State.OK, summary="Version: 2.5.0p2"),
+        Result(state=State.OK, summary="OS: linux"),
+        Result(state=State.OK, notice="Time since last update check: 1 hour 0 minutes"),
+        Result(state=State.OK, notice="Last update check: 2026-10-30 11:00:00"),
+        Result(state=State.OK, summary="Last update: 2026-10-30 11:00:00"),
+        Result(state=State.OK, notice="Agent configuration: fedcba9876543210"),
+    ]
+
+
+def test_a_failed_update_reports_the_failure_and_the_installed_agent() -> None:
+    """CMK-39594 AC5"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(
+                last_check=_AN_HOUR_AGO,
+                aghash="0123456789abcdef",
+                error="The installation of agent package fedcba9876543210 failed: dpkg returned 1",
+            )
+        ),
+        None,
+    )
+
+    assert (
+        Result(
+            state=State.WARN,
+            summary=(
+                "Update error: The installation of agent package fedcba9876543210 failed:"
+                " dpkg returned 1"
+            ),
+        )
+        in results
+    )
+    assert Result(state=State.OK, notice="Agent configuration: 0123456789abcdef") in results
+
+
+def test_an_expiring_signature_key_of_the_integrated_updater_is_only_a_notice() -> None:
+    """CMK-39594 AC6, TC-AU-069"""
+    results = _update_results(
+        _controller(
+            CMKAgentUpdateSection(
+                last_check=_AN_HOUR_AGO,
+                trusted_certs={
+                    0: CertInfo(
+                        corrupt=False,
+                        not_after=_NOW + timedelta(days=3),
+                        signature_algorithm="ecdsa-with-SHA256",
+                        common_name="Signing key",
+                    )
+                },
+            )
+        ),
+        None,
+    )
+
+    assert (
+        Result(
+            state=State.OK,
+            notice="Time until agent signature key #0 ('Signing key') will expire: 3 days 0 hours",
+        )
+        in results
+    )
+    assert all(result.state is State.OK for result in results if isinstance(result, Result))
+
+
+def test_a_stale_update_check_of_the_integrated_updater_warns() -> None:
+    """CMK-39594 AC7, TC-AU-080"""
+    results = _update_results(
+        _controller(CMKAgentUpdateSection(last_check=(_NOW - timedelta(days=3)).timestamp())),
+        None,
+    )
+
+    assert (
+        Result(
+            state=State.WARN,
+            summary=(
+                "Time since last update check: 3 days 0 hours"
+                " (warn/crit at 2 days 0 hours/30 days 0 hours)"
+            ),
+        )
+        in results
+    )
 
 
 @pytest.mark.parametrize(
@@ -1047,7 +1569,7 @@ def test_get_error_result() -> None:
     ],
 )
 def test_check_plugins(
-    params: Mapping[str, Any],
+    params: Mapping[str, object],
     section_plugins: PluginSection | None,
     expected_result: CheckResult,
 ) -> None:
@@ -1220,6 +1742,278 @@ def test_certificate_validity(
             list(check_checkmk_agent({}, None, None, controller_section, None, None))
             == expected_result
         )
+
+
+def _connection_trusting(*fingerprints: str, site_id: str = "localhost/heute") -> Connection:
+    return Connection(
+        site_id=site_id,
+        local=LocalConnectionStatus(
+            cert_info=CertInfoController(
+                to=datetime(2028, 1, 24, 15, 20, 54, tzinfo=UTC),
+                issuer="Site 'heute' local CA",
+            ),
+            trusted_cas=[
+                TrustedCa(common_name=f"CA {fingerprint}", fingerprint=fingerprint)
+                for fingerprint in fingerprints
+            ],
+        ),
+    )
+
+
+def _controller_section(*connections: Connection) -> ControllerSection:
+    return ControllerSection(
+        allow_legacy_pull=False,
+        agent_socket_operational=True,
+        ip_allowlist=[],
+        connections=list(connections),
+    )
+
+
+def _trusted_cas_details(*fingerprints: str, site_id: str = "localhost/heute") -> str:
+    return "\n".join(
+        f"Trusted CA for `{site_id}`: CA {fingerprint} ({fingerprint})"
+        for fingerprint in fingerprints
+    )
+
+
+def _not_trusted(fingerprint: str, site_id: str = "localhost/heute") -> str:
+    return f"{fingerprint} (not trusted for connection '{site_id}')"
+
+
+def _local_timestamp(year: int, month: int, day: int) -> float:
+    return datetime(year, month, day).timestamp()
+
+
+_EXPECTED_CAS = [
+    {"fingerprint": "1111", "site": "heute"},
+    {"fingerprint": "2222", "site": "heute"},
+]
+
+
+@pytest.mark.parametrize(
+    [
+        "trusted_fingerprints",
+        "expected_result",
+    ],
+    [
+        pytest.param(
+            ("2222", "1111", "3333"),
+            [
+                Result(
+                    state=State.OK,
+                    notice="All required CAs are trusted by the agent controller",
+                    details=_trusted_cas_details("2222", "1111", "3333"),
+                )
+            ],
+            id="All expected CAs trusted, unexpected CA is ignored",
+        ),
+        pytest.param(
+            ("2222", "3333"),
+            [
+                Result(
+                    state=State.CRIT,
+                    summary=f"CAs not trusted by the agent controller: {_not_trusted('1111')}",
+                    details=_trusted_cas_details("2222", "3333"),
+                )
+            ],
+            id="One expected CA missing",
+        ),
+        pytest.param(
+            (),
+            [
+                Result(
+                    state=State.CRIT,
+                    summary=(
+                        "CAs not trusted by the agent controller: "
+                        f"{_not_trusted('1111')}, {_not_trusted('2222')}"
+                    ),
+                    details="The agent controller does not trust any CA",
+                )
+            ],
+            id="No CA trusted at all",
+        ),
+    ],
+)
+def test_check_trusted_cas(
+    trusted_fingerprints: tuple[str, ...],
+    expected_result: CheckResult,
+) -> None:
+    assert (
+        list(
+            _check_trusted_cas(
+                _EXPECTED_CAS,
+                _controller_section(_connection_trusting(*trusted_fingerprints)),
+                State.CRIT,
+                _local_timestamp(2026, 8, 10),
+            )
+        )
+        == expected_result
+    )
+
+
+@pytest.mark.parametrize("fail_state", list(State))
+def test_check_trusted_cas_fail_state(fail_state: State) -> None:
+    assert list(
+        _check_trusted_cas(
+            [{"fingerprint": "1111", "site": "heute"}],
+            _controller_section(_connection_trusting()),
+            fail_state,
+            _local_timestamp(2026, 8, 10),
+        )
+    ) == [
+        Result(
+            state=fail_state,
+            summary=f"CAs not trusted by the agent controller: {_not_trusted('1111')}",
+            details="The agent controller does not trust any CA",
+        )
+    ]
+
+
+def test_check_trusted_cas_ignores_fingerprint_formatting() -> None:
+    assert list(
+        _check_trusted_cas(
+            [{"fingerprint": "ab:cd:ef", "site": "heute"}],
+            _controller_section(_connection_trusting("AB:CD:EF")),
+            State.CRIT,
+            _local_timestamp(2026, 8, 10),
+        )
+    ) == [
+        Result(
+            state=State.OK,
+            notice="All required CAs are trusted by the agent controller",
+            details=_trusted_cas_details("AB:CD:EF"),
+        )
+    ]
+
+
+_TWO_SITE_DETAILS = (
+    f"{_trusted_cas_details('1111', site_id='localhost/site_a')}\n"
+    f"{_trusted_cas_details('2222', site_id='localhost/site_b')}"
+)
+
+
+@pytest.mark.parametrize(
+    [
+        "expected_fingerprint",
+        "expected_result",
+    ],
+    [
+        pytest.param(
+            "1111",
+            [
+                Result(
+                    state=State.OK,
+                    notice="All required CAs are trusted by the agent controller",
+                    details=_TWO_SITE_DETAILS,
+                )
+            ],
+            id="trusted by the connection with that site",
+        ),
+        pytest.param(
+            "2222",
+            [
+                Result(
+                    state=State.CRIT,
+                    summary=(
+                        "CAs not trusted by the agent controller: "
+                        f"{_not_trusted('2222', 'localhost/site_a')}"
+                    ),
+                    details=_TWO_SITE_DETAILS,
+                )
+            ],
+            id="trusted by the connection with another site only",
+        ),
+    ],
+)
+def test_check_trusted_cas_is_scoped_to_the_connection_with_that_site(
+    expected_fingerprint: str,
+    expected_result: CheckResult,
+) -> None:
+    section = _controller_section(
+        _connection_trusting("1111", site_id="localhost/site_a"),
+        _connection_trusting("2222", site_id="localhost/site_b"),
+    )
+    assert (
+        list(
+            _check_trusted_cas(
+                [{"fingerprint": expected_fingerprint, "site": "site_a"}],
+                section,
+                State.CRIT,
+                _local_timestamp(2026, 8, 10),
+            )
+        )
+        == expected_result
+    )
+
+
+def test_check_trusted_cas_without_connection_with_that_site() -> None:
+    assert list(
+        _check_trusted_cas(
+            [{"fingerprint": "2222", "site": "site_b"}],
+            _controller_section(_connection_trusting("1111", site_id="localhost/site_a")),
+            State.CRIT,
+            _local_timestamp(2026, 8, 10),
+        )
+    ) == [
+        Result(
+            state=State.OK,
+            notice="All required CAs are trusted by the agent controller",
+            details=_trusted_cas_details("1111", site_id="localhost/site_a"),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    [
+        "now",
+        "expected_result",
+    ],
+    [
+        pytest.param(
+            _local_timestamp(2026, 8, 10),
+            [
+                Result(
+                    state=State.OK,
+                    notice="All required CAs are trusted by the agent controller",
+                    details="The agent controller does not trust any CA",
+                ),
+            ],
+            id="before the required from date",
+        ),
+        pytest.param(
+            _local_timestamp(2026, 9, 2),
+            [
+                Result(
+                    state=State.CRIT,
+                    summary=f"CAs not trusted by the agent controller: {_not_trusted('1111')}",
+                    details="The agent controller does not trust any CA",
+                )
+            ],
+            id="after the required from date",
+        ),
+    ],
+)
+def test_check_trusted_cas_required_from_date(
+    now: float,
+    expected_result: CheckResult,
+) -> None:
+    assert (
+        list(
+            _check_trusted_cas(
+                [
+                    {
+                        "fingerprint": "1111",
+                        "site": "heute",
+                        "trusted_from": _local_timestamp(2026, 9, 1),
+                    }
+                ],
+                _controller_section(_connection_trusting()),
+                State.CRIT,
+                now,
+            )
+        )
+        == expected_result
+    )
 
 
 @pytest.mark.parametrize(

@@ -3,12 +3,20 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import abc
-from collections.abc import Iterator
+# mypy: disable-error-code="type-arg"
 
+import abc
+from collections.abc import Iterator, Sequence
+
+from cmk.gui.config import RequestCacheConfig
+from cmk.gui.http import Request
 from cmk.gui.page_menu import PageMenuEntry
-from cmk.gui.type_defs import Choices, HTTPVariables, Rows, SingleInfos, Visual, VisualContext
+from cmk.gui.type_defs import Rows, SingleInfos, Visual, VisualContext
+from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.view_utils import get_labels
+from cmk.web.utils.choices import Choice
+from cmk.web.utils.request_cache import RequestCache
+from cmk.web.utils.urls import HTTPVariable
 
 
 class VisualType(abc.ABC):
@@ -18,75 +26,85 @@ class VisualType(abc.ABC):
     @abc.abstractmethod
     def ident(self) -> str:
         """The identity of a visual type. One word, may contain alpha numeric characters"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def title(self) -> str:
         """The human readable GUI title"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def ident_attr(self) -> str:
         """The name of the attribute that is used to identify a visual of this type"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def multicontext_links(self) -> bool:
         """Whether or not to show context buttons even if not single infos present"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def plural_title(self) -> str:
         """The plural title to use in the GUI"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def show_url(self) -> str:
         """The URL filename that can be used to show visuals of this type"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def add_visual_handler(
         self,
+        request: Request,
         target_visual_name: str,
         add_type: str,
         context: VisualContext | None,
         parameters: dict,
+        user_permissions: UserPermissions,
+        request_cache: RequestCache[RequestCacheConfig],
     ) -> None:
         """The function to handle adding the given visual to the given visual of this type"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
-    def page_menu_add_to_entries(self, add_type: str) -> Iterator[PageMenuEntry]:
+    def page_menu_add_to_entries(
+        self, add_type: str, user_permissions: UserPermissions
+    ) -> Iterator[PageMenuEntry]:
         """List of visual choices another visual of the given type can be added to"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
-    def load_handler(self) -> None:
-        """Load all visuals of this type"""
-        raise NotImplementedError()
+    def visuals(self) -> dict:
+        """Get all visuals of this type"""
+        raise NotImplementedError
 
-    @property
     @abc.abstractmethod
-    def permitted_visuals(self) -> dict:
+    def load_all_visuals(self) -> dict:
+        """Get all visuals of this type without checking the permissions of the logged-in user"""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def permitted_visuals(self, visuals: dict, user_permissions: UserPermissions) -> dict:
         """Get the permitted visuals of this type"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
-    @property
-    def choices(self) -> Choices:
-        return [(k, v["title"]) for k, v in self.permitted_visuals.items()]
+    def choices(self, visuals: dict, user_permissions: UserPermissions) -> list[Choice]:
+        return [
+            (k, v["title"]) for k, v in self.permitted_visuals(visuals, user_permissions).items()
+        ]
 
     def link_from(
         self,
         linking_view_single_infos: SingleInfos,
         linking_view_rows: Rows,
         visual: Visual,
-        context_vars: HTTPVariables,
+        context_vars: Sequence[HTTPVariable],  # noqa: ARG002
     ) -> bool:
         """Dynamically show/hide links to other visuals (e.g. reports, dashboards, views) from views
 
@@ -122,7 +140,7 @@ class VisualType(abc.ABC):
         # Currently implemented very specific for the cases we need at the moment. Build something
         # more generic once we need it.
         if single_info_condition != ["host"]:
-            raise NotImplementedError()
+            raise NotImplementedError
 
         if not linking_view_rows:
             return False  # Unknown host, no linking

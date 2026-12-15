@@ -3,13 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import re
 from collections.abc import Callable, Sequence
 
 from cmk.ccc.hostaddress import HostName
 from cmk.gui.config import active_config
 from cmk.gui.http import request
 from cmk.gui.logged_in import user
+from cmk.gui.utils.regex import compile_search_pattern
 from cmk.gui.utils.selection_id import SelectionId
 from cmk.gui.watolib.hosts_and_folders import Folder, Host, SearchFolder
 
@@ -17,7 +17,7 @@ from cmk.gui.watolib.hosts_and_folders import Folder, Host, SearchFolder
 def get_hostnames_from_checkboxes(
     folder: Folder | SearchFolder,
     filterfunc: Callable[[Host], bool] | None = None,
-    deflt: bool = False,
+    deflt: bool = False,  # noqa: ARG001
 ) -> Sequence[HostName]:
     """Create list of all host names that are select with checkboxes in the current file.
     This is needed for bulk operations."""
@@ -28,11 +28,12 @@ def get_hostnames_from_checkboxes(
 
     selected_host_names: list[HostName] = []
     for host_name, host in sorted(folder.hosts().items()):
-        if (not search_text or _search_text_matches(host, search_text)) and (
-            "_c_" + host_name
-        ) in selected:
-            if filterfunc is None or filterfunc(host):
-                selected_host_names.append(host_name)
+        if (
+            (not search_text or _search_text_matches(host, search_text))
+            and ("_c_" + host_name) in selected
+            and (filterfunc is None or filterfunc(host))
+        ):
+            selected_host_names.append(host_name)
     return selected_host_names
 
 
@@ -40,7 +41,7 @@ def _search_text_matches(
     host: Host,
     search_text: str,
 ) -> bool:
-    match_regex = re.compile(search_text, re.IGNORECASE)
+    match_regex = compile_search_pattern(search_text)
     for pattern in [
         host.name(),
         str(host.effective_attributes()),

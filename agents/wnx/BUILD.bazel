@@ -1,0 +1,637 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "pkg_mkdirs", "strip_prefix")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel/rules:crlf_files.bzl", "crlf_files")
+load("//bazel/rules:file_from_flag.bzl", "file_from_flag")
+load("//bazel/rules:pkg.bzl", "pkg_tar")
+load("//bazel/rules:sign_azure.bzl", "sign_file_azure")
+load("//bazel/rules:xcomp/cc.bzl", "cc_binary")
+load("//bazel/rules:xcomp/package_msi.bzl", "package_msi")
+load("//bazel/rules:xcomp/qemu_test.bzl", "qemu_test")
+load("//bazel/toolchains/cc/clang/xwin:rc.bzl", "windows_rc")
+
+package(features = ["treat_warnings_as_errors"])
+
+# The AdditionalOptions of the vcxproj builds; without /Zc:char8_t- the
+# char8_t-blind formatting code (e.g. common/fmt_ext.h) doesn't compile.
+WNX_COPTS = [
+    "/utf-8",
+    "/Zc:char8_t-",
+]
+
+# Mirrors PreprocessorDefinitions of the vcxproj builds.
+WNX_DEFINES = [
+    "_SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING",
+    "_LIB",
+    "UNICODE",
+    "_UNICODE",
+    'SOLUTION_DIR=uR\\"(agents/wnx)\\"',
+]
+
+# The core Win32 import libraries MSBuild links implicitly (the inherited
+# %(AdditionalDependencies) default set); sources request the rest via
+# #pragma comment(lib, ...).
+WNX_DEFAULT_LINKOPTS = [
+    "/DEFAULTLIB:kernel32.lib",
+    "/DEFAULTLIB:user32.lib",
+    "/DEFAULTLIB:gdi32.lib",
+    "/DEFAULTLIB:winspool.lib",
+    "/DEFAULTLIB:comdlg32.lib",
+    "/DEFAULTLIB:advapi32.lib",
+    "/DEFAULTLIB:shell32.lib",
+    "/DEFAULTLIB:ole32.lib",
+    "/DEFAULTLIB:oleaut32.lib",
+    "/DEFAULTLIB:uuid.lib",
+    "/DEFAULTLIB:odbc32.lib",
+    "/DEFAULTLIB:odbccp32.lib",
+]
+
+windows_rc(
+    name = "check_mk_service_res",
+    src = "src/check_mk_service.rc",
+    hdrs = ["src/resource.h"],
+    includes = ["src"],
+    tags = ["manual"],
+    # common/version.h, with the version of :wnx_version.
+    deps = [
+        ":wnx_headers",
+        ":wnx_version",
+    ],
+)
+
+windows_rc(
+    name = "check_mk_service_manifest_res",
+    src = "src/check_mk_service_manifest.rc",
+    hdrs = ["check_mk.manifest"],
+    includes = ["."],
+    tags = ["manual"],
+)
+
+cc_binary(
+    name = "check_mk_service-windows",
+    srcs = [
+        "src/main/check_mk_service.cpp",
+        "src/main/check_mk_service.h",
+        "src/main/pch.cpp",
+        "src/main/pch.h",
+    ],
+    additional_linker_inputs = [
+        ":check_mk_service_res",
+        ":check_mk_service_manifest_res",
+    ],
+    copts = WNX_COPTS,
+    linkopts = WNX_DEFAULT_LINKOPTS + [
+        "/SUBSYSTEM:CONSOLE",
+        "/DEFAULTLIB:userenv.lib",
+        "$(location :check_mk_service_res)",
+        "$(location :check_mk_service_manifest_res)",
+    ],
+    local_defines = [
+        # Mirrors PreprocessorDefinitions in check_mk_service.vcxproj.
+        'CMK_SERVICE_NAME=\\"check_mk_service\\"',
+        "_SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING",
+        "_CONSOLE",
+        "UNICODE",
+        "_UNICODE",
+    ],
+    opt = True,
+    platform = "//bazel/platforms:x86_64-windows-msvc",
+    # The clang_tidy aspect in //bazel/tools:aspects.bzl lints for Linux only.
+    tags = [
+        "manual",
+        "no-lint",
+    ],
+    # The MSI genrule plus the pytest suites under tests/.
+    visibility = ["//agents/wnx:__subpackages__"],
+    deps = [
+        ":engine",
+        ":wnx_headers",
+        "@asio",
+        "@wnx_fmt//:fmt",
+        "@wnx_yaml_cpp//:yaml-cpp",
+    ],
+)
+
+cc_library(
+    name = "wnx_headers",
+    # wnx_version.h is replaced by :wnx_version. Left out here, it can't
+    # be picked up next to common/version.h, which includes it.
+    hdrs = glob(
+        ["include/**/*.h"],
+        exclude = ["include/common/wnx_version.h"],
+    ),
+    strip_include_prefix = "include",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+)
+
+# The agent version from --cmk_version, in place of the checked-in
+# wnx_version.h, which `make setversion` patches for the MSBuild build.
+genrule(
+    name = "wnx_version_h",
+    srcs = [":cmk_version"],
+    outs = ["stamped/wnx_version.h"],
+    cmd = "printf '#define CMK_WIN_AGENT_VERSION \"%s\"\\n' \"$$(cat $<)\" >$@",
+    tags = ["manual"],
+)
+
+cc_library(
+    name = "wnx_version",
+    hdrs = [":wnx_version_h"],
+    strip_include_prefix = "stamped",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+)
+
+filegroup(
+    name = "watest_data",
+    srcs = glob([
+        "install/resources/**",
+        "test_files/**",
+    ]),
+    visibility = ["//agents/wnx:__subpackages__"],
+)
+
+filegroup(
+    name = "pytest_test_files",
+    srcs = glob(["tests/files/**"]),
+    visibility = ["//agents/wnx:__subpackages__"],
+)
+
+cc_library(
+    name = "wnx_player_headers",
+    hdrs = glob(["src/player/*.h"]),
+    strip_include_prefix = "src/player",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+)
+
+cc_library(
+    name = "wnx_common",
+    srcs = glob(["src/common/*.cpp"]) + [
+        "src/engine/stdafx.h",
+    ],
+    copts = WNX_COPTS + [
+        "/Iagents/wnx/src/engine",
+    ],
+    local_defines = WNX_DEFINES,
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+    deps = [
+        ":wnx_headers",
+        "@asio",
+        "@wnx_fmt//:fmt",
+        "@wnx_yaml_cpp//:yaml-cpp",
+    ],
+)
+
+cc_library(
+    name = "wnx_lwa",
+    srcs = glob([
+        "src/lwa/*.cc",
+        "src/lwa/*.cpp",
+    ]) + ["src/engine/stdafx.h"],
+    copts = WNX_COPTS + [
+        "/Iagents/wnx/src/engine",
+        "/Iagents/wnx/include/lwa",
+    ],
+    local_defines = WNX_DEFINES,
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+    deps = [
+        ":wnx_headers",
+        "@asio",
+        "@wnx_fmt//:fmt",
+        "@wnx_simpleini//:simpleini",
+        "@wnx_yaml_cpp//:yaml-cpp",
+    ],
+)
+
+cc_library(
+    name = "engine",
+    srcs = glob([
+        "src/engine/*.cpp",
+        "src/engine/*.h",
+        "src/engine/eventlog/*.cpp",
+        "src/engine/providers/*.cpp",
+    ]),
+    copts = WNX_COPTS + [
+        "/Iagents/wnx/src/engine",
+    ],
+    local_defines = WNX_DEFINES,
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+    deps = [
+        ":wnx_common",
+        ":wnx_headers",
+        ":wnx_lwa",
+        ":wnx_version",
+        "@asio",
+        "@wnx_fmt//:fmt",
+        "@wnx_yaml_cpp//:yaml-cpp",
+    ],
+)
+
+cc_binary(
+    name = "watest-windows",
+    testonly = 1,
+    srcs = glob([
+        "watest/*.cpp",
+        "watest/*.h",
+    ]),
+    copts = WNX_COPTS + [
+        # Some test sources include wnx headers without the wnx/ prefix.
+        "/Iagents/wnx/include/wnx",
+    ],
+    linkopts = WNX_DEFAULT_LINKOPTS + [
+        "/SUBSYSTEM:CONSOLE",
+        "/DEFAULTLIB:userenv.lib",
+    ],
+    local_defines = [
+        # Mirrors PreprocessorDefinitions in watest.vcxproj.
+        "WATEST=1",
+        'SOLUTION_DIR=uR\\"(agents/wnx)\\"',
+        'PROJECT_DIR=uR\\"(agents/wnx/watest)\\"',
+        "_SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING",
+        "_CONSOLE",
+        "UNICODE",
+        "_UNICODE",
+    ],
+    opt = True,
+    platform = "//bazel/platforms:x86_64-windows-msvc",
+    # The clang_tidy aspect in //bazel/tools:aspects.bzl lints for Linux only.
+    tags = [
+        "manual",
+        "no-lint",
+    ],
+    deps = [
+        ":engine",
+        ":wnx_headers",
+        ":wnx_player_headers",
+        "@asio",
+        "@gtest",
+        "@wnx_fmt//:fmt",
+        "@wnx_yaml_cpp//:yaml-cpp",
+    ],
+)
+
+sh_test(
+    name = "watest-wine",
+    size = "large",
+    srcs = ["watest/watest-wine.sh"],
+    args = [
+        "$(rootpath watest/wine-excluded-tests.txt)",
+        "$(rootpath :watest-windows)",
+        "$(rootpath @wine_linux_x86_64//:wine_bin)",
+    ],
+    data = [
+        "watest/wine-excluded-tests.txt",
+        ":watest-windows",
+        ":watest_data",
+        "@wine_linux_x86_64//:wine",
+        "@wine_linux_x86_64//:wine_bin",
+    ],
+    tags = [
+        "manual",
+        # The suite binds loopback ports; concurrent instances collide.
+        "exclusive",
+    ],
+)
+
+# The tiers of run_tests.ps1 (Invoke-UnitTest), named as there.
+_WATEST_QEMU_TIERS = [
+    "unit",
+    "component",
+    "ext",
+    "simulation",
+]
+
+# cmd.exe needs CRLF line ends, which a Linux checkout lacks.
+crlf_files(
+    name = "watest_qemu_script",
+    srcs = ["watest/watest-qemu.cmd"],
+    suffixes = [".cmd"],
+)
+
+pkg_files(
+    name = "watest_qemu_bin",
+    testonly = True,
+    srcs = [
+        # The share FileInfoTest.Unc and FileInfoTest.Unicode read.
+        "watest/watest-qemu-share.ps1",
+        ":watest-windows",
+        ":watest_qemu_script",
+    ],
+    renames = {":watest-windows": "watest.exe"},
+    tags = ["manual"],
+)
+
+pkg_files(
+    name = "watest_qemu_checkout",
+    srcs = glob(["install/resources/**"]) + ["//doc:ohm_binaries"],
+    strip_prefix = strip_prefix.from_root(),
+)
+
+# Fixture text files are compared by size or run through cmd.exe.
+crlf_files(
+    name = "watest_qemu_crlf",
+    srcs = glob(["test_files/**"]),
+    suffixes = [
+        ".bat",
+        ".cmd",
+        ".output",
+        ".ps1",
+    ],
+)
+
+pkg_files(
+    name = "watest_qemu_fixtures",
+    srcs = [":watest_qemu_crlf"],
+    strip_prefix = strip_prefix.from_pkg("watest_qemu_crlf"),
+)
+
+pkg_files(
+    name = "watest_qemu_test_root",
+    srcs = ["install/resources/check_mk.yml"] + glob(["test_files/config/*.yml"]),
+    prefix = "test/root",
+)
+
+# Empty: no test may rely on the agent plug-ins, which may be missing.
+pkg_mkdirs(
+    name = "watest_qemu_test_root_plugins",
+    dirs = ["test/root/plugins"],
+)
+
+pkg_files(
+    name = "watest_qemu_test_data",
+    srcs = glob([
+        "test_files/config/*.cfg",
+        "test_files/config/*.test.ini",
+        "test_files/config/*.yml",
+        "test_files/cap/*.test.cap",
+        "test_files/unit_test/*.dat",
+        "test_files/unit_test/*.ini",
+        "test_files/unit_test/*.state",
+    ]),
+    prefix = "test/data",
+)
+
+pkg_mkdirs(
+    name = "watest_qemu_test_data_bin",
+    dirs = ["test/data/bin"],
+)
+
+# What watest-qemu needs in the guest: the checkout paths the suite reads,
+# and the WNX_TEST_ROOT tree, mirroring run_tests.ps1's Create_UnitTestDir:
+# without it watest falls back to SOLUTION_DIR resolution.
+pkg_tar(
+    name = "watest_qemu_stage",
+    testonly = True,
+    srcs = [
+        ":watest_qemu_bin",
+        ":watest_qemu_checkout",
+        ":watest_qemu_fixtures",
+        ":watest_qemu_test_data",
+        ":watest_qemu_test_data_bin",
+        ":watest_qemu_test_root",
+        ":watest_qemu_test_root_plugins",
+    ],
+    extension = "tar.gz",
+    tags = ["manual"],
+)
+
+# The whole watest suite inside real-Windows QEMU VMs, one test per tier
+# of run_tests.ps1: unit, *Component (component), *ComponentExt (ext) and
+# *_Simulation (simulation), each in its own VM with an auto-logged-on
+# console session (see watest/watest_qemu.py and
+# bazel/tools/windows_vm/qemu_windows/tier.py).
+[
+    qemu_test(
+        name = "watest-qemu-" + tier,
+        src = "watest/watest_qemu.py",
+        args = [
+            tier,
+            "$(rootpath watest/qemu-excluded-tests.txt)",
+        ],
+        data = ["watest/qemu-excluded-tests.txt"],
+        stage = ":watest_qemu_stage",
+    )
+    for tier in _WATEST_QEMU_TIERS
+]
+
+# All four tiers.
+test_suite(
+    name = "watest-qemu",
+    tags = ["manual"],
+    tests = [":watest-qemu-" + tier for tier in _WATEST_QEMU_TIERS],
+)
+
+sh_library(
+    name = "build_msi_sh",
+    srcs = ["install/build_msi.sh"],
+)
+
+py_binary(
+    name = "patch_windows_agent_version",
+    srcs = ["patch_windows_agent_version.py"],
+    main = "patch_windows_agent_version.py",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "powershell_scripts",
+    srcs = [
+        "install/msi-install-qemu.ps1",
+        "install/resources/configure_and_exec.ps1",
+        "parallel.ps1",
+        "run.ps1",
+        "run_tests.ps1",
+        "test_files/tools/v/run.ps1",
+        "tests/files/regression/windows_if.ps1",
+        "watest/watest-qemu-share.ps1",
+    ],
+    tags = ["lint-with-psscriptanalyzer"],
+)
+
+file_from_flag(
+    name = "cmk_version_flag",
+    out = "cmk_version_flag.txt",
+    content = ["{VERSION}"],
+    replace_labels = {"VERSION": "@cmk//version"},
+    tags = ["manual"],
+    # Also the version the controller is built with, for the integration
+    # suite's test_check_mk_run.
+    visibility = ["//agents/wnx:__subpackages__"],
+)
+
+# Use --cmk_version, with a fallback to the branch version in wnx_version.h if not given.
+genrule(
+    name = "cmk_version",
+    srcs = [
+        ":cmk_version_flag",
+        "include/common/wnx_version.h",
+    ],
+    outs = ["cmk_version.txt"],
+    cmd = """
+        v="$$(cat $(location :cmk_version_flag))"
+        if [ "$$v" = UNSET ]; then
+            v="$$(sed -n 's/^#define CMK_WIN_AGENT_VERSION "\\(.*\\)"/\\1/p' \\
+                $(location include/common/wnx_version.h))"
+            test -n "$$v" || {
+                echo "error: no CMK_WIN_AGENT_VERSION in wnx_version.h" >&2
+                exit 1
+            }
+        fi
+        echo "$$v" >$@
+    """,
+    tags = ["manual"],
+    # Also stamped into the plugins the MSI embeds.
+    visibility = ["//agents/windows/plugins:__pkg__"],
+)
+
+filegroup(
+    name = "msi_sources",
+    srcs = glob([
+        "install/*.wxs",
+        "install/*.wxi",
+    ]) + ["install/checkmk.ico"],
+)
+
+filegroup(
+    name = "msi_resources",
+    srcs = glob(["install/resources/**"]),
+)
+
+# Signed along with the plugins, see //agents/windows/plugins:TO_SIGN_SCRIPTS.
+exports_files(
+    ["install/resources/configure_and_exec.ps1"],
+    visibility = ["//agents/windows/plugins:__pkg__"],
+)
+
+exports_files(
+    ["include/wnx/upgrade.h"],
+    visibility = ["//tests/integration/windows_agent:__pkg__"],
+)
+
+# The header spells the winperf switch-off marker, and a unit test compares it
+# with the constant the bakery plug-in writes, see cmk/plugins/windows/lib.py.
+exports_files(
+    ["include/common/cfg_info.h"],
+    visibility = ["//tests/unit/cmk/plugins:__pkg__"],
+)
+
+exports_files(
+    ["install/resources/check_mk.yml"],
+    visibility = ["//agents/wnx:__subpackages__"],
+)
+
+# Shipped with the package as the example user configuration.
+exports_files(
+    ["install/resources/check_mk.user.yml"],
+    visibility = ["//agents/windows:__pkg__"],
+)
+
+# The exes //agents/wnx:check_mk_agent_msi embeds: signed whenever signing
+# credentials are given, like the exes run.ps1 signs before linking the MSI
+# (Start-BinarySigning). Needs --//bazel/rules:azure_signing_credentials_file,
+# see sign_azure.bzl.
+MSI_EXES = {
+    "check_mk_service": ":check_mk_service-windows",
+    "cmk-agent-ctl": "//packages/cmk-agent-ctl:cmk-agent-ctl-windows",
+}
+
+[
+    sign_file_azure(
+        name = "azure_signed_" + name,
+        src = exe,
+        tags = ["manual"],
+    )
+    for name, exe in MSI_EXES.items()
+]
+
+[
+    alias(
+        name = "msi_" + name,
+        actual = select({
+            "//bazel/rules:azure_signing_credentials_file_unset": exe,
+            "//conditions:default": ":azure_signed_" + name,
+        }),
+        tags = ["manual"],
+    )
+    for name, exe in MSI_EXES.items()
+]
+
+package_msi(
+    name = "check_mk_agent_msi",
+    srcs = [
+        ":msi_resources",
+        ":msi_sources",
+        "//agents/windows/plugins",
+        "//agents/windows/plugins:msi_cmk_plugin_files",
+    ],
+    out = "check_mk_agent.msi",
+    script = "install/build_msi.sh",
+    script_args = ["$(execpath //agents/windows/plugins:scripts/stamp_version.sh)"],
+    # Where Product.wxs expects them.
+    stage_files = {
+        "//agents/windows/plugins:msi_plugins": "agents/wnx/install/plugins.tar",
+        ":msi_check_mk_service": "agents/wnx/build/check_mk_service/x64/Release/check_mk_service.exe",
+        ":msi_cmk-agent-ctl": "artefacts/cmk-agent-ctl.exe",
+    },
+    tags = ["manual"],
+    tools = ["//agents/windows/plugins:scripts/stamp_version.sh"],
+    version_file = ":cmk_version",
+)
+
+pkg_files(
+    name = "msi_install_qemu_files",
+    srcs = [
+        "install/msi-install-qemu.ps1",
+        ":check_mk_agent_msi",
+    ],
+    tags = ["manual"],
+)
+
+# smoke.exe, for the ICE validation light.exe skips in the Linux build.
+pkg_files(
+    name = "msi_install_qemu_wix",
+    srcs = ["@wix3//:tools"],
+    prefix = "wix",
+    tags = ["manual"],
+)
+
+pkg_tar(
+    name = "msi_install_qemu_stage",
+    srcs = [
+        ":msi_install_qemu_files",
+        ":msi_install_qemu_wix",
+    ],
+    extension = "tar.gz",
+    tags = ["manual"],
+)
+
+qemu_test(
+    name = "msi-install-qemu",
+    src = "install/msi_install_qemu.py",
+    args = ["$(rootpath install/Product.wxs)"],
+    data = ["install/Product.wxs"],
+    stage = ":msi_install_qemu_stage",
+)

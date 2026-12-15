@@ -2,8 +2,12 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping, Sequence
-from typing import Any, override, TypeVar
+from typing import Any, override
 
 from cmk.gui.config import active_config, Config
 from cmk.gui.exceptions import MKUserError
@@ -20,9 +24,7 @@ from cmk.gui.valuespec import (
     Tuple,
 )
 from cmk.gui.valuespec.definitions import ValueSpec
-from cmk.utils.tags import AuxTag, TagGroup, TagGroupID, TagID
-
-_TagChoiceID = TypeVar("_TagChoiceID", TagGroupID, TagID)
+from cmk.ruleset_matcher.tags import AuxTag, TagGroup, TagGroupID, TagID
 
 
 def _is_or_is_not(label: str | None = None) -> DropdownChoice:
@@ -35,9 +37,9 @@ def _is_or_is_not(label: str | None = None) -> DropdownChoice:
     )
 
 
-def _single_tag_choice(
-    tag_group_id: _TagChoiceID, choice_title: str, tag_id: TagID | None, title: str
-) -> tuple[_TagChoiceID, Tuple]:
+def _single_tag_choice[TagChoiceID: (TagGroupID, TagID)](
+    tag_group_id: TagChoiceID, choice_title: str, tag_id: TagID | None, title: str
+) -> tuple[TagChoiceID, Tuple]:
     return (
         tag_group_id,
         Tuple(
@@ -75,8 +77,8 @@ def _validate_tag_list(
         if tag_id in seen:
             raise MKUserError(
                 varprefix,
-                _("The tag '%s' is selected multiple times. A tag may be selected only once.")
-                % dict(tag_choices)[tag_id],
+                _("The tag '%(tag)s' is selected multiple times. A tag may be selected only once.")
+                % {"tag": dict(tag_choices)[tag_id]},
             )
         seen.add(tag_id)
 
@@ -130,7 +132,7 @@ def _get_tag_group_choices(
 
 
 @request_memoize()
-def _get_cached_tag_group_choices() -> Sequence[
+def _get_cached_tag_group_choices() -> Sequence[  # type: ignore[misc]
     tuple[TagID | TagGroupID, Tuple | CascadingDropdown]
 ]:
     # In case one has configured a lot of tag groups / id recomputing this for
@@ -157,9 +159,12 @@ class DictHostTagCondition(Transform):
             from_valuespec=self._from_valuespec,
         )
 
-    def _to_valuespec(self, host_tag_conditions):
-        valuespec_value = {}
+    def _to_valuespec(
+        self, host_tag_conditions: Mapping[str, Any]
+    ) -> dict[str, tuple[str, TagID] | tuple[str, Sequence[TagID]]]:
+        valuespec_value: dict[str, tuple[str, TagID] | tuple[str, Sequence[TagID]]] = {}
         for tag_group_id, tag_condition in host_tag_conditions.items():
+            value: tuple[str, TagID] | tuple[str, Sequence[TagID]]
             if isinstance(tag_condition, dict) and "$or" in tag_condition:
                 value = self._ored_tags_to_valuespec(tag_condition["$or"])
             elif isinstance(tag_condition, dict) and "$nor" in tag_condition:
@@ -171,20 +176,26 @@ class DictHostTagCondition(Transform):
 
         return valuespec_value
 
-    def _ored_tags_to_valuespec(self, tag_conditions):
+    def _ored_tags_to_valuespec(
+        self, tag_conditions: Sequence[TagID]
+    ) -> tuple[str, Sequence[TagID]]:
         return ("or", tag_conditions)
 
-    def _nored_tags_to_valuespec(self, tag_conditions):
+    def _nored_tags_to_valuespec(
+        self, tag_conditions: Sequence[TagID]
+    ) -> tuple[str, Sequence[TagID]]:
         return ("nor", tag_conditions)
 
-    def _single_tag_to_valuespec(self, tag_condition):
+    def _single_tag_to_valuespec(
+        self, tag_condition: TagID | dict[str, TagID]
+    ) -> tuple[str, TagID]:
         if isinstance(tag_condition, dict):
             if "$ne" in tag_condition:
                 return ("is_not", tag_condition["$ne"])
-            raise NotImplementedError()
+            raise NotImplementedError
         return ("is", tag_condition)
 
-    def _from_valuespec(self, valuespec_value):
+    def _from_valuespec(self, valuespec_value: Mapping[str, tuple[str, Any]]) -> dict[str, Any]:
         tag_conditions = {}
         for tag_group_id, (operator, operand) in valuespec_value.items():
             if operator in ["is", "is_not"]:
@@ -194,17 +205,17 @@ class DictHostTagCondition(Transform):
                     "$%s" % operator: operand,
                 }
             else:
-                raise NotImplementedError()
+                raise NotImplementedError
 
             tag_conditions[tag_group_id] = tag_group_value
         return tag_conditions
 
-    def _single_tag_from_valuespec(self, operator, tag_id):
+    def _single_tag_from_valuespec(self, operator: str, tag_id: TagID) -> TagID | dict[str, TagID]:
         if operator == "is":
             return tag_id
         if operator == "is_not":
             return {"$ne": tag_id}
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class PageAjaxDictHostTagConditionGetChoice(ABCPageListOfMultipleGetChoice):

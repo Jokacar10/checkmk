@@ -56,9 +56,9 @@ install_basic_tools() {
         "curl"           # curl is used to download artifacts from Nexus
         "doxygen"        # to be able to create docs in the unlikely event
         "gawk"           # TBC
-        "git"            # git is used by install-[bazel, cmake, iwyu, patchelf, protobuf-cpp].sh
-        "gnupg"          # "apt-key" used by install-docker
-        "lsb-release"    # lsb is used by install-[clang, docker, packer, nodejs].sh
+        "git"            # git is used by install-[bazel, cmake, patchelf, protobuf-cpp].sh
+        "gnupg"          # "gpg --dearmor" used by install-packer.sh
+        "lsb-release"    # lsb is used by install-[clang, docker, packer].sh
         "make"           # don't forget your towel when you're taveling :)
         "sudo"           # some make calls require sudo
         "wget"           # wget is used by install-[clang, packer, protobuf-cpp].sh
@@ -80,6 +80,44 @@ copy_files_around() {
     print_green "Necessary file copying done"
 }
 
+configure_firejail_profiles() {
+    print_green "Configuring firejail profiles ..."
+    local target_user="${SUDO_USER:-${USER}}"
+    local target_home
+    target_home=$(getent passwd "${target_user}" | cut -d: -f6)
+    local user_firejail_dir="${target_home}/.config/firejail"
+    local user_profile="${user_firejail_dir}/claude.profile"
+    local user_local="${user_firejail_dir}/claude.local"
+
+    if [[ $DRY_RUN -gt 0 ]]; then
+        print_blue "This is a dry run"
+        print_blue "Would copy .claude/firejail.profile to ${user_profile}"
+        print_blue "Would create ${user_local} (if not exists) for user ${target_user}"
+    else
+        mkdir -p "${user_firejail_dir}"
+        chown "${target_user}:${target_user}" "${user_firejail_dir}"
+        cp ".claude/firejail.profile" "${user_profile}"
+        chown "${target_user}:${target_user}" "${user_profile}"
+        print_green "Copied .claude/firejail.profile to ${user_profile}"
+
+        if [[ ! -f "${user_local}" ]]; then
+            touch "${user_local}"
+            chown "${target_user}:${target_user}" "${user_local}"
+            print_green "Created ${user_local}"
+        else
+            print_blue "${user_local} already exists, skipping"
+        fi
+    fi
+    print_green "Firejail profile configuration done"
+}
+
+install_for_aisandbox() {
+    print_green "Installing AI sandbox (firejail) ..."
+    install_packages firejail
+    configure_firejail_profiles
+    print_green "AI sandbox installation done"
+}
+
 perform_cleanup() {
     print_green "Cleanup ..."
     rm -f "${INSTALL_PATH}"/UBUNTU_"$VERSION_NUMBER".mk
@@ -97,14 +135,12 @@ setup_env_variables() {
     DISTRO_CODENAME=$(lsb_release -cs)
     BRANCH_NAME=$(get_version "$SCRIPT_DIR" BRANCH_NAME)
     BRANCH_VERSION=$(get_version "$SCRIPT_DIR" BRANCH_VERSION)
-    CLANG_VERSION=$(get_version "$SCRIPT_DIR" CLANG_VERSION)
     VIRTUALENV_VERSION=$(get_version "$SCRIPT_DIR" VIRTUALENV_VERSION)
     export DISTRO="${DISTRO_NAME,,}-${VERSION_NUMBER}"
     # export NEXUS_ARCHIVES_URL here (as well) in case no creds have to be collected, e.g. CI build
     export NEXUS_ARCHIVES_URL="https://artifacts.lan.tribe29.com/repository/archives/"
     export BRANCH_NAME
     export BRANCH_VERSION
-    export CLANG_VERSION
     export VIRTUALENV_VERSION
     export DISTRO_NAME
     export VERSION_NUMBER
@@ -116,7 +152,6 @@ setup_env_variables() {
     print_debug "NEXUS_ARCHIVES_URL    = ${NEXUS_ARCHIVES_URL}"
     print_debug "BRANCH_NAME           = ${BRANCH_NAME}"
     print_debug "BRANCH_VERSION        = ${BRANCH_VERSION}"
-    print_debug "CLANG_VERSION         = ${CLANG_VERSION}"
     print_debug "VIRTUALENV_VERSION    = ${VIRTUALENV_VERSION}"
     print_green "Env variables setup done"
 }
@@ -167,9 +202,9 @@ strip_binaries() {
 
     if [[ -n ${CI} ]]; then
         # CI build, located at /opt
-        /opt/strip_binaries "${STRIP_PATH}"
+        /opt/strip_binaries.sh "${STRIP_PATH}"
     else
-        omd/strip_binaries "${STRIP_PATH}"
+        omd/strip_binaries.sh "${STRIP_PATH}"
     fi
 }
 
@@ -246,6 +281,8 @@ install_for_python_dev() {
         "libxmlsec1-dev"
         "libffi-dev"
         "liblzma-dev"
+        "libperl-dev"
+        "libpcap-dev"
     )
     install_packages "${PACKAGES_TO_INSTALL[@]}"
 
@@ -260,30 +297,16 @@ install_for_python_dev() {
         rm "${SCRIPT_DIR}"/INSTALLED_BY_PYENV
         print_debug "INSTALLED_BY_PYENV: $INSTALLED_BY_PYENV"
     else
-        # not installed via pyenv, do it the oldschool way
-        print_blue "All right, Python will be installed as done in the CI to $TARGET_DIR"
-        install_python_and_teammates
+        print_blue "Python comes fully hermetic from bazel, only installing openssl."
+        install_ssl
     fi
 
     print_green "Installation for Python development done"
 }
 
-install_python_and_teammates() {
+install_ssl() {
     export TARGET_DIR="${INSTALL_PATH}"
     "${SCRIPT_DIR}"/install-openssl.sh
-    "${SCRIPT_DIR}"/install-python.sh
-
-    if [[ $STRIP_LATER -eq 1 ]]; then
-        print_blue "strip_binaries during Python setup"
-        strip_for_python
-        "${SCRIPT_DIR}"/install-python.sh link-only
-    fi
-}
-
-strip_for_python() {
-    # strip only the content of the latest created directory
-    strip_binaries "$(find "${INSTALL_PATH}" -maxdepth 1 -type d -name "Python-*" -print -quit | head -n 1)"
-    strip_binaries "$(find "${INSTALL_PATH}" -maxdepth 1 -type d -name "openssl-*" -print -quit | head -n 1)"
 }
 
 install_for_cpp_dev() {
@@ -292,6 +315,7 @@ install_for_cpp_dev() {
     prepare_gplusplus_sources_list
 
     local PACKAGES_TO_INSTALL=(
+        "flex"            # to build pcap
         "bison"           # to build binutils
         "texinfo"         # to build gdb
         "tk-dev"          # to build gdb
@@ -334,14 +358,6 @@ install_cmk_package_dependencies() {
     "${SCRIPT_DIR}"/install-cmk-dependencies.sh
 
     print_green "Installation for CMK development done"
-}
-
-install_for_frontend_dev() {
-    print_green "Installing everything for Frontend development ..."
-
-    "${SCRIPT_DIR}"/install-nodejs.sh
-
-    print_green "Installation for Frontend development done"
 }
 
 install_for_localize_dev() {
@@ -422,9 +438,9 @@ print_debug "PROFILE_ARGS    = ${PROFILE_ARGS[*]}"
 REQUIRES_NEXUS=0
 INSTALL_FOR_PYTHON=0
 INSTALL_FOR_CPP=0
-INSTALL_FOR_FRONTEND=0
 INSTALL_FOR_LOCALIZE=0
 INSTALL_FOR_BAZEL=0
+INSTALL_FOR_AISANDBOX=0
 INSTALLED_BY_PYENV=0
 # strip only once, if "all" or multiple profiles selected, do it at the end
 STRIP_LATER=0
@@ -434,9 +450,9 @@ for PROFILE in "${PROFILE_ARGS[@]}"; do
             ((REQUIRES_NEXUS += 1))
             INSTALL_FOR_PYTHON=1
             INSTALL_FOR_CPP=1
-            INSTALL_FOR_FRONTEND=1
             INSTALL_FOR_LOCALIZE=1
             INSTALL_FOR_BAZEL=1
+            INSTALL_FOR_AISANDBOX=1
             ((STRIP_LATER += 5))
             ;;
         python)
@@ -449,9 +465,6 @@ for PROFILE in "${PROFILE_ARGS[@]}"; do
             INSTALL_FOR_CPP=1
             ((STRIP_LATER += 1))
             ;;
-        frontend)
-            INSTALL_FOR_FRONTEND=1
-            ;;
         localize)
             INSTALL_FOR_LOCALIZE=1
             ;;
@@ -459,18 +472,21 @@ for PROFILE in "${PROFILE_ARGS[@]}"; do
             ((REQUIRES_NEXUS += 1))
             INSTALL_FOR_BAZEL=1
             ;;
+        aisandbox)
+            INSTALL_FOR_AISANDBOX=1
+            ;;
         *)
             print_red "Unknown installation profile $INSTALL_PROFILE"
-            print_debug "Choose from 'all', 'python', 'cpp', 'frontend', 'localize', 'bazel'"
+            print_debug "Choose from 'all', 'python', 'cpp', 'localize', 'bazel', 'aisandbox'"
             exit 1
             ;;
     esac
 done
 print_debug "INSTALL_FOR_PYTHON   = ${INSTALL_FOR_PYTHON}"
 print_debug "INSTALL_FOR_CPP      = ${INSTALL_FOR_CPP}"
-print_debug "INSTALL_FOR_FRONTEND = ${INSTALL_FOR_FRONTEND}"
 print_debug "INSTALL_FOR_LOCALIZE = ${INSTALL_FOR_LOCALIZE}"
 print_debug "INSTALL_FOR_BAZEL    = ${INSTALL_FOR_BAZEL}"
+print_debug "INSTALL_FOR_AISANDBOX = ${INSTALL_FOR_AISANDBOX}"
 print_debug "REQUIRES_NEXUS       = ${REQUIRES_NEXUS}"
 print_debug "STRIP_LATER          = ${STRIP_LATER}"
 
@@ -502,21 +518,11 @@ fi
 if [[ $INSTALL_FOR_PYTHON -eq 1 ]]; then
     install_for_python_dev
 fi
-if [[ $INSTALL_FOR_FRONTEND -eq 1 ]]; then
-    install_for_frontend_dev
-fi
 if [[ $INSTALL_FOR_LOCALIZE -eq 1 ]]; then
     install_for_localize_dev
 fi
-
-if [[ $STRIP_LATER -gt 1 ]]; then
-    print_blue "strip_binaries finally"
-
-    if [[ $INSTALL_FOR_PYTHON -eq 1 && $INSTALLED_BY_PYENV -eq 0 ]]; then
-        print_debug "Link Python"
-        strip_for_python
-        "${SCRIPT_DIR}"/install-python.sh link-only
-    fi
+if [[ $INSTALL_FOR_AISANDBOX -eq 1 && -z ${CI} ]]; then
+    install_for_aisandbox
 fi
 
 if [[ $INSTALL_ONLY -eq 0 ]]; then

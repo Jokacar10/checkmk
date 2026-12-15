@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Optional, TextInput, Tuple
 
 
-def _parameter_valuespec_temperature_trends():
+def _parameter_valuespec_temperature_trends() -> Dictionary:
     return Dictionary(
         title=_("Temperature Trend Analysis"),
         help=_(

@@ -2,34 +2,57 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 from abc import ABC
-from typing import Annotated, assert_never, cast, Literal, override, Self
+from typing import Annotated, assert_never, Literal, override, Self
 
-from pydantic import AfterValidator, Discriminator
+from pydantic import Discriminator
 
+from cmk.graphing_engine import metric_attributes
 from cmk.gui.dashboard.type_defs import (
     AverageScatterplotDashletConfig,
     BarplotDashletConfig,
     GaugeDashletConfig,
+    GraphLegend,
+    MetricCurrentValue,
+    MetricDashboardWindow,
     MetricDisplayRangeFixed,
     MetricDisplayRangeWithAutomatic,
+    MetricFixedWindow,
     MetricTimeRange,
-    MetricTimeRangeParameters,
     SingleGraphDashletConfig,
+    SingleMetricSparkHeightMode,
     StatusDisplayWithText,
     TopListColumnConfig,
     TopListDashletConfig,
 )
-from cmk.gui.graphing._from_api import metrics_from_api
-from cmk.gui.graphing._valuespecs import id_from_unit_spec
+from cmk.gui.graphing import id_from_unit, registered_metrics
+from cmk.gui.i18n import translate_to_current_language
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
-from cmk.gui.openapi.framework.model.common_fields import timerange_from_internal, TimerangeModel
-from cmk.gui.openapi.framework.model.converter import RegistryConverter
+from cmk.gui.openapi.framework.model.common_fields import (
+    ColorHex,
+    timerange_from_internal,
+    TimerangeModel,
+)
 
-from ..type_defs import ColorHex
-from ._base import BaseWidgetContent
+from ..context_filters import (
+    OBJECT_SERVICE_FILTER_ADAPTER,
+    ObjectServiceContextFilter,
+)
+from ..contextual_link import (
+    AnyContextualLinkSpec,
+    contextual_link_from_internal,
+    contextual_link_to_internal,
+    ContextualLinkSpec,
+    targetless_contextual_link_from_internal,
+    TargetlessContextualLinkSpec,
+)
+from ._base import BaseWidgetContent, time_range_from_internal, time_range_to_internal
 
 
+# TODO: Reimplement/Investigate a validation function for this class MetricDisplayRangeFixedModel
+#       See ticket CMK-26644.
 @api_model
 class MetricDisplayRangeFixedModel:
     type: Literal["fixed"] = api_field(description="Display a fixed range of values.")
@@ -40,14 +63,6 @@ class MetricDisplayRangeFixedModel:
     def __post_init__(self) -> None:
         if self.minimum >= self.maximum:
             raise ValueError("Minimum must be less than maximum")
-
-    def validate_unit(self, metric_name: str) -> None:
-        unit_spec = metrics_from_api[metric_name].unit_spec
-        if unit_spec.notation.symbol != self.unit:
-            raise ValueError(
-                f"Unit of the display range {self.unit!r} "
-                f"does not match the unit of the metric: {unit_spec.notation.symbol}"
-            )
 
     @staticmethod
     def _unit_symbol_from_internal(value: str) -> str:
@@ -72,8 +87,10 @@ class MetricDisplayRangeFixedModel:
         )
 
     def to_internal(self, metric_name: str) -> MetricDisplayRangeFixed:
-        unit_spec = metrics_from_api[metric_name].unit_spec
-        return "fixed", (id_from_unit_spec(unit_spec), (self.minimum, self.maximum))
+        unit = metric_attributes(
+            metric_name, translate_to_current_language, registered_metrics()
+        ).unit
+        return "fixed", (id_from_unit(unit), (self.minimum, self.maximum))
 
 
 type MetricDisplayRangeModel = Literal["automatic"] | MetricDisplayRangeFixedModel
@@ -84,7 +101,7 @@ def _metric_display_range_from_internal(
 ) -> MetricDisplayRangeModel:
     if value == "automatic":
         return "automatic"
-    if isinstance(value, tuple) and value[0] == "fixed":
+    if value[0] == "fixed":
         _, (unit, (minimum, maximum)) = value
         return MetricDisplayRangeFixedModel(
             type="fixed",
@@ -107,10 +124,15 @@ def _metric_display_range_to_internal(
     assert_never(value)
 
 
+type MetricWindowModel = Literal["dashboard"] | TimerangeModel
+
+
 @api_model
 class MetricTimeRangeWindow:
     type: Literal["window"] = api_field(description="Select values over a range of time.")
-    window: TimerangeModel = api_field(description="Time range to select values from.")
+    window: MetricWindowModel = api_field(
+        description="Time range to select values from, or `dashboard` to follow the dashboard."
+    )
     consolidation: Literal["average", "minimum", "maximum"] = api_field(
         description="How to consolidate the values over the time range.",
     )
@@ -139,39 +161,41 @@ class MetricTimeRangeWindow:
         assert_never(self.consolidation)
 
     @classmethod
-    def from_internal(cls, config: MetricTimeRangeParameters) -> Self:
+    def from_internal(cls, config: MetricFixedWindow | MetricDashboardWindow) -> Self:
         return cls(
             type="window",
-            window=timerange_from_internal(config["window"]),
+            window=(
+                "dashboard"
+                if config["type"] == "dashboard"
+                else timerange_from_internal(config["window"])
+            ),
             consolidation=cls.consolidation_from_internal(config["rrd_consolidation"]),
         )
 
-    def to_internal(self) -> MetricTimeRangeParameters:
-        return {
-            "window": self.window.to_internal(),
-            "rrd_consolidation": self.consolidation_to_internal(),
-        }
+    def to_internal(self) -> MetricFixedWindow | MetricDashboardWindow:
+        consolidation = self.consolidation_to_internal()
+        if self.window == "dashboard":
+            return MetricDashboardWindow(type="dashboard", rrd_consolidation=consolidation)
+        return MetricFixedWindow(
+            type="range", window=self.window.to_internal(), rrd_consolidation=consolidation
+        )
 
 
 type MetricTimeRangeModel = Literal["current"] | MetricTimeRangeWindow
 
 
 def _metric_time_range_from_internal(value: MetricTimeRange) -> MetricTimeRangeModel:
-    match value:
-        case "current":
-            return "current"
-        case ("range", config):
-            return MetricTimeRangeWindow.from_internal(config)
-    # TODO: change to `assert_never` once mypy can handle it correctly
-    raise ValueError(f"Invalid metric time range: {value!r}")
+    if value["type"] == "current":
+        return "current"
+    return MetricTimeRangeWindow.from_internal(value)
 
 
 def _metric_time_range_to_internal(value: MetricTimeRangeModel) -> MetricTimeRange:
     match value:
         case "current":
-            return "current"
+            return MetricCurrentValue(type="current")
         case MetricTimeRangeWindow():
-            return "range", value.to_internal()
+            return value.to_internal()
     # TODO: change to `assert_never` once mypy can handle it correctly
     raise ValueError(f"Invalid metric time range: {value!r}")
 
@@ -207,13 +231,9 @@ def _metric_status_display_from_internal(
         case None:
             return ApiOmitted()
         case ("text", for_states):
-            # mypy can't handle type narrowing here
-            return MetricStatusDisplayText(type="text", for_states=cast(ForStates, for_states))
+            return MetricStatusDisplayText(type="text", for_states=for_states)
         case ("background", for_states):
-            # mypy can't handle type narrowing here
-            return MetricStatusDisplayBackground(
-                type="background", for_states=cast(ForStates, for_states)
-            )
+            return MetricStatusDisplayBackground(type="background", for_states=for_states)
     # TODO: change to `assert_never` once mypy can handle it correctly
     raise ValueError(f"Invalid metric status display: {value!r}")
 
@@ -233,26 +253,22 @@ def _metric_status_display_to_internal(
 
 @api_model
 class _BaseMetricContent(BaseWidgetContent, ABC):
-    metric: Annotated[str, AfterValidator(RegistryConverter(metrics_from_api).validate)] = (
-        api_field(
-            description="Name of the metric.",
-        )
-    )
+    # NOTE: we skip validation in case the value becomes invalid later
+    metric: str = api_field(description="Name of the metric.")
 
 
 @api_model
 class BarplotContent(_BaseMetricContent):
     type: Literal["barplot"] = api_field(description="Display a single metric as a barplot.")
     display_range: MetricDisplayRangeModel = api_field(description="Range of values to display.")
+    contextual_link: ContextualLinkSpec[ObjectServiceContextFilter] = api_field(
+        description="Where a click on a bar leads."
+    )
 
     @classmethod
     @override
     def internal_type(cls) -> str:
         return "barplot"
-
-    def __post_init__(self) -> None:
-        if isinstance(self.display_range, MetricDisplayRangeFixedModel):
-            self.display_range.validate_unit(self.metric)
 
     @classmethod
     def from_internal(cls, config: BarplotDashletConfig) -> Self:
@@ -260,15 +276,25 @@ class BarplotContent(_BaseMetricContent):
             type="barplot",
             metric=config["metric"],
             display_range=_metric_display_range_from_internal(config["display_range"]),
+            contextual_link=contextual_link_from_internal(
+                config.get("contextual_link"), OBJECT_SERVICE_FILTER_ADAPTER
+            ),
         )
 
     @override
     def to_internal(self) -> BarplotDashletConfig:
-        return BarplotDashletConfig(
+        config = BarplotDashletConfig(
             type=self.internal_type(),
             metric=self.metric,
             display_range=_metric_display_range_to_internal(self.metric, self.display_range),
         )
+        if (link := contextual_link_to_internal(self.contextual_link)) is not None:
+            config["contextual_link"] = link
+        return config
+
+    @override
+    def configured_contextual_link(self) -> AnyContextualLinkSpec:
+        return self.contextual_link
 
 
 @api_model
@@ -287,9 +313,6 @@ class GaugeContent(_BaseMetricContent):
     @override
     def internal_type(cls) -> str:
         return "gauge"
-
-    def __post_init__(self) -> None:
-        self.display_range.validate_unit(self.metric)
 
     @classmethod
     def from_internal(cls, config: GaugeDashletConfig) -> Self:
@@ -326,15 +349,19 @@ class SingleMetricContent(_BaseMetricContent):
     show_display_range_limits: bool = api_field(
         description="Display axis labels for the selected/automatic data range.",
     )
+    spark_height_mode: SingleMetricSparkHeightMode | ApiOmitted = api_field(
+        description="Whether the sparkline runs the full height of the card, behind the "
+        "value, or as a band strictly below it.",
+        default_factory=ApiOmitted,
+    )
+    show_delta: bool = api_field(
+        description="Whether to show the change versus the average of the displayed window."
+    )
 
     @classmethod
     @override
     def internal_type(cls) -> str:
         return "single_metric"
-
-    def __post_init__(self) -> None:
-        if isinstance(self.display_range, MetricDisplayRangeFixedModel):
-            self.display_range.validate_unit(self.metric)
 
     @classmethod
     def from_internal(cls, config: SingleGraphDashletConfig) -> Self:
@@ -345,6 +372,8 @@ class SingleMetricContent(_BaseMetricContent):
             status_display=_metric_status_display_from_internal(config["status_display"]),
             display_range=_metric_display_range_from_internal(config["display_range"]),
             show_display_range_limits=config["toggle_range_display"],
+            spark_height_mode=config.get("spark_height_mode", "full"),
+            show_delta=config.get("show_delta", True),
         )
 
     @override
@@ -356,6 +385,10 @@ class SingleMetricContent(_BaseMetricContent):
             status_display=_metric_status_display_to_internal(self.status_display),
             display_range=_metric_display_range_to_internal(self.metric, self.display_range),
             toggle_range_display=self.show_display_range_limits,
+            spark_height_mode=(
+                "full" if isinstance(self.spark_height_mode, ApiOmitted) else self.spark_height_mode
+            ),
+            show_delta=self.show_delta,
         )
 
 
@@ -367,10 +400,20 @@ class AverageScatterplotContent(_BaseMetricContent):
     type: Literal["average_scatterplot"] = api_field(
         description="Display a scatterplot of average values over time.",
     )
-    time_range: TimerangeModel = api_field(description="Time range to select values from.")
+    time_range: Literal["dashboard"] | TimerangeModel = api_field(
+        description="Time range to select values from, or `dashboard` to follow the dashboard.",
+    )
     metric_color: DefaultOrColor = api_field(description="Color of the scattered dots.")
     average_color: DefaultOrColor = api_field(description="Color of the average.")
     median_color: DefaultOrColor = api_field(description="Color of the median.")
+    legend: GraphLegend | ApiOmitted = api_field(
+        description="The graph legend: none draws no legend, compact names the series in a single "
+        "row, extended lists them in a table with their statistics. Defaults to none.",
+        default_factory=ApiOmitted,
+    )
+    contextual_link: TargetlessContextualLinkSpec[ObjectServiceContextFilter] = api_field(
+        description="Where the scatterplot's link button leads from a service it draws."
+    )
 
     @classmethod
     @override
@@ -382,22 +425,35 @@ class AverageScatterplotContent(_BaseMetricContent):
         return cls(
             type="average_scatterplot",
             metric=config["metric"],
-            time_range=timerange_from_internal(config["time_range"]),
+            time_range=time_range_from_internal(config["time_range"]),
             metric_color=config.get("metric_color") or "default",
             average_color=config.get("avg_color") or "default",
             median_color=config.get("median_color") or "default",
+            legend=config.get("legend", "none"),
+            contextual_link=targetless_contextual_link_from_internal(
+                config.get("contextual_link"), OBJECT_SERVICE_FILTER_ADAPTER
+            ),
         )
 
     @override
     def to_internal(self) -> AverageScatterplotDashletConfig:
-        return AverageScatterplotDashletConfig(
+        config = AverageScatterplotDashletConfig(
             type=self.internal_type(),
             metric=self.metric,
-            time_range=self.time_range.to_internal(),
+            time_range=time_range_to_internal(self.time_range),
             metric_color=self.metric_color,
             avg_color=self.average_color,
             median_color=self.median_color,
         )
+        if not isinstance(self.legend, ApiOmitted):
+            config["legend"] = self.legend
+        if (link := contextual_link_to_internal(self.contextual_link)) is not None:
+            config["contextual_link"] = link
+        return config
+
+    @override
+    def configured_contextual_link(self) -> AnyContextualLinkSpec:
+        return self.contextual_link
 
 
 @api_model
@@ -408,12 +464,17 @@ class TopListColumns:
     show_bar_visualization: bool = api_field(
         description="Show a bar visualization for the metric values in the top list.",
     )
+    show_rank_numbers: bool | ApiOmitted = api_field(
+        description="Show the rank of each entry in the top list. Defaults to true.",
+        default_factory=ApiOmitted,
+    )
 
     @classmethod
     def from_internal(cls, config: TopListColumnConfig) -> Self:
         return cls(
             show_service_description=config.get("show_service_description", False),
             show_bar_visualization=config.get("show_bar_visualization", False),
+            show_rank_numbers="hide_rank_numbers" not in config,
         )
 
     def to_internal(self) -> TopListColumnConfig:
@@ -422,6 +483,8 @@ class TopListColumns:
             config["show_service_description"] = True
         if self.show_bar_visualization:
             config["show_bar_visualization"] = True
+        if self.show_rank_numbers is False:
+            config["hide_rank_numbers"] = True
         return config
 
 
@@ -434,15 +497,15 @@ class TopListContent(_BaseMetricContent):
         description="Display highest or lowest values."
     )
     limit_to: int = api_field(description="Limit the number of entries in the top list.")
+    # Only the service cell carries the service filters.
+    contextual_link: ContextualLinkSpec[ObjectServiceContextFilter] = api_field(
+        description="Where a click on a host or service name leads."
+    )
 
     @classmethod
     @override
     def internal_type(cls) -> str:
         return "top_list"
-
-    def __post_init__(self) -> None:
-        if isinstance(self.display_range, MetricDisplayRangeFixedModel):
-            self.display_range.validate_unit(self.metric)
 
     @classmethod
     def from_internal(cls, config: TopListDashletConfig) -> Self:
@@ -453,11 +516,14 @@ class TopListContent(_BaseMetricContent):
             display_range=_metric_display_range_from_internal(config["display_range"]),
             ranking_order=config["ranking_order"],
             limit_to=config["limit_to"],
+            contextual_link=contextual_link_from_internal(
+                config.get("contextual_link"), OBJECT_SERVICE_FILTER_ADAPTER
+            ),
         )
 
     @override
     def to_internal(self) -> TopListDashletConfig:
-        return TopListDashletConfig(
+        config = TopListDashletConfig(
             type=self.internal_type(),
             metric=self.metric,
             columns=self.columns.to_internal(),
@@ -465,3 +531,10 @@ class TopListContent(_BaseMetricContent):
             ranking_order=self.ranking_order,
             limit_to=self.limit_to,
         )
+        if (link := contextual_link_to_internal(self.contextual_link)) is not None:
+            config["contextual_link"] = link
+        return config
+
+    @override
+    def configured_contextual_link(self) -> AnyContextualLinkSpec:
+        return self.contextual_link

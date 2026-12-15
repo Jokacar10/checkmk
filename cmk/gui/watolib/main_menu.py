@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import abc
 import re
 from collections.abc import Iterable, Sequence
@@ -12,9 +13,10 @@ import cmk.ccc.plugin_registry
 from cmk.gui.breadcrumb import BreadcrumbItem
 from cmk.gui.http import request
 from cmk.gui.logged_in import user
-from cmk.gui.type_defs import Icon
-from cmk.gui.utils.speaklater import LazyString
-from cmk.gui.utils.urls import makeuri_contextless
+from cmk.gui.utils.loading_transition import LoadingTransition
+from cmk.web.utils.icons import DynamicIcon, DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.speaklater import LazyString
+from cmk.web.utils.urls import makeuri_contextless
 
 
 class MenuItem:
@@ -22,7 +24,7 @@ class MenuItem:
         self,
         mode_or_url: str,
         title: str,
-        icon: Icon,
+        icon: StaticIcon | DynamicIcon,
         permission: str | None,
         description: str,
         sort_index: int = 20,
@@ -43,7 +45,7 @@ class MenuItem:
         return self._title
 
     @property
-    def icon(self) -> Icon:
+    def icon(self) -> StaticIcon | DynamicIcon:
         return self._icon
 
     @property
@@ -62,6 +64,10 @@ class MenuItem:
     def enabled(self) -> bool:
         return True
 
+    @property
+    def loading_transition(self) -> LoadingTransition | None:
+        return None
+
     def may_see(self) -> bool:
         """Whether or not the currently logged in user is allowed to see this module"""
         if not self.enabled:
@@ -70,10 +76,7 @@ class MenuItem:
         if self.permission is None:
             return True
 
-        if "." not in self.permission:
-            permission = "wato." + self.permission
-        else:
-            permission = self.permission
+        permission = "wato." + self.permission if "." not in self.permission else self.permission
 
         return user.may(permission) or user.may("wato.seeall")
 
@@ -91,7 +94,7 @@ class MenuItem:
 class MainModuleTopic(NamedTuple):
     name: str
     title: str | LazyString
-    icon_name: str
+    icon_name: DynamicIconName
     sort_index: int
 
 
@@ -110,7 +113,7 @@ class ABCMainModule(MenuItem, abc.ABC):
         super().__init__(
             mode_or_url="",
             title="",
-            icon="menu",
+            icon=StaticIcon(IconNames.menu),
             permission=None,
             description="",
         )
@@ -118,54 +121,54 @@ class ABCMainModule(MenuItem, abc.ABC):
     @property
     @abc.abstractmethod
     def topic(self) -> MainModuleTopic:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
     def mode_or_url(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
     def title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
-    def icon(self) -> Icon:
-        raise NotImplementedError()
+    def icon(self) -> StaticIcon | DynamicIcon:
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
     def permission(self) -> None | str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
     def description(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     @override
     def sort_index(self) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod
     def is_show_more(self) -> bool:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     def additional_breadcrumb_items(cls) -> Iterable[BreadcrumbItem]:
         """This class method allows for adding additional items to the breadcrumb navigation"""
         return
-        yield
+        yield  # type: ignore[unreachable]
 
     @classmethod
     def main_menu_search_terms(cls) -> Sequence[str]:

@@ -3,13 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 import contextlib
-import math
 import os
 import platform
 import re
 import winreg
-from itertools import chain, repeat
+from itertools import repeat
 
 import pytest
 import win32evtlog  # type: ignore[import-untyped]
@@ -28,7 +30,6 @@ class Globals:
     testsource = "Test source"
     testeventtype = "Warning"
     testdescription = "Something might happen!"
-    tolerance = 10
     testids = [1, 2, 3]
 
 
@@ -51,11 +52,11 @@ def generate_logs():
 # Windows SSH agent and COM spoil tests by omitting occasional events to
 # Security and System logs. Ignore those logs as they are too unstable during a
 # test run.
-logs = list(l for l in generate_logs() if l not in ["Security", "System"])
+logs = [l for l in generate_logs() if l not in ["Security", "System"]]
 
 
 @contextlib.contextmanager
-def eventlog(logtype):
+def eventlog(logtype):  # type: ignore[misc]
     handle = win32evtlog.OpenEventLog(host, logtype)
     try:
         yield handle
@@ -156,42 +157,43 @@ def expected_output_application_events_engine():
     )
     if not Globals.alone:
         re_str += r"|" + re.escape(r"<<<systemtime>>>") + r"|\d+"
-    return chain(
-        [re.escape(r"<<<%s>>>" % Globals.section)],
-        [logtitle(l) for l in logs[:split_index]],
-        [
-            r"W \w{3} \d{2} \d{2}\:\d{2}:\d{2} 0\.%d %s %s"
-            % (i, Globals.testsource.replace(" ", "_"), Globals.testdescription)
-            for i in Globals.testids
-        ],
-        repeat(re_str),
+    return (
+        *it
+        for it in (
+            [re.escape(r"<<<%s>>>" % Globals.section)],
+            [logtitle(l) for l in logs[:split_index]],
+            [
+                r"W \w{3} \d{2} \d{2}\:\d{2}:\d{2} 0\.%d %s %s"
+                % (i, Globals.testsource.replace(" ", "_"), Globals.testdescription)
+                for i in Globals.testids
+            ],
+            repeat(re_str),
+        )
     )
 
 
-def last_records():
-    if platform.system() != "Windows":
-        return None
-    return {logtype: get_last_record(logtype) for logtype in ["Application"]}
+def remove_statefiles() -> None:
+    # The agent reads the first state file it finds, the one for the
+    # connection's IP before the general eventstate.txt, so neither may be
+    # left over from an earlier test.
+    for name in (Globals.statefile, Globals.local_statefile):
+        with contextlib.suppress(OSError):  # It may not exist yet.
+            os.unlink(os.path.join(Globals.statedir, name))
 
 
 @pytest.fixture
 def no_statefile():
     if platform.system() == "Windows":
-        try:
-            os.unlink(os.path.join(Globals.statedir, "eventstate.txt"))
-        except OSError:
-            # eventstate.txt may not exist if this is the first test to be run
-            pass
+        remove_statefiles()
     yield
 
 
 @pytest.fixture(params=[Globals.local_statefile, Globals.statefile])
 def with_statefile(request):
     if platform.system() == "Windows":
-        try:
+        with contextlib.suppress(OSError):  # Directory may already exist.
             os.mkdir(Globals.statedir)
-        except OSError:
-            pass  # Directory may already exist.
+        remove_statefiles()
         with open(os.path.join(Globals.statedir, request.param), "w") as statefile:
             eventstate = {logtype: get_last_record(logtype) for logtype in logs}
             for logtype, state in eventstate.items():
@@ -199,42 +201,43 @@ def with_statefile(request):
     yield
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def verify_eventstate():
+    # Where the agent says it read the Application log up to: at least where
+    # the log ended just before the agent was asked (after the test's own
+    # events, as this fixture is set up after create_events and before
+    # actual_output), at most where it ends now. Other programs write to the
+    # log too, so the end now is only an upper bound.
+    windows = platform.system() == "Windows"
+    before = get_last_record(Globals.testlog) if windows else 0
     yield
-    if platform.system() == "Windows":
-        expected_eventstate = last_records()
+    if windows:
+        after = get_last_record(Globals.testlog)
         with open(os.path.join(Globals.statedir, Globals.statefile)) as statefile:
-            actual_eventstate = dict(get_log_state(line) for line in statefile)
-        for (expected_log, expected_state), (actual_log, actual_state) in zip(
-            sorted(expected_eventstate.items()), sorted(actual_eventstate.items())
-        ):
-            assert expected_log == actual_log
-            state_tolerance = 0 if expected_log == Globals.testlog else Globals.tolerance
-            assert math.fabs(expected_state - actual_state) <= state_tolerance, (
-                "expected state for log '%s' is %d, actual state %d, "
-                "state_tolerance %d"
-                % (
-                    expected_log,
-                    expected_state,
-                    actual_state,
-                    state_tolerance,
-                )
-            )
+            state = dict(get_log_state(line) for line in statefile).get(Globals.testlog)
+        assert state is not None and before <= state <= after, (
+            f"the agent's state for log '{Globals.testlog}' is {state}, "
+            f"expected from {before} (before the agent was asked) to {after} (now)"
+        )
 
 
-# disabled tests
-@pytest.mark.usefixtures("no_statefile")
-def test_section_eventlog__no_statefile__no_events(
-    request, testconfig, expected_output_no_events, actual_output, testfile
+@pytest.mark.usefixtures("no_statefile", "testconfig", "verify_eventstate")
+def test_section_eventlog__no_statefile__no_events(  # type: ignore[misc]
+    request,
+    expected_output_no_events,
+    actual_output,
+    testfile,
 ):
     # request.node.name gives test name
     local_test(expected_output_no_events, actual_output, testfile, request.node.name)
 
 
-@pytest.mark.usefixtures("with_statefile", "create_events")
-def test_section_eventlog__application_warnings(
-    request, testconfig, expected_output_application_events, actual_output, testfile
+@pytest.mark.usefixtures("with_statefile", "create_events", "testconfig", "verify_eventstate")
+def test_section_eventlog__application_warnings(  # type: ignore[misc]
+    request,
+    expected_output_application_events,
+    actual_output,
+    testfile,
 ):
     # request.node.name gives test name
     local_test(expected_output_application_events, actual_output, testfile, request.node.name)

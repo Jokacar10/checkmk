@@ -4,37 +4,37 @@ package(default_visibility = ["//visibility:public"])
 
 string_flag(
     name = "edition",
-    build_setting_default = "cre",
+    build_setting_default = "community",
     values = [
-        "cre",
-        "cce",
-        "cee",
-        "cme",
-        "cse",
+        "community",
+        "ultimate",
+        "pro",
+        "ultimatemt",
+        "cloud",
     ],
 )
 
 config_setting(
-    name = "cre",
-    flag_values = {":edition": "cre"},
+    name = "community",
+    flag_values = {":edition": "community"},
 )
 
 config_setting(
-    name = "cce",
-    flag_values = {":edition": "cce"},
+    name = "ultimate",
+    flag_values = {":edition": "ultimate"},
 )
 
 config_setting(
-    name = "cee",
-    flag_values = {":edition": "cee"},
+    name = "pro",
+    flag_values = {":edition": "pro"},
 )
 
 config_setting(
-    name = "cme",
-    flag_values = {":edition": "cme"},
+    name = "ultimatemt",
+    flag_values = {":edition": "ultimatemt"},
 )
 
 config_setting(
-    name = "cse",
-    flag_values = {":edition": "cse"},
+    name = "cloud",
+    flag_values = {":edition": "cloud"},
 )

@@ -3,30 +3,38 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="type-arg"
+
 
 import enum
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
-from livestatus import LivestatusResponse, lqencode, quote_dict
-
-from cmk.ccc.site import SiteId
-from cmk.gui import sites
-from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
-from cmk.gui.logged_in import user
-from cmk.gui.site_config import enabled_sites
 from cmk.gui.type_defs import FilterHTTPVariables
-from cmk.utils.labels import AndOrNotLiteral, LabelGroups, single_label_group_from_labels
+from cmk.livestatus_client import LivestatusResponse, lqencode, quote_dict
+from cmk.ruleset_matcher.labels import (
+    AndOrNotLiteral,
+    BaseLabel,
+    LabelGroups,
+    single_label_group_from_labels,
+)
+
+# Callback that executes a livestatus query with proper site filtering and auth domain
+_QueryLivestatus = Callable[[str], LivestatusResponse]
 
 
 class Label(NamedTuple):
     id: str
     value: str
     negate: bool
+
+    @classmethod
+    def from_str(cls, label: str, negate: bool = False) -> Label:
+        l = BaseLabel.from_str(label)
+        return cls(id=l.name, value=l.value, negate=negate)
 
 
 class LabelType(enum.StrEnum):
@@ -37,37 +45,30 @@ class LabelType(enum.StrEnum):
 
 Labels = Iterable[Label]
 
-# Labels need to be in the format "<key>:<value>", e.g. "os:windows"
-LABEL_REGEX = r"^[^:]+:[^:]+$"
-
-
-class _LivestatusLabelResponse(NamedTuple):
-    host_rows: LivestatusResponse
-    service_rows: LivestatusResponse
-
-
-class _MergedLabels(NamedTuple):
-    hosts: dict[SiteId, dict[str, str]]
-    services: dict[SiteId, dict[str, str]]
+# Labels need to be in the format "<key>:<value_with_colons>", e.g. "os:windows", "os:windows:95"
+LABEL_REGEX = r"^[^:]+:.+$"
 
 
 def parse_labels_value(value: str) -> Labels:
     try:
         decoded_labels = json.loads(value or "[]")
     except ValueError as e:
-        raise MKUserError(None, _("Failed to parse labels: %s") % e)
+        raise MKUserError(None, _("Failed to parse labels: %(e)s") % {"e": e})
 
     seen: set[str] = set()
     for entry in decoded_labels:
-        label_id, label_value = (p.strip() for p in entry["value"].split(":", 1))
-        if label_id in seen:
+        label = Label.from_str(entry["value"])
+
+        if label.id in seen:
             raise MKUserError(
                 None,
-                _('A label key can be used only once per object. The Label key "%s" is used twice.')
-                % label_id,
+                _(
+                    'A label key can be used only once per object. The label key "%(label_id)s" is used twice.'
+                )
+                % {"label_id": label.id},
             )
-        yield Label(label_id, label_value, False)
-        seen.add(label_id)
+        yield Label(label.id, label.value, False)
+        seen.add(label.id)
 
 
 def encode_label_for_livestatus(column: str, label: Label) -> str:
@@ -111,6 +112,8 @@ def encode_label_groups_for_livestatus(
     "Filter: host_labels = 'label' 'a'\\nFilter: host_labels = 'label' 'b'\\nFilter: host_labels = 'even' 'true'\\nAnd: 2\\nOr: 2\\n"
     >>> encode_label_groups_for_livestatus("host_labels", [("and", [("not", "label:a")]), ("or", [("and", "label:b")]), ("not", [("and", "label:c")])])
     "Filter: host_labels = 'label' 'a'\\nNegate:\\nFilter: host_labels = 'label' 'b'\\nFilter: host_labels = 'label' 'c'\\nNegate:\\nAnd: 2\\nOr: 2\\n"
+    >>> encode_label_groups_for_livestatus("host_labels", [("and", [("not", "label:a:a")]), ("or", [("and", "label:b:b")]), ("not", [("and", "label:c:c")])])
+    "Filter: host_labels = 'label' 'a:a'\\nNegate:\\nFilter: host_labels = 'label' 'b:b'\\nFilter: host_labels = 'label' 'c:c'\\nNegate:\\nAnd: 2\\nOr: 2\\n"
     """
     filter_str: str = ""
     group_lvl_or_operators_str: str = ""
@@ -126,10 +129,7 @@ def encode_label_groups_for_livestatus(
             if not label:
                 continue
 
-            label_id, label_val = label.split(":")
-            filter_str += (
-                encode_label_for_livestatus(column, Label(label_id, label_val, False)) + "\n"
-            )
+            filter_str += encode_label_for_livestatus(column, Label.from_str(label, False)) + "\n"
             if label_operator == "or":
                 label_lvl_or_operators_str += _operator_filter_str(label_operator, is_first_label)
             else:
@@ -185,31 +185,39 @@ def encode_labels_for_http(labels: Labels | Iterable[tuple[str, str]]) -> str:
 
 def label_help_text() -> str:
     return _(
-        "Labels need to be in the format <tt>[KEY]:[VALUE]</tt>. For example <tt>cmk/os_family:linux</tt>."
+        "Labels need to be in the format <tt>[KEY]:[VALUE]</tt>. For example"
+        " <tt>cmk/os_family:linux</tt> or <tt>net:ip:v4</tt>."
     )
 
 
-def get_labels_from_config(label_type: LabelType, search_label: str) -> Sequence[tuple[str, str]]:
+def get_labels_from_config(
+    label_type: LabelType,
+    search_label: str,
+    query_livestatus: _QueryLivestatus,
+) -> Sequence[tuple[str, str]]:
     # TODO: Until we have a config specific implementation we now use the labels known to the
     # core. This is not optimal, but better than doing nothing.
     # To implement a setup specific search, we need to decide which occurrences of labels we
     # want to search: hosts / folders, rules, ...?
-    return get_labels_from_core(label_type, search_label)
+    return get_labels_from_core(label_type, search_label, query_livestatus)
 
 
 def get_labels_from_core(
-    label_type: LabelType, search_label: str | None = None
+    label_type: LabelType,
+    search_label: str | None = None,
+    query_livestatus: _QueryLivestatus | None = None,
 ) -> Sequence[tuple[str, str]]:
-    all_labels = _get_labels_from_livestatus(label_type)
+    if query_livestatus is None:
+        raise ValueError("query_livestatus is required")
+    all_labels = _get_labels_from_livestatus(label_type, query_livestatus)
     if search_label is None:
         return list(all_labels)
-    return [
-        (ident, value) for ident, value in all_labels if search_label in ":".join([ident, value])
-    ]
+    return [(ident, value) for ident, value in all_labels if search_label in f"{ident}:{value}"]
 
 
 def _get_labels_from_livestatus(
     label_type: LabelType,
+    query_livestatus: _QueryLivestatus,
 ) -> set[tuple[str, str]]:
     if label_type == LabelType.HOST:
         query = "GET hosts\nCache: reload\nColumns: labels\n"
@@ -220,14 +228,7 @@ def _get_labels_from_livestatus(
     else:
         raise ValueError("Unsupported livestatus query")
 
-    try:
-        sites.live().set_auth_domain("labels")
-        with sites.only_sites(
-            list(user.authorized_sites(unfiltered_sites=enabled_sites(active_config.sites)).keys())
-        ):
-            label_rows = sites.live().query(query)
-    finally:
-        sites.live().set_auth_domain("read")
+    label_rows = query_livestatus(query)
 
     if label_type == LabelType.ALL:
         return {(str(label[0]), str(label[1])) for label in label_rows}
@@ -280,6 +281,17 @@ def filter_http_vars_for_simple_label_group(
     )
 
 
+def filter_http_vars_for_label_groups(
+    label_groups: LabelGroups, object_type: Literal["host", "service"]
+) -> FilterHTTPVariables:
+    """Return HTTP vars for the label groups of type <object_type>.
+
+    >>> filter_http_vars_for_label_groups([("and", [("and", "os:linux"), ("or", "os:aix")])], "host")
+    {'host_labels_count': '1', 'host_labels_1_vs_count': '2', 'host_labels_1_bool': 'and', 'host_labels_indexof_1': '1', 'host_labels_1_vs_1_bool': 'and', 'host_labels_1_vs_1_vs': 'os:linux', 'host_labels_1_vs_indexof_1': '1', 'host_labels_1_vs_2_bool': 'or', 'host_labels_1_vs_2_vs': 'os:aix', 'host_labels_1_vs_indexof_2': '2'}
+    """
+    return _parse_label_groups_to_http_vars(label_groups, object_type)
+
+
 def parse_label_groups_from_http_vars(prefix: str, value: FilterHTTPVariables) -> LabelGroups:
     label_groups: list = []
     groups_count: int = _get_validated_count_value(f"{prefix}_count", value)
@@ -306,7 +318,8 @@ def _get_validated_count_value(ident: str, value: FilterHTTPVariables) -> int:
     except ValueError:
         raise MKUserError(
             ident,
-            _('The value "%s" of HTTP variable "%s" is not an integer.') % (str_val, ident),
+            _('The value "%(str_val)s" of HTTP variable "%(ident)s" is not an integer.')
+            % {"str_val": str_val, "ident": ident},  # type: ignore[possibly-undefined]
         )
 
 
@@ -316,8 +329,8 @@ def _get_validated_operator_value(ident: str, value: FilterHTTPVariables) -> str
         raise MKUserError(
             ident,
             _(
-                'The value "%s" of HTTP variable "%s" is not a valid operator ({"and", "or", "not"}).'
+                'The value "%(operator)s" of HTTP variable "%(ident)s" is not a valid operator ({"and", "or", "not"}).'
             )
-            % (operator, ident),
+            % {"operator": operator, "ident": ident},
         )
     return operator

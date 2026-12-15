@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.check_parameters.mssql_utils import mssql_item_spec_instance_database_file
 from cmk.gui.plugins.wato.utils import (
@@ -13,28 +14,30 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Alternative, Dictionary, Filesize, Integer, ListOf, Percentage, Tuple
 
 
-def levels_absolute_or_dynamic(name, value):
+def levels_absolute_or_dynamic(name: str, value: str) -> Alternative:
     return Alternative(
-        title=_("Levels of %s %s") % (name, value),
+        title=_("Levels of %(name)s %(value)s") % {"name": name, "value": value},
         default_value=(80.0, 90.0),
         elements=[
             Tuple(
-                title=_("Percentage %s space") % value,
+                title=_("Percentage %(value)s space") % {"value": value},
                 elements=[
                     Percentage(
                         title=_("Warning at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% used"),
                     ),
                     Percentage(
                         title=_("Critical at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         unit=_("% used"),
                     ),
                 ],
             ),
             Tuple(
-                title=_("Absolute %s space") % value,
+                title=_("Absolute %(value)s space") % {"value": value},
                 elements=[
                     Integer(title=_("Warning at"), unit=_("MB"), default_value=500),
                     Integer(title=_("Critical at"), unit=_("MB"), default_value=1000),
@@ -46,19 +49,22 @@ def levels_absolute_or_dynamic(name, value):
                     elements=[
                         Filesize(title=_(" larger than")),
                         Alternative(
-                            title=_("Levels for the %s %s size") % (name, value),
+                            title=_("Levels for the %(name)s %(value)s size")
+                            % {"name": name, "value": value},
                             elements=[
                                 Tuple(
-                                    title=_("Percentage %s space") % value,
+                                    title=_("Percentage %(value)s space") % {"value": value},
                                     elements=[
                                         Percentage(
                                             title=_("Warning at"),
                                             # xgettext: no-python-format
+                                            # astrein: disable=localization-named-placeholder
                                             unit=_("% used"),
                                         ),
                                         Percentage(
                                             title=_("Critical at"),
                                             # xgettext: no-python-format
+                                            # astrein: disable=localization-named-placeholder
                                             unit=_("% used"),
                                         ),
                                     ],
@@ -80,7 +86,7 @@ def levels_absolute_or_dynamic(name, value):
     )
 
 
-def _parameter_valuespec_mssql_datafiles():
+def _parameter_valuespec_mssql_datafiles() -> Dictionary:
     return Dictionary(
         title=_("File size levels"),
         help=_(

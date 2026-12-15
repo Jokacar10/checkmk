@@ -2,99 +2,27 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Place for common code shared among different Check_MK special agents
 
 Please don't add code to this file and allow new components to have a module for their own.
 """
 
 import abc
-import argparse
-import atexit
 import datetime
-import getopt
 import json
 import logging
-import pprint
-import sys
 import time
-from pathlib import Path
 from typing import Any
 
-import requests
+from cmk.server_side_programs.v1 import Storage
 
-from cmk.ccc import store
-
-LOG = logging.getLogger(__name__)
+LOGGER = logging.getLogger(__name__)
 
 
-class AgentJSON:
-    def __init__(self, key: str, title: str) -> None:
-        self._key = key
-        self._title = title
-
-    def usage(self) -> None:
-        sys.stderr.write(
-            """
-Check_MK %s Agent
-
-USAGE: agent_%s --section_url [{section_name},{url}]
-
-    Parameters:
-        --section_url   Pair of section_name and url separated by a comma
-                        Can be defined multiple times
-        --debug         Output json data with pprint
-
-"""
-            % (self._title, self._key)
-        )
-
-    def get_content(self) -> dict[str, list[str]] | None:
-        short_options = "h"
-        long_options = ["section_url=", "help", "newline_replacement=", "debug"]
-
-        try:
-            opts, _args = getopt.getopt(sys.argv[1:], short_options, long_options)
-        except getopt.GetoptError as err:
-            sys.stderr.write("%s\n" % err)
-            sys.exit(1)
-
-        sections = []
-        newline_replacement = "\\n"
-        opt_debug = False
-
-        for o, a in opts:
-            if o in ["--section_url"]:
-                sections.append(a.split(",", 1))
-            elif o in ["--newline_replacement"]:
-                newline_replacement = a
-            elif o in ["--debug"]:
-                opt_debug = True
-            elif o in ["-h", "--help"]:
-                self.usage()
-                sys.exit(0)
-
-        if not sections:
-            self.usage()
-            sys.exit(0)
-
-        content: dict[str, list[str]] = {}
-        for section_name, url in sections:
-            content.setdefault(section_name, [])
-            c = requests.get(url, timeout=900)
-            content[section_name].append(c.text.replace("\n", newline_replacement))
-
-        if opt_debug:
-            for line in content:
-                try:
-                    pprint.pprint(json.loads(line))
-                except Exception:
-                    sys.stdout.write(line + "\n")
-            return None
-
-        return content
-
-
-def datetime_serializer(obj):
+def _datetime_serializer(obj: object) -> str:
     """Custom serializer to pass to json dump functions"""
     if isinstance(obj, datetime.datetime):
         return str(obj)
@@ -109,10 +37,25 @@ class DataCache(abc.ABC):
     Normally you should use the hostname as part of the cache_file_name or cache_file_dir.
     """
 
-    def __init__(self, cache_file_dir: Path, cache_file_name: str, debug: bool = False) -> None:
-        self._cache_file_dir = cache_file_dir
-        self._cache_file = self._cache_file_dir / ("%s.cache" % cache_file_name)
+    def __init__(self, *, host_name: str, agent: str, key: str, debug: bool = False) -> None:
+        self._storage = Storage(host_name, agent)
+        self._key = key
         self.debug = debug
+
+    def _read_storage(self) -> tuple[float, str] | None:
+        if (raw := self._storage.read(self._key, None)) is None:
+            return None
+
+        try:
+            raw_timestamp, raw_content = raw.split("\n", 1)
+            return float(raw_timestamp), raw_content
+        except ValueError:
+            LOGGER.warning("Corrupted storage content. Removing it.")
+            self._storage.unset(self._key)
+        return None
+
+    def _write_storage(self, raw_content: str) -> None:
+        self._storage.write(self._key, f"{time.time()}\n{raw_content}")
 
     @property
     @abc.abstractmethod
@@ -134,20 +77,10 @@ class DataCache(abc.ABC):
         """
 
     @property
-    def cache_timestamp(self):
-        if not self._cache_file.exists():
-            return None
+    def cache_timestamp(self) -> float | None:
+        return None if (read := self._read_storage()) is None else read[0]
 
-        try:
-            return self._cache_file.stat().st_mtime
-        except FileNotFoundError:
-            logging.info("No such file or directory %s (cache_timestamp)", self._cache_file)
-            return None
-        except OSError as exc:
-            logging.info("Cannot calculate cache file age: %s", exc)
-            raise
-
-    def _cache_is_valid(self):
+    def _cache_is_valid(self) -> bool:
         mtime = self.cache_timestamp
         if mtime is None:
             return False
@@ -157,36 +90,32 @@ class DataCache(abc.ABC):
             return True
 
         if age < 0:
-            logging.info("Cache file from future considered invalid: %s", self._cache_file)
-        else:
-            logging.info("Cache file %s is outdated", self._cache_file)
+            LOGGER.info("Cache file from future considered invalid.")
         return False
 
-    def get_cached_data(self):
-        try:
-            with self._cache_file.open(encoding="utf-8") as f:
-                raw_content = f.read().strip()
-        except FileNotFoundError:
-            logging.info("No such file or directory %s (read from cache)", self._cache_file)
-            raise
-        except OSError as exc:
-            logging.info("Cannot read from cache file: %s", exc)
-            raise
+    def get_cached_data(self) -> Any:
+        if (read := self._read_storage()) is None:
+            # raising here is silly, but I am refactoring and want to
+            # keep the changes as small as possible.
+            raise FileNotFoundError(self._key)
 
+        _raw_timestamp, raw_content = read
         try:
             content = json.loads(raw_content)
         except ValueError as exc:
-            logging.info("Cannot load raw content: %s", exc)
+            LOGGER.info("Cannot load raw content: %(error)s", {"error": exc})
             raise
         return content
 
-    def get_data(self, *args, **kwargs):
+    def get_data(self, *args: Any, **kwargs: Any) -> Any:
         use_cache = kwargs.pop("use_cache", True)
         if use_cache and self.get_validity_from_args(*args) and self._cache_is_valid():
             try:
                 return self.get_cached_data()
             except (OSError, ValueError) as exc:
-                logging.info("Getting live data (failed to read from cache: %s).", exc)
+                LOGGER.info(
+                    "Getting live data (failed to read from cache: %(error)s).", {"error": exc}
+                )
                 if self.debug:
                     raise
 
@@ -194,162 +123,10 @@ class DataCache(abc.ABC):
         try:
             self._write_to_cache(live_data)
         except (OSError, TypeError) as exc:
-            logging.info("Failed to write data to cache file: %s", exc)
+            LOGGER.info("Failed to write data to cache file: %(error)s", {"error": exc})
             if self.debug:
                 raise
         return live_data
 
-    def _write_to_cache(self, raw_content):
-        self._cache_file_dir.mkdir(parents=True, exist_ok=True)
-
-        json_dump = json.dumps(raw_content, default=datetime_serializer)
-        store.save_text_to_file(self._cache_file, json_dump)
-
-
-class _NullContext:
-    """A context manager that does nothing and is falsey"""
-
-    def __call__(self, *_args, **_kwargs):
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        pass
-
-    def __bool__(self) -> bool:
-        return False
-
-
-def _check_path(filename: str) -> None:
-    """make sure we are only writing/reading traces from tmp/debug"""
-
-    p = Path(filename).resolve()
-    allowed_path = (Path.home() / "tmp" / "debug").resolve()
-    if not p.is_relative_to(allowed_path):
-        raise ValueError(f"Traces can only be stored in {allowed_path}")
-
-
-def vcrtrace(**vcr_init_kwargs):
-    """Returns the class of an argparse.Action to enter a vcr context
-
-    Provided keyword arguments will be passed to the call of vcrpy.VCR.
-    The minimal change to use vcrtrace in your program is to add this
-    line to your argument parsing:
-
-        parser.add_argument("--vcrtrace", action=vcrtrace())
-
-    If this flag is set to a TRACEFILE that does not exist yet, it will be created and
-    all requests the program sends and their corresponding answers will be recorded in said file.
-    If the file already exists, no requests are sent to the server, but the responses will be
-    replayed from the tracefile.
-
-    If you need to access the VCRs use_cassette method (e.g. to filter out sensitive data),
-    you can do so via the returned args namespace (omitting the filename argument):
-
-        with args.vcrtrace(filter_headers=[('authorization', '*********')]):
-            requests.get('https://www.google.de', headers={'authorization': 'mooop'})
-
-    If the corresponding flag ('--vcrtrace' in the above example) was not specified,
-    the args attribute will be a null-context.
-    """
-
-    class VcrTraceAction(argparse.Action):
-        def __init__(self, *args, **kwargs):
-            kwargs.setdefault("metavar", "TRACEFILE")
-            help_part = "" if vcrtrace.__doc__ is None else vcrtrace.__doc__.split("\n\n")[3]
-            kwargs["help"] = "{} {}".format(help_part, kwargs.get("help", ""))
-            # NOTE: There are various mypy issues around the kwargs Kung Fu
-            # below, see e.g. https://github.com/python/mypy/issues/6799.
-            super().__init__(*args, nargs=None, default=False, **kwargs)  # type: ignore[misc]
-
-        def __call__(self, _parser, namespace, filename, option_string=None):
-            if not filename:
-                setattr(namespace, self.dest, _NullContext())
-                return
-
-            if not sys.stdin.isatty():
-                raise argparse.ArgumentError(self, "You need to run this in a tty")
-
-            try:
-                _check_path(filename)
-            except ValueError as exc:
-                raise argparse.ArgumentError(self, str(exc)) from exc
-
-            import vcr
-
-            use_cassette = vcr.VCR(**vcr_init_kwargs).use_cassette
-            setattr(namespace, self.dest, lambda **kwargs: use_cassette(filename, **kwargs))
-            global_context = use_cassette(filename)
-            atexit.register(global_context.__exit__)
-            global_context.__enter__()
-
-    return VcrTraceAction
-
-
-def get_seconds_since_midnight(current_time: datetime.datetime) -> float:
-    midnight = datetime.datetime.combine(current_time.date(), datetime.datetime.min.time())
-    return (current_time - midnight).total_seconds()
-
-
-def to_bytes(string: str) -> int:
-    """Turn a string containing a byte-size with units like (MiB, ..) into an int
-    containing the size in bytes
-
-    >>> to_bytes("123B")
-    123
-    >>> to_bytes("123 B")
-    123
-    >>> to_bytes("123")
-    123
-    >>> to_bytes("123KiB")
-    125952
-    >>> to_bytes("123 KiB")
-    125952
-    >>> to_bytes("123KB")
-    123000
-    >>> to_bytes("123 MiB")
-    128974848
-    >>> to_bytes("123 GiB")
-    132070244352
-    >>> to_bytes("123.5 GiB")
-    132607115264
-    """
-    return round(  #
-        (float(string[:-3]) * (1 << 10))
-        if string.endswith("KiB")
-        else (
-            (float(string[:-2]) * (10**3))
-            if string.endswith("KB")
-            else (
-                (float(string[:-3]) * (1 << 20))
-                if string.endswith("MiB")
-                else (
-                    (float(string[:-2]) * (10**6))
-                    if string.endswith("MB")
-                    else (
-                        (float(string[:-3]) * (1 << 30))
-                        if string.endswith("GiB")
-                        else (
-                            (float(string[:-2]) * (10**9))
-                            if string.endswith("GB")
-                            else (
-                                (float(string[:-3]) * (1 << 40))
-                                if string.endswith("TiB")
-                                else (
-                                    (float(string[:-2]) * (10**12))
-                                    if string.endswith("TB")
-                                    else (
-                                        float(string[:-1])  #
-                                        if string.endswith("B")
-                                        else float(string)
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )  #
-    )
+    def _write_to_cache(self, raw_content: Any) -> None:
+        self._write_storage(json.dumps(raw_content, default=_datetime_serializer))

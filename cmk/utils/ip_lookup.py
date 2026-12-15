@@ -3,10 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 import enum
 import ipaddress
+import logging
 import socket
 from collections.abc import (
     Callable,
@@ -19,17 +19,17 @@ from collections.abc import (
 )
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, assert_never, Final, Generic, Literal, Protocol, TypeVar
+from typing import assert_never, Final, Literal, override, Protocol
 
-import cmk.ccc.debug
 import cmk.utils.paths
-from cmk.ccc import store
+from cmk.ccc import fileio
 from cmk.ccc.exceptions import MKIPAddressLookupError, MKTerminate, MKTimeout
 from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.utils.caching import cache_manager
-from cmk.utils.log import console
 
-IPLookupCacheId = tuple[HostName | HostAddress, socket.AddressFamily]
+logger = logging.getLogger(__name__)
+SupportedAddressFamily = Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
+IPLookupCacheId = tuple[HostName | HostAddress, SupportedAddressFamily]
 
 
 _FALLBACK_V4 = HostAddress("0.0.0.0")
@@ -42,7 +42,7 @@ class IPLookup(Protocol):
     def __call__(
         self,
         host_name: HostName,
-        family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        family: SupportedAddressFamily,
     ) -> HostAddress: ...
 
 
@@ -50,11 +50,8 @@ class IPLookupOptional(Protocol):
     def __call__(
         self,
         host_name: HostName,
-        family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        family: SupportedAddressFamily,
     ) -> HostAddress | None: ...
-
-
-_TErrHandler = TypeVar("_TErrHandler", bound=Callable[[HostName, Exception], None])
 
 
 @enum.unique
@@ -71,11 +68,9 @@ class IPLookupConfig:
     is_snmp_host: Callable[[HostName], bool]
     is_snmp_management: Callable[[HostName], bool]
     is_use_walk_host: Callable[[HostName], bool]
-    default_address_family: Callable[
-        [HostName], Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
-    ]
+    default_address_family: Callable[[HostName], SupportedAddressFamily]
     management_address: Callable[
-        [HostName, Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]],
+        [HostName, SupportedAddressFamily],
         HostAddress | None,
     ]
     is_dyndns_host: Callable[[HostName], bool]
@@ -84,28 +79,36 @@ class IPLookupConfig:
     simulation_mode: bool
     fake_dns: HostAddress | None
     use_dns_cache: bool
+    debug: bool
 
 
 def make_lookup_mgmt_board_ip_address(
     ip_config: IPLookupConfig,
 ) -> IPLookupOptional:
     if ip_config.fake_dns:
-        return lambda host_name, family: ip_config.fake_dns
+        return lambda host_name, family: ip_config.fake_dns  # noqa: ARG005
     if ip_config.simulation_mode:
         return local_ip_for
 
     def lookup_mgmt_board_ip_address(
         host_name: HostName,
-        family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        family: SupportedAddressFamily,
     ) -> HostAddress | None:
         mgmt_address: Final = ip_config.management_address(host_name, family)
+        # A NO_IP host has no IP address, so management_address() returns None
+        # (unless an explicit management address is configured). Do not fall
+        # through to a DNS lookup on the host name in that case: there is
+        # nothing to resolve. An explicitly configured management address (IP
+        # or host name) is still honored, because mgmt_address is then not None.
+        if mgmt_address is None and ip_config.ip_stack_config(host_name) is IPStackConfig.NO_IP:
+            return None
         try:
             mgmt_ipa = (
                 None
                 if mgmt_address is None
                 else HostAddress(str(ipaddress.ip_address(mgmt_address)))
             )
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             mgmt_ipa = None
 
         try:
@@ -120,6 +123,7 @@ def make_lookup_mgmt_board_ip_address(
                 ),
                 is_dyndns_host=ip_config.is_dyndns_host(host_name),
                 force_file_cache_renewal=not ip_config.use_dns_cache,
+                debug=ip_config.debug,
             )
         except MKIPAddressLookupError:
             return None
@@ -131,51 +135,59 @@ def make_lookup_ip_address(
     ip_config: IPLookupConfig,
 ) -> IPLookup:
     if ip_config.fake_dns:
-        return lambda host_name, family: ip_config.fake_dns
+        return lambda host_name, family: ip_config.fake_dns  # noqa: ARG005
     if ip_config.simulation_mode:
         return local_ip_for
 
+    def _get_configured_ip_address(
+        family: SupportedAddressFamily, host_name: HostName
+    ) -> HostAddress | None:
+        match family:
+            case socket.AddressFamily.AF_INET:
+                return ip_config.ipv4_addresses.get(host_name)
+            case socket.AddressFamily.AF_INET6:
+                return ip_config.ipv6_addresses.get(host_name)
+            case _:
+                assert_never(family)
+
     def _wrapped_lookup(
         host_name: HostName,
-        family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        family: SupportedAddressFamily,
     ) -> HostAddress:
         return _lookup_ip_address(
             host_name=host_name,
             family=family,
-            configured_ip_address=(
-                ip_config.ipv4_addresses
-                if family is socket.AddressFamily.AF_INET
-                else ip_config.ipv6_addresses
-            ).get(host_name),
+            configured_ip_address=_get_configured_ip_address(family, host_name),
             is_snmp_usewalk_host=(
                 ip_config.is_use_walk_host(host_name) and ip_config.is_snmp_host(host_name)
             ),
             is_dyndns_host=ip_config.is_dyndns_host(host_name),
             force_file_cache_renewal=not ip_config.use_dns_cache,
+            debug=ip_config.debug,
         )
 
     return _wrapped_lookup
 
 
-class ConfiguredIPLookup(Generic[_TErrHandler]):
+class ConfiguredIPLookup[TErrHandler: Callable[[HostName, Exception], None]]:
     def __init__(
         self,
         lookup: Callable[
-            [HostName, Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]],
+            [HostName, SupportedAddressFamily],
             HostAddress,
         ],
         *,
         allow_empty: Container[HostName],
-        error_handler: _TErrHandler,
+        error_handler: TErrHandler,
     ) -> None:
         self._lookup: Final = lookup
-        self.error_handler: Final[_TErrHandler] = error_handler
+        self.error_handler: Final[TErrHandler] = error_handler
         self._allow_empty: Final = allow_empty
 
     def __call__(
         self,
         host_name: HostName,
-        family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        family: SupportedAddressFamily,
     ) -> HostAddress:
         try:
             return self._lookup(host_name, family)
@@ -188,7 +200,7 @@ class ConfiguredIPLookup(Generic[_TErrHandler]):
 
 
 def fallback_ip_for(
-    family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+    family: SupportedAddressFamily,
 ) -> HostAddress:
     match family:
         case socket.AddressFamily.AF_INET:
@@ -204,8 +216,8 @@ def is_fallback_ip(ip: HostAddress | str) -> bool:
 
 
 def local_ip_for(
-    host_name: HostName,
-    family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+    host_name: HostName,  # noqa: ARG001
+    family: SupportedAddressFamily,
 ) -> HostAddress:
     match family:
         case socket.AddressFamily.AF_INET:
@@ -222,11 +234,12 @@ def local_ip_for(
 def _lookup_ip_address(
     *,
     host_name: HostName | HostAddress,
-    family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+    family: SupportedAddressFamily,
     configured_ip_address: HostAddress | None,
     is_snmp_usewalk_host: bool,
     is_dyndns_host: bool,
     force_file_cache_renewal: bool,
+    debug: bool,
 ) -> HostAddress:
     """This function *may* look up an IP address, or return a host name"""
     # Honor usewalk hosts. Never contact the network.
@@ -246,6 +259,7 @@ def _lookup_ip_address(
         host_name,
         family=family,
         force_file_cache_renewal=force_file_cache_renewal,
+        debug=debug,
     )
 
 
@@ -253,8 +267,9 @@ def _lookup_ip_address(
 def cached_dns_lookup(
     hostname: HostName | HostAddress,
     *,
-    family: socket.AddressFamily,
+    family: SupportedAddressFamily,
     force_file_cache_renewal: bool,
+    debug: bool,
 ) -> HostAddress:
     """Cached DNS lookup in *two* caching layers
 
@@ -266,7 +281,7 @@ def cached_dns_lookup(
     2) inner layer: see _file_cached_dns_lookup
     """
     cache: dict[
-        tuple[HostName | HostAddress, socket.AddressFamily], HostAddress | MKIPAddressLookupError
+        tuple[HostName | HostAddress, SupportedAddressFamily], HostAddress | MKIPAddressLookupError
     ] = cache_manager.obtain_cache("cached_dns_lookup")
     cache_id = hostname, family
 
@@ -283,6 +298,7 @@ def cached_dns_lookup(
             hostname,
             family,
             force_file_cache_renewal=force_file_cache_renewal,
+            debug=debug,
         )
     except MKIPAddressLookupError as exc:
         cache[cache_id] = exc
@@ -292,11 +308,18 @@ def cached_dns_lookup(
     return ip_address
 
 
+FAMILY_NAMES = {
+    socket.AddressFamily.AF_INET: "IPv4",
+    socket.AddressFamily.AF_INET6: "IPv6",
+}
+
+
 def _file_cached_dns_lookup(
     hostname: HostName | HostAddress,
-    family: socket.AddressFamily,
+    family: SupportedAddressFamily,
     *,
     force_file_cache_renewal: bool,
+    debug: bool,
 ) -> HostAddress:
     # TODO: is there any point in the IPLookupCache being cached in the
     # *config cache*?
@@ -311,7 +334,7 @@ def _file_cached_dns_lookup(
     Before a new value is writte to file, the file is re-read, as another process might have changed
     it.
     """
-    ip_lookup_cache = _get_ip_lookup_cache()
+    ip_lookup_cache = _get_ip_lookup_cache(debug=debug)
     cache_id = hostname, family
 
     cached_ip = ip_lookup_cache.get(cache_id)
@@ -321,8 +344,11 @@ def _file_cached_dns_lookup(
     ipa = _actual_dns_lookup(host_name=hostname, family=family, fallback=cached_ip)
 
     if ipa != cached_ip:
-        family_str = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}[family]
-        console.verbose(f"Updating {family_str} DNS cache for {hostname}: {ipa}")
+        family_str = FAMILY_NAMES[family]
+        logger.info(
+            "Updating %(family_str)s DNS cache for %(hostname)s: %(ipa)s",
+            {"family_str": family_str, "hostname": hostname, "ipa": ipa},
+        )
         ip_lookup_cache[cache_id] = ipa
 
     return ipa
@@ -331,7 +357,7 @@ def _file_cached_dns_lookup(
 def _actual_dns_lookup(
     *,
     host_name: HostName | HostAddress,
-    family: socket.AddressFamily,
+    family: SupportedAddressFamily,
     fallback: HostAddress | None = None,
 ) -> HostAddress:
     try:
@@ -339,7 +365,7 @@ def _actual_dns_lookup(
         if isinstance(socket_address, int):
             raise Exception("Your Python has been compiled with --disable-ipv6, sorry...")
         return HostAddress(socket_address)
-    except (MKTerminate, MKTimeout):
+    except MKTerminate, MKTimeout:
         # We should be more specific with the exception handler below, then we
         # could drop this special handling here
         raise
@@ -354,7 +380,7 @@ def _actual_dns_lookup(
 
 class IPLookupCacheSerializer:
     def __init__(self) -> None:
-        self._dim_serializer = store.DimSerializer()
+        self._dim_serializer = fileio.DimSerializer()
 
     def serialize(self, data: Mapping[IPLookupCacheId, HostAddress]) -> bytes:
         return self._dim_serializer.serialize(
@@ -368,11 +394,20 @@ class IPLookupCacheSerializer:
         loaded_object = self._dim_serializer.deserialize(raw)
         assert isinstance(loaded_object, dict)
 
+        def _get_family(value: int) -> SupportedAddressFamily:
+            match value:
+                case 4:
+                    return socket.AddressFamily.AF_INET
+                case 6:
+                    return socket.AddressFamily.AF_INET6
+                case other:
+                    raise ValueError(f"Invalid address family value: {other}")
+
         return {
             (
-                (HostName(k), socket.AF_INET)  # old pre IPv6 style
+                (HostName(k), socket.AddressFamily.AF_INET)  # old pre IPv6 style
                 if isinstance(k, str)
-                else (HostName(k[0]), {4: socket.AF_INET, 6: socket.AF_INET6}[k[1]])
+                else (HostName(k[0]), _get_family(k[1]))
             ): HostAddress(v)
             for k, v in loaded_object.items()
         }
@@ -381,10 +416,11 @@ class IPLookupCacheSerializer:
 class IPLookupCache:
     PATH = cmk.utils.paths.var_dir / "ipaddresses.cache"
 
-    def __init__(self, cache: MutableMapping[IPLookupCacheId, HostAddress]) -> None:
+    def __init__(self, cache: MutableMapping[IPLookupCacheId, HostAddress], *, debug: bool) -> None:
         self._cache = cache
+        self._debug = debug
         self._persist_on_update = True
-        self._store = store.ObjectStore(self.PATH, serializer=IPLookupCacheSerializer())
+        self._store = fileio.ObjectStore(self.PATH, serializer=IPLookupCacheSerializer())
 
     @contextmanager
     def persisting_disabled(self) -> Iterator[None]:
@@ -395,10 +431,12 @@ class IPLookupCache:
         finally:
             self._persist_on_update = old_persist_flag
 
+    @override
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._cache!r})"
 
-    def __eq__(self, other: Any) -> bool:
+    @override
+    def __eq__(self, other: object) -> bool:
         return other == self._cache
 
     def __getitem__(self, key: IPLookupCacheId) -> HostAddress:
@@ -412,14 +450,14 @@ class IPLookupCache:
 
     def load_persisted(self) -> None:
         try:
-            self._cache.update(self._store.read_obj(default={}))
-        except (MKTerminate, MKTimeout):
+            self._cache.update(self._store.read_obj(default={}, debug=False))
+        except MKTerminate, MKTimeout:
             # We should be more specific with the exception handler below, then we
             # could drop this special handling here
             raise
 
         except Exception:
-            if cmk.ccc.debug.enabled():
+            if self._debug:
                 raise
             # TODO: Would be better to log it somewhere to make the failure transparent
 
@@ -447,7 +485,7 @@ class IPLookupCache:
             return
 
         with self._store.locked():
-            self._cache.update(self._store.read_obj(default={}))
+            self._cache.update(self._store.read_obj(default={}, debug=False))
             self._cache[cache_id] = ipa
             self.save_persisted()
 
@@ -460,13 +498,13 @@ class IPLookupCache:
         self.save_persisted()
 
 
-def _get_ip_lookup_cache() -> IPLookupCache:
+def _get_ip_lookup_cache(*, debug: bool) -> IPLookupCache:
     """A file based fall-back DNS cache in case resolution fails"""
     if "ip_lookup" in cache_manager:
         # Return already created and initialized cache
-        return IPLookupCache(cache_manager.obtain_cache("ip_lookup"))
+        return IPLookupCache(cache_manager.obtain_cache("ip_lookup"), debug=debug)
 
-    cache = IPLookupCache(cache_manager.obtain_cache("ip_lookup"))
+    cache = IPLookupCache(cache_manager.obtain_cache("ip_lookup"), debug=debug)
     cache.load_persisted()
     return cache
 
@@ -476,35 +514,38 @@ def update_dns_cache(
     hosts: Iterable[HostName],
     get_ip_stack_config: Callable[[HostName], IPStackConfig],
     lookup_ip_address: IPLookup,
+    debug: bool,
 ) -> tuple[int, Sequence[HostName]]:
     failed = []
 
-    ip_lookup_cache = _get_ip_lookup_cache()
+    ip_lookup_cache = _get_ip_lookup_cache(debug=debug)
 
     with ip_lookup_cache.persisting_disabled():
-        console.verbose("Cleaning up existing DNS cache...")
+        logger.debug("Cleaning up existing DNS cache...")
         ip_lookup_cache.clear()
 
-        console.verbose("Updating DNS cache...")
+        logger.debug("Updating DNS cache...")
         # `_annotate_family()` handles DUAL_STACK and NO_IP
         for host_name, family in _annotate_family(hosts, get_ip_stack_config):
-            console.verbose_no_lf(f"{host_name} ({family})...")
             try:
                 ip = lookup_ip_address(host_name, family)
-                console.verbose(f"{ip}")
+                logger.debug(
+                    "%(host_name)s (%(family)s): %(ip)s",
+                    {"host_name": host_name, "family": family, "ip": ip},
+                )
 
-            except (MKTerminate, MKTimeout):
+            except MKTerminate, MKTimeout:
                 # We should be more specific with the exception handler below, then we
                 # could drop this special handling here
                 raise
             except MKIPAddressLookupError as e:
                 failed.append(host_name)
-                console.verbose(f"lookup failed: {e}")
+                logger.error("IP lookup failed: %(e)s", {"e": e})  # noqa: TRY400
                 continue
-            except Exception as e:
+            except Exception:
                 failed.append(host_name)
-                console.verbose(f"lookup failed: {e}")
-                if cmk.ccc.debug.enabled():
+                logger.exception("IP lookup failed")
+                if debug:
                     raise
                 continue
 
@@ -519,7 +560,7 @@ def _annotate_family(
 ) -> Iterable[
     tuple[
         HostName,
-        Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6],
+        SupportedAddressFamily,
     ]
 ]:
     for host_name in hosts:

@@ -11,11 +11,71 @@ from pydantic import BaseModel, Field
 
 from omdlib.dialog import dialog_menu, dialog_yesno
 from omdlib.site_paths import SitePaths
-from omdlib.system_apache import is_apache_hook_up_to_date
-from omdlib.utils import exec_other_omd
-from omdlib.version import omd_versions
+from omdlib.system_apache import apache_hook_is_outdated
+from omdlib.version_utils import exec_other_omd, omd_versions
 
-from cmk.ccc.version import Version, versions_compatible, VersionsIncompatible
+from cmk.ccc.version import (
+    Version,
+    versions_compatible,
+    VersionsCompatible,
+    VersionsIncompatible,
+)
+
+
+class ConfirmVersion(enum.StrEnum):
+    INSTALL = "install"
+    ASK = "ask"
+
+
+class ConfirmEdition(enum.StrEnum):
+    INSTALL = "install"
+    ASK = "ask"
+
+
+class IgnoreEditionsIncompatible(enum.StrEnum):
+    INSTALL = "install"
+    ABORT = "abort"
+
+
+class ConfirmRequiresRoot(enum.StrEnum):
+    INSTALL = "install"
+    ASK = "ask"
+
+
+class IgnoreVersionsIncompatible(enum.StrEnum):
+    INSTALL = "install"
+    ABORT = "abort"
+
+
+class OptionName(enum.StrEnum):
+    confirm_version = "confirm-version"
+    confirm_edition = "confirm-edition"
+    confirm_requires_root = "confirm-requires-root"
+    ignore_versions_incompatible = "ignore-versions-incompatible"
+    ignore_editions_incompatible = "ignore-editions-incompatible"
+
+
+class ConflictResolution(BaseModel, frozen=True, extra="forbid", validate_by_name=True):
+    confirm_version: ConfirmVersion = Field(
+        ConfirmVersion.ASK,
+        validation_alias=OptionName.confirm_version,
+    )
+    confirm_edition: ConfirmEdition = Field(
+        ConfirmEdition.ASK,
+        validation_alias=OptionName.confirm_edition,
+    )
+    ignore_editions_incompatible: IgnoreEditionsIncompatible = Field(
+        IgnoreEditionsIncompatible.ABORT,
+        validation_alias=OptionName.ignore_editions_incompatible,
+    )
+    confirm_requires_root: ConfirmRequiresRoot = Field(
+        ConfirmRequiresRoot.ASK,
+        validation_alias=OptionName.confirm_requires_root,
+    )
+    ignore_versions_incompatible: IgnoreVersionsIncompatible = Field(
+        IgnoreVersionsIncompatible.ABORT,
+        validation_alias=OptionName.ignore_versions_incompatible,
+    )
 
 
 class ConfirmVersion(enum.StrEnum):
@@ -77,9 +137,9 @@ class ConflictResolution(BaseModel, frozen=True, extra="forbid"):
 def _omd_to_check_mk_version(omd_version: str) -> Version:
     """
     >>> f = _omd_to_check_mk_version
-    >>> f("2.0.0p3.cee")
-    Version(_BaseVersion(major=2, minor=0, sub=0), _Release(release_type=ReleaseType.p, value=3), _ReleaseCandidate(value=None), _ReleaseMeta(value=None))
-    >>> f("1.6.0p3.cee.demo")
+    >>> f("2.5.0p3.pro")
+    Version(_BaseVersion(major=2, minor=5, sub=0), _Release(release_type=ReleaseType.p, value=3), _ReleaseCandidate(value=None), _ReleaseMeta(value=None))
+    >>> f("1.6.0p3.cee")
     Version(_BaseVersion(major=1, minor=6, sub=0), _Release(release_type=ReleaseType.p, value=3), _ReleaseCandidate(value=None), _ReleaseMeta(value=None))
     >>> f("2.0.0p3.cee")
     Version(_BaseVersion(major=2, minor=0, sub=0), _Release(release_type=ReleaseType.p, value=3), _ReleaseCandidate(value=None), _ReleaseMeta(value=None))
@@ -88,15 +148,28 @@ def _omd_to_check_mk_version(omd_version: str) -> Version:
     """
     parts = omd_version.split(".")
 
-    # Before we had the free edition, we had versions like ".cee.demo". Since we deal with old
-    # versions, we need to care about this.
-    if parts[-1] == "demo":
-        del parts[-1]
-
     # Strip the edition suffix away
     del parts[-1]
 
     return Version.from_str(".".join(parts))
+
+
+def _omd_versions_compatible(
+    from_version: str, to_version: str
+) -> VersionsCompatible | VersionsIncompatible:
+    """
+    A version this Checkmk version doesn't know, e.g. one of a newer version scheme, is not
+    compatible:
+
+    >>> str(_omd_versions_compatible("3.0.0-alpha.1.ultimate", "2.5.0p1.ultimate"))
+    'Unknown version: Invalid version string "3.0.0-alpha.1"'
+    """
+    try:
+        cmk_from_version = _omd_to_check_mk_version(from_version)
+        cmk_to_version = _omd_to_check_mk_version(to_version)
+    except ValueError as e:
+        return VersionsIncompatible(f"Unknown version: {e}")
+    return versions_compatible(cmk_from_version, cmk_to_version)
 
 
 def _obtain_force_options(force: bool) -> dict[str, str]:
@@ -165,10 +238,8 @@ def check_update_possible(
                 sys.exit("Aborted.")
         exec_other_omd(to_version)
 
-    cmk_from_version = _omd_to_check_mk_version(from_version)
-    cmk_to_version = _omd_to_check_mk_version(to_version)
     if resolution.ignore_versions_incompatible is IgnoreVersionsIncompatible.ABORT and isinstance(
-        compatibility := versions_compatible(cmk_from_version, cmk_to_version),
+        compatibility := _omd_versions_compatible(from_version, to_version),
         VersionsIncompatible,
     ):
         sys.exit(
@@ -197,36 +268,34 @@ def check_update_possible(
     # user confirm this step.
     if (
         resolution.ignore_editions_incompatible is IgnoreEditionsIncompatible.ABORT
-        and from_edition == "managed"
-        and to_edition != "managed"
+        and from_edition == "ultimatemt"
+        and to_edition != "ultimatemt"
     ):
-        sys.exit(f"ERROR: Updating from {from_edition} to {to_edition} is not possible. Aborted.")
+        sys.exit(
+            f"ERROR: Changing from {from_edition.title()} to {to_edition.title()} is not possible. Aborted."
+        )
 
     if (
         resolution.confirm_edition is ConfirmEdition.ASK
         and from_edition != to_edition
         and not dialog_yesno(
-            text=f"You are updating from {from_edition.title()} Edition to {to_edition.title()} Edition. Is this intended?",
+            text=f"You are changing your edition from {from_edition.title()} to {to_edition.title()}. Is this intended?",
             default_no=True,
         )
     ):
         sys.exit("Aborted.")
 
-    try:
-        hook_up_to_date = is_apache_hook_up_to_date(SitePaths.from_site_name(site_name).apache_conf)
-    except PermissionError:
-        # In case the hook can not be read, assume the hook needs to be updated
-        hook_up_to_date = False
-
     if (
         resolution.confirm_requires_root is ConfirmRequiresRoot.ASK
-        and not hook_up_to_date
+        and apache_hook_is_outdated(SitePaths.from_site_name(site_name).apache_conf)
         and not dialog_yesno(
             "This update requires additional actions: The system apache configuration has changed "
             "with the new version and needs to be updated.\n\n"
-            f"You will have to execute 'omd update-apache-config {site_name}' as root user.\n\n"
-            "Please do it right after 'omd update' to prevent inconsistencies. Have a look at "
-            "#14281 for further information.\n\n"
+            f"You will have to execute 'omd update-apache-config {site_name}' as root user. "
+            f"Running 'omd -V {to_version} update {site_name}' as root does this for you.\n\n"
+            "Otherwise, please do it right after 'omd update' to prevent inconsistencies. If "
+            "nobody with root access can do it now, consider postponing the update. Have a look "
+            "at #22273 for further information.\n\n"
             "Do you want to proceed?"
         )
     ):

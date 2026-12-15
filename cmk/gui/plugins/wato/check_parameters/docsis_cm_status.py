@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, ListChoice, TextInput, Tuple
 
 
-def _parameter_valuespec_docsis_cm_status():
+def _parameter_valuespec_docsis_cm_status() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -20,7 +20,7 @@ def _parameter_valuespec_docsis_cm_status():
                 ListChoice(
                     title=_("Modem States that lead to a critical state"),
                     help=_(
-                        "If one of the selected states occurs the check will repsond with a critical state "
+                        "If one of the selected states occurs, the check will respond with a critical state. "
                     ),
                     choices=[
                         (1, "other"),
@@ -59,9 +59,9 @@ rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="docsis_cm_status",
         group=RulespecGroupCheckParametersNetworking,
-        item_spec=lambda: TextInput(title=_("ID of the Entry")),
+        item_spec=lambda: TextInput(title=_("ID of the entry")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_docsis_cm_status,
-        title=lambda: _("Docsis Cable Modem Status"),
+        title=lambda: _("Docsis cable modem status"),
     )
 )

@@ -3,10 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import typing
+# mypy: disable-error-code="no-any-return"
+
+from typing import override
 
 from marshmallow import ValidationError
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
 from cmk.gui.fields.base import BaseSchema
@@ -16,7 +18,8 @@ class GlobalSettingsOneOfSchema(OneOfSchema):
     type_field_remove = False
     type_field = "type"
 
-    def get_obj_type(self, obj: dict[str, typing.Any]) -> str:
+    @override
+    def get_obj_type(self, obj: object) -> str:
         if isinstance(obj, dict):
             if self.type_field not in obj:
                 raise ValidationError(f"Object must have a {repr(self.type_field)} field")
@@ -47,7 +50,7 @@ class _IconSchema(_IconBaseSchema):
 
 
 class IconSchema(GlobalSettingsOneOfSchema):
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "enabled": _IconSchema,
         "disabled": _IconBaseSchema,
     }
@@ -69,7 +72,7 @@ class _CAInputSchemaEnabled(_CAInputBaseSchema):
 
 
 class CAInputSchema(GlobalSettingsOneOfSchema):
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "enabled": _CAInputSchemaEnabled,
         "disabled": _CAInputBaseSchema,
     }
@@ -109,7 +112,7 @@ class _FileUploadSchemaRaw(_FileUploadBaseSchema):
 
 
 class FileUploadSchema(GlobalSettingsOneOfSchema):
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "raw": _FileUploadSchemaRaw,
         "file": _FileUploadSchemaFile,
         "disabled": _FileUploadBaseSchema,

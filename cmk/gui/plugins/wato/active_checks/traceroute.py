@@ -8,8 +8,8 @@ from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.active_checks.common import ip_address_family_element
 from cmk.gui.plugins.wato.utils import HostRulespec, rulespec_registry
 from cmk.gui.valuespec import Checkbox, Dictionary, DropdownChoice, ListOf, TextInput, Tuple
-from cmk.gui.wato import RulespecGroupActiveChecks
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.rulespec_groups import RulespecGroupActiveChecks
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _valuespec_active_checks_traceroute() -> Dictionary:
@@ -57,7 +57,7 @@ def _valuespec_active_checks_traceroute() -> Dictionary:
                         ]
                     ),
                     title=_("Router that must or must not be used"),
-                    add_label=_("Add Condition"),
+                    add_label=_("Add condition"),
                 ),
             ),
             (
@@ -65,8 +65,8 @@ def _valuespec_active_checks_traceroute() -> Dictionary:
                 DropdownChoice(
                     title=_("Method of probing"),
                     choices=[
-                        (None, _("UDP (default behaviour of traceroute)")),
-                        ("icmp", _("ICMP Echo Request")),
+                        (None, _("UDP (default behavior of traceroute)")),
+                        ("icmp", _("ICMP echo request")),
                         ("tcp", _("TCP SYN")),
                     ],
                 ),

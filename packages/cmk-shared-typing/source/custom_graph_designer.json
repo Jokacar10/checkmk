@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CustomGraphDesigner",
+  "type": "object",
+  "properties": {
+    "graph_name": { "type": "string" },
+    "graph_owner": { "type": "string" },
+    "mode": {
+      "title": "CustomGraphDesignerMode",
+      "type": "string",
+      "enum": ["view", "edit"]
+    },
+    "palette": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "warning_color": { "type": "string" },
+    "critical_color": { "type": "string" },
+    "logged_in_user": { "type": "string" },
+    "telemetry_metrics_available": { "type": "boolean" },
+    "create_services_available": { "type": "boolean" },
+    "telemetry_metrics_default_title": { "type": "string" },
+    "title_macros": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/title_macro_group" }
+    },
+    "initial_breadcrumb": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/breadcrumb_item" }
+    },
+    "time_picker": { "$ref": "global_time_picker.json#" }
+  },
+  "required": [
+    "graph_name",
+    "graph_owner",
+    "mode",
+    "palette",
+    "warning_color",
+    "critical_color",
+    "logged_in_user",
+    "telemetry_metrics_available",
+    "create_services_available",
+    "telemetry_metrics_default_title",
+    "title_macros",
+    "initial_breadcrumb",
+    "time_picker"
+  ],
+  "$defs": {
+    "title_macro_group": {
+      "title": "TitleMacroGroup",
+      "type": "object",
+      "properties": {
+        "source_type": {
+          "title": "TitleMacroSourceType",
+          "type": "string",
+          "enum": [
+            "rrd_metric",
+            "rrd_query",
+            "telemetry_metrics",
+            "constant",
+            "scalar",
+            "rrd_formula"
+          ]
+        },
+        "macros": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": ["source_type", "macros"]
+    },
+    "breadcrumb_item": {
+      "title": "BreadcrumbItem",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "link": { "type": ["string", "null"] }
+      },
+      "required": ["title", "link"]
+    }
+  }
+}

@@ -3,9 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import datetime
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -112,7 +112,7 @@ def test_discover_redis_info(section: Section, expected: DiscoveryResult) -> Non
     ],
 )
 def test_check_redis_info(
-    item: str, params: Mapping[str, Any], section: Section, expected: CheckResult
+    item: str, params: Mapping[str, object], section: Section, expected: CheckResult
 ) -> None:
     with time_machine.travel(
         datetime.datetime.fromisoformat("2019-12-06T11:36:00Z").replace(tzinfo=ZoneInfo("UTC")),
@@ -142,7 +142,7 @@ def test_check_redis_info(
         ),
     ],
 )
-def test_discover_redis_info_persistence(section, expected):
+def test_discover_redis_info_persistence(section: Section, expected: Sequence[Service]) -> None:
     assert list(discover_redis_info_persistence(section)) == expected
 
 
@@ -180,10 +180,29 @@ def test_discover_redis_info_persistence(section, expected):
             ],
             id="full_persistence",
         ),
+        pytest.param(
+            "127.0.0.1:6379",
+            {"rdb_last_bgsave_state": 1, "aof_last_rewrite_state": 2},
+            {
+                "127.0.0.1:6379": {
+                    "Persistence": {
+                        "rdb_last_bgsave_status": "err",
+                        "aof_last_bgrewrite_status": "err",
+                    },
+                    "host": "127.0.0.1",
+                    "port": "6379",
+                }
+            },
+            [
+                Result(state=State.WARN, summary="Last RDB save operation: faulty"),
+                Result(state=State.CRIT, summary="Last AOF rewrite operation: faulty"),
+            ],
+            id="persistence_faulty",
+        ),
     ],
 )
 def test_check_redis_info_persistence(
-    item: str, params: Mapping[str, Any], section: Section, expected: CheckResult
+    item: str, params: Mapping[str, object], section: Section, expected: CheckResult
 ) -> None:
     with time_machine.travel(
         datetime.datetime.fromisoformat("2019-12-06T11:36:00Z").replace(tzinfo=ZoneInfo("UTC")),
@@ -250,6 +269,6 @@ def test_discover_redis_info_clients(section: Section, expected: DiscoveryResult
     ],
 )
 def test_check_redis_info_clients(
-    params: Mapping[str, Any], section: Section, expected: CheckResult
+    params: Mapping[str, object], section: Section, expected: CheckResult
 ) -> None:
     assert list(check_redis_info_clients("127.0.0.1:6379", params, section)) == expected

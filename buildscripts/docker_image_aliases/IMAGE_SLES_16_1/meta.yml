@@ -1,0 +1,2 @@
+source: registry.suse.com/bci/bci-base:16.1-17.2
+tag: int-registry.lan.checkmk.net/ci-build-images/bci-base:16.1-17.2-image-alias-master-0628fdbe8df

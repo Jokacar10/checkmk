@@ -3,16 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+import contextlib
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import NewType
 
-from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
-from cmk.gui.permissions import permission_registry
+from cmk.gui.permissions import all_permissions
 from cmk.gui.role_types import BuiltInUserRole, CustomUserRole
+from cmk.gui.user_connection_config_types import UserConnectionConfig
 from cmk.gui.userdb import (
     is_two_factor_login_enabled,
     load_roles,
@@ -40,7 +41,7 @@ def clone_role(
     if new_role_id is None:
         new_role_id = str(role_id)
 
-    while new_role_id in all_roles.keys():
+    while new_role_id in all_roles:
         new_role_id += "x"
 
     if new_alias is None:
@@ -83,13 +84,13 @@ def get_role(role_id: RoleID) -> UserRole:
 
 
 def role_exists(role_id: RoleID) -> bool:
-    if get_all_roles().get(role_id) is not None:
-        return True
-    return False
+    return get_all_roles().get(role_id) is not None
 
 
 def delete_role(
-    role_id: RoleID, user_attributes: Sequence[tuple[str, UserAttribute]], pprint_value: bool
+    role_id: RoleID,
+    user_attributes: Sequence[tuple[str, UserAttribute]],  # noqa: ARG001
+    pprint_value: bool,
 ) -> None:
     all_roles: dict[RoleID, UserRole] = get_all_roles()
     role_to_delete: UserRole = get_role(role_id)
@@ -97,19 +98,14 @@ def delete_role(
     if role_to_delete.builtin:
         raise MKUserError(None, _("You cannot delete the built-in roles!"))
 
-    # Check if currently being used by a user
     users = load_users()
     for user in users.values():
         if role_id in user["roles"]:
             raise MKUserError(
                 None,
-                _("You cannot delete roles, that are still in use (%s)!") % role_id,
+                _("You cannot delete roles, that are still in use (%(role_id)s)!")
+                % {"role_id": role_id},
             )
-
-    # TODO: Not sure this call is required. Error is already raised above if an existing user has this role.
-    _rename_user_role(
-        role_id, new_role_id=None, user_attributes=user_attributes
-    )  # Remove from existing users
 
     del all_roles[role_id]
     UserRolesConfigFile().save(
@@ -117,32 +113,13 @@ def delete_role(
     )
 
 
-def _rename_user_role(
-    role_id: RoleID,
-    new_role_id: RoleID | None,
-    user_attributes: Sequence[tuple[str, UserAttribute]],
-) -> None:
-    users = load_users(lock=True)
-    for user in users.values():
-        if role_id in user["roles"]:
-            user["roles"].remove(role_id)
-            if new_role_id:
-                user["roles"].append(new_role_id)
-    save_users(
-        users,
-        user_attributes,
-        active_config.user_connections,
-        now=datetime.now(),
-        pprint_value=active_config.wato_pprint_config,
-        call_users_saved_hook=True,
-    )
-
-
 def validate_new_alias(old_alias: str, new_alias: str) -> None:
     if old_alias != new_alias:
         existing_aliases = {role.alias: role_id for role_id, role in get_all_roles().items()}
         if role_id := existing_aliases.get(new_alias):
-            raise ValueError(_("This alias is already used in the role %s.") % role_id)
+            raise ValueError(
+                _("This alias is already used in the role %(role_id)s.") % {"role_id": role_id}
+            )
 
 
 def validate_new_roleid(old_roleid: str, new_roleid: str) -> None:
@@ -167,10 +144,11 @@ def update_permissions(role: UserRole, new_permissions: Iterator[tuple[str, str]
     if new_permissions is None:
         return
 
+    permissions = all_permissions()
     for var_name, value in new_permissions:
         var_name = var_name.replace("perm_", "")
         try:
-            perm = permission_registry[var_name]
+            perm = permissions[var_name]
         except KeyError:
             continue
 
@@ -179,10 +157,8 @@ def update_permissions(role: UserRole, new_permissions: Iterator[tuple[str, str]
         elif value == "no":
             role.permissions[perm.name] = False
         elif value == "default":
-            try:
+            with contextlib.suppress(KeyError):  # Already at defaults
                 del role.permissions[perm.name]
-            except KeyError:
-                pass  # Already at defaults
 
 
 def update_role(role: UserRole, old_roleid: RoleID, new_roleid: RoleID, pprint_value: bool) -> None:
@@ -195,17 +171,24 @@ def update_role(role: UserRole, old_roleid: RoleID, new_roleid: RoleID, pprint_v
 
 
 def logout_users_with_role(
-    role_id: RoleID, user_attributes: Sequence[tuple[str, UserAttribute]]
+    role_id: RoleID,
+    user_attributes: Sequence[tuple[str, UserAttribute]],
+    user_connections: Sequence[UserConnectionConfig],
+    *,
+    pprint_value: bool,
 ) -> None:
+    changed_users = []
     users = load_users(lock=True)
     for user_id, user in users.items():
         if role_id in user["roles"] and not is_two_factor_login_enabled(user_id):
             user["serial"] = user.get("serial", 0) + 1
+            changed_users.append(user_id)
     save_users(
         users,
         user_attributes,
-        active_config.user_connections,
+        user_connections,
         now=datetime.now(),
-        pprint_value=active_config.wato_pprint_config,
+        pprint_value=pprint_value,
         call_users_saved_hook=True,
+        changed_users=changed_users,
     )

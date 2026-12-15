@@ -2,7 +2,9 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from __future__ import annotations
+
+# mypy: disable-error-code="no-any-return"
+
 
 import argparse
 import re
@@ -11,11 +13,12 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Protocol
+from typing import override, Protocol
 
 from cmk.agent_based.v2 import render
-from cmk.utils.password_store import lookup as password_store_lookup
+from cmk.password_store.v1 import parser_add_secret_option, resolve_secret_option
+
+PASSWORD_OPTION = "password"
 
 
 @dataclass
@@ -25,6 +28,7 @@ class Metric:
     levels: tuple[float, float] | None
     boundaries: tuple[float, float] | None
 
+    @override
     def __str__(self) -> str:
         l = f"{self.levels[0]};{self.levels[1]};" if self.levels else ";;"
         b = f"{self.boundaries[0]};{self.boundaries[1]}" if self.boundaries else ";"
@@ -33,11 +37,11 @@ class Metric:
 
 
 def main(
-    argv: Sequence[str] | None = None,
+    argv: Sequence[str],
     smb_share: SMBShareDiskUsageProto | None = None,
 ) -> int:
     exitcode, summary, perfdata = _check_disk_usage_main(
-        argv or sys.argv[1:],
+        argv,
         smb_share or _SMBShareDiskUsage(),
     )
     _output_check_result(summary, perfdata)
@@ -111,7 +115,7 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
         metavar="PORT",
         help="Port to be used to connect to. Some Windows boxes use 139, others 445.",
     )
-    parser.add_argument(
+    parser.add_argument(  # astrein: disable=argparse-nargs
         "--levels",
         type=float,
         nargs=2,
@@ -128,17 +132,11 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
         metavar="USER",
         help='Username to log in to server. (Defaults to "guest")',
     )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "--password-reference",
+    parser_add_secret_option(
+        parser,
+        long=f"--{PASSWORD_OPTION}",
+        required=False,
         help="Password store reference to the password to log in to server.",
-    )
-    group.add_argument(
-        "--password",
-        type=str,
-        default="",
-        metavar="PASSWORD",
-        help="Password to log in to server. (Defaults to an empty password)",
     )
     parser.add_argument(
         "-a",
@@ -156,14 +154,6 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     )
 
     return parser.parse_args(argv)
-
-
-def _make_secret(args: argparse.Namespace) -> str:
-    if (ref := args.password_reference) is None:
-        return args.password
-
-    pw_id, pw_file = ref.split(":", 1)
-    return password_store_lookup(Path(pw_file), pw_id)
 
 
 @dataclass(frozen=True)
@@ -406,12 +396,16 @@ def _check_disk_usage_main(
     smb_share_disk_usage: SMBShareDiskUsageProto,
 ) -> tuple[int, str, Metric | None]:
     args = parse_arguments(argv=argv)
+    try:
+        password = resolve_secret_option(args, PASSWORD_OPTION).reveal()
+    except TypeError:
+        password = ""
     return _check_smb_share(
         smb_share=smb_share_disk_usage(
             share=args.share,
             hostname=args.hostname,
             user=args.user,
-            password=_make_secret(args),
+            password=password,
             workgroup=args.workgroup or None,
             port=args.port or None,
             ip_address=args.address or None,
@@ -420,3 +414,7 @@ def _check_disk_usage_main(
         levels=args.levels,
         share_name=args.share,
     )
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

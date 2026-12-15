@@ -3,9 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Any, Literal, TypedDict
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
 
-from marshmallow_oneofschema import OneOfSchema
+from typing import Any, Literal, override, TypedDict
+
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
 from cmk.gui.fields.base import BaseSchema
@@ -14,6 +17,7 @@ from cmk.gui.fields.base import BaseSchema
 class NoRestriction(BaseSchema):
     type = fields.Constant(
         "no_restriction",
+        required=True,
         description="No restriction on the path.",
     )
 
@@ -21,6 +25,7 @@ class NoRestriction(BaseSchema):
 class RestrictAll(BaseSchema):
     type = fields.Constant(
         "restrict_all",
+        required=True,
         description="Restrict all values.",
     )
 
@@ -28,6 +33,7 @@ class RestrictAll(BaseSchema):
 class RestrictValues(BaseSchema):
     type = fields.Constant(
         "restrict_values",
+        required=True,
         description="Restrict specific values.",
     )
     values = fields.List(
@@ -41,16 +47,16 @@ class RestrictValues(BaseSchema):
 class PathRestriction(OneOfSchema):
     type_field_remove = False
     type_field = "type"
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "no_restriction": NoRestriction,
         "restrict_all": RestrictAll,
         "restrict_values": RestrictValues,
     }
 
+    @override
     def get_obj_type(self, obj: object) -> str:
-        if isinstance(obj, dict):
-            if self.type_field in obj:
-                return obj[self.type_field]
+        if isinstance(obj, dict) and self.type_field in obj:
+            return obj[self.type_field]
 
         return super().get_obj_type(obj)
 
@@ -80,6 +86,7 @@ class InventoryPathSpecificPath(BaseSchema):
 class InventoryPathSpecificPaths(BaseSchema):
     type = fields.Constant(
         "specific_paths",
+        required=True,
         description="Allowed to see parts of the tree.",
     )
     paths = fields.List(
@@ -92,6 +99,7 @@ class InventoryPathSpecificPaths(BaseSchema):
 class InventoryPathAllowAll(BaseSchema):
     type = fields.Constant(
         "allow_all",
+        required=True,
         description="Allowed to see the whole tree.",
     )
 
@@ -99,6 +107,7 @@ class InventoryPathAllowAll(BaseSchema):
 class InventoryPathForbidAll(BaseSchema):
     type = fields.Constant(
         "forbid_all",
+        required=True,
         description="Forbidden to see the whole tree.",
     )
 
@@ -106,16 +115,16 @@ class InventoryPathForbidAll(BaseSchema):
 class InventoryPaths(OneOfSchema):
     type_field_remove = False
     type_field = "type"
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "allow_all": InventoryPathAllowAll,
         "forbid_all": InventoryPathForbidAll,
         "specific_paths": InventoryPathSpecificPaths,
     }
 
+    @override
     def get_obj_type(self, obj: object) -> str:
-        if isinstance(obj, dict):
-            if self.type_field in obj:
-                return obj[self.type_field]
+        if isinstance(obj, dict) and self.type_field in obj:
+            return obj[self.type_field]
 
         return super().get_obj_type(obj)
 

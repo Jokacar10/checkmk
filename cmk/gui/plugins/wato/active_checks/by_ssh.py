@@ -2,7 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from typing import Any, Literal
+
+# mypy: disable-error-code="explicit-any"
+
+from typing import Any
 
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import HostRulespec, rulespec_registry
@@ -16,15 +19,13 @@ from cmk.gui.valuespec import (
     TextInput,
     Tuple,
 )
-from cmk.gui.wato import RulespecGroupIntegrateOtherServices
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.gui.watolib.rulespec_groups import RulespecGroupIntegrateOtherServices
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 # TODO: un-nest the parameters. No need for a dict in a tuple in a dict.
-def _valuespec_active_checks_by_ssh():
-    SSHOptions = dict[Literal["options"], tuple[str, dict[str, Any]]]
-
-    def to_valuespec(x: tuple[str, dict[str, Any]] | SSHOptions) -> SSHOptions:
+def _valuespec_active_checks_by_ssh() -> Migrate[dict[str, Any]]:
+    def to_valuespec(x: tuple[str, dict[str, Any]] | dict[str, Any]) -> dict[str, Any]:
         return {"options": x} if isinstance(x, tuple) else x
 
     return Migrate(
@@ -50,7 +51,7 @@ def _valuespec_active_checks_by_ssh():
                                     (
                                         "description",
                                         TextInput(
-                                            title=_("Service description"),
+                                            title=_("Service name"),
                                             help=_(
                                                 "Must be unique for every host. Defaults to command that is executed."
                                             ),
@@ -64,8 +65,9 @@ def _valuespec_active_checks_by_ssh():
                                             default_value="$HOSTADDRESS$",
                                             allow_empty=False,
                                             help=_(
-                                                "You can specify a host name or IP address different from IP address "
-                                                "of the host as configured in your host properties."
+                                                "You can specify a host name or IP address "
+                                                "different from the IP address of the host "
+                                                "configured in your host properties."
                                             ),
                                         ),
                                     ),
@@ -105,7 +107,7 @@ def _valuespec_active_checks_by_ssh():
                                         "logname",
                                         TextInput(
                                             title=_("Username"),
-                                            help=_("SSH user name on remote host"),
+                                            help=_("SSH username on remote host"),
                                             size=30,
                                         ),
                                     ),
@@ -125,9 +127,7 @@ def _valuespec_active_checks_by_ssh():
                                                 "Enable automatic host key acceptance (OpenSSH version >= 7.6)"
                                             ),
                                             help=_(
-                                                "This will automatically accept hitherto-unseen keys"
-                                                "but will refuse connections for changed or invalid hostkeys. "
-                                                "This option only works with OpenSSH version >= 7.6."
+                                                "This will automatically accept hitherto-unseen keys, but will refuse connections for changed or invalid host keys. This option only works with OpenSSH version >= 7.6."
                                             ),
                                             totext=_(
                                                 "Automatically stores the host key with no manual input requirement"

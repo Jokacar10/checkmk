@@ -8,8 +8,7 @@ from collections.abc import Iterable
 
 from pydantic import BaseModel
 
-from cmk.server_side_calls.v1 import HostConfig, SpecialAgentCommand, SpecialAgentConfig
-from cmk.server_side_calls.v1._utils import Secret
+from cmk.server_side_calls.v1 import HostConfig, Secret, SpecialAgentCommand, SpecialAgentConfig
 
 
 class Params(BaseModel):
@@ -23,10 +22,10 @@ def command_function(
     host_config: HostConfig,
 ) -> Iterable[SpecialAgentCommand]:
     command_arguments: list[str | Secret] = [
-        "-u",
+        "--username",
         params.user,
-        "-p",
-        params.password.unsafe(),
+        "--password-id",
+        params.password,
         "--nas-db",
         params.nas_db,
     ]

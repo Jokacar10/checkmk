@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.type_defs import GlobalSettings
-from cmk.gui.utils.urls import makeuri_contextless
+from cmk.web.utils.urls import makeuri_contextless
 
 from .store import get_all_dashboards
 
@@ -22,18 +22,21 @@ def find_usages_of_contact_group_in_dashboards(
     for (dashboard_owner, dashboard_name), board in get_all_dashboards().items():
         public_value: bool | tuple[str, Sequence[str]] = board["public"]
         if isinstance(public_value, tuple) and name in public_value[1]:
-            title = "{}: {}".format(_("Dashboard of user %s") % dashboard_owner, dashboard_name)
+            title = "{}: {}".format(
+                _("Dashboard of user %(dashboard_owner)s") % {"dashboard_owner": dashboard_owner},
+                dashboard_name,
+            )
             used_in.append(
                 (
                     title,
                     makeuri_contextless(
                         request,
                         [
-                            ("load_name", dashboard_name),
-                            ("mode", "edit"),
+                            ("mode", "edit_settings"),
                             ("owner", dashboard_owner),
+                            ("name", dashboard_name),
                         ],
-                        filename="edit_dashboard.py",
+                        filename="dashboard.py",
                     ),
                 )
             )

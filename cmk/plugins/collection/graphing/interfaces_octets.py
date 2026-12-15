@@ -92,7 +92,7 @@ perfometer_if_unicast_octets = perfometers.Bidirectional(
         ),
         segments=[
             metrics.Sum(
-                Title(""),
+                Title("Output unicast and non-unicast octets"),
                 metrics.Color.GRAY,
                 [
                     "if_out_unicast_octets",
@@ -113,10 +113,10 @@ perfometer_if_unicast_octets = perfometers.Bidirectional(
 
 graph_bandwidth_translated = graphs.Bidirectional(
     name="bandwidth_translated",
-    title=Title("Bandwidth"),
+    title=Title("Data received and sent"),
     lower=graphs.Graph(
         name="bandwidth_translated_out",
-        title=Title("Bandwidth"),
+        title=Title("Data received and sent"),
         compound_lines=[
             metrics.Product(
                 Title("Output bandwidth"),
@@ -125,7 +125,7 @@ graph_bandwidth_translated = graphs.Bidirectional(
                 [
                     "if_out_octets",
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,
@@ -135,13 +135,13 @@ graph_bandwidth_translated = graphs.Bidirectional(
         ],
         simple_lines=[
             metrics.Product(
-                Title("Warning of Output bandwidth"),
+                Title("Warning of output bandwidth"),
                 UNIT_BITS_PER_SECOND,
                 metrics.Color.YELLOW,
                 [
                     metrics.WarningOf("if_out_octets"),
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,
@@ -149,13 +149,13 @@ graph_bandwidth_translated = graphs.Bidirectional(
                 ],
             ),
             metrics.Product(
-                Title("Critical of Output bandwidth"),
+                Title("Critical of output bandwidth"),
                 UNIT_BITS_PER_SECOND,
                 metrics.Color.RED,
                 [
                     metrics.CriticalOf("if_out_octets"),
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,
@@ -166,7 +166,7 @@ graph_bandwidth_translated = graphs.Bidirectional(
     ),
     upper=graphs.Graph(
         name="bandwidth_translated_in",
-        title=Title("Bandwidth"),
+        title=Title("Data received and sent"),
         compound_lines=[
             metrics.Product(
                 Title("Input bandwidth"),
@@ -175,7 +175,7 @@ graph_bandwidth_translated = graphs.Bidirectional(
                 [
                     "if_in_octets",
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,
@@ -185,13 +185,13 @@ graph_bandwidth_translated = graphs.Bidirectional(
         ],
         simple_lines=[
             metrics.Product(
-                Title("Warning of Input bandwidth"),
+                Title("Warning of input bandwidth"),
                 UNIT_BITS_PER_SECOND,
                 metrics.Color.YELLOW,
                 [
                     metrics.WarningOf("if_in_octets"),
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,
@@ -199,13 +199,13 @@ graph_bandwidth_translated = graphs.Bidirectional(
                 ],
             ),
             metrics.Product(
-                Title("Critical of Input bandwidth"),
+                Title("Critical of input bandwidth"),
                 UNIT_BITS_PER_SECOND,
                 metrics.Color.RED,
                 [
                     metrics.CriticalOf("if_in_octets"),
                     metrics.Constant(
-                        Title(""),
+                        Title("Bits per octet"),
                         UNIT_NUMBER,
                         metrics.Color.GRAY,
                         8.0,

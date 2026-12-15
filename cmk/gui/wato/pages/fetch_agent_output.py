@@ -3,53 +3,60 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 import abc
 import ast
 from collections.abc import Mapping
 from pathlib import Path
+from typing import override
 
 from pydantic import BaseModel
 
 from cmk.ccc import store
-from cmk.ccc.exceptions import MKGeneralException, MKTimeout
+from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import omd_site, SiteId
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     BackgroundJob,
+    BackgroundJobFailure,
     BackgroundJobRegistry,
+    BackgroundJobTimedOut,
     BackgroundProcessInterface,
     InitialStatusArgs,
     JobStatusSpec,
     JobTarget,
 )
-from cmk.gui.breadcrumb import Breadcrumb, BreadcrumbItem
-from cmk.gui.config import active_config, Config
+from cmk.gui.background_job.wato import ActionHandler, JobRenderer
+from cmk.gui.breadcrumb import Breadcrumb, make_current_page_breadcrumb_item
+from cmk.gui.config import Config
 from cmk.gui.exceptions import HTTPRedirect, MKUserError
-from cmk.gui.gui_background_job import ActionHandler, JobRenderer
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.header import make_header
 from cmk.gui.htmllib.html import html, HTMLGenerator
 from cmk.gui.http import ContentDispositionType, Request, request, response
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
-from cmk.gui.pages import Page, PageEndpoint, PageRegistry
-from cmk.gui.permissions import permission_registry
+from cmk.gui.pages import Page, PageContext, PageEndpoint, PageRegistry
 from cmk.gui.theme import make_theme
-from cmk.gui.utils.escaping import escape_attribute
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import makeuri, makeuri_contextless
 from cmk.gui.view_breadcrumbs import make_host_breadcrumb
 from cmk.gui.watolib.automation_commands import AutomationCommand, AutomationCommandRegistry
 from cmk.gui.watolib.automations import (
     AnnotatedHostName,
     do_remote_automation,
-    LocalAutomationConfig,
     make_automation_config,
-    RemoteAutomationConfig,
 )
 from cmk.gui.watolib.check_mk_automations import get_agent_output
-from cmk.gui.watolib.hosts_and_folders import folder_from_request, Host
-from cmk.gui.watolib.mode import mode_url
+from cmk.gui.watolib.hosts_and_folders import (
+    folder_from_request,
+    FolderTree,
+    Host,
+    make_folder_tree,
+)
+from cmk.utils.automation_config import LocalAutomationConfig, RemoteAutomationConfig
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri, makeuri_contextless
 
 
 def register(
@@ -57,8 +64,8 @@ def register(
     automation_command_registry: AutomationCommandRegistry,
     job_registry: BackgroundJobRegistry,
 ) -> None:
-    page_registry.register(PageEndpoint("fetch_agent_output", PageFetchAgentOutput))
-    page_registry.register(PageEndpoint("download_agent_output", PageDownloadAgentOutput))
+    page_registry.register(PageEndpoint("fetch_agent_output", PageFetchAgentOutput()))
+    page_registry.register(PageEndpoint("download_agent_output", PageDownloadAgentOutput()))
     automation_command_registry.register(AutomationFetchAgentOutputStart)
     automation_command_registry.register(AutomationFetchAgentOutputGetStatus)
     automation_command_registry.register(AutomationFetchAgentOutputGetFile)
@@ -89,33 +96,38 @@ class FetchAgentOutputRequest:
         self.timeout = timeout
 
     @classmethod
-    def deserialize(cls, serialized: Mapping[str, object]) -> "FetchAgentOutputRequest":
+    def deserialize(
+        cls,
+        tree: FolderTree,
+        serialized: Mapping[str, object],
+        *,
+        default_debug: bool,
+        default_snmp_walk_download_timeout: int,
+    ) -> FetchAgentOutputRequest:
         host_name = serialized["host_name"]
         assert isinstance(host_name, str)
-        host = Host.host(HostName(host_name))
+        host = tree.host(HostName(host_name))
         if host is None:
             raise MKGeneralException(
                 _(
-                    "Host %s does not exist on remote site %s. This "
+                    "Host %(host_name)s does not exist on remote site %(site)s. This "
                     "may be caused by a failed configuration synchronization. Have a look at "
                     'the <a href="wato.py?folder=&mode=changelog">activate changes page</a> '
                     "for further information."
                 )
-                % (host_name, omd_site())
+                % {"host_name": host_name, "site": omd_site()}
             )
-        host.permissions.need_permission("read")
+        host.permissions.need_permission("read", user)
 
         # For compatibility with 2.4 central sites default to the local sites config
         if "debug" not in serialized:
-            debug = active_config.debug
+            debug = default_debug
         else:
             assert isinstance(serialized["debug"], bool)
             debug = serialized["debug"]
         if "timeout" not in serialized:
             timeout = (
-                int(active_config.reschedule_timeout)
-                if serialized["agent_type"] == "agent"
-                else int(active_config.snmp_walk_download_timeout)
+                180 if serialized["agent_type"] == "agent" else default_snmp_walk_download_timeout
             )
         else:
             assert isinstance(serialized["timeout"], int)
@@ -136,11 +148,7 @@ class FetchAgentOutputRequest:
 # TODO: Better use AjaxPage.handle_page() for standard AJAX call error handling. This
 # would need larger refactoring of the generic html.popup_trigger() mechanism.
 class AgentOutputPage(Page, abc.ABC):
-    def __init__(self) -> None:
-        super().__init__()
-        self._from_vars()
-
-    def _from_vars(self) -> None:
+    def _handle_http_request(self, config: Config) -> None:
         user.need_permission("wato.download_agent_output")
 
         host_name = request.var("host")
@@ -153,21 +161,21 @@ class AgentOutputPage(Page, abc.ABC):
 
         self._back_url = request.get_url_input("back_url", deflt="") or None
 
-        host = folder_from_request(request.var("folder"), host_name).host(HostName(host_name))
+        host = folder_from_request(make_folder_tree(config), request.var("folder"), host_name).host(
+            HostName(host_name)
+        )
         if not host:
             raise MKGeneralException(
-                _('Host is not managed by Setup. Click <a href="%s">here</a> to go back.')
-                % escape_attribute(self._back_url)
+                _('Host is not managed by Setup. Click <a href="%(back_url)s">here</a> to go back.')
+                % {"back_url": self._back_url}
             )
-        host.permissions.need_permission("read")
+        host.permissions.need_permission("read", user)
 
         self._request = FetchAgentOutputRequest(
             host=host,
             agent_type=ty,
-            debug=active_config.debug,
-            timeout=int(active_config.reschedule_timeout)
-            if ty == "agent"
-            else int(active_config.snmp_walk_download_timeout),
+            debug=config.debug,
+            timeout=(180 if ty == "agent" else int(config.snmp_walk_download_timeout)),
         )
 
     @staticmethod
@@ -176,40 +184,59 @@ class AgentOutputPage(Page, abc.ABC):
 
 
 class PageFetchAgentOutput(AgentOutputPage):
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
+        self._handle_http_request(ctx.config)
+
+        if (
+            self._request.agent_type == "walk"
+            and "cmk/relay_monitored" in self._request.host.labels()
+        ):
+            raise MKGeneralException(
+                _(
+                    "The download of SNMP walks is not yet supported for hosts monitored "
+                    "via a Checkmk Relay."
+                )
+            )
+
         title = self._title()
         make_header(
             html,
-            title,
-            self._breadcrumb(
-                title, user_permissions := UserPermissions.from_config(config, permission_registry)
+            title=title,
+            breadcrumb=self._breadcrumb(
+                title,
+                ctx.user_permissions,
             ),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
         )
 
-        self._action(user_permissions)
+        self._action(ctx.user_permissions)
 
-        automation_config = make_automation_config(config.sites[self._request.host.site_id()])
+        automation_config = make_automation_config(ctx.config.sites[self._request.host.site_id()])
         if request.has_var("_start"):
-            self._start_fetch(automation_config, debug=config.debug)
-        self._show_status(automation_config, debug=config.debug)
+            self._start_fetch(automation_config, debug=ctx.config.debug)
+        self._show_status(automation_config, debug=ctx.config.debug)
 
         html.footer()
 
     def _title(self) -> str:
-        return _("%s: Download agent output") % self._request.host.name()
+        return _("%(host_name)s: download agent output") % {"host_name": self._request.host.name()}
 
     def _breadcrumb(self, title: str, user_permissions: UserPermissions) -> Breadcrumb:
         breadcrumb = make_host_breadcrumb(self._request.host.name(), user_permissions)
-        breadcrumb.append(
-            BreadcrumbItem(
-                title=title,
-                url="javascript:document.location.reload(false)",
-            )
-        )
+        breadcrumb.append(make_current_page_breadcrumb_item(title, "fetch_agent_output"))
         return breadcrumb
 
     def _action(self, user_permissions: UserPermissions) -> None:
-        if not transactions.transaction_valid():
+        if not transactions.transaction_valid(request):
             return
 
         action_handler = ActionHandler(self._breadcrumb(self._title(), user_permissions))
@@ -274,21 +301,31 @@ class PageFetchAgentOutput(AgentOutputPage):
 
 
 class ABCAutomationFetchAgentOutput(AutomationCommand[FetchAgentOutputRequest]):
+    @override
     def get_request(self, config: Config, request: Request) -> FetchAgentOutputRequest:
         user.need_permission("wato.download_agent_output")
 
         ascii_input = request.get_ascii_input("request")
         if ascii_input is None:
-            raise MKUserError("request", _('The parameter "%s" is missing.') % "request")
-        return FetchAgentOutputRequest.deserialize(ast.literal_eval(ascii_input))
+            raise MKUserError(
+                "request", _('The parameter "%(parameter)s" is missing.') % {"parameter": "request"}
+            )
+        return FetchAgentOutputRequest.deserialize(
+            make_folder_tree(config),
+            ast.literal_eval(ascii_input),
+            default_debug=config.debug,
+            default_snmp_walk_download_timeout=int(config.snmp_walk_download_timeout),
+        )
 
 
 class AutomationFetchAgentOutputStart(ABCAutomationFetchAgentOutput):
     """Is called by AgentOutputPage._start_fetch() to execute the background job on a remote site"""
 
+    @override
     def command_name(self) -> str:
         return "fetch-agent-output-start"
 
+    @override
     def execute(self, api_request: FetchAgentOutputRequest) -> None:
         start_fetch_agent_job(api_request)
 
@@ -308,12 +345,12 @@ def start_fetch_agent_job(api_request: FetchAgentOutputRequest) -> None:
                 ),
             ),
             InitialStatusArgs(
-                title=_("Fetching %s of %s / %s")
-                % (
-                    api_request.agent_type,
-                    api_request.host.site_id(),
-                    api_request.host.name(),
-                ),
+                title=_("Fetching %(agent_type)s of %(site_id)s / %(host_name)s")
+                % {
+                    "agent_type": api_request.agent_type,
+                    "site_id": api_request.host.site_id(),
+                    "host_name": api_request.host.name(),
+                },
                 user=str(user.id) if user.id else None,
             ),
         )
@@ -324,9 +361,11 @@ def start_fetch_agent_job(api_request: FetchAgentOutputRequest) -> None:
 class AutomationFetchAgentOutputGetStatus(ABCAutomationFetchAgentOutput):
     """Is called by AgentOutputPage._get_job_status() to execute the background job on a remote site"""
 
+    @override
     def command_name(self) -> str:
         return "fetch-agent-output-get-status"
 
+    @override
     def execute(self, api_request: FetchAgentOutputRequest) -> dict:
         return dict(get_fetch_agent_job_status(api_request))
 
@@ -362,10 +401,11 @@ class FetchAgentOutputBackgroundJob(BackgroundJob):
     @classmethod
     def from_api_request(
         cls, api_request: FetchAgentOutputRequest
-    ) -> "FetchAgentOutputBackgroundJob":
+    ) -> FetchAgentOutputBackgroundJob:
         return cls(api_request.host.site_id(), api_request.host.name(), api_request.agent_type)
 
     @classmethod
+    @override
     def gui_title(cls) -> str:
         return _("Fetch agent output")
 
@@ -383,43 +423,55 @@ class FetchAgentOutputBackgroundJob(BackgroundJob):
         debug: bool,
         timeout: int,
     ) -> None:
-        job_interface.send_progress_update(_("Fetching '%s'...") % self._agent_type)
+        job_interface.send_progress_update(
+            _("Fetching '%(agent_type)s'...") % {"agent_type": self._agent_type}
+        )
 
         agent_output_result = get_agent_output(
             LocalAutomationConfig(),
             self._host_name,
             self._agent_type,
             timeout=timeout,
+            cached=False,
             debug=debug,
         )
 
         if not agent_output_result.success:
-            global_setting_name = (
-                "reschedule_timeout"
-                if self._agent_type == "agent"
-                else "snmp_walk_download_timeout"
-            )
             job_interface.send_progress_update(
-                _("Failed: %s") % agent_output_result.service_details
+                _("Failed: %(service_details)s")
+                % {"service_details": agent_output_result.service_details}
             )
-            if agent_output_result.service_details.find("timed out"):
-                url = mode_url("edit_configvar", varname=global_setting_name)
-                result = (
-                    _("Background job timed out due to the global setting ")
-                    + f"'<a href=\"{url}\">{global_setting_name}</a>'. "
-                    + _("%s Click on the icon to review.")
-                    % HTMLGenerator.render_icon_button(
-                        url=url,
-                        title=_("Global setting '%s'") % global_setting_name,
-                        icon="configuration",
-                        theme=make_theme(validate_choices=False),
+            # Specifically catch the phrase used in the job timeout message.
+            # It is not enough to catch a generic "timed out" phrase.
+            if "Action timed out" in agent_output_result.service_details:
+                if self._agent_type == "agent":
+                    result = _("Background job timed out after 3 minutes.")
+                else:
+                    global_setting_name = "snmp_walk_download_timeout"
+                    url = makeuri_contextless(
+                        request,
+                        [("varname", global_setting_name)],
+                        filename="global_settings.py",
                     )
-                )
+                    result = (
+                        _("Background job timed out due to the global setting ")
+                        + f"'<a href=\"{url}\">{global_setting_name}</a>'. "
+                        + _("%(icon_button)s Click on the icon to review.")
+                        % {
+                            "icon_button": HTMLGenerator.render_icon_button(
+                                url=url,
+                                title=_("Global setting '%(global_setting_name)s'")
+                                % {"global_setting_name": global_setting_name},
+                                icon=StaticIcon(IconNames.configuration),
+                                theme=make_theme(validate_choices=False),
+                            )
+                        }
+                    )
 
                 job_interface.send_result_message(result)
 
-                raise MKTimeout
-            raise MKGeneralException()
+                raise BackgroundJobTimedOut
+            raise BackgroundJobFailure
 
         preview_filepath = Path(job_interface.get_work_dir()) / AgentOutputPage.file_name(
             self._site_id, self._host_name, self._agent_type
@@ -438,24 +490,31 @@ class FetchAgentOutputBackgroundJob(BackgroundJob):
 
         job_interface.send_progress_update("Job finished.")
         job_interface.send_result_message(
-            _("%s Click on the icon to download the agent output.")
-            % HTMLGenerator.render_icon_button(
-                url=download_url,
-                title=_("Download"),
-                icon="agent_output",
-                theme=make_theme(validate_choices=False),
-            )
+            _("%(icon_button)s Click on the icon to download the agent output.")
+            % {
+                "icon_button": HTMLGenerator.render_icon_button(
+                    url=download_url,
+                    title=_("Download"),
+                    icon=StaticIcon(IconNames.agent_output),
+                    theme=make_theme(validate_choices=False),
+                )
+            }
         )
 
 
 class PageDownloadAgentOutput(AgentOutputPage):
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
+        self._handle_http_request(ctx.config)
+
         file_name = self.file_name(
             self._request.host.site_id(), self._request.host.name(), self._request.agent_type
         )
         file_content = self._get_agent_output_file(
-            automation_config=make_automation_config(config.sites[self._request.host.site_id()]),
-            debug=config.debug,
+            automation_config=make_automation_config(
+                ctx.config.sites[self._request.host.site_id()]
+            ),
+            debug=ctx.config.debug,
         )
 
         response.set_content_type("text/plain")
@@ -481,9 +540,11 @@ class PageDownloadAgentOutput(AgentOutputPage):
 
 
 class AutomationFetchAgentOutputGetFile(ABCAutomationFetchAgentOutput):
+    @override
     def command_name(self) -> str:
         return "fetch-agent-output-get-file"
 
+    @override
     def execute(self, api_request: FetchAgentOutputRequest) -> bytes:
         return get_fetch_agent_output_file(api_request)
 

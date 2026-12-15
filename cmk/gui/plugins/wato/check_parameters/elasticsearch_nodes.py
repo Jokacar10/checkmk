@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_elasticsearch_nodes():
+def _parameter_valuespec_elasticsearch_nodes() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "cpu_levels",
                 Tuple(
-                    title=_("Expected cpu usage"),
+                    title=_("Expected CPU usage"),
                     elements=[
                         Percentage(title=_("CPU usage warning at"), default_value=75.0),
                         Percentage(title=_("CPU usage critical at"), default_value=90.0),
@@ -47,6 +47,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Name of node")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_elasticsearch_nodes,
-        title=lambda: _("Elasticsearch Nodes"),
+        title=lambda: _("Elasticsearch nodes"),
     )
 )

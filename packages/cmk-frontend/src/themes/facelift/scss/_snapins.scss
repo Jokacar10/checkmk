@@ -1,4 +1,5 @@
-@use "sass:color";
+/* stylelint-disable at-rule-no-unknown, no-invalid-double-slash-comments, property-no-vendor-prefix, selector-id-pattern, no-descending-specificity, rule-empty-line-before, declaration-empty-line-before, function-url-quotes */
+@use 'sass:color';
 @charset "UTF-8";
 // Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
@@ -18,20 +19,6 @@ div.bookmark {
 }
 
 /*
- * Custom links snapin
- */
-#snapin_custom_links {
-  div.sublist {
-    padding-left: 10px;
-  }
-
-  img.icon {
-    width: 14px;
-    height: 14px;
-  }
-}
-
-/*
  * Host matrix snapin
  */
 table.hostmatrix {
@@ -45,27 +32,65 @@ table.hostmatrix {
 
   a {
     display: block;
-    border-radius: 1px;
+    border-radius: $theme-border-radius;
   }
 }
 
 /*
- * Hosts snapin
+ * NagVis maps snapin
  */
-.snapin table.allhosts {
+div.snapin table.allhosts,
+div.sidebar-snapin__container table.allhosts {
   width: 100%;
 
   td {
-    width: 50%;
     padding: 0;
 
     div.statebullet {
-      margin-bottom: 2px;
+      position: static;
+      vertical-align: middle;
     }
 
     a.link {
       padding: 2px 2px 2px $spacing-half;
+      vertical-align: middle;
     }
+  }
+}
+
+div.success.nagvis_disabled {
+  padding: 8px;
+  margin: 0;
+
+  p {
+    margin: 0 0 4px;
+  }
+
+  p.title {
+    font-weight: $font-weight-bold;
+  }
+
+  pre {
+    padding: 4px 6px;
+    margin: 0 0 4px;
+    font-family: $font-family-monospace;
+    white-space: pre-wrap;
+    background-color: $ux-theme-0;
+    border-radius: $theme-border-radius;
+  }
+
+  p.hint {
+    margin: 0;
+    color: $font-color-dimmed;
+
+    a {
+      color: inherit;
+      text-decoration: underline;
+    }
+  }
+
+  p.hint + p.hint {
+    margin-top: 4px;
   }
 }
 
@@ -126,7 +151,7 @@ div#snapin_master_control div.foldable:not(:last-child) {
  */
 table.mkeventd_performance {
   @extend %performance-table-shared;
-  border-radius: 2px;
+  border-radius: $theme-border-radius;
 
   td {
     padding: 0;
@@ -146,7 +171,7 @@ table.mkeventd_performance {
  */
 table.performance {
   @extend %performance-table-shared;
-  border-radius: 2px;
+  border-radius: $theme-border-radius;
 
   td {
     padding: 0;
@@ -232,7 +257,9 @@ div#snapin_tactical_overview {
 }
 
 div.snapin.more table.tacticaloverview th span.more,
-div.snapin.less table.tacticaloverview th span.less {
+div.snapin.less table.tacticaloverview th span.less,
+.sidebar-snapin__content-wrapper > .more table.tacticaloverview th span.more,
+.sidebar-snapin__content-wrapper > div:not(.more) table.tacticaloverview th span.less {
   display: inline;
 }
 
@@ -291,10 +318,13 @@ table.tacticaloverview td a,
 table.tacticaloverview td a.link,
 table.tacticaloverview td a:hover,
 table.tacticaloverview td span {
-  padding: 4px;
+  padding: 4px 2px;
+  overflow: hidden;
   font-weight: $font-weight-bold;
   letter-spacing: 0;
   color: $font-color;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 div.tacticalalert,
@@ -375,7 +405,8 @@ div.spacertop {
 /*
  * Admin mini snapin (WATO)
  */
-#snapin_container_admin_mini.more a.show_more_mode {
+#snapin_container_admin_mini.more a.show_more_mode,
+.sidebar-snapin__content-wrapper > .more a.show_more_mode {
   display: inline;
 }
 
@@ -404,7 +435,8 @@ div.spacertop {
   }
 }
 
-#snapin_container_admin.less li.sidebar.show_more_mode {
+#snapin_container_admin.less li.sidebar.show_more_mode,
+.sidebar-snapin__content-wrapper > div:not(.more) li.sidebar.show_more_mode {
   display: none;
 }
 
@@ -482,7 +514,7 @@ div.spacertop {
     width: 100%;
     height: $input-field-height;
     color: $font-color;
-    background-image: url("images/icon_quicksearch.png");
+    background-image: url('../facelift/images/icon_quicksearch.png');
     background-position: right $spacing bottom 4px;
     background-size: 15px;
   }
@@ -623,6 +655,8 @@ div.spacertop {
   }
 }
 
-div.snapin select {
+div.snapin select,
+div.sidebar-snapin__container select {
   background-image: url(images/select_arrow.png);
 }
+/* stylelint-enable at-rule-no-unknown, no-invalid-double-slash-comments, property-no-vendor-prefix, selector-id-pattern, no-descending-specificity, rule-empty-line-before, declaration-empty-line-before, function-url-quotes */

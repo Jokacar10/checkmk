@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from typing import Literal, NotRequired, TypedDict
 
 
@@ -70,10 +72,12 @@ class ConfigurationConnection(TypedDict, total=False):
     disable_remote_configuration: bool
     ignore_tls_errors: bool
     direct_login_to_web_gui_allowed: bool
+    authentication_connections: dict
     user_sync: dict
     replicate_event_console: bool
     replicate_extensions: bool
     message_broker_port: int
+    is_trusted: bool
 
 
 class SiteConfig(TypedDict):

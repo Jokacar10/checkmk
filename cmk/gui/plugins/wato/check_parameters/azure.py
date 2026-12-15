@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
+from collections.abc import Callable
 from typing import Any
 
 from cmk.gui.i18n import _
@@ -19,51 +22,53 @@ from cmk.gui.valuespec import (
     DropdownChoice,
     Float,
     Integer,
-    Migrate,
     MonitoringState,
     Percentage,
     TextInput,
     Tuple,
+    ValueSpec,
 )
 
 
-def _parameter_valuespec_azure_agent_info():
-    return Dictionary(
-        elements=[
-            (
-                "resource_pinning",
-                DropdownChoice(
-                    title=_("Resource pinning: Ensure monitored resources are unchanged"),
-                    help=_(
-                        "If this option is selected, the resources being monitored are stored during"
-                        " discovery. The service will go to a warning state, if they change."
-                    ),
-                    choices=[
-                        (True, _("Warn if resources appear or vanish")),
-                        (False, _("Silently ignore new or missing resources")),
-                    ],
+def _parameter_valuespec_azure_agent_info(azure_v2: bool) -> Callable[[], Dictionary]:
+    elements: list[tuple[str, ValueSpec[Any]]] = [
+        (
+            "resource_pinning",
+            DropdownChoice(
+                title=_("Resource pinning: Ensure monitored resources are unchanged"),
+                help=_(
+                    "If this option is selected, the resources being monitored are stored during"
+                    " discovery. The service will go to a WARNING state, if they change."
                 ),
+                choices=[
+                    (True, _("Warn if resources appear or vanish")),
+                    (False, _("Silently ignore new or missing resources")),
+                ],
             ),
-            (
-                "warning_levels",
-                Tuple(
-                    title=_("Upper levels for encountered warnings"),
-                    elements=[
-                        Integer(title=_("Warning at"), default_value=1),
-                        Integer(title=_("Critical at"), default_value=10),
-                    ],
-                ),
+        ),
+        (
+            "warning_levels",
+            Tuple(
+                title=_("Upper levels for encountered warnings"),
+                elements=[
+                    Integer(title=_("Warning at"), default_value=1),
+                    Integer(title=_("Critical at"), default_value=10),
+                ],
             ),
-            (
-                "exception_levels",
-                Tuple(
-                    title=_("Upper levels for encountered exceptions"),
-                    elements=[
-                        Integer(title=_("Warning at"), default_value=1),
-                        Integer(title=_("Critical at"), default_value=1),
-                    ],
-                ),
+        ),
+        (
+            "exception_levels",
+            Tuple(
+                title=_("Upper levels for encountered exceptions"),
+                elements=[
+                    Integer(title=_("Warning at"), default_value=1),
+                    Integer(title=_("Critical at"), default_value=1),
+                ],
             ),
+        ),
+    ]
+    if not azure_v2:
+        elements += [
             (
                 "remaining_reads_levels_lower",
                 Tuple(
@@ -81,7 +86,10 @@ def _parameter_valuespec_azure_agent_info():
                     default_value=1,
                 ),
             ),
-        ],
+        ]
+
+    return lambda: Dictionary(
+        elements=elements,
         ignored_keys=["discovered_resources"],
     )
 
@@ -91,73 +99,32 @@ rulespec_registry.register(
         check_group_name="azure_agent_info",
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
-        parameter_valuespec=_parameter_valuespec_azure_agent_info,
-        title=lambda: _("Azure Agent Info"),
+        parameter_valuespec=_parameter_valuespec_azure_agent_info(False),
+        title=lambda: _("Azure agent info"),
+        is_deprecated=True,
     )
 )
 
-
-def _item_spec_webserver():
-    return TextInput(title=_("Name of the service"))
-
-
-def _parameter_valuespec_webserver():
-    return Dictionary(
-        elements=[
-            (
-                "avg_response_time_levels",
-                Tuple(
-                    title=_("Upper levels for average response time"),
-                    elements=[
-                        Float(title=_("Warning at"), default_value=1.00, unit="s"),
-                        Float(title=_("Critical at"), default_value=10.0, unit="s"),
-                    ],
-                ),
-            ),
-            (
-                "error_rate_levels",
-                Tuple(
-                    title=_("Upper levels for rate of server errors"),
-                    elements=[
-                        Float(title=_("Warning at"), default_value=0.01, unit="1/s"),
-                        Float(title=_("Critical at"), default_value=0.04, unit="1/s"),
-                    ],
-                ),
-            ),
-            (
-                "cpu_time_percent_levels",
-                Tuple(
-                    title=_("Upper levels for CPU time"),
-                    elements=[
-                        Float(title=_("Warning at"), default_value=85.0, unit="%"),
-                        Float(title=_("Critical at"), default_value=95.0, unit="%"),
-                    ],
-                ),
-            ),
-        ],
-    )
-
-
+# TODO: migrate and move to new folder struct
 rulespec_registry.register(
-    CheckParameterRulespecWithItem(
-        check_group_name="webserver",
+    CheckParameterRulespecWithoutItem(
+        check_group_name="azure_v2_agent_info",
         group=RulespecGroupCheckParametersApplications,
-        item_spec=_item_spec_webserver,
         match_type="dict",
-        parameter_valuespec=_parameter_valuespec_webserver,
-        title=lambda: _("Azure web servers (IIS)"),
+        parameter_valuespec=_parameter_valuespec_azure_agent_info(True),
+        title=lambda: _("Azure agent info"),
     )
 )
 
 
-def _item_spec_azure_storageaccounts():
+def _item_spec_azure_storageaccounts() -> TextInput:
     return TextInput(
         title=_("Storage account name"),
         help=_("Specify storage account names that the rule should apply to"),
     )
 
 
-def _parameter_valuespec_azure_storageaccounts():
+def _parameter_valuespec_azure_storageaccounts() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -194,7 +161,7 @@ def _parameter_valuespec_azure_storageaccounts():
                 "server_latency_levels",
                 Tuple(
                     title=_("Levels on server latency in seconds"),
-                    help=_("Average latency used by Azure Storage to process a successful request"),
+                    help=_("Average latency used by Azure storage to process a successful request"),
                     elements=[
                         Float(title=_("Warning at"), unit="s"),
                         Float(title=_("Critical at"), unit="s"),
@@ -245,20 +212,20 @@ rulespec_registry.register(
         item_spec=_item_spec_azure_storageaccounts,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_azure_storageaccounts,
-        title=lambda: _("Azure Storage"),
+        title=lambda: _("Azure storage"),
         is_deprecated=True,
     )
 )
 
 
-def _item_spec_azure_databases():
+def _item_spec_azure_databases() -> TextInput:
     return TextInput(
         title=_("Database name"),
         help=_("Specify database names that the rule should apply to"),
     )
 
 
-def _parameter_valuespec_azure_databases():
+def _parameter_valuespec_azure_databases() -> Dictionary:
     return Dictionary(
         title=_("Set levels"),
         elements=[
@@ -307,62 +274,35 @@ rulespec_registry.register(
         item_spec=_item_spec_azure_databases,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_azure_databases,
-        title=lambda: _("Azure Databases"),
+        title=lambda: _("Azure databases"),
         is_deprecated=True,
     )
 )
 
 
-def _item_spec_azure_vms():
+def _item_spec_azure_vms() -> TextInput:
     return TextInput(title=_("VM name"))
 
 
-# the migration is introduced in 2.2.0b1
-def migrate_map_states(params: dict[str, Any]) -> dict[str, Any]:
-    map_provisioning = params.pop("map_provisioning_states", None)
-    map_power = params.pop("map_power_states", None)
-
-    if map_provisioning:
-        for state in ("succeeded", "failed"):
-            params[state] = map_provisioning.get(state, 1)
-
-    if map_power:
-        for state in (
-            "starting",
-            "running",
-            "stopping",
-            "stopped",
-            "deallocating",
-            "deallocated",
-            "unknown",
-        ):
-            params[state] = map_power.get(state, 1)
-
-    return params
-
-
-def _parameter_valuespec_azure_vms() -> Migrate:
-    return Migrate(
-        Dictionary(
-            help=_(
-                "To obtain the data required for this check, please configure"
-                ' the datasource program "Microsoft Azure".'
-            ),
-            title=_("Map provisioning and power states"),
-            elements=[
-                ("succeeded", MonitoringState(title="Provisioning state succeeded")),
-                ("updating", MonitoringState(title="Provisioning state updating", default_value=1)),
-                ("failed", MonitoringState(title="Provisioning state failed", default_value=2)),
-                ("starting", MonitoringState(title="Power state starting")),
-                ("running", MonitoringState(title="Power state running")),
-                ("stopping", MonitoringState(title="Power state stopping", default_value=1)),
-                ("stopped", MonitoringState(title="Power state stopped", default_value=1)),
-                ("deallocating", MonitoringState(title="Power state deallocating")),
-                ("deallocated", MonitoringState(title="Power state deallocated")),
-                ("unknown", MonitoringState(title=_("Power state unknown"), default_value=3)),
-            ],
+def _parameter_valuespec_azure_vms() -> Dictionary:
+    return Dictionary(
+        help=_(
+            "To obtain the data required for this check, please configure"
+            ' the data source program "Microsoft Azure".'
         ),
-        migrate=migrate_map_states,
+        title=_("Map provisioning and power states"),
+        elements=[
+            ("succeeded", MonitoringState(title="Provisioning state succeeded")),
+            ("updating", MonitoringState(title="Provisioning state updating", default_value=1)),
+            ("failed", MonitoringState(title="Provisioning state failed", default_value=2)),
+            ("starting", MonitoringState(title="Power state starting")),
+            ("running", MonitoringState(title="Power state running")),
+            ("stopping", MonitoringState(title="Power state stopping", default_value=1)),
+            ("stopped", MonitoringState(title="Power state stopped", default_value=1)),
+            ("deallocating", MonitoringState(title="Power state deallocating")),
+            ("deallocated", MonitoringState(title="Power state deallocated")),
+            ("unknown", MonitoringState(title=_("Power state unknown"), default_value=3)),
+        ],
     )
 
 
@@ -371,6 +311,19 @@ rulespec_registry.register(
         check_group_name="azure_vms",
         group=RulespecGroupCheckParametersApplications,
         item_spec=_item_spec_azure_vms,
+        match_type="dict",
+        parameter_valuespec=_parameter_valuespec_azure_vms,
+        title=lambda: _("Azure virtual machines"),
+        is_deprecated=True,
+    )
+)
+
+# TODO: migrate and move to new folder structure
+rulespec_registry.register(
+    CheckParameterRulespecWithItem(
+        check_group_name="azure_v2_vms",
+        item_spec=_item_spec_azure_vms,
+        group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_azure_vms,
         title=lambda: _("Azure virtual machines"),
@@ -426,7 +379,7 @@ def _parameter_valuespec_azure_vms_summary() -> Dictionary:
     return Dictionary(
         help=_(
             "To obtain the data required for this check, please configure"
-            ' the datasource program "Microsoft Azure".'
+            ' the data source program "Microsoft Azure".'
         ),
         elements=[
             (
@@ -478,18 +431,19 @@ rulespec_registry.register(
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_azure_vms_summary,
         title=lambda: _("Azure virtual machines summary"),
+        is_deprecated=True,
     )
 )
 
 
-def _item_spec_azure_virtualnetworkgateways():
+def _item_spec_azure_virtualnetworkgateways() -> TextInput:
     return TextInput(
         title=_("Virtual network gateway name"),
         help=_("Specify virtual network gateway names that the rule should apply to"),
     )
 
 
-def _parameter_valuespec_azure_virtualnetworkgateways():
+def _parameter_valuespec_azure_virtualnetworkgateways() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -515,7 +469,7 @@ def _parameter_valuespec_azure_virtualnetworkgateways():
             (
                 "p2s_bandwidth_levels_upper",
                 Tuple(
-                    title=_("Upper levels on Point-to-site bandwidth in bytes per second"),
+                    title=_("Upper levels on point-to-site bandwidth in bytes per second"),
                     elements=[
                         Float(title=_("Warning at"), unit="B/s"),
                         Float(title=_("Critical at"), unit="B/s"),
@@ -525,7 +479,7 @@ def _parameter_valuespec_azure_virtualnetworkgateways():
             (
                 "p2s_bandwidth_levels_lower",
                 Tuple(
-                    title=_("Lower levels on Point-to-site bandwidth in bytes per second"),
+                    title=_("Lower levels on point-to-site bandwidth in bytes per second"),
                     elements=[
                         Float(title=_("Warning below"), unit="B/s"),
                         Float(title=_("Critical below"), unit="B/s"),
@@ -535,7 +489,7 @@ def _parameter_valuespec_azure_virtualnetworkgateways():
             (
                 "s2s_bandwidth_levels_upper",
                 Tuple(
-                    title=_("Upper levels on Site-to-site bandwidth in bytes per second"),
+                    title=_("Upper levels on site-to-site bandwidth in bytes per second"),
                     elements=[
                         Float(title=_("Warning at"), unit="B/s"),
                         Float(title=_("Critical at"), unit="B/s"),
@@ -545,7 +499,7 @@ def _parameter_valuespec_azure_virtualnetworkgateways():
             (
                 "s2s_bandwidth_levels_lower",
                 Tuple(
-                    title=_("Lower levels on Site-to-site bandwidth in bytes per second"),
+                    title=_("Lower levels on site-to-site bandwidth in bytes per second"),
                     elements=[
                         Float(title=_("Warning below"), unit="B/s"),
                         Float(title=_("Critical below"), unit="B/s"),
@@ -603,49 +557,24 @@ rulespec_registry.register(
         item_spec=_item_spec_azure_virtualnetworkgateways,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_azure_virtualnetworkgateways,
-        title=lambda: _("Azure VNet Gateway"),
+        title=lambda: _("Azure VNet gateway"),
+        is_deprecated=True,
     )
 )
 
-
-def _parameter_valuespec_azure_usagedetails():
-    return Dictionary(
-        help=_(
-            "To obtain the data required for this check, please configure"
-            ' the datasource program "Microsoft Azure".'
-        ),
-        elements=[
-            (
-                "levels",
-                Tuple(
-                    title=_("Upper levels on daily costs"),
-                    help=_(
-                        "The levels on costs will be considered to be in the currency"
-                        " corresponding to the reported data."
-                    ),
-                    elements=[
-                        Float(title=_("Warning at")),
-                        Float(title=_("Critical at")),
-                    ],
-                ),
-            ),
-        ],
-    )
-
-
+# TODO: migrate and move to new folder structure
 rulespec_registry.register(
-    CheckParameterRulespecWithItem(
-        check_group_name="azure_usagedetails",
+    CheckParameterRulespecWithoutItem(
+        check_group_name="azure_v2_virtualnetworkgateways",
         group=RulespecGroupCheckParametersApplications,
-        item_spec=lambda: TextInput(title=_("Service Type")),
         match_type="dict",
-        parameter_valuespec=_parameter_valuespec_azure_usagedetails,
-        title=lambda: _("Azure Usage Details (Costs)"),
+        parameter_valuespec=_parameter_valuespec_azure_virtualnetworkgateways,
+        title=lambda: _("Azure VNet gateway"),
     )
 )
 
 
-def _parameter_valuespec_storage():
+def _parameter_valuespec_storage() -> Dictionary:
     return Dictionary(
         title=_("Levels storage"),
         elements=[
@@ -668,17 +597,18 @@ def _parameter_valuespec_storage():
 rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="azure_db_storage",
-        item_spec=lambda: TextInput(title=_("Azure DB Storage")),
+        item_spec=lambda: TextInput(title=_("Azure DB storage")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_storage,
-        title=lambda: _("Azure DB Storage"),
+        title=lambda: _("Azure DB storage"),
+        is_deprecated=True,
     )
 )
 
 
-def _parameter_valuespec_qps():
+def _parameter_valuespec_qps() -> Dictionary:
     return Dictionary(
-        title=_("Levels qps"),
+        title=_("Levels QPS"),
         elements=[
             (
                 "levels",
@@ -691,15 +621,16 @@ def _parameter_valuespec_qps():
 rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="azure_traffic_manager_qps",
-        item_spec=lambda: TextInput(title=_("Qps")),
+        item_spec=lambda: TextInput(title=_("QPS")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_qps,
-        title=lambda: _("Azure Traffic Manager Qps"),
+        title=lambda: _("Azure Traffic Manager QPS"),
+        is_deprecated=True,
     )
 )
 
 
-def _parameter_valuespec_probe_state():
+def _parameter_valuespec_probe_state() -> Dictionary:
     return Dictionary(
         title=_("Custom probe state"),
         elements=[
@@ -724,12 +655,13 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Probe State")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_probe_state,
-        title=lambda: _("Azure Traffic Manager Probe State"),
+        title=lambda: _("Azure Traffic Manager probe state"),
+        is_deprecated=True,
     )
 )
 
 
-def _parameter_valuespec_health():
+def _parameter_valuespec_health() -> Dictionary:
     return Dictionary(
         title=_("Levels health"),
         elements=[
@@ -751,7 +683,8 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Load Balancer Health")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_health,
-        title=lambda: _("Azure Load Balancer Health"),
+        title=lambda: _("Azure Load Balancer health"),
+        is_deprecated=True,
     )
 )
 
@@ -773,7 +706,18 @@ rulespec_registry.register(
         check_group_name="azure_vm_burst_cpu_credits",
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_vm_burst_cpu_credits,
-        title=lambda: _("Azure VM Burst CPU Credits"),
+        title=lambda: _("Azure VM burst CPU credits"),
+        is_deprecated=True,
+    )
+)
+
+# TODO: migrate and move to new folder structure
+rulespec_registry.register(
+    CheckParameterRulespecWithoutItem(
+        check_group_name="azure_v2_vm_burst_cpu_credits",
+        group=RulespecGroupCheckParametersApplications,
+        parameter_valuespec=_parameter_valuespec_vm_burst_cpu_credits,
+        title=lambda: _("Azure VM burst CPU credits"),
     )
 )
 
@@ -807,6 +751,7 @@ rulespec_registry.register(
         check_group_name="azure_vm_disk",
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_vm_disk,
-        title=lambda: _("Azure VM Disk"),
+        title=lambda: _("Azure VM disk"),
+        is_deprecated=True,
     )
 )

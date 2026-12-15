@@ -3,18 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
-from os import path
 from typing import Any, Literal, override
 
 from marshmallow import validate, ValidationError
 
 from cmk import fields
-from cmk.crypto import certificate, keys
 from cmk.fields import validators
 from cmk.gui.config import active_config
-from cmk.gui.ldap.ldap_connector import LDAPUserConnector
-from cmk.gui.userdb import connection_choices, get_saml_connections
 from cmk.gui.watolib.config_domains import ConfigDomainCore
 from cmk.gui.watolib.groups_io import load_contact_group_information
 from cmk.gui.watolib.password_store import PasswordStore
@@ -24,7 +21,7 @@ from cmk.gui.watolib.tags import (
     tag_group_exists,
 )
 from cmk.gui.watolib.timeperiods import verify_timeperiod_name_exists
-from cmk.utils.tags import BuiltinTagConfig, TagGroupID, TagID
+from cmk.ruleset_matcher.tags import BuiltinTagConfig, TagGroupID, TagID
 
 
 class RelativeUrl(fields.String):
@@ -82,15 +79,15 @@ class RelativeUrl(fields.String):
     def _validate(self, value: str) -> None:
         super()._validate(value)
 
-        if self.must_endwith_one:
-            if not any({value.endswith(postfix) for postfix in self.must_endwith_one}):
-                raise self.make_error("endswith_error", value=value, endswith=self.must_endwith_one)
+        if self.must_endwith_one and not any(
+            value.endswith(postfix) for postfix in self.must_endwith_one
+        ):
+            raise self.make_error("endswith_error", value=value, endswith=self.must_endwith_one)
 
-        if self.must_startwith_one:
-            if not any({value.startswith(prefix) for prefix in self.must_startwith_one}):
-                raise self.make_error(
-                    "startwith_error", value=value, startwith=self.must_startwith_one
-                )
+        if self.must_startwith_one and not any(
+            value.startswith(prefix) for prefix in self.must_startwith_one
+        ):
+            raise self.make_error("startwith_error", value=value, startwith=self.must_startwith_one)
 
 
 class Timeout(fields.Float):
@@ -126,186 +123,6 @@ class Timeout(fields.Float):
             raise self.make_error("negative_value", value=value)
 
 
-class UnixPath(fields.String):
-    default_error_messages = {
-        "should_exist": "The path {path!r} should exist but it doesn't.",
-        "should_not_exist": "The path {path!r} should not exist but it does.",
-    }
-
-    def __init__(
-        self,
-        presence: Literal["should_exist", "should_not_exist", "ignore"] = "ignore",
-        required: bool = True,
-        description: str = "A unix path",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(required=required, description=description, **kwargs)
-        self.presence = presence
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        if self.presence == "should_exist":
-            if not path.exists(value):
-                raise self.make_error("should_exist", path=value)
-
-        if self.presence == "should_not_exist":
-            if path.exists(value):
-                raise self.make_error("should_not_exist", path=value)
-
-
-class NetworkPortNumber(fields.Integer):
-    def __init__(self, **kwargs: Any) -> None:
-        if "description" not in kwargs:
-            kwargs["description"] = "A valid network port number between 1 - 65535."
-        super().__init__(
-            minimum=1,
-            maximum=65535,
-            example=6790,
-            **kwargs,
-        )
-
-
-class LDAPConnectionSuffix(fields.String):
-    default_error_messages = {
-        "should_exist": "The LDAP connection suffix {path!r} should exist but it doesn't.",
-        "should_not_exist": "The LDAP connection suffix {path!r} should not exist but it does.",
-    }
-
-    def __init__(
-        self,
-        presence: Literal["should_exist", "should_not_exist", "ignore"] = "ignore",
-        required: bool = True,
-        description: str = "The LDAP connection suffix can be used to distinguish equal named objects"
-        " (name conflicts), for example user accounts, from different LDAP connections.",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(required=required, description=description, **kwargs)
-        self.presence = presence
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        if self.presence == "should_exist":
-            if value not in LDAPUserConnector.get_connection_suffixes():
-                raise self.make_error("should_exist", path=value)
-
-        if self.presence == "should_not_exist":
-            if value in LDAPUserConnector.get_connection_suffixes():
-                raise self.make_error("should_not_exist", path=value)
-
-
-class LDAPConnectionID(fields.String):
-    default_error_messages = {
-        "should_exist": "The LDAP connection {path!r} should exist but it doesn't.",
-        "should_not_exist": "The LDAP connection {path!r} should not exist but it does.",
-    }
-
-    def __init__(
-        self,
-        presence: Literal["should_exist", "should_not_exist", "ignore"] = "ignore",
-        required: bool = True,
-        description: str = "An LDAP connection ID string.",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(required=required, description=description, **kwargs)
-        self.presence = presence
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        ldap_connection_ids = [cnx_id for cnx_id, _ in connection_choices()]
-
-        if self.presence == "should_exist":
-            if value not in ldap_connection_ids:
-                raise self.make_error("should_exist", path=value)
-
-        if self.presence == "should_not_exist":
-            if value in ldap_connection_ids:
-                raise self.make_error("should_not_exist", path=value)
-
-
-class SAMLConnectionID(fields.String):
-    default_error_messages = {
-        "should_exist": "The SAML connection {path!r} should exist but it doesn't.",
-        "should_not_exist": "The SAML connection {path!r} should not exist but it does.",
-    }
-
-    def __init__(
-        self,
-        presence: Literal["should_exist", "should_not_exist", "ignore"] = "ignore",
-        required: bool = True,
-        description: str = "A SAML connection ID string.",
-        minLength: int = 1,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(required=required, description=description, minLength=minLength, **kwargs)
-        self.presence = presence
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        if self.presence == "should_exist":
-            if value not in get_saml_connections():
-                raise self.make_error("should_exist", path=value)
-
-        elif self.presence == "should_not_exist":
-            if value in get_saml_connections():
-                raise self.make_error("should_not_exist", path=value)
-
-
-class CertPublicKey(fields.String):
-    default_error_messages = {
-        "invalid_key": "Invalid certificate",
-    }
-
-    def __init__(
-        self,
-        description: str = "Public key in PEM format. Must be a single certificate, not a chain.",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(description=description, **kwargs)
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        try:
-            certificate.Certificate.load_pem(certificate.CertificatePEM(value))
-        except Exception:
-            raise self.make_error("invalid_key")
-
-
-class CertPrivateKey(fields.String):
-    default_error_messages = {
-        "encrypted_key": "Encrypted private keys are not supported",
-        "invalid_key": "Invalid private key",
-    }
-
-    def __init__(
-        self,
-        description: str = "Private key in PEM format.",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(description=description, **kwargs)
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-
-        if value.startswith("-----BEGIN ENCRYPTED PRIVATE KEY"):
-            raise self.make_error("encrypted_key")
-
-        try:
-            keys.PrivateKey.load_pem(keys.PlaintextPrivateKeyPEM(value))
-        except Exception:
-            raise self.make_error("invalid_key")
-
-
 class AuxTagIDField(fields.String):
     default_error_messages = {
         "should_exist": "The aux_tag {aux_tag_id!r} should exist but it doesn't.",
@@ -332,7 +149,7 @@ class AuxTagIDField(fields.String):
             description=description,
             example=example,
             pattern=r"^[-0-9a-zA-Z_]+\Z",
-            allow_none=True,
+            allow_none=False,
             **kwargs,
         )
         self.presence = presence
@@ -342,13 +159,17 @@ class AuxTagIDField(fields.String):
         super()._validate(value)
         tag_id = TagID(value)
 
-        if self.presence == "should_exist_and_should_be_builtin":
-            if not BuiltinTagConfig().aux_tag_list.exists(tag_id):
-                raise self.make_error("should_exist_and_should_be_builtin", aux_tag_id=tag_id)
+        if (
+            self.presence == "should_exist_and_should_be_builtin"
+            and not BuiltinTagConfig().aux_tag_list.exists(tag_id)
+        ):
+            raise self.make_error("should_exist_and_should_be_builtin", aux_tag_id=tag_id)
 
-        if self.presence == "should_exist_and_should_be_custom":
-            if not load_tag_config_read_only().aux_tag_list.exists(tag_id):
-                raise self.make_error("should_exist_and_should_be_custom", aux_tag_id=tag_id)
+        if (
+            self.presence == "should_exist_and_should_be_custom"
+            and not load_tag_config_read_only().aux_tag_list.exists(tag_id)
+        ):
+            raise self.make_error("should_exist_and_should_be_custom", aux_tag_id=tag_id)
 
         if self.presence == "should_not_exist":
             ro_config = load_tag_config_read_only()
@@ -361,9 +182,11 @@ class AuxTagIDField(fields.String):
             ):
                 raise self.make_error("should_not_exist_tag_group", aux_tag_id=tag_id)
 
-        if self.presence == "should_exist":
-            if not load_all_tag_config_read_only().aux_tag_list.exists(tag_id):
-                raise self.make_error("should_exist", aux_tag_id=tag_id)
+        if (
+            self.presence == "should_exist"
+            and not load_all_tag_config_read_only().aux_tag_list.exists(tag_id)
+        ):
+            raise self.make_error("should_exist", aux_tag_id=tag_id)
 
 
 class ContactGroupField(fields.String):
@@ -394,13 +217,11 @@ class ContactGroupField(fields.String):
         super()._validate(value)
         cgs = list(load_contact_group_information())  # list of contact group ids
 
-        if self.presence == "should_exist":
-            if value not in cgs:
-                raise self.make_error("should_exist", contact_group=value)
+        if self.presence == "should_exist" and value not in cgs:
+            raise self.make_error("should_exist", contact_group=value)
 
-        if self.presence == "should_not_exist":
-            if value in cgs:
-                raise self.make_error("should_not_exist", contact_group=value)
+        if self.presence == "should_not_exist" and value in cgs:
+            raise self.make_error("should_not_exist", contact_group=value)
 
 
 class TimePeriodIDField(fields.String):
@@ -430,13 +251,11 @@ class TimePeriodIDField(fields.String):
     def _validate(self, value: str) -> None:
         super()._validate(value)
 
-        if self.presence == "should_exist":
-            if not verify_timeperiod_name_exists(value):
-                raise self.make_error("should_exist", time_period=value)
+        if self.presence == "should_exist" and not verify_timeperiod_name_exists(value):
+            raise self.make_error("should_exist", time_period=value)
 
-        if self.presence == "should_not_exist":
-            if verify_timeperiod_name_exists(value):
-                raise self.make_error("should_not_exist", time_period=value)
+        if self.presence == "should_not_exist" and verify_timeperiod_name_exists(value):
+            raise self.make_error("should_not_exist", time_period=value)
 
 
 class SplunkURLField(fields.URL):
@@ -552,13 +371,11 @@ class PasswordStoreIDField(fields.String):
         super()._validate(value)
         pw_ids = load_passwords_for_validation()
 
-        if self.presence == "should_exist":
-            if value not in pw_ids:
-                raise self.make_error("should_exist", store_id=value)
+        if self.presence == "should_exist" and value not in pw_ids:
+            raise self.make_error("should_exist", store_id=value)
 
-        if self.presence == "should_not_exist":
-            if value in pw_ids:
-                raise self.make_error("should_not_exist", store_id=value)
+        if self.presence == "should_not_exist" and value in pw_ids:
+            raise self.make_error("should_not_exist", store_id=value)
 
 
 class ServiceLevelField(fields.Integer):
@@ -584,15 +401,13 @@ class ServiceLevelField(fields.Integer):
 
         choices = [int_val for int_val, _str_val in active_config.mkeventd_service_levels]
 
-        if self.presence == "should_exist":
-            if value not in choices:
-                raise self.make_error(
-                    "should_exist", value=value, choices=", ".join([str(c) for c in choices])
-                )
+        if self.presence == "should_exist" and value not in choices:
+            raise self.make_error(
+                "should_exist", value=value, choices=", ".join([str(c) for c in choices])
+            )
 
-        if self.presence == "should_not_exist":
-            if value in choices:
-                raise self.make_error("should_not_exist", value=value)
+        if self.presence == "should_not_exist" and value in choices:
+            raise self.make_error("should_not_exist", value=value)
 
 
 class TagGroupIDField(fields.String):
@@ -664,10 +479,8 @@ class GlobalHTTPProxyField(fields.String):
     def _validate(self, value: str) -> None:
         super()._validate(value)
 
-        if self.presence == "should_exist":
-            if value not in _global_proxy_choices():
-                raise self.make_error("should_exist", http_proxy=value)
+        if self.presence == "should_exist" and value not in _global_proxy_choices():
+            raise self.make_error("should_exist", http_proxy=value)
 
-        if self.presence == "should_not_exist":
-            if value in _global_proxy_choices():
-                raise self.make_error("should_not_exist", http_proxy=value)
+        if self.presence == "should_not_exist" and value in _global_proxy_choices():
+            raise self.make_error("should_not_exist", http_proxy=value)

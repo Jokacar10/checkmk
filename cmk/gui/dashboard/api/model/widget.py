@@ -7,21 +7,25 @@ from collections.abc import Iterable, Mapping
 from typing import Annotated, assert_never, Literal, override, Self
 
 from annotated_types import Ge
+from pydantic import field_validator
 from pydantic_core import ErrorDetails
 
-from cmk.ccc.user import UserId
-from cmk.gui.dashboard import DashboardConfig, dashlet_registry, GROW, MAX
-from cmk.gui.dashboard.type_defs import (
-    DashletConfig,
-    DashletPosition,
-    DashletSize,
-)
+from cmk.gui.dashboard import dashlet_registry, GROW, MAX
+from cmk.gui.dashboard.type_defs import DashletConfig, DashletPosition, DashletSize
 from cmk.gui.openapi.framework import ApiContext
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
 from cmk.gui.type_defs import DashboardEmbeddedViewSpec, VisualContext
+from cmk.web.utils.urls import is_allowed_url
 
 from .type_defs import AnnotatedInfoName
 from .widget_content import content_from_internal, WidgetContent
+
+type ApiRenderMode = Literal["hidden", "with_background", "without_background"]
+
+
+def _is_allowed_title_url(url: str) -> bool:
+    # Read and write side must stay in lockstep, so they share this check.
+    return is_allowed_url(url, cross_domain=True, schemes=["http", "https"])
 
 
 @api_model
@@ -31,15 +35,22 @@ class WidgetTitle:
         description="Optional URL the title should link to.",
         default_factory=ApiOmitted,
     )
-    render_mode: Literal["hidden", "with_background", "without_background"] = api_field(
+    render_mode: ApiRenderMode = api_field(
         description="How the title should be rendered.",
         # default="with_background",
     )
 
+    @field_validator("url")
+    @classmethod
+    def _validate_url_scheme(cls, value: str | ApiOmitted) -> str | ApiOmitted:
+        if isinstance(value, ApiOmitted):
+            return value
+        if not _is_allowed_title_url(value):
+            raise ValueError("Invalid URL. Only http and https URLs or relative URLs are allowed.")
+        return value
+
     @staticmethod
-    def _render_mode_from_internal(
-        show_title: bool | Literal["transparent"],
-    ) -> Literal["hidden", "with_background", "without_background"]:
+    def _render_mode_from_internal(show_title: bool | Literal["transparent"]) -> ApiRenderMode:
         if isinstance(show_title, bool):
             return "with_background" if show_title else "hidden"
         if show_title == "transparent":
@@ -47,9 +58,7 @@ class WidgetTitle:
         raise ValueError(f"Invalid show_title value: {show_title}")
 
     @staticmethod
-    def render_mode_to_internal(
-        render_mode: Literal["hidden", "with_background", "without_background"],
-    ) -> bool | Literal["transparent"]:
+    def render_mode_to_internal(render_mode: ApiRenderMode) -> bool | Literal["transparent"]:
         match render_mode:
             case "hidden":
                 return False
@@ -61,12 +70,13 @@ class WidgetTitle:
                 assert_never(x)
 
     @classmethod
-    def from_internal(cls, config: DashletConfig) -> Self | ApiOmitted:
-        if "title" not in config:
-            return ApiOmitted()
+    def from_internal(cls, config: DashletConfig) -> Self:
+        raw_url = config.get("title_url")
+        if raw_url is not None and not _is_allowed_title_url(raw_url):
+            raw_url = None
         return cls(
-            text=config["title"],
-            url=config.get("title_url", ApiOmitted()),
+            text=config.get("title", "$DEFAULT_TITLE$"),
+            url=raw_url if raw_url is not None else ApiOmitted(),
             render_mode=cls._render_mode_from_internal(config.get("show_title", True)),
         )
 
@@ -148,10 +158,16 @@ class WidgetRelativeGridLayout:
 
 
 @api_model
-class WidgetGeneralSettings:
-    title: WidgetTitle | ApiOmitted = api_field(
-        description="Title settings for the widget.", default_factory=ApiOmitted
+class WidgetResponsiveGridSize:
+    columns: Annotated[int, Ge(1)] = api_field(
+        description="Width of the widget in number of columns."
     )
+    rows: Annotated[int, Ge(1)] = api_field(description="Height of the widget in number of rows.")
+
+
+@api_model
+class WidgetGeneralSettings:
+    title: WidgetTitle = api_field(description="Title settings for the widget.")
     render_background: bool = api_field(
         description="Whether the widget should render a gray background.",
         # default=True,
@@ -189,10 +205,14 @@ class BaseWidgetRequest(_BaseWidget, ABC):
         context: ApiContext,
         *,
         embedded_views: Mapping[str, DashboardEmbeddedViewSpec],
+        stored_widget: DashletConfig | None,
     ) -> Iterable[ErrorDetails]:
         """Run additional validations that depends on the config."""
         yield from self.content.iter_validation_errors(
-            location + ("content", self.content.type), context, embedded_views=embedded_views
+            location + ("content", self.content.type),
+            context,
+            embedded_views=embedded_views,
+            stored_widget=stored_widget,
         )
 
     def _to_internal_without_layout(self) -> DashletConfig:
@@ -287,47 +307,10 @@ class RelativeGridWidgetResponse(BaseWidgetResponse):
         )
 
 
-def determine_widget_filter_used_infos(widget_config: DashletConfig) -> list[AnnotatedInfoName]:
-    dashlet_type = dashlet_registry[widget_config["type"]]
-    if "context" not in widget_config:
-        # setting a dummy context, since the widget might access it
-        widget_config = {**widget_config, "context": {}}
-    # pretty sure the only thing used here is the (empty) dashboard context...
-    dummy_dashboard = default_dashboard(widget_config)
-    dashlet = dashlet_type(
-        str(dummy_dashboard["title"]),
-        dummy_dashboard["owner"],
-        dummy_dashboard,
-        0,
-        widget_config,
-    )
+def determine_widget_filter_used_infos(
+    widget_config: DashletConfig,
+) -> list[AnnotatedInfoName]:
+    if (dashlet_type := dashlet_registry.get(widget_config["type"])) is None:
+        return []
+    dashlet = dashlet_type(widget_config)
     return list(dashlet.infos())
-
-
-def default_dashboard(widget_config: DashletConfig) -> DashboardConfig:
-    if "context" not in widget_config:
-        # setting a dummy context, since the widget might access it
-        widget_config = {**widget_config, "context": {}}
-    return DashboardConfig(
-        owner=UserId.builtin(),
-        name="dummy-dashboard",
-        context={},
-        single_infos=[],
-        add_context_to_title=False,
-        title="Dummy Dashboard",
-        description="",
-        topic="",
-        sort_index=0,
-        is_show_more=False,
-        icon=None,
-        hidden=False,
-        hidebutton=False,
-        public=False,
-        packaged=False,
-        link_from={},
-        main_menu_search_terms=[],
-        mtime=0,
-        dashlets=[widget_config],
-        show_title=True,
-        mandatory_context_filters=[],
-    )

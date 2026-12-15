@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 # TODO(sk): Code below is utter bs and must be fully rewritten
 # Lack of comments with links to MSDN. THIS IS MUST HAVE FOR WINDOWS.
 # Tripled code for the same thing. This is a bad idea.
@@ -11,6 +13,7 @@
 # Wrong naming oper_status has no "media disconnect" status
 # Bad typing dict[str,tuple[str,str]]  - is not typing at all
 
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import asdict
 from functools import partial
@@ -63,7 +66,6 @@ def _line_to_mapping(
 
 
 class SectionCounters(NamedTuple):
-    timestamp: float | None
     interfaces: Mapping[str, interfaces.InterfaceWithCounters]
     found_windows_if: bool
     found_mk_dhcp_enabled: bool
@@ -123,6 +125,7 @@ def _get_mac(agent_section: Mapping[str, Line], idx: int) -> str:
 def _parse_counters(
     raw_nic_names: Sequence[str],
     agent_section: Mapping[str, Line],
+    timestamp: float,
 ) -> Mapping[str, interfaces.InterfaceWithCounters]:
     def get_int_value(pos: int, row: str) -> int:
         return int(agent_section[row][pos])
@@ -158,6 +161,7 @@ def _parse_counters(
                     out_disc=counter("30"),
                     out_err=counter("32"),
                 ),
+                timestamp,
             ),
         )
     return ifaces
@@ -211,7 +215,7 @@ def _is_first_line(line: Sequence[str]) -> bool:
     return "." in line[0]
 
 
-def parse_winperf_if(string_table: StringTable) -> SectionCounters:
+def parse_winperf_if_pure(string_table: StringTable, fallback_timestamp: float) -> SectionCounters:
     # There used to be only a single winperf_if-section which contained both the native agent data
     # and plug-in data which is now located in the sections winperf_if_... For compatibily reasons,
     # we still handle this case by filtering out the plug-in data and advising the user to update
@@ -236,14 +240,20 @@ def parse_winperf_if(string_table: StringTable) -> SectionCounters:
             agent_section.setdefault(line[0], line[1:])
 
     return SectionCounters(
-        timestamp=agent_timestamp,
         interfaces=_parse_counters(
             raw_nic_names,
             agent_section,
+            fallback_timestamp if agent_timestamp is None else agent_timestamp,
         ),
         found_windows_if=found_windows_if,
         found_mk_dhcp_enabled=found_mk_dhcp_enabled,
     )
+
+
+def parse_winperf_if(
+    string_table: StringTable,
+) -> SectionCounters:
+    return parse_winperf_if_pure(string_table, time.time())
 
 
 agent_section_winperf_if = AgentSection(
@@ -384,6 +394,7 @@ def parse_winperf_if_get_netadapter(string_table: StringTable) -> SectionExtende
             guid=line[6],
         )
         for line in string_table
+        if len(line) >= 7
     ]
 
 
@@ -506,24 +517,22 @@ def _merge_sections(
                 attributes=interfaces.Attributes(
                     **{
                         **asdict(interface.attributes),
-                        **{
-                            "alias": add_if_data.alias,
-                            "speed": add_if_data.speed or interface.attributes.speed,
-                            "group": (
-                                section_teaming[add_if_data.guid].team_name
-                                if add_if_data.guid is not None
-                                and add_if_data.guid in section_teaming
-                                else None
-                            ),
-                            "oper_status": add_if_data.oper_status,
-                            "oper_status_name": add_if_data.oper_status_name,
-                            "phys_address": interfaces.mac_address_from_hexstring(
-                                add_if_data.mac_address
-                            ),
-                        },
+                        "alias": add_if_data.alias,
+                        "speed": add_if_data.speed or interface.attributes.speed,
+                        "group": (
+                            section_teaming[add_if_data.guid].team_name
+                            if add_if_data.guid is not None and add_if_data.guid in section_teaming
+                            else None
+                        ),
+                        "oper_status": add_if_data.oper_status,
+                        "oper_status_name": add_if_data.oper_status_name,
+                        "phys_address": interfaces.mac_address_from_hexstring(
+                            add_if_data.mac_address
+                        ),
                     },
                 ),
                 counters=interface.counters,
+                timestamp=interface.timestamp,
             )
             if (add_if_data := additional_data.get(name))
             else interface
@@ -537,7 +546,7 @@ def discover_winperf_if(
     section_winperf_if: SectionCounters | None,
     section_winperf_if_teaming: SectionTeaming | None,
     section_winperf_if_extended: SectionExtended | None,
-    section_winperf_if_dhcp: SectionDHPC | None,
+    section_winperf_if_dhcp: SectionDHPC | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if not section_winperf_if:
         return
@@ -587,17 +596,11 @@ def _check_winperf_if(
         section_winperf_if_teaming,
         section_winperf_if_extended,
     )
-    timestamps = (
-        [section_winperf_if.timestamp] * len(ifaces)
-        if section_winperf_if.timestamp is not None
-        else None
-    )
     yield from interfaces.check_multiple_interfaces(
         item,
         params,
         ifaces,
         group_name="Teaming",
-        timestamps=timestamps,
         value_store=value_store,
     )
     if section_winperf_if_dhcp and (
@@ -622,7 +625,7 @@ def _check_dhcp(
     for dhcp_data in section_dhcp:
         try:
             match = int(dhcp_data["index"]) == int(item)
-        except (KeyError, ValueError):
+        except KeyError, ValueError:
             match = (
                 _normalize_name(
                     dhcp_data["Description"],
@@ -683,7 +686,7 @@ check_plugin_winperf_if = CheckPlugin(
 )
 
 
-def inventory_winperf_if(
+def inventorize_winperf_if(
     section_winperf_if: SectionCounters | None,
     section_winperf_if_teaming: SectionTeaming | None,
     section_winperf_if_extended: SectionExtended | None,
@@ -742,5 +745,5 @@ inventory_plugin_winperf_if = InventoryPlugin(
         "winperf_if_teaming",
         "winperf_if_extended",
     ],
-    inventory_function=inventory_winperf_if,
+    inventory_function=inventorize_winperf_if,
 )

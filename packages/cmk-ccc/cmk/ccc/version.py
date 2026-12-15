@@ -2,29 +2,19 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-"""Check_MK's library for code used by different components of Check_MK.
 
-This library is currently handled as internal module of Check_MK and
-does not offer stable APIs. The code may change at any time."""
 
-from __future__ import annotations
+__version__ = "3.0.0-beta.1"
 
-__version__ = "2.5.0b1"
-
+import dataclasses
 import enum
 import functools
 import os
 import re
-import sys
-import time
-from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Final, Literal, NamedTuple, Self
-
-from cmk.ccc.crash_reporting import VersionInfo
-from cmk.ccc.site import get_omd_config
+from typing import ClassVar, Final, Literal, NamedTuple, override, Self
 
 
 class _EditionValue(NamedTuple):
@@ -34,15 +24,15 @@ class _EditionValue(NamedTuple):
 
 
 class Edition(enum.Enum):
-    CRE = _EditionValue("cre", "raw", "Checkmk Raw Edition")
-    CEE = _EditionValue("cee", "enterprise", "Checkmk Enterprise Edition")
-    CCE = _EditionValue("cce", "cloud", "Checkmk Cloud Edition")
-    CSE = _EditionValue("cse", "saas", "Checkmk Cloud (SaaS)")
-    CME = _EditionValue("cme", "managed", "Checkmk Managed Services Edition")
+    COMMUNITY = _EditionValue("community", "community", "Checkmk Community")
+    PRO = _EditionValue("pro", "pro", "Checkmk Pro")
+    ULTIMATE = _EditionValue("ultimate", "ultimate", "Checkmk Ultimate")
+    ULTIMATEMT = _EditionValue("ultimatemt", "ultimatemt", "Checkmk Ultimate with multi-tenancy")
+    CLOUD = _EditionValue("cloud", "cloud", "Checkmk Cloud")
 
     @classmethod
     def from_version_string(cls, raw: str) -> Edition:
-        return cls[raw.split(".")[-1].upper()]
+        return cls.from_long_edition(raw.rsplit(".", maxsplit=1)[-1])
 
     @classmethod
     def from_long_edition(cls, long: str) -> Edition:
@@ -74,10 +64,12 @@ def omd_version(omd_root: Path) -> str:
 def edition(omd_root: Path) -> Edition:
     try:
         return Edition.from_version_string(omd_version(omd_root))
-    except KeyError:
-        # Without this fallback CI jobs may fail.
-        # The last job known to fail was we the building of the sphinx documentation
-        return Edition.CRE
+    except RuntimeError:
+        # Without this fallback Python code executed in the Git context fails, for example:
+        # - OpenAPI spec generator
+        # - Checkmk doctests
+        # It would be better to remove this and make the edition handling explizit in these contexts.
+        return Edition.COMMUNITY
 
 
 def is_cma() -> bool:
@@ -85,33 +77,15 @@ def is_cma() -> bool:
 
 
 def edition_has_enforced_licensing(ed: Edition, /) -> bool:
-    return ed in (Edition.CME, Edition.CCE)
+    return ed in (Edition.ULTIMATEMT, Edition.ULTIMATE, Edition.PRO)
 
 
 def edition_has_license_scheduler(ed: Edition, /) -> bool:
-    return ed in (Edition.CME, Edition.CCE, Edition.CEE)
+    return ed in (Edition.ULTIMATEMT, Edition.ULTIMATE, Edition.PRO)
 
 
 def edition_supports_nagvis(ed: Edition, /) -> bool:
-    return ed is not Edition.CSE
-
-
-def mark_edition_only(feature_to_mark: str, exclusive_to: Sequence[Edition]) -> str:
-    """
-    >>> mark_edition_only("Feature", [Edition.CRE])
-    'Feature (Raw Edition)'
-    >>> mark_edition_only("Feature", [Edition.CEE])
-    'Feature (Enterprise Edition)'
-    >>> mark_edition_only("Feature", [Edition.CCE])
-    'Feature (Cloud Edition)'
-    >>> mark_edition_only("Feature", [Edition.CME])
-    'Feature (Managed Services Edition)'
-    >>> mark_edition_only("Feature", [Edition.CCE, Edition.CME])
-    'Feature (Cloud Edition, Managed Services Edition)'
-    """
-    return (
-        f"{feature_to_mark} ({', '.join([e.title.removeprefix('Checkmk ') for e in exclusive_to])})"
-    )
+    return ed is not Edition.CLOUD
 
 
 # Version string: <major>.<minor>.<sub><vtype><patch>-<year>.<month>.<day>
@@ -126,6 +100,26 @@ def mark_edition_only(feature_to_mark: str, exclusive_to: Sequence[Edition]) -> 
 # _PatchVersion:            <base><build>       e.g. 1.2.3p4
 # _MasterDailyVersion:      <date>              e.g. 2021.12.24
 # _StableDailyVersion:      <base>-<date>       e.g. 1.2.3-2021.12.24
+#
+# From 3.0.0 on, Checkmk uses the syntax of semantic versioning (https://semver.org):
+#
+# release:                  <major>.<minor>.<patch>                     e.g. 3.0.1
+# beta release:             <major>.<minor>.0-beta.<n>                  e.g. 3.0.0-beta.2
+# release candidate:        <release>-rc.<n> / <beta release>.rc.<n>    e.g. 3.0.1-rc.2, 3.0.0-beta.2.rc.1
+# daily:                    <release>-daily.<yyyymmdd> / <beta release>.daily.<yyyymmdd>
+#                                                       e.g. 3.0.2-daily.20261126, 3.0.0-beta.2.daily.20261126
+# sandbox daily:            like a daily, with "sandbox.<name>.<yyyymmdd>" instead of "daily.<yyyymmdd>"
+#
+# all optionally followed by "+<meta>", e.g. 3.0.1+security.
+# The release is the next one of the branch: dailies and release candidates precede it.
+# To keep the meaning of `Version.base` ("the branch"), such versions are modelled like their
+# old-scheme counterparts: 3.0.1 is base 3.0.0 with patch release 1 (like 3.0.0p1), 3.0.0 is
+# base 3.0.0 with patch release 0 and 3.0.0-beta.2 is base 3.0.0 with beta release 2.
+# The parsed semantic version is kept in `Version.semver` (sandbox
+# dailies are normalized to dailies). Precedence is the one of semver, except that the dailies
+# and release candidates of a beta precede the beta (semver ranks 3.0.0-beta.2.rc.1 above
+# 3.0.0-beta.2): daily < release candidate < release, each of the same next release.
+# Old-scheme 3.x versions (3.0.0b1, 3.0.0-2026.11.26) predate all semantic versions.
 
 
 class ReleaseType(enum.IntEnum):
@@ -149,6 +143,7 @@ class ReleaseType(enum.IntEnum):
     p = 3
     daily = 4
 
+    @override
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}.{self.name}"
 
@@ -159,6 +154,7 @@ class BuildDate:
     month: int
     day: int
 
+    @override
     def __str__(self) -> str:
         return f"{self.year:04}.{self.month:02}.{self.day:02}"
 
@@ -184,6 +180,7 @@ class _ReleaseCandidate:
 class _ReleaseMeta:
     value: str | None
 
+    @override
     def __str__(self) -> str:
         return f"{self.value}"
 
@@ -214,8 +211,80 @@ class _BaseVersion:
     minor: int
     sub: int
 
+    @override
     def __str__(self) -> str:
         return f"{self.major}.{self.minor}.{self.sub}"
+
+
+@functools.total_ordering
+@dataclass(frozen=True, eq=False)
+class _SemVer:
+    """A version of https://semver.org/spec/v2.0.0.html
+
+    Build metadata doesn't count for precedence and equality (spec item 10).
+    """
+
+    # https://semver.org/#is-there-a-suggested-regular-expression-regex-to-check-a-semver-string
+    _NUMBER: ClassVar = r"0|[1-9][0-9]*"
+    _IDENTIFIER: ClassVar = rf"(?:{_NUMBER}|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
+    _RGX: ClassVar = re.compile(
+        rf"({_NUMBER})\.({_NUMBER})\.({_NUMBER})"
+        rf"(?:-({_IDENTIFIER}(?:\.{_IDENTIFIER})*))?"
+        r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?"
+    )
+
+    major: int
+    minor: int
+    patch: int
+    prerelease: str | None = None
+    build: str | None = None
+
+    @classmethod
+    def parse(cls, vstring: str) -> Self:
+        if not (match := cls._RGX.fullmatch(vstring)):
+            raise ValueError(f'Invalid semantic version string "{vstring}"')
+        major, minor, patch, prerelease, build = match.groups()
+        return cls(int(major), int(minor), int(patch), prerelease, build)
+
+    def _precedence(
+        self,
+    ) -> tuple[int, int, int, tuple[int, tuple[tuple[int, int, str], ...]]]:
+        """A release ranks above its pre-releases, whose identifiers are compared one by one:
+        numerically for numbers, lexically otherwise, numbers below the others.
+        A longer list of identifiers ranks above its prefix (spec item 11)."""
+        if self.prerelease is None:
+            return self.major, self.minor, self.patch, (1, ())
+        return (
+            self.major,
+            self.minor,
+            self.patch,
+            (
+                0,
+                tuple(
+                    (0, int(identifier), "") if identifier.isdigit() else (1, 0, identifier)
+                    for identifier in self.prerelease.split(".")
+                ),
+            ),
+        )
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _SemVer):
+            return NotImplemented
+        return self._precedence() == other._precedence()
+
+    @override
+    def __hash__(self) -> int:
+        return hash(self._precedence())
+
+    def __lt__(self, other: _SemVer) -> bool:
+        return self._precedence() < other._precedence()
+
+    @override
+    def __str__(self) -> str:
+        prerelease = "" if self.prerelease is None else f"-{self.prerelease}"
+        build = "" if self.build is None else f"+{self.build}"
+        return f"{self.major}.{self.minor}.{self.patch}{prerelease}{build}"
 
 
 @functools.total_ordering
@@ -226,7 +295,7 @@ class Version:
     _PAT_BUILD = r"([bip])(\d+)"  # b=beta, i=innov, p=patch; e.g. "b4"
     _PAT_RC_CANDIDATE = r"-rc(\d+)"  # e.g. "-rc3"
     _PAT_META_DATA = r"\+(.*)"  # e.g. "+security"
-    _PAT_EDITION = r"(?:\.(%s))" % "|".join(map(lambda x: x.short, Edition))  # e.g. ".cre"
+    _PAT_EDITION = r"(?:\.(%s))" % "|".join(x.short for x in Edition)  # e.g. ".cre"
     _RGX_STABLE = re.compile(
         rf"{_PAT_BASE}(?:{_PAT_BUILD})?(?:{_PAT_RC_CANDIDATE})?(?:{_PAT_META_DATA})?"
     )  # e.g. "2.1.0p17-rc3+security"
@@ -238,17 +307,76 @@ class Version:
     # daily of version sandbox branch: "2.1.0-2022.06.02-sandbox-lm-2.2-thing"
     _RGX_DAILY = re.compile(rf"(?:{_PAT_BASE}-)?{_PAT_DATE}(?:-sandbox.+)?{_PAT_EDITION}?")
 
+    # date of a semantic versioning daily, e.g. "20261126" in "3.0.2-daily.20261126"
+    _RGX_SEMVER_DATE = re.compile(r"([1-9]\d{3})([0-1]\d)([0-3]\d)")
+
     @classmethod
     def from_str(cls, raw: str) -> Self:
+        if (semver := cls._parse_semver(raw)) is not None:
+            return semver
         try:
             return cls._parse_release_version(raw)
         except ValueError:
             return cls._parse_daily_version(raw)
 
     @classmethod
+    def _parse_semver(cls, vstring: str) -> Self | None:
+        """Checkmk versions from 3.0.0 on, None for anything else
+
+        Valid semantic versions with other pre-release parts, e.g. "3.0.1-rc1" or the old-scheme
+        daily "3.0.0-2026.11.26", are left to the old-scheme parsers.
+        """
+        try:
+            semver = _SemVer.parse(vstring)
+        except ValueError:
+            return None
+        if not 3 <= semver.major < 2000:
+            # 2.x versions and old-scheme master dailies like 2021.12.13 (valid semver, too)
+            return None
+
+        base = _BaseVersion(semver.major, semver.minor, 0)
+        meta = _ReleaseMeta(semver.build)
+        parts = [] if semver.prerelease is None else semver.prerelease.split(".")
+        match parts:
+            case ["beta", beta, *_] if _is_positive_number(beta) and semver.patch == 0:
+                release = _Release(ReleaseType.b, int(beta))
+                release_parts, rest = parts[:2], parts[2:]
+            case _:
+                release = _Release(ReleaseType.p, semver.patch)
+                release_parts, rest = [], parts
+
+        match rest:
+            case []:
+                return cls(base, release, _ReleaseCandidate(None), meta, semver=semver)
+            case ["rc", rc] if _is_positive_number(rc):
+                return cls(base, release, _ReleaseCandidate(int(rc)), meta, semver=semver)
+            case ["daily", date] | ["sandbox", _, date] if (
+                date_match := cls._RGX_SEMVER_DATE.fullmatch(date)
+            ):
+                year, month, day = (int(x) for x in date_match.groups())
+                return cls(
+                    base,
+                    _Release(ReleaseType.daily, BuildDate(year, month, day)),
+                    _ReleaseCandidate(None),
+                    meta,
+                    semver=dataclasses.replace(
+                        semver, prerelease=".".join([*release_parts, "daily", date])
+                    ),
+                )
+            case _:
+                return None
+
+    @classmethod
     def _parse_release_version(cls, vstring: str) -> Self:
         if not (match := cls._RGX_STABLE.fullmatch(vstring)):
             raise ValueError(f'Invalid version string "{vstring}"')
+
+        if int(match.group(1)) >= 3 and match.group(4) in (None, "p"):
+            # From 3.0.0 on, releases are semantic versions and have been handled by _parse_semver
+            # already, e.g. 3.0.1-rc1 is invalid. Old-scheme patch releases like 3.0.0p1 do not
+            # exist and would not be comparable with semantic versions (3.0.0p1 vs. 3.0.1).
+            # Betas (3.0.0b1) are still valid.
+            raise ValueError(f'Invalid semantic version string "{vstring}"')
 
         match match.group(1, 2, 3, 4, 5, 6, 7):
             case major, minor, sub, None, None, None, None:
@@ -307,8 +435,8 @@ class Version:
                     _ReleaseCandidate(int(rc)),
                     _ReleaseMeta(meta),
                 )
-
-        raise ValueError(f'Cannot parse version string "{vstring}".')
+            case _:
+                raise ValueError(f'Cannot parse version string "{vstring}".')
 
     @classmethod
     def _parse_daily_version(cls, vstring: str) -> Self:
@@ -334,11 +462,15 @@ class Version:
         release: _Release,
         release_candidate: _ReleaseCandidate,
         meta: _ReleaseMeta,
+        *,
+        semver: _SemVer | None = None,
     ) -> None:
         self.base: Final = base
         self.release: Final = release
         self.release_candidate: Final = release_candidate
         self.meta: Final = meta
+        # Only set for semantic versions (3.0.0 and later)
+        self.semver: Final = semver
 
     @property
     def version_base(self) -> str:
@@ -346,20 +478,29 @@ class Version:
 
     @property
     def version_without_rc(self) -> str:
+        if self.semver is not None:
+            if self.release_candidate.value is not None:
+                return str(_semver_precedence(self.semver)[0])
+            return str(dataclasses.replace(self.semver, build=None))
         return f"{'' if self.base is None else self.base}{self.release.suffix()}".lstrip("-")
 
     @property
     def version_rc_aware(self) -> str:
         return str(self)
 
+    @override
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}({self.base!r}, {self.release!r}, {self.release_candidate!r}, {self.meta!r})"
+        optional_semver = "" if self.semver is None else f", semver={self.semver!r}"
+        return f"{self.__class__.__name__}({self.base!r}, {self.release!r}, {self.release_candidate!r}, {self.meta!r}{optional_semver})"
 
+    @override
     def __str__(self) -> str:
+        if self.semver is not None:
+            return str(self.semver)
+        optional_meta_suffix = "" if self.meta.value is None else f"+{self.meta.value}"
         optional_rc_suffix = (
             "" if self.release_candidate.value is None else f"-rc{self.release_candidate.value}"
         )
-        optional_meta_suffix = "" if self.meta.value is None else f"+{self.meta.value}"
         return f"{'' if self.base is None else self.base}{self.release.suffix()}{optional_rc_suffix}{optional_meta_suffix}".lstrip(
             "-"
         )
@@ -375,11 +516,19 @@ class Version:
                 return False
             return self.base < other.base
 
+        if self.semver is not None and other.semver is not None:
+            return _semver_precedence(self.semver) < _semver_precedence(other.semver)
+
+        if (self.semver is None) != (other.semver is None):
+            # old-scheme 3.x versions (3.0.0b1, 3.0.0-2026.11.26) predate semantic versioning
+            return self.semver is None
+
         if self.release != other.release:
             return self.release < other.release
 
         return self.release_candidate < other.release_candidate
 
+    @override
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Version):
             return NotImplemented
@@ -387,74 +536,64 @@ class Version:
             self.base == other.base
             and self.release == other.release
             and self.release_candidate == other.release_candidate
+            and (
+                self.semver == other.semver
+                if self.semver is not None and other.semver is not None
+                else self.semver is other.semver
+            )
         )
+
+
+def _is_positive_number(identifier: str) -> bool:
+    return identifier.isdigit() and int(identifier) > 0 and not identifier.startswith("0")
+
+
+def _semver_precedence(semver: _SemVer) -> tuple[_SemVer, int, int]:
+    """Precedence of a Checkmk semantic version: (next release, daily < rc < release, number)
+
+    Unlike plain semver, the dailies and release candidates of a beta precede the beta:
+    3.0.0-beta.2.daily.20261126 < 3.0.0-beta.2.rc.1 < 3.0.0-beta.2 < 3.0.0-daily.20261127.
+    Build metadata is ignored.
+    """
+    parts = [] if semver.prerelease is None else semver.prerelease.split(".")
+    match parts:
+        case [*release, "daily", date]:
+            stage, number = 0, int(date)
+        case [*release, "rc", rc]:
+            stage, number = 1, int(rc)
+        case _:
+            release, stage, number = parts, 2, 0
+    return (
+        dataclasses.replace(semver, prerelease=".".join(release) or None, build=None),
+        stage,
+        number,
+    )
 
 
 VERSION_PATTERN = re.compile(r"^([.\-a-z]+)?(\d+)")
 
 
-# Parses versions of Checkmk and converts them into comparable integers.
+# DO NOT USE THIS. To compare versions, use `Version.from_str`.
+#
+# It is impossible to implement `p: str -> int` in a way that
+#
+#   ∀ v₁, v₂: p(v₁) < p(v₂) ⇔  Version.from_str(v₁) < Version.from_str(v₂)
+#
+# because there are infinitely many versions between 2.5.0 and 2.6.0 (2.5.0p1, 2.5.0p2, ...),
+# but only finitely many integers between any two integers.
+# This function in particular gets it wrong for large build numbers
+# (e.g. 2.5.0b301 is considered higher than 2.5.0p1).
+# It is only kept for existing callers that depend on the integer encoding.
 def parse_check_mk_version(v: str) -> int:
-    """Figure out how to compare versions semantically.
+    """Convert Checkmk versions into integers (lossy, see comment above).
 
-    Parses versions of Checkmk and converts them into comparable integers.
-
-    >>> p = parse_check_mk_version
+    Parses versions of Checkmk and converts them into integers that are comparable
+    for most, but not all versions. All daily builds of a branch get the same
+    integer.
 
     Watch out! This function can do more than just parse Checkmk versions :-(
     Changing this is incompatible, as it might render some rules for
     "Checkmk Agent installation auditing" invalid.
-    >>> p("1.2")
-    1020050000
-
-    No idea why this should be allowed:
-    >>> p("1.2.3i12p4b43")
-    1020315504
-
-    All dailies are built equal.
-
-    >>> p("1.5.0-2019.10.10")
-    1050090000
-
-    >>> p("1.6.0-2019.10.10")
-    1060090000
-
-    >>> p("1.5.0-2019.10.24") == p("1.5.0-2018.05.05")
-    True
-
-    >>> p('1.2.4p1')
-    1020450001
-
-    >>> p('1.2.4')
-    1020450000
-
-    >>> p('1.2.4b1')
-    1020420100
-
-    >>> p('1.2.3i1p1')
-    1020310101
-
-    >>> p('1.2.3i1')
-    1020310100
-
-    >>> p('1.2.4p10')
-    1020450010
-
-    >>> p("1.5.0") > p("1.5.0p22")
-    False
-
-    >>> p("1.5.0-2019.10.10") > p("1.5.0p22")
-    True
-
-    >>> p("1.5.0p13") == p("1.5.0p13")
-    True
-
-    >>> p("1.5.0p13") > p("1.5.0p12")
-    True
-
-    >>> p("2022.06.23-sandbox-az-sles-15sp3")
-    2022062390000
-
     """
     parts = v.split(".", 2)
 
@@ -469,6 +608,15 @@ def parse_check_mk_version(v: str) -> int:
         "p": (50000, 1),  # patch-level
         "-": (90000, 0),  # daily
         ".": (90000, 0),  # daily
+        # release candidates of the old scheme count as their release: 2.4.0p3-rc1 = 2.4.0p3
+        "-rc": (50000, 0),
+        # semantic versioning (3.0.0 and later): pre-releases count less than their release
+        "-daily.": (40000, 0),  # daily (and sandbox daily) of the next patch release
+        "-rc.": (45000, 1),  # release candidate of the next patch release
+        "-beta.": (20000, 100),  # beta release
+        # dailies and release candidates of a beta count as the beta (like 2.4.0p3-rc1)
+        ".daily.": (0, 0),
+        ".rc.": (0, 0),
     }
 
     def _extract_rest(_rest: str) -> tuple[str, int, str]:
@@ -482,7 +630,10 @@ def parse_check_mk_version(v: str) -> int:
     major, minor, rest = parts
     _, sub, rest = _extract_rest(rest)
 
-    if rest.startswith("-sandbox"):
+    if (sandbox := rest.find("sandbox.")) > 0:
+        # semantic versioning, e.g. 3.0.2-sandbox.<name>.20261126, 3.0.0-beta.1.sandbox.<name>.20261126
+        rest = f"{rest[:sandbox]}daily.0"
+    elif rest.startswith("-sandbox"):
         rest = ""
 
     if len(major) == 4:  # daily!
@@ -517,6 +668,7 @@ class VersionsIncompatible:
     def __init__(self, reason: str) -> None:
         self._reason = reason
 
+    @override
     def __str__(self) -> str:
         return self._reason
 
@@ -528,69 +680,9 @@ def versions_compatible(
 ) -> VersionsCompatible | VersionsIncompatible:
     """Whether or not two versions are compatible (e.g. for omd update or remote automation calls)
 
-    >>> c = versions_compatible
-
-    Nightly build of master branch (with old version scheme) is always compatible as we don't know
-    which major version it belongs to. It's also not that important to validate this case.
-
-    >>> isinstance(c(Version.from_str("2.0.0i1"), Version.from_str("2021.12.13")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2021.12.13"), Version.from_str("2.0.0i1")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2021.12.13"), Version.from_str("2022.01.01")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2022.01.01"), Version.from_str("2021.12.13")), VersionsCompatible)
-    True
-
-    Nightly branch builds e.g. 2.0.0-2022.01.01 are treated as 2.0.0.
-
-    >>> isinstance(c(Version.from_str("2.0.0-2022.01.01"), Version.from_str("2.0.0p3")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2.0.0p3"), Version.from_str("2.0.0-2022.01.01")), VersionsCompatible)
-    True
-
-    Same major is allowed
-
-    >>> isinstance(c(Version.from_str("2.0.0i1"), Version.from_str("2.0.0p3")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2.0.0p3"), Version.from_str("2.0.0i1")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2.0.0p3"), Version.from_str("2.0.0p3")), VersionsCompatible)
-    True
-
-    Prev major to new is allowed #1
-
-    >>> isinstance(c(Version.from_str("1.6.0i1"), Version.from_str("2.0.0")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("1.6.0p23"), Version.from_str("2.0.0")), VersionsCompatible)
-    True
-    >>> isinstance(c(Version.from_str("2.0.0p12"), Version.from_str("2.1.0i1")), VersionsCompatible)
-    True
-
-    Prepre major to new not allowed
-
-    >>> str(c(Version.from_str("1.6.0p1"), Version.from_str("2.1.0p3")))
-    'Target version too new (one major version jump at maximum).'
-    >>> str(c(Version.from_str("1.6.0p1"), Version.from_str("2.1.0b1")))
-    'Target version too new (one major version jump at maximum).'
-    >>> str(c(Version.from_str("1.5.0i1"), Version.from_str("2.0.0")))
-    'Target version too new (one major version jump at maximum).'
-    >>> str(c(Version.from_str("1.4.0"), Version.from_str("2.0.0")))
-    'Target version too new (one major version jump at maximum).'
-
-    New major to old not allowed
-
-    >>> str(c(Version.from_str("2.0.0"), Version.from_str("1.6.0p1")))
-    'Target version too old (older major version is not supported).'
-    >>> str(c(Version.from_str("2.1.0"), Version.from_str("2.0.0b1")))
-    'Target version too old (older major version is not supported).'
-
-    Specific patch release requirements
-
-    >>> isinstance(c(Version.from_str("2.2.0p8"), Version.from_str("2.3.0i1")), VersionsCompatible)
-    True
-    >>> str(c(Version.from_str("2.2.0b1000"), Version.from_str("2.3.0i1")))
-    'This target version requires at least 2.2.0p...'
+    Old-style master dailies are always compatible. Branch dailies like 2.0.0-2022.01.01 count as
+    their base version, but newer than its patch releases. Compatible are the same base version
+    and the next major version, possibly only from a minimum patch release on.
     """
 
     # Daily builds of the master branch (in old format (used until 2023-11-16): YYYY.MM.DD) are
@@ -616,6 +708,7 @@ def versions_compatible(
     # - Until 1.6.0 we only increased the 2nd number
     # - With 2.0.0 we once increased the 1st number
     # - With 2.1.0 we will again only increase the 2nd number
+    # - With 3.0.0 we increased the 1st number again after 2.5.0
     # - Increasing of the 1st number may happen again
     #
     # Seems we need to handle these cases for:
@@ -646,6 +739,7 @@ def versions_compatible(
 
     last_major_releases = {
         1: _BaseVersion(1, 6, 0),
+        2: _BaseVersion(2, 5, 0),
     }
 
     if to_v.base.major - from_v.base.major == 1 and to_v.base.minor == 0:
@@ -676,13 +770,22 @@ _REQUIRED_PATCH_RELEASES_MAP: Final = {
         (
             Version.from_str("2.3.0p11"),  # dcd piggyback config converted to modern format
             Version.from_str("2.3.0p26"),  # CMK-19258 - \n separated audit log
+            Version.from_str("2.3.0p43"),  # SUP-27803 - \n changed custom graph size config
         ),
     ),
     _BaseVersion(2, 5, 0): max(
         (
             Version.from_str("2.4.0p3"),  # copy acknowledged werks from version to site
             Version.from_str("2.4.0p3"),  # inventory tree transformation: repr -> json
+            Version.from_str("2.4.0p13"),  # make sure that rules.mk exists
+            Version.from_str("2.4.0p16"),  # the-great-renaming: edition compatibility
+            Version.from_str("2.4.0p23"),  # CMK-27827: ensure sites.mk exists
         ),
+    ),
+    _BaseVersion(3, 0, 0): max(
+        (
+            Version.from_str("2.5.0"),  # at least the last major version, by default.
+        )
     ),
 }
 
@@ -699,65 +802,3 @@ def _check_minimum_patch_release(
     if from_v >= required_patch_release:
         return VersionsCompatible()
     return VersionsIncompatible(f"This target version requires at least {required_patch_release}")
-
-
-#   .--general infos-------------------------------------------------------.
-#   |                                      _   _        __                 |
-#   |       __ _  ___ _ __   ___ _ __ __ _| | (_)_ __  / _| ___  ___       |
-#   |      / _` |/ _ \ '_ \ / _ \ '__/ _` | | | | '_ \| |_ / _ \/ __|      |
-#   |     | (_| |  __/ | | |  __/ | | (_| | | | | | | |  _| (_) \__ \      |
-#   |      \__, |\___|_| |_|\___|_|  \__,_|_| |_|_| |_|_|  \___/|___/      |
-#   |      |___/                                                           |
-#   '----------------------------------------------------------------------'
-
-# Collect general infos about CheckMk and OS which are used by crash reports
-# and diagnostics.
-
-
-def get_general_version_infos(omd_root: Path) -> VersionInfo:
-    return {
-        "time": time.time(),
-        "os": _get_os_info(),
-        "version": __version__,
-        "edition": edition(omd_root).short,
-        "core": _current_monitoring_core(omd_root),
-        "python_version": sys.version,
-        "python_paths": sys.path,
-    }
-
-
-def _get_os_info() -> str:
-    for path_release_file in (
-        Path("/etc/redhat-release"),
-        Path("/etc/SuSE-release"),
-    ):
-        if path_release_file.exists():
-            with path_release_file.open() as release_file:
-                return release_file.readline().strip()
-
-    info = {}
-    for path in [Path("/etc/os-release"), Path("/etc/lsb-release")]:
-        if path.exists():
-            with path.open() as release_file:
-                for line in release_file.readlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        info[k.strip()] = v.strip().strip('"')
-            break
-
-    if "PRETTY_NAME" in info:
-        return info["PRETTY_NAME"]
-
-    if info:
-        return f"{info}"
-
-    if os.environ.get("OMD_ROOT"):
-        disto_info = os.environ["OMD_ROOT"] + "/share/omd/distro.info"
-        if os.path.exists(disto_info):
-            return open(disto_info).readline().split("=", 1)[1].strip()
-
-    return "UNKNOWN"
-
-
-def _current_monitoring_core(omd_root: Path) -> str:
-    return get_omd_config(omd_root).get("CONFIG_CORE", "UNKNOWN")

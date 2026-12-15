@@ -6,9 +6,9 @@
 import { fireEvent, render, screen } from '@testing-library/vue'
 import type * as FormSpec from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormFloat from '@/form/components/forms/FormFloat.vue'
+import FormFloat from '@/form/private/forms/FormFloat.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 const validators: FormSpec.Validator[] = [
   {
@@ -43,6 +43,20 @@ test('FormFloat renders value', () => {
   expect(element.value).toBe('42.5')
 })
 
+test('FormFloat renders an empty value as an empty field', () => {
+  render(FormFloat, {
+    props: {
+      spec,
+      data: '',
+      backendValidation: []
+    }
+  })
+
+  const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
+
+  expect(element.value).toBe('')
+})
+
 test('FormFloat renders required', () => {
   render(FormFloat, {
     props: {
@@ -56,7 +70,7 @@ test('FormFloat renders required', () => {
 })
 
 test('FormFloat updates data', async () => {
-  const { getCurrentData } = renderFormWithData({
+  const { getCurrentData } = await renderForm({
     spec,
     data: 42.5,
     backendValidation: []
@@ -97,4 +111,28 @@ test('FormFloat renders backend validation messages', async () => {
   await screen.findByText('Backend error message')
   const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
   expect(element.value).toBe('12.5')
+})
+
+test('FormFloat renders unit', () => {
+  render(FormFloat, {
+    props: {
+      spec,
+      data: 42.5,
+      backendValidation: []
+    }
+  })
+  expect(screen.getByText('fooUnit')).toBeInTheDocument()
+})
+
+test('FormFloat sends a cleared field as an empty value', async () => {
+  const { getCurrentData } = await renderForm({
+    spec,
+    data: 42,
+    backendValidation: []
+  })
+
+  const element = screen.getByRole<HTMLInputElement>('spinbutton', { name: 'fooLabel' })
+  await fireEvent.update(element, '')
+
+  expect(getCurrentData()).toBe('""')
 })

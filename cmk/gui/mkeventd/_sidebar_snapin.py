@@ -3,10 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-
 from collections.abc import Iterator
-
-from livestatus import MKLivestatusBadGatewayError, MKLivestatusTableNotFoundError, OnlySites, Query
+from typing import override
 
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.site import SiteId
@@ -19,29 +17,41 @@ from cmk.gui.i18n import _
 from cmk.gui.sidebar import SidebarSnapin, snapin_site_choice
 from cmk.gui.type_defs import RoleName
 from cmk.gui.user_sites import get_event_console_site_choices
+from cmk.livestatus_client import (
+    MKLivestatusBadGatewayError,
+    MKLivestatusTableNotFoundError,
+    OnlySites,
+    Query,
+)
 
 
 class SidebarSnapinEventConsole(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "mkeventd_performance"
 
     @classmethod
+    @override
     def title(cls) -> str:
-        return _("Event console performance")
+        return _("Event Console performance")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _("Monitor the performance of the Event Console")
 
     @classmethod
+    @override
     def allowed_roles(cls) -> list[RoleName]:
         return ["admin"]
 
     @classmethod
+    @override
     def refresh_regularly(cls) -> bool:
         return True
 
+    @override
     def show(self, config: Config) -> None:
         only_sites = snapin_site_choice("mkeventd_performance", get_event_console_site_choices())
 

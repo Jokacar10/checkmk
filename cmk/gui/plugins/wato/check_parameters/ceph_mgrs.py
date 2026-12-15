@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Integer, Tuple
 
 
-def ceph_epoch_element(title):
+def ceph_epoch_element(title: str) -> list[tuple[str, Tuple[tuple[float, float, int]]]]:
     return [
         (
             "epoch",

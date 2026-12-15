@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -14,10 +16,18 @@ from cmk.gui.plugins.wato.utils import (
     TextInput,
 )
 from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
-from cmk.gui.valuespec import Age, Dictionary, DropdownChoice, Integer, Migrate, Percentage, Tuple
+from cmk.gui.valuespec import (
+    Age,
+    Dictionary,
+    DropdownChoice,
+    Integer,
+    Percentage,
+    Tuple,
+    ValueSpec,
+)
 
 
-def cpu_util_elements():
+def cpu_util_elements() -> list[tuple[str, ValueSpec]]:
     return [
         (
             "core_util_time_total",
@@ -50,7 +60,7 @@ def cpu_util_elements():
                     "With this configuration, Checkmk will alert if a single core is "
                     "exceeding a utilization threshold over an extended period of time. "
                     "This is currently only supported on Linux and Windows agents "
-                    "as well as devices monitored through the host-resource mib"
+                    "as well as devices monitored through the host-resource MIB."
                 ),
             ),
         ),
@@ -137,7 +147,7 @@ def cpu_util_elements():
                 help=_(
                     "The CPU utilization sums up the percentages of CPU time that is used "
                     "for user processes, kernel routines (system), disk wait (sometimes also "
-                    "called IO wait) or nothing (idle). The levels are always applied "
+                    "called I/O wait) or nothing (idle). The levels are always applied "
                     "on the average utilization since the last check - which is usually one minute."
                 ),
             ),
@@ -150,7 +160,7 @@ def cpu_util_elements():
                     Percentage(title=_("Warning at"), default_value=90.0),
                     Percentage(title=_("Critical at"), default_value=95.0),
                 ],
-                help=_("Here you can set levels on the CPU utilization on single cores"),
+                help=_("Here, you can set levels on the CPU utilization on single cores."),
             ),
         ),
         (
@@ -161,9 +171,9 @@ def cpu_util_elements():
                     "This adds another graph to the performance CPU utilization "
                     "details page, showing utilization of individual cores. "
                     "Please note that this graph may be impractical on "
-                    "device with very many cores. "
+                    "devices with very many cores. "
                     "This is currently only supported on Linux and Windows agents "
-                    "as well as devices monitored through the host-resource mib"
+                    "as well as devices monitored through the host-resource MIB."
                 ),
                 choices=[
                     (True, _("Enable")),
@@ -175,12 +185,12 @@ def cpu_util_elements():
     ]
 
 
-def _cpu_util_unix_elements():
+def _cpu_util_unix_elements() -> list[tuple[str, ValueSpec]]:
     return [
         (
             "iowait",
             Tuple(
-                title=_("Levels on IO wait (UNIX only)"),
+                title=_("Levels on I/O wait (Unix only)"),
                 elements=[
                     Percentage(title=_("Warning at a disk wait of"), default_value=5.0),
                     Percentage(title=_("Critical at a disk wait of"), default_value=10.0),
@@ -196,23 +206,23 @@ def _cpu_util_unix_elements():
         (
             "steal",
             Tuple(
-                title=_("Levels on steal CPU utilization (UNIX only)"),
+                title=_("Levels on steal CPU utilization (Unix only)"),
                 elements=[
                     Percentage(title=_("Warning at a steal time of"), default_value=30.0),
                     Percentage(title=_("Critical at a steal time of"), default_value=50.0),
                 ],
-                help=_("Here you can set levels on the steal CPU utilization."),
+                help=_("Here, you can set levels on the steal CPU utilization."),
             ),
         ),
     ]
 
 
-def _cpu_util_common_elements():
+def _cpu_util_common_elements() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule configures levels for the CPU utilization (not load) for "
-            "Linux/UNIX and Windows, as well as devices "
-            "implementing the Host Resources MIB. The utilization "
+            "Linux/Unix and Windows, as well as devices "
+            "implementing the host resources MIB. The utilization "
             "percentage is computed with respect to the total number of CPUs. "
             "Note that not all parameters you can configure here are applicable "
             "to all checks."
@@ -243,45 +253,26 @@ rulespec_registry.register(
 )
 
 
-def _cpu_utilization_to_dict(
-    param: tuple[float, float] | dict[str, tuple[float, float]],
-) -> dict[str, tuple[float, float]]:
-    if not param:
-        return {}
-    if isinstance(param, dict):
-        if "util" in param:
-            return param
-        if "levels" in param:
-            param["util"] = param.pop("levels")
-            return param
-    if isinstance(param, tuple):
-        return {"util": param}
-    return {}
-
-
-def _parameter_valuespec_cpu_utilization() -> Migrate:
-    return Migrate(
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "util",
-                    Tuple(
-                        elements=[
-                            Percentage(title=_("Warning at a utilization of"), default_value=90.0),
-                            Percentage(title=_("Critical at a utilization of"), default_value=95.0),
-                        ],
-                        title=_("Alert on excessive CPU utilization"),
-                        help=_(
-                            # xgettext: no-python-format
-                            "The CPU utilization sums up the percentages of CPU time that is used "
-                            "for user processes and kernel routines over all available cores within "
-                            "the last check interval. The possible range is from 0% to 100%"
-                        ),
+def _parameter_valuespec_cpu_utilization() -> Dictionary:
+    return Dictionary(
+        elements=[
+            (
+                "util",
+                Tuple(
+                    elements=[
+                        Percentage(title=_("Warning at a utilization of"), default_value=90.0),
+                        Percentage(title=_("Critical at a utilization of"), default_value=95.0),
+                    ],
+                    title=_("Alert on excessive CPU utilization"),
+                    help=_(
+                        # xgettext: no-python-format
+                        "The CPU utilization sums up the percentages of CPU time that is used "
+                        "for user processes and kernel routines over all available cores within "
+                        "the last check interval. The possible range is from 0% to 100%"
                     ),
                 ),
-            ]
-        ),
-        migrate=_cpu_utilization_to_dict,
+            ),
+        ]
     )
 
 
@@ -290,12 +281,12 @@ rulespec_registry.register(
         check_group_name="cpu_utilization",
         group=RulespecGroupCheckParametersOperatingSystem,
         parameter_valuespec=_parameter_valuespec_cpu_utilization,
-        title=lambda: _("CPU utilization for appliances"),
+        title=lambda: _("CPU utilization (single value)"),
     )
 )
 
 
-def _parameter_valuespec_cpu_utilization_simple():
+def _parameter_valuespec_cpu_utilization_simple() -> Dictionary:
     return Dictionary(
         title=_("Levels CPU"),
         elements=[
@@ -310,9 +301,9 @@ def _parameter_valuespec_cpu_utilization_simple():
 rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="cpu_utilization_with_item",
-        item_spec=lambda: TextInput(title=_("CPU Utilization")),
+        item_spec=lambda: TextInput(title=_("CPU utilization")),
         group=RulespecGroupCheckParametersApplications,
         parameter_valuespec=_parameter_valuespec_cpu_utilization_simple,
-        title=lambda: _("CPU Utilization"),
+        title=lambda: _("CPU utilization"),
     )
 )

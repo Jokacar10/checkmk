@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 # .1.3.6.1.4.1.110901.1.2.1.1.1.2.1       lib status
 # .1.3.6.1.4.1.110901.1.2.2.1.1.8.1.1.x   drive x status
 # .1.3.6.1.4.1.110901.1.3.1.1.4.1         actor status
@@ -52,21 +55,23 @@ from cmk.agent_based.v2 import (
 )
 
 
-def item_name_oracle_diva_csm(name, element_id):
+def item_name_oracle_diva_csm(name: str, element_id: str) -> str:
     return (f"{name} {element_id}").strip()
 
 
-def inventory_oracle_diva_csm_status(name, idx, info):
+def inventory_oracle_diva_csm_status(
+    name: str, idx: int, info: Sequence[StringTable]
+) -> DiscoveryResult:
     for line in info[idx]:
         if len(line) == 2:
             element_id, _reading = line
         else:
             element_id = ""
 
-        yield item_name_oracle_diva_csm(name, element_id), None
+        yield Service(item=item_name_oracle_diva_csm(name, element_id), parameters=None)
 
 
-def status_result_oracle_diva_csm(reading):
+def status_result_oracle_diva_csm(reading: str) -> tuple[int, str]:
     if reading == "1":
         return 0, "online"
     if reading == "2":
@@ -76,7 +81,13 @@ def status_result_oracle_diva_csm(reading):
     return 3, "unexpected state"
 
 
-def check_oracle_diva_csm_status(name, idx, item, params, info):
+def check_oracle_diva_csm_status(
+    name: str,
+    idx: int,
+    item: str,
+    params: Mapping[str, Any],  # noqa: ARG001
+    info: Sequence[StringTable],
+) -> CheckResult:
     for line in info[idx]:
         if len(line) == 2:
             element_id, reading = line
@@ -85,7 +96,9 @@ def check_oracle_diva_csm_status(name, idx, item, params, info):
             reading = line[0]
 
         if item_name_oracle_diva_csm(name, element_id) == item:
-            return status_result_oracle_diva_csm(reading)
+            state, summary = status_result_oracle_diva_csm(reading)
+            yield Result(state=State(state), summary=summary)
+            return
     return None
 
 
@@ -94,10 +107,7 @@ def parse_oracle_diva_csm(string_table: Sequence[StringTable]) -> Sequence[Strin
 
 
 def discover_oracle_diva_csm(section: Sequence[StringTable]) -> DiscoveryResult:
-    yield from [
-        Service(item=item, parameters=parameters)
-        for (item, parameters) in inventory_oracle_diva_csm_status("Library", 0, section)
-    ]
+    yield from inventory_oracle_diva_csm_status("Library", 0, section)
 
 
 def check_oracle_diva_csm(
@@ -149,10 +159,7 @@ check_plugin_oracle_diva_csm = CheckPlugin(
 
 
 def discover_oracle_diva_csm_drive(section: Sequence[StringTable]) -> DiscoveryResult:
-    yield from [
-        Service(item=item, parameters=parameters)
-        for (item, parameters) in inventory_oracle_diva_csm_status("Drive", 1, section)
-    ]
+    yield from inventory_oracle_diva_csm_status("Drive", 1, section)
 
 
 def check_oracle_diva_csm_drive(
@@ -172,10 +179,7 @@ check_plugin_oracle_diva_csm_drive = CheckPlugin(
 
 
 def discover_oracle_diva_csm_actor(section: Sequence[StringTable]) -> DiscoveryResult:
-    yield from [
-        Service(item=item, parameters=parameters)
-        for (item, parameters) in inventory_oracle_diva_csm_status("Actor", 2, section)
-    ]
+    yield from inventory_oracle_diva_csm_status("Actor", 2, section)
 
 
 def check_oracle_diva_csm_actor(
@@ -195,10 +199,7 @@ check_plugin_oracle_diva_csm_actor = CheckPlugin(
 
 
 def discover_oracle_diva_csm_archive(section: Sequence[StringTable]) -> DiscoveryResult:
-    yield from [
-        Service(item=item, parameters=parameters)
-        for (item, parameters) in inventory_oracle_diva_csm_status("Manager", 3, section)
-    ]
+    yield from inventory_oracle_diva_csm_status("Manager", 3, section)
 
 
 def check_oracle_diva_csm_archive(
@@ -233,7 +234,7 @@ check_plugin_oracle_diva_csm_archive = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_oracle_diva_csm_objects(section: Sequence[StringTable]) -> DiscoveryResult:
+def discover_oracle_diva_csm_objects(section: Sequence[StringTable]) -> DiscoveryResult:
     if len(section) > 4 and len(section[4]) > 0:
         yield Service()
 
@@ -263,7 +264,7 @@ check_plugin_oracle_diva_csm_objects = CheckPlugin(
     name="oracle_diva_csm_objects",
     service_name="DIVA Managed Objects",
     sections=["oracle_diva_csm"],
-    discovery_function=inventory_oracle_diva_csm_objects,
+    discovery_function=discover_oracle_diva_csm_objects,
     check_function=check_oracle_diva_csm_objects,
 )
 
@@ -278,7 +279,7 @@ check_plugin_oracle_diva_csm_objects = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_oracle_diva_csm_tapes(section: Sequence[StringTable]) -> DiscoveryResult:
+def discover_oracle_diva_csm_tapes(section: Sequence[StringTable]) -> DiscoveryResult:
     if len(section) > 5 and len(section[5]) > 0 and len(section[5][0]) > 0:
         yield Service()
 
@@ -291,7 +292,7 @@ def check_oracle_diva_csm_tapes(
     except IndexError:
         return
 
-    match params["levels_lower"]:
+    match params["levels_lower"]:  # type: ignore[exhaustive-match]
         case None:
             levels_lower: LevelsT = ("no_levels", None)
         case (warn, crit):
@@ -299,7 +300,7 @@ def check_oracle_diva_csm_tapes(
 
     yield from check_levels(
         blank_tapes,
-        levels_lower=levels_lower,
+        levels_lower=levels_lower,  # type: ignore[possibly-undefined]
         metric_name="tapes_free",
         render_func=str,
         label="Blank tapes",
@@ -310,7 +311,7 @@ check_plugin_oracle_diva_csm_tapes = CheckPlugin(
     name="oracle_diva_csm_tapes",
     service_name="DIVA Blank Tapes",
     sections=["oracle_diva_csm"],
-    discovery_function=inventory_oracle_diva_csm_tapes,
+    discovery_function=discover_oracle_diva_csm_tapes,
     check_function=check_oracle_diva_csm_tapes,
     check_ruleset_name="blank_tapes",
     check_default_parameters={"levels_lower": (5, 1)},

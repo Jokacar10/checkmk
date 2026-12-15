@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_memory_utilization_multiitem():
+def _parameter_valuespec_memory_utilization_multiitem() -> Dictionary:
     return Dictionary(
         help=_(
             # xgettext: no-python-format
@@ -42,6 +42,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Component"), allow_empty=False),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_memory_utilization_multiitem,
-        title=lambda: _("Device Component Memory Utilization"),
+        title=lambda: _("Device component memory utilization"),
     )
 )

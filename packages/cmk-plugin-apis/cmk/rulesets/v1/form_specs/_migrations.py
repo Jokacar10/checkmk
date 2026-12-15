@@ -3,34 +3,37 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Literal, TypeVar
+from typing import Literal
 from uuid import uuid4
 
-from ._levels import _PredictiveLevelsT, LevelDirection, LevelsConfigModel, SimpleLevelsConfigModel
+from ._levels import (
+    _PredictiveLevelsT,
+    LevelDirection,
+    LevelsConfigModel,
+    SimpleLevelsConfigModel,
+)
 
-_NumberT = TypeVar("_NumberT", int, float)
 
-
-def _extract_bound(
-    model: object, scale: float, ntype: type[_NumberT], level_dir: LevelDirection | None
-) -> tuple[_NumberT, _NumberT] | None:
+def _extract_bound[NumberT: (int, float)](
+    model: object, scale: float, ntype: type[NumberT], level_dir: LevelDirection | None
+) -> tuple[NumberT, NumberT] | None:
     match (model, level_dir):
         case ({"levels_upper_min": (warn, crit)}, LevelDirection.UPPER):
-            return ntype(warn * scale), ntype(crit * scale)  # type: ignore[misc]
+            return ntype(warn * scale), ntype(crit * scale)
         case _:
             return None
 
 
-def _extract_levels(
+def _extract_levels[NumberT: (int, float)](
     raw_levels: (
         tuple[Literal["absolute"], tuple[int, int] | tuple[float, float]]
         | tuple[Literal["relative"], tuple[float, float]]
         | tuple[Literal["stdev"], tuple[float, float]]
     ),
     scale: float,
-    ntype: type[_NumberT],
+    ntype: type[NumberT],
 ) -> (
-    tuple[Literal["absolute"], tuple[_NumberT, _NumberT]]
+    tuple[Literal["absolute"], tuple[NumberT, NumberT]]
     | tuple[Literal["relative"], tuple[float, float]]
     | tuple[Literal["stdev"], tuple[float, float]]
 ):
@@ -45,21 +48,21 @@ def _extract_levels(
             raise TypeError(f"Invalid predictive levels model {raw_levels}")
 
 
-def _parse_to_predictive_levels(
-    model: object, scale: float, ntype: type[_NumberT], level_dir: LevelDirection
-) -> _PredictiveLevelsT[_NumberT] | None:
+def _parse_to_predictive_levels[NumberT: (int, float)](
+    model: object, scale: float, ntype: type[NumberT], level_dir: LevelDirection
+) -> _PredictiveLevelsT[NumberT] | None:
     match model:
         # already migrated
         # NOTE: Using a variable of type "type[...]" in a class pattern should be OK, but
         # mypy complains about that, see e.g. https://github.com/python/mypy/issues/17133.
-        # As a consequence, we need those three suppressions below. :-/
+        # As a consequence, we need the suppression below. :-/
         case {
             "period": "wday" | "day" | "hour" | "minute",
             "horizon": int(),
-            "levels": ("absolute", (ntype(), ntype()))  # type: ignore[misc]
+            "levels": ("absolute", (ntype(), ntype()))
             | ("relative", (float(), float()))
             | ("stdev", (float(), float())),
-            "bound": (ntype(), ntype()) | None,  # type: ignore[misc]
+            "bound": (ntype(), ntype()) | None,
         }:
             return model  # type: ignore[return-value]
         # migrate upper predictive levels
@@ -70,10 +73,10 @@ def _parse_to_predictive_levels(
             | ("relative", (float(), float()))
             | ("stdev", (float(), float())) as raw_levels,
         } if level_dir is LevelDirection.UPPER:
-            return _PredictiveLevelsT[_NumberT](
+            return _PredictiveLevelsT[NumberT](
                 period=p,
                 horizon=h,
-                levels=_extract_levels(raw_levels, scale, ntype),  # type: ignore[misc]
+                levels=_extract_levels(raw_levels, scale, ntype),
                 bound=_extract_bound(model, scale, ntype, level_dir),
             )
         # migrate lower predictive levels
@@ -84,19 +87,17 @@ def _parse_to_predictive_levels(
             | ("relative", (float(), float()))
             | ("stdev", (float(), float())) as raw_levels,
         } if level_dir is LevelDirection.LOWER:
-            return _PredictiveLevelsT[_NumberT](
+            return _PredictiveLevelsT[NumberT](
                 period=p,
                 horizon=h,
-                levels=_extract_levels(raw_levels, scale, ntype),  # type: ignore[misc]
+                levels=_extract_levels(raw_levels, scale, ntype),
                 bound=_extract_bound(model, scale, ntype, level_dir),
             )
         # migrate not configured predictive levels
-        case (
-            {
-                "period": "wday" | "day" | "hour" | "minute",
-                "horizon": int(),
-            } as val
-        ) if "levels" not in val and "bound" not in val:  # type: ignore[operator]
+        case {
+            "period": "wday" | "day" | "hour" | "minute",
+            "horizon": int(),
+        } as val if "levels" not in val and "bound" not in val:  # type: ignore[operator]
             return None
         case _:
             raise TypeError(
@@ -105,9 +106,9 @@ def _parse_to_predictive_levels(
             )
 
 
-def _migrate_to_levels(
-    model: object, scale: float, ntype: type[_NumberT], level_dir: LevelDirection
-) -> LevelsConfigModel[_NumberT]:
+def _migrate_to_levels[NumberT: (int, float)](
+    model: object, scale: float, ntype: type[NumberT], level_dir: LevelDirection
+) -> LevelsConfigModel[NumberT]:
     if (already_migrated := _parse_already_migrated(model, ntype, level_dir)) is not None:
         return already_migrated
 
@@ -133,9 +134,9 @@ def _migrate_to_levels(
             )
 
 
-def _parse_already_migrated(
-    model: object, ntype: type[_NumberT], level_dir: LevelDirection
-) -> LevelsConfigModel[_NumberT] | None:
+def _parse_already_migrated[NumberT: (int, float)](
+    model: object, ntype: type[NumberT], level_dir: LevelDirection
+) -> LevelsConfigModel[NumberT] | None:
     match model:
         case ("no_levels", None):
             return "no_levels", None
@@ -150,7 +151,8 @@ def _parse_already_migrated(
             ) is None:
                 return "no_levels", None
             return "cmk_postprocessed", "predictive_levels", pred_levels
-    return None
+        case _:
+            return None
 
 
 def migrate_to_upper_integer_levels(model: object, scale: float = 1.0) -> LevelsConfigModel[int]:
@@ -207,9 +209,9 @@ def migrate_to_lower_float_levels(model: object, scale: float = 1.0) -> LevelsCo
     return _migrate_to_levels(model, scale, float, LevelDirection.LOWER)
 
 
-def _migrate_to_simple_levels(
-    model: object, scale: float, ntype: type[_NumberT]
-) -> SimpleLevelsConfigModel[_NumberT]:
+def _migrate_to_simple_levels[NumberT: (int, float)](
+    model: object, scale: float, ntype: type[NumberT]
+) -> SimpleLevelsConfigModel[NumberT]:
     match model:
         case None | (None, None) | ("no_levels", None):
             return "no_levels", None
@@ -263,7 +265,9 @@ def migrate_to_float_simple_levels(
 def migrate_to_password(
     model: object,
 ) -> tuple[
-    Literal["cmk_postprocessed"], Literal["explicit_password", "stored_password"], tuple[str, str]
+    Literal["cmk_postprocessed"],
+    Literal["explicit_password", "stored_password"],
+    tuple[str, str],
 ]:
     """
     Transform a previous password configuration represented by ("password", <password>) or
@@ -292,12 +296,22 @@ def migrate_to_password(
             return "cmk_postprocessed", "stored_password", (password_store_id, password)
 
         # already migrated passwords
-        case "cmk_postprocessed", "explicit_password", (str(password_id), str(password)):
+        case "cmk_postprocessed", "explicit_password", (
+            str(password_id),
+            str(password),
+        ):
             return "cmk_postprocessed", "explicit_password", (password_id, password)
-        case "cmk_postprocessed", "stored_password", (str(password_store_id), str(password)):
+        case "cmk_postprocessed", "stored_password", (
+            str(password_store_id),
+            str(password),
+        ):
             return "cmk_postprocessed", "stored_password", (password_store_id, password)
 
-    raise TypeError(f"Could not migrate {model!r} to Password.")
+        case _:
+            # The value is not part of the message, since it may contain credentials
+            raise TypeError(
+                f"Could not migrate a value of type {type(model).__name__} to Password."
+            )
 
 
 def migrate_to_proxy(
@@ -336,8 +350,9 @@ def migrate_to_proxy(
             return "cmk_postprocessed", "explicit_proxy", url
         case "cmk_postprocessed", "no_proxy", str():
             return "cmk_postprocessed", "no_proxy", ""
-
-    raise TypeError(f"Could not migrate {model!r} to Proxy.")
+        case _:
+            # The value is not part of the message, since it may contain credentials
+            raise TypeError(f"Could not migrate a value of type {type(model).__name__} to Proxy.")
 
 
 def migrate_to_time_period(
@@ -357,5 +372,5 @@ def migrate_to_time_period(
             return "cmk_postprocessed", "stored_time_period", time_period
         case "cmk_postprocessed", "stored_time_period", str(time_period):
             return "cmk_postprocessed", "stored_time_period", time_period
-
-    raise TypeError(f"Could not migrate {model!r} to TimePeriod.")
+        case _:
+            raise TypeError(f"Could not migrate {model!r} to TimePeriod.")

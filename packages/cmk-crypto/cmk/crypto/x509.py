@@ -5,18 +5,21 @@
 
 """Helpers for x.509 certificates."""
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
-from typing import TypeAlias
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+from typing import Final
 from uuid import UUID
 
 from cryptography import x509 as pyca_x509
 
-from cmk.ccc.site import SiteId
+X509NameOid = pyca_x509.oid.NameOID
 
-X509NameOid: TypeAlias = pyca_x509.oid.NameOID
+# Copies of patterns in cmk.ccc.regex, so that this package does not depend on that module: it is
+# loaded on startup of every site Python process (see sitecustomize). tests/integration/crypto
+# keeps them equal.
+SITE_NAME_PATTERN: Final = r"^[a-zA-Z_][a-zA-Z_0-9]{0,15}\Z"  # cmk.ccc.regex.SITE_ID_PATTERN
+CUSTOMER_ID_PATTERN: Final = r"^[^\d\W][-\w]*$"  # cmk.ccc.regex.REGEX_ID
 
 
 @dataclass
@@ -135,6 +138,11 @@ class SAN:
         return cls(pyca_x509.DNSName(name))
 
     @classmethod
+    def ip_address(cls, address: IPv4Address | IPv6Address | IPv4Network | IPv6Network) -> SAN:
+        """Create a SubjectAlternativeName that represents an IP address"""
+        return cls(pyca_x509.IPAddress(address))
+
+    @classmethod
     def uuid(cls, name: UUID) -> SAN:
         """Create a SubjectAlternativeName that represents a UUID.
 
@@ -144,25 +152,60 @@ class SAN:
         return cls(pyca_x509.UniformResourceIdentifier(name.urn))
 
     @classmethod
-    def checkmk_site(cls, name: SiteId) -> SAN:
+    def checkmk_site(cls, *, site_id: str) -> SAN:
         """Create a SubjectAlternativeName that represents a Checkmk site name.
 
-        The site name is validated at runtime as the `SiteId` type doesn't implement any validation
-        at the moment.
+        The site name is validated at runtime.
 
-        >>> SAN.checkmk_site(SiteId("testsite")).name.value
+        >>> SAN.checkmk_site(site_id="testsite").name.value
         'urn:checkmk-site:testsite'
 
-        >>> SAN.checkmk_site(SiteId("Invalid Space Site"))
+        >>> SAN.checkmk_site(site_id="Invalid Space Site")
         Traceback (most recent call last):
             ...
         ValueError: Invalid site name: 'Invalid Space Site'
-        """
-        # Validation is duplicated from omd/omdlib/site_name.py
-        if not re.match("^[a-zA-Z_][a-zA-Z_0-9]{0,15}$", name):
-            raise ValueError(f"Invalid site name: {name!r}")
 
-        return cls(pyca_x509.UniformResourceIdentifier(f"urn:checkmk-site:{name}"))
+        >>> SAN.checkmk_site(site_id="testsite\\n")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid site name: 'testsite\\n'
+        """
+        if not re.match(SITE_NAME_PATTERN, site_id):
+            raise ValueError(f"Invalid site name: {site_id!r}")
+
+        return cls(pyca_x509.UniformResourceIdentifier(f"urn:checkmk-site:{site_id}"))
+
+    @classmethod
+    def customer_id(cls, customer_id: str) -> SAN:
+        """Create a SubjectAlternativeName that represents a customer ID.
+
+        >>> SAN.customer_id("testcustomer")
+        SAN(name=<UniformResourceIdentifier(value='urn:customer-id:testcustomer')>)
+
+        >>> SAN.customer_id("TestCustomer1").name.value
+        'urn:customer-id:TestCustomer1'
+
+        >>> SAN.customer_id("test invalid customer")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid customer ID: 'test invalid customer'
+
+        >>> SAN.customer_id("0testinvalidcustomer")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid customer ID: '0testinvalidcustomer'
+
+        Customer IDs are ASCII only, as validated when a customer is created:
+
+        >>> SAN.customer_id("kundä")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid customer ID: 'kundä'
+        """
+        if not re.match(CUSTOMER_ID_PATTERN, customer_id, re.ASCII):
+            raise ValueError(f"Invalid customer ID: {customer_id!r}")
+
+        return cls(pyca_x509.UniformResourceIdentifier(f"urn:customer-id:{customer_id}"))
 
     @classmethod
     def from_urn(cls, uri: str) -> SAN:
@@ -174,7 +217,9 @@ class SAN:
         if uri.startswith("urn:uuid:"):
             return cls.uuid(UUID(uri))
         if uri.startswith("urn:checkmk-site:"):
-            return cls.checkmk_site(SiteId(uri.removeprefix("urn:checkmk-site:")))
+            return cls.checkmk_site(site_id=uri.removeprefix("urn:checkmk-site:"))
+        if uri.startswith("urn:customer-id:"):
+            return cls.customer_id(uri.removeprefix("urn:customer-id:"))
 
         raise ValueError(f"Invalid URI: {uri!r}")
 
@@ -193,7 +238,9 @@ class SubjectAlternativeNames(list[SAN]):
         uris = [
             SAN.from_urn(u) for u in ext.get_values_for_type(pyca_x509.UniformResourceIdentifier)
         ]
-        return cls(dns_names + uris)
+        ips = [SAN.ip_address(ip) for ip in ext.get_values_for_type(pyca_x509.IPAddress)]
+
+        return cls(dns_names + uris + ips)
 
     @classmethod
     def find_extension(cls, extensions: pyca_x509.Extensions) -> SubjectAlternativeNames | None:

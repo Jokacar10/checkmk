@@ -5,31 +5,39 @@
 """Create an initial Checkmk configuration for new sites"""
 
 from ._abc import SampleConfigGeneratorABCGroups
-from ._constants import PS_DISCOVERY_RULES
+from ._constants import (
+    CMK_INV_RULES,
+    INVENTORY_PROCESS_DISCOVERY_RULES,
+    USE_NEW_DESCRIPTIONS_FOR_SETTING,
+)
 from ._impl import (
-    ConfigGeneratorAcknowledgeInitialWerks,
-    ConfigGeneratorBasicWATOConfig,
-    ConfigGeneratorInitialAdminUser,
-    ConfigGeneratorLocalSiteConnection,
-    ConfigGeneratorRegistrationUser,
     get_default_notification_rule,
     init_wato_datastructures,
     new_notification_parameter_id,
     new_notification_rule_id,
+    register,
     SampleConfigGeneratorGroups,
+    SampleConfigGeneratorInlineSNMPBackend,
+)
+from ._registry import (
+    sample_config_generator_registry,
+    SampleConfigGenerator,
+    SampleConfigGeneratorRegistry,
 )
 
 __all__ = [
+    "SampleConfigGenerator",
     "SampleConfigGeneratorABCGroups",
     "SampleConfigGeneratorGroups",
-    "ConfigGeneratorAcknowledgeInitialWerks",
-    "ConfigGeneratorLocalSiteConnection",
-    "ConfigGeneratorBasicWATOConfig",
-    "ConfigGeneratorInitialAdminUser",
-    "ConfigGeneratorRegistrationUser",
+    "SampleConfigGeneratorInlineSNMPBackend",
+    "SampleConfigGeneratorRegistry",
+    "sample_config_generator_registry",
+    "CMK_INV_RULES",
     "new_notification_parameter_id",
     "new_notification_rule_id",
     "get_default_notification_rule",
     "init_wato_datastructures",
-    "PS_DISCOVERY_RULES",
+    "register",
+    "INVENTORY_PROCESS_DISCOVERY_RULES",
+    "USE_NEW_DESCRIPTIONS_FOR_SETTING",
 ]

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, ListOf, MonitoringState, TextInput, Tuple
 
 
-def _parameter_valuespec_generic_string():
+def _parameter_valuespec_generic_string() -> Dictionary:
     return Dictionary(
         elements=[
             ("default_status", MonitoringState(title=_("Default status"))),

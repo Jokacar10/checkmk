@@ -1,24 +1,27 @@
-.*.swo
 .*.swp
 .bugs/.last
 .bugs/.my_ids
 .cache
-.cargo
 .coverage
 .coverage.*
 .directory
 .DS_Store
+.envrc.local
+.github/prompts
+.github/agents/*.local.md
 .idea/
 .metadata
 .mypy_cache
 .mypy_cache/
 .python-*-stamp
-.cargo
 .ropeproject
+.format_cache/
+.ruff_cache/
 .hypothesis
 .syntastic
 .testmondata
 .venv.lock
+.vscode
 /.venv/
 /container_shadow_workspace*/
 /shared_cargo_folder/
@@ -43,6 +46,7 @@
 artefacts/
 build/
 CLAUDE.md
+!.ide/vscode/CLAUDE.md
 ChangeLog
 check_mk-*.tar.gz
 check-mk-*.build
@@ -51,10 +55,10 @@ check-mk-*.tar.gz
 check-mk-*_amd64.deb
 clang-analyzer/
 cmc-*.tar.gz
-cme-*.tar.gz
+/compile_commands.json
 agents/linux/*
-doc/plugin-api/build/
-doc/plugin-api/source/apidoc/
+packages/cmk-plugin-apis/doc/build/
+packages/cmk-plugin-apis/doc/apidoc/
 doc/documentation/*.png
 doc/documentation/*.cmapx
 docker-build.log
@@ -106,7 +110,14 @@ remote.bazelrc
 
 # End of https://www.toptal.com/developers/gitignore/api/visualstudiocode
 
+# Rust
+target/
+
 # gui-e2e tests: playwright specific ignores
+.playwright-mcp/
 test-results/
 /*.png
 .aider*
+/.github/copilot-review-instructions.md
+/.claude/settings.local.json
+/target

@@ -6,127 +6,94 @@ conditions defined in the file COPYING, which is part of this source code packag
 <script setup lang="ts">
 import {
   type AgentInstallCmds,
-  type AgentRegistrationCmds
+  type AgentRegistrationCmds,
+  type AgentStatusCmds,
+  type CommandPlaceholders,
+  type UnbakedFallback
 } from 'cmk-shared-typing/typescript/agent_slideout'
-
-import usei18n from '@/lib/i18n'
-import type { TranslatedString } from '@/lib/i18nString'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import type { TranslatedString } from 'cmk-ui-library/lib/i18nString'
+import { computed } from 'vue'
 
 import AgentSlideOut from '@/mode-host/agent-connection-test/components/AgentSlideOut.vue'
-import type { AgentSlideOutTabs } from '@/mode-host/agent-connection-test/components/AgentSlideOut.vue'
+
+import type { HostMacros } from '../lib/commandTemplate'
+import { buildFlavours } from '../lib/flavours'
 
 const props = defineProps<{
   allAgentsUrl: string
+  userSettingsUrl: string
   legacyAgentUrl: string | undefined
+  kubernetesHelmCommand: string
+  kubernetesValues: string
+  kubernetesDocUrl: string
   hostName: string
+  siteId: string
+  siteServer: string
+  agentReceiverPort: number
+  agentReceiverPortIsDefault: boolean
   agentInstallCmds: AgentInstallCmds
   agentRegistrationCmds: AgentRegistrationCmds
+  agentStatusCmds: AgentStatusCmds
+  commandPlaceholders: CommandPlaceholders
   closeButtonTitle: TranslatedString
   saveHost: boolean
   hostExists: boolean
   setupError: boolean
   agentInstalled: boolean
   isPushMode: boolean
+  unbakedFallback: UnbakedFallback | null
+  bakeryUrl?: string | undefined
 }>()
 
 const { _t } = usei18n()
 
-const legacyInstallTitle = _t('Install the legacy Checkmk agent')
-
-export type PackageOption = {
-  label: 'RPM' | 'DEB' | 'TGZ'
-  value: 'rpm' | 'deb' | 'tgz'
-}
-export type PackageOptions = PackageOption[]
-const toggleButtonOptions: PackageOptions = [
-  { label: 'RPM', value: 'rpm' },
-  { label: 'DEB', value: 'deb' },
-  { label: 'TGZ', value: 'tgz' }
-]
 const emit = defineEmits(['close'])
 const close = () => {
   emit('close')
 }
 
-const tabs: AgentSlideOutTabs[] = [
-  {
-    id: 'windows',
-    title: _t('Windows'),
-    installMsg: _t(
-      'Run this command on your Windows host to download and install the Checkmk agent.'
-    ),
-    installCmd: props.agentInstallCmds.windows,
-    registrationMsg: _t(
-      'After you have downloaded the agent, run this command on your Windows host to register the Checkmk agent controller.'
-    ),
-    registrationCmd: props.agentRegistrationCmds.windows.replace('[HOSTNAME]', props.hostName)
-  },
-  {
-    id: 'linux',
-    title: _t('Linux'),
-    installMsg: _t(
-      'Run this command on your Linux host to download and install the Checkmk agent.'
-    ),
-    installDebCmd: props.agentInstallCmds.linux_deb,
-    installRpmCmd: props.agentInstallCmds.linux_rpm,
-    installTgzCmd: props.agentInstallCmds.linux_tgz,
-    installUrl: props.legacyAgentUrl
-      ? {
-          title: legacyInstallTitle,
-          url: props.legacyAgentUrl,
-          msg: _t(
-            'If you want to install the Checkmk agent on Linux, please read how to install the legacy agent'
-          ),
-          icon: 'learning-guide'
-        }
-      : undefined,
-    registrationMsg: _t(
-      'After you have downloaded the agent, run this command on your Linux host to register the Checkmk agent controller.'
-    ),
-    registrationCmd: props.agentRegistrationCmds.linux.replace('[HOSTNAME]', props.hostName),
-    toggleButtonOptions: toggleButtonOptions
-  },
-  {
-    id: 'solaris',
-    title: _t('Solaris'),
-    installMsg: _t('Run this command on your Solaris host to download the Checkmk agent.'),
-    installCmd: props.agentInstallCmds.solaris,
-    installUrl: props.legacyAgentUrl
-      ? {
-          title: legacyInstallTitle,
-          url: props.legacyAgentUrl,
-          msg: _t(
-            'If you want to install the Checkmk agent on Solaris, please read how to install the legacy agent'
-          ),
-          icon: 'learning-guide'
-        }
-      : undefined,
-    registrationMsg: _t(
-      'After you have downloaded the agent, run this command on your Solaris host to install the Checkmk agent.'
-    ),
-    registrationCmd: props.agentRegistrationCmds.solaris.replace('[HOSTNAME]', props.hostName)
-  },
-  {
-    id: 'aix',
-    title: _t('AIX'),
-    installMsg: _t('Run this command on your AIX host to download and install the Checkmk agent.'),
-    installCmd: props.agentInstallCmds.aix,
-    installUrl: props.legacyAgentUrl
-      ? {
-          title: legacyInstallTitle,
-          url: props.legacyAgentUrl,
-          msg: _t(
-            'If you want to install the Checkmk agent on AIX, please read how to install the legacy agent'
-          ),
-          icon: 'learning-guide'
-        }
-      : undefined,
-    registrationMsg: _t(
-      'After you have downloaded the agent, run this command on your AIX host to register the Checkmk agent controller.'
-    ),
-    registrationCmd: props.agentRegistrationCmds.aix.replace('[HOSTNAME]', props.hostName)
+/** The agent receiver is reached at the site host, on its own port. */
+function registrationServer(): string {
+  let host: string
+  if (props.siteServer) {
+    try {
+      host = new URL(props.siteServer).hostname
+    } catch {
+      host = props.siteServer
+    }
+  } else {
+    host = window.location.hostname
   }
-]
+  return `${host}:${props.agentReceiverPort}`
+}
+
+const macros = computed<HostMacros>(() => ({
+  hostName: props.hostName,
+  siteId: props.siteId,
+  downloadServer: props.siteServer || `${window.location.protocol}//${window.location.host}`,
+  registrationServer: registrationServer(),
+  placeholders: props.commandPlaceholders
+}))
+
+const flavours = computed(() =>
+  buildFlavours({
+    installCmds: props.agentInstallCmds,
+    registrationCmds: props.agentRegistrationCmds,
+    statusCmds: props.agentStatusCmds,
+    legacyAgentUrl: props.legacyAgentUrl,
+    unbakedFallback: props.unbakedFallback,
+    bakeryUrl: props.hostExists ? props.bakeryUrl : undefined,
+    // The Kubernetes agent can only push, so a pull-mode host gets no such flavour.
+    kubernetes: props.isPushMode
+      ? {
+          helmCommand: props.kubernetesHelmCommand,
+          values: props.kubernetesValues,
+          docUrl: props.kubernetesDocUrl
+        }
+      : null
+  })
+)
 </script>
 
 <template>
@@ -137,15 +104,19 @@ const tabs: AgentSlideOutTabs[] = [
            This agent acts as a small program that collects data about the systems state, such as how much storage is used or the CPU load.`
       )
     "
-    :tabs="tabs"
+    :flavours="flavours"
+    :macros="macros"
     :all-agents-url="allAgentsUrl"
+    :user-settings-url="userSettingsUrl"
     :close-button-title="closeButtonTitle"
     :save-host="saveHost"
     :host-exists="hostExists"
     :setup-error="setupError"
     :agent-installed="agentInstalled"
     :host-name="hostName"
+    :site-id="siteId"
     :is-push-mode="isPushMode"
+    :agent-receiver-port-is-default="agentReceiverPortIsDefault"
     @close="close"
   />
 </template>

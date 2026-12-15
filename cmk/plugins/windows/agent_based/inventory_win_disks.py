@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 # Example output:
 # <<<win_disks:sep(58)>>>
 # DeviceID                    : \\.\PHYSICALDRIVE0
@@ -107,7 +109,7 @@ agent_section_win_disks = AgentSection(
 )
 
 
-def inventory_win_disks(section: Section) -> InventoryResult:
+def inventorize_win_disks(section: Section) -> InventoryResult:
     for disk in section:
         if "fsnode" in disk:
             yield TableRow(
@@ -131,5 +133,5 @@ def inventory_win_disks(section: Section) -> InventoryResult:
 
 inventory_plugin_win_disks = InventoryPlugin(
     name="win_disks",
-    inventory_function=inventory_win_disks,
+    inventory_function=inventorize_win_disks,
 )

@@ -7,6 +7,7 @@ from typing import Literal
 
 from cmk.gui.logged_in import user
 from cmk.gui.openapi.framework import (
+    ApiContext,
     APIVersion,
     EndpointDoc,
     EndpointHandler,
@@ -16,6 +17,7 @@ from cmk.gui.openapi.framework import (
 )
 from cmk.gui.openapi.framework.model import api_field, api_model
 from cmk.gui.openapi.framework.model.base_models import DomainObjectCollectionModel, LinkModel
+from cmk.gui.openapi.framework.model.converter import folder_tree_of_request
 from cmk.gui.openapi.restful_objects.constructors import collection_href
 from cmk.gui.watolib.site_management import SitesApiMgr
 
@@ -46,15 +48,16 @@ class SiteManagementCollectionModel(DomainObjectCollectionModel):
     )
 
 
-def list_sites_connections_v1() -> SiteManagementCollectionModel:
+def list_sites_connections_v1(api_context: ApiContext) -> SiteManagementCollectionModel:
     """Show all site connections"""
     user.need_permission("wato.sites")
 
+    tree = folder_tree_of_request(api_context)
     return SiteManagementCollectionModel(
         id="site_connection",
         domainType="site_connection",
         value=[
-            SiteConnectionModel.from_internal(site)
+            SiteConnectionModel.from_internal(tree, site)
             for site in SitesApiMgr().get_all_sites().values()
         ],
         links=[LinkModel.create("self", collection_href("site_connection"))],

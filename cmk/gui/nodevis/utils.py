@@ -2,20 +2,23 @@
 # Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 from dataclasses import dataclass
 from typing import Any
-
-from livestatus import lqencode
 
 import cmk.utils.paths
 from cmk.ccc import store
 from cmk.ccc.hostaddress import HostName
 from cmk.gui import sites
-from cmk.gui.config import active_config
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.i18n import _
-from cmk.gui.page_menu import make_javascript_link, PageMenuEntry
-from cmk.gui.watolib.utils import multisite_dir
+from cmk.gui.page_menu import make_click_action_link, PageMenuEntry
+from cmk.livestatus_client import lqencode
+from cmk.utils.paths import default_config_dir
 from cmk.utils.servicename import ServiceName
+from cmk.web.utils.icons import IconNames, StaticIcon
 
 topology_dir = cmk.utils.paths.var_dir / "topology"
 topology_data_dir = topology_dir / "data"
@@ -46,35 +49,33 @@ class CMCServiceObject:
 
 
 class BILayoutManagement:
-    _config_file = multisite_dir() / "bi_layouts.mk"
+    _config_file = default_config_dir / "multisite.d/wato" / "bi_layouts.mk"
 
     @classmethod
-    def save_layouts(cls) -> None:
+    def save_layouts(cls, bi_layouts: dict[str, Any]) -> None:
         store.save_to_mk_file(
             BILayoutManagement._config_file,
             key="bi_layouts",
-            value=active_config.bi_layouts,
+            value=bi_layouts,
             pprint_value=True,
         )
 
     @classmethod
-    def load_bi_aggregation_layout(cls, aggregation_name: str | None) -> Any:
-        return active_config.bi_layouts["aggregations"].get(aggregation_name)
+    def load_bi_aggregation_layout(
+        cls, aggregation_name: str | None, bi_layouts: dict[str, Any]
+    ) -> Any:
+        return bi_layouts["aggregations"].get(aggregation_name)
 
     @classmethod
-    def get_all_bi_aggregation_layouts(cls) -> Any:
-        return active_config.bi_layouts["aggregations"]
+    def get_all_bi_aggregation_layouts(cls, bi_layouts: dict[str, Any]) -> Any:
+        return bi_layouts["aggregations"]
 
 
-def get_toggle_layout_designer_page_menu_entry():
+def get_toggle_layout_designer_page_menu_entry() -> PageMenuEntry:
     return PageMenuEntry(
         title=_("Layout configuration"),
-        icon_name="toggle_off",
-        item=make_javascript_link(
-            "const new_state = node_instance.toggle_layout_designer();"
-            "cmk.d3.select('.suggestion.topology_layout_designer').select('img').classed('on', new_state);"
-            "cmk.d3.select('#menu_shortcut_edit_layout').select('img').classed('on', new_state);"
-        ),
+        icon_name=StaticIcon(IconNames.toggle_off),
+        item=make_click_action_link(ClickAction(action="nodevis_toggle_layout_designer")),
         name="edit_layout",
         css_classes=["topology_layout_designer", "noselect"],
         is_shortcut=True,
@@ -82,14 +83,11 @@ def get_toggle_layout_designer_page_menu_entry():
     )
 
 
-def get_compare_history_page_menu_entry():
+def get_compare_history_page_menu_entry() -> PageMenuEntry:
     return PageMenuEntry(
         title=_("Compare history"),
-        icon_name="toggle_off",
-        item=make_javascript_link(
-            "const new_state = node_instance.toggle_compare_history();"
-            "cmk.d3.select('.suggestion.topology_compare_history').select('img').classed('on', new_state);"
-        ),
+        icon_name=StaticIcon(IconNames.toggle_off),
+        item=make_click_action_link(ClickAction(action="nodevis_toggle_compare_history")),
         name="compare_history",
         css_classes=["topology_compare_history", "noselect"],
         is_shortcut=True,
@@ -164,6 +162,8 @@ class CoreDataProvider:
         if not services:
             return
 
+        host_filter = f"Filter: host_name ~ ^({'|'.join({x[0] for x in services})})$"
+        description_filter = f"Filter: description ~ ^({'|'.join({x[1] for x in services})})$"
         service_filter = "\n".join(
             (
                 (
@@ -174,13 +174,18 @@ class CoreDataProvider:
             )
         )
         service_filter += "\nOr: %d" % len(services)
+        # The complete filter includes a quick check for the host and description,
+        # which is faster than the long filter for all services. This can drastically increse performance
+        # when there are many services
+        complete_filter = f"{host_filter}\n{description_filter}\n{service_filter}"
+
         columns = [
             "host_name",
             "description",
             "state",
             "icon_image",
         ]
-        query = f"GET services\nColumns: {' '.join(columns)}\n%s" % service_filter
+        query = f"GET services\nColumns: {' '.join(columns)}\n{complete_filter}"
 
         with sites.prepend_site():
             for (

@@ -3,8 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Literal
-
+from cmk.gui.watolib.notification_parameter import migrate_ilert_api_key_to_password
+from cmk.rulesets.internal.form_specs import InternalProxy, migrate_to_internal_proxy
 from cmk.rulesets.v1 import Help, Label, Title
 from cmk.rulesets.v1.form_specs import (
     DefaultValue,
@@ -13,28 +13,25 @@ from cmk.rulesets.v1.form_specs import (
     FieldSize,
     FixedValue,
     InputHint,
-    migrate_to_proxy,
     Password,
-    Proxy,
     SingleChoice,
     SingleChoiceElement,
     String,
 )
-from cmk.utils import password_store
 
-from ._helpers import _get_url_prefix_setting
+from ._helpers import get_url_prefix_setting
 
 
 def form_spec() -> Dictionary:
     return Dictionary(
         # optional_keys=["ignore_ssl", "proxy_url"],
-        title=Title("iLert parameters"),
+        title=Title("ilert parameters"),
         elements={
             "ilert_api_key": DictElement(
                 parameter_form=Password(
-                    title=Title("iLert alert source API key"),
-                    help_text=Help("API key for iLert alert server"),
-                    migrate=_migrate_to_password,
+                    title=Title("ilert alert source API key"),
+                    help_text=Help("API key for ilert alert server"),
+                    migrate=migrate_ilert_api_key_to_password,
                 ),
                 required=True,
             ),
@@ -47,15 +44,14 @@ def form_spec() -> Dictionary:
                 ),
             ),
             "proxy_url": DictElement(
-                parameter_form=Proxy(
-                    migrate=migrate_to_proxy,
+                parameter_form=InternalProxy(
+                    migrate=migrate_to_internal_proxy,
                 ),
             ),
             "ilert_priority": DictElement(
                 parameter_form=SingleChoice(
                     title=Title(
-                        "Notification priority (This will override the "
-                        "priority configured in the alert source)"
+                        "Notification priority (this will override the priority configured in the alert source)"
                     ),
                     prefill=DefaultValue("HIGH"),
                     elements=[
@@ -90,31 +86,6 @@ def form_spec() -> Dictionary:
                     field_size=FieldSize.LARGE,
                 )
             ),
-            "url_prefix": _get_url_prefix_setting(),
+            "url_prefix": get_url_prefix_setting(),
         },
     )
-
-
-def _migrate_to_password(
-    password: object,
-) -> tuple[
-    Literal["cmk_postprocessed"],
-    Literal["explicit_password", "stored_password"],
-    tuple[str, str],
-]:
-    if isinstance(password, tuple):
-        if password[0] == "store":
-            return ("cmk_postprocessed", "stored_password", (password[1], ""))
-
-        if password[0] == "ilert_api_key":
-            return (
-                "cmk_postprocessed",
-                "explicit_password",
-                (password_store.ad_hoc_password_id(), password[1]),
-            )
-
-        # Already migrated
-        assert len(password) == 3
-        return password
-
-    raise ValueError(f"Invalid password format: {password}")

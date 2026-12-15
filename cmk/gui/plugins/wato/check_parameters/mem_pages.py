@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_mem_pages():
+def _parameter_valuespec_mem_pages() -> Dictionary:
     return Dictionary(
         elements=[
             (

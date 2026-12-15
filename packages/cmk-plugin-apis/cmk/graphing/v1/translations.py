@@ -192,5 +192,7 @@ class Translation:
             raise ValueError(self.name)
         assert self.check_commands and self.translations
         for name in self.translations:
-            if isinstance(name, str) and not name:
-                raise ValueError(self.name)
+            # We want runtime validation for 3rd party plugins:
+            n: object = name
+            if isinstance(n, str) and not n:
+                raise ValueError(n)

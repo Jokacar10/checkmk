@@ -3,22 +3,17 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Any, override
 
-from cmk.bi.lib import (
-    ABCBICompiledNode,
-    ABCBISearcher,
-    ABCWithSchema,
-    ActionArgument,
-    BIParams,
-    ReqBoolean,
-    ReqDict,
-    ReqString,
-)
+from cmk.bi.fields import ReqBoolean, ReqDict, ReqString
+from cmk.bi.lib import ABCBICompiledNode, ABCBISearcher, ABCWithSchema, BIParams
 from cmk.bi.node_generator_interface import ABCBINodeGenerator
 from cmk.bi.schema import Schema
+from cmk.bi.type_defs import ActionArgument
 from cmk.ccc.plugin_registry import Registry
 
 
@@ -43,10 +38,11 @@ class BIRuleProperties(ABCWithSchema):
 
     @override
     @classmethod
-    def schema(cls) -> type["BIRulePropertiesSchema"]:
+    @override
+    def schema(cls) -> type[BIRulePropertiesSchema]:
         return BIRulePropertiesSchema
 
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "title": self.title,
             "comment": self.comment,
@@ -69,10 +65,11 @@ class BIRuleComputationOptions(ABCWithSchema):
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIRuleComputationOptionsSchema]:
         return BIRuleComputationOptionsSchema
 
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {
             "disabled": self.disabled,
         }
@@ -85,46 +82,47 @@ class ABCBIRule(ABCWithSchema):
     @property
     @abstractmethod
     def params(self) -> BIParams:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abstractmethod
     def properties(self) -> BIRuleProperties:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @property
     @abstractmethod
     def title(self) -> str:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @override
     @classmethod
     @abstractmethod
+    @override
     def schema(cls) -> type[Schema]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
-    def clone(self, existing_rule_ids: Sequence[str]) -> "ABCBIRule":
-        raise NotImplementedError()
+    def clone(self, existing_rule_ids: Sequence[str]) -> ABCBIRule:
+        raise NotImplementedError
 
     @abstractmethod
     def get_nodes(self) -> Sequence[ABCBINodeGenerator]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def num_nodes(self) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abstractmethod
     def compile(
         self, extern_arguments: ActionArgument, bi_searcher: ABCBISearcher
     ) -> list[ABCBICompiledNode]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @classmethod
     @abstractmethod
     def create_tree_from_schema(cls, schema_config: dict[str, Any]) -> Any:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class BIRuleIDRegistry(Registry[ABCBIRule]):

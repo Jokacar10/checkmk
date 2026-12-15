@@ -1,9 +1,10 @@
 /**
- * Copyright (C) 2024 Checkmk GmbH - License: GNU General Public License v2
+ * Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
  * This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
  * conditions defined in the file COPYING, which is part of this source code package.
  */
-import { fireEvent, render, screen } from '@testing-library/vue'
+import userEvent from '@testing-library/user-event'
+import { render, screen } from '@testing-library/vue'
 import type {
   Catalog,
   DictionaryElement,
@@ -11,9 +12,9 @@ import type {
   String as StringSpec
 } from 'cmk-shared-typing/typescript/vue_formspec_components'
 
-import FormCatalog from '@/form/components/forms/form_catalog/FormCatalog.vue'
+import FormCatalog from '@/form/private/forms/FormCatalog/FormCatalog.vue'
 
-import { renderFormWithData } from '../cmk-form-helper'
+import { renderForm } from '../cmk-form-helper'
 
 type PartialExcept<T, K extends keyof T> = Pick<T, K> & Partial<Omit<T, K>>
 
@@ -28,7 +29,7 @@ function getStringFormspec(
     help: `ut help ${title}`,
     validators: [],
     input_hint: `ut input hint ${title}`,
-    field_size: 'SMALL',
+    field_size: 'small',
     autocompleter: null,
     ...options
   }
@@ -91,7 +92,8 @@ function renderSimpleCatalog() {
                   ]
                 )
               }
-            ]
+            ],
+            locked: null
           }
         ]
       },
@@ -104,38 +106,26 @@ function renderSimpleCatalog() {
 test('FormCatalog open/close topic', async () => {
   renderSimpleCatalog()
 
+  // Sync barrier
+  await screen.findByText('dict_title')
+
   const headline = await screen.findByText('topic_title')
-  const img = headline.querySelector('img')
-  // the visibility of elements is changed via classes and css, but the css is not
-  // available in the tests, so we have to manually check if the classes are added.
-  // TODO: we should really change our code to make the following possible:
-  // it should be quite easy to use v-show for that...
-  // expect(title).not.toBeVisible()
-  expect(img).toHaveClass('form-catalog__icon--open')
+  await userEvent.click(headline)
+  expect(await screen.queryByText('dict_title')).not.toBeVisible()
 
-  await fireEvent.click(headline)
-  expect(img).not.toHaveClass('form-catalog__icon--open')
-
-  await fireEvent.click(headline)
-  expect(img).toHaveClass('form-catalog__icon--open')
+  await userEvent.click(headline)
+  expect(await screen.findByText('dict_title')).toBeVisible()
 })
 
 test.skip('FormCatalog collapse/open all - skipped until the toggle gets a better implementation', async () => {
   renderSimpleCatalog()
-  await screen.findByText('title of string input')
+  await screen.findByText('dict_title')
 
-  const headline = await screen.findByText('ut embedded dictionary title')
-  const parent = headline.parentElement!.parentElement!.parentElement!
-  expect(parent).toHaveClass('open')
-  expect(parent).not.toHaveClass('closed')
+  await userEvent.click(screen.getByText('Collapse all'))
+  expect(await screen.queryByText('dict_title')).not.toBeVisible()
 
-  await fireEvent.click(screen.getByText('Collapse all'))
-  expect(parent).toHaveClass('closed')
-  expect(parent).not.toHaveClass('open')
-
-  await fireEvent.click(screen.getByText('Open all'))
-  expect(parent).toHaveClass('open')
-  expect(parent).not.toHaveClass('closed')
+  await userEvent.click(screen.getByText('Open all'))
+  expect(await screen.findByText('dict_title')).toBeVisible()
 })
 
 test('FormCatalog default value', async () => {
@@ -171,7 +161,8 @@ test('FormCatalog default value', async () => {
                   ]
                 )
               }
-            ]
+            ],
+            locked: null
           }
         ]
       } as Catalog,
@@ -179,7 +170,7 @@ test('FormCatalog default value', async () => {
       backendValidation: []
     }
   }
-  const { getCurrentData, rerender } = renderFormWithData(getDefinition('ut_string_1_name_default'))
+  const { getCurrentData, rerender } = await renderForm(getDefinition('ut_string_1_name_default'))
 
   // wait until everything is rendered:
   await screen.findByText('title of string input')
@@ -231,7 +222,8 @@ test('FormCatalog backend validation', async () => {
                 }
               ])
             }
-          ]
+          ],
+          locked: null
         }
       ]
     } as Catalog,
@@ -254,7 +246,80 @@ test('FormCatalog backend validation', async () => {
       }
     ]
   }
-  renderFormWithData(spec)
+  await renderForm(spec)
   expect(await screen.findAllByText('ut_error_1')).toHaveLength(1)
   expect(await screen.findAllByText('ut_error_2')).toHaveLength(1)
+})
+
+test('FormCatalog locked topic', async () => {
+  const spec = {
+    spec: {
+      type: 'catalog',
+      title: 'catalog title',
+      help: 'catalog help',
+      validators: [],
+      elements: [
+        {
+          name: 'topic_name',
+          title: 'topic_title',
+          elements: [
+            {
+              name: 'some_ut_key',
+              type: 'topic_element',
+              required: true,
+              default_value: {},
+              parameter_form: getDictionaryFormspec(
+                {
+                  title: 'ut embedded dictionary title'
+                  // this title will be moved into the catalog and displayed there a title
+                },
+                [
+                  {
+                    name: 'ut_string_1_name',
+                    required: true,
+                    parameter_form: getStringFormspec('title of string input'),
+                    default_value: 'ut_string_1 default value'
+                  }
+                ]
+              )
+            }
+          ],
+          locked: null
+        },
+        {
+          name: 'topic_name_locked',
+          title: 'topic_title_locked',
+          elements: [
+            {
+              name: 'some_ut_key_locked',
+              type: 'topic_element',
+              required: true,
+              default_value: {},
+              parameter_form: getDictionaryFormspec(
+                {
+                  title: 'ut embedded dictionary title locked'
+                  // this title will be moved into the catalog and displayed there a title
+                },
+                [
+                  {
+                    name: 'ut_string_1_name_locked',
+                    required: true,
+                    parameter_form: getStringFormspec('title of string input locked'),
+                    default_value: 'ut_string_1 default value_locked'
+                  }
+                ]
+              )
+            }
+          ],
+          locked: { message: 'This topic is locked' }
+        }
+      ]
+    } as Catalog,
+    data: { topic_name: { some_ut_key: {} } },
+    backendValidation: []
+  }
+  await renderForm(spec)
+  await screen.getByText('This topic is locked')
+  expect(screen.queryByText('ut embedded dictionary title')).toBeInTheDocument()
+  expect(screen.queryByText('ut embedded dictionary title locked')).not.toBeInTheDocument()
 })

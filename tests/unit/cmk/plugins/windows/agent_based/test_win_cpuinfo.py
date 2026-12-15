@@ -44,8 +44,8 @@ def _get_section() -> wci._Section:
     )
 
 
-def test_inventory_win_cpuinfo(section: wci._Section) -> None:
-    assert list(wci.inventory_win_cpuinfo(section)) == [
+def test_inventorize_win_cpuinfo(section: wci._Section) -> None:
+    assert list(wci.inventorize_win_cpuinfo(section)) == [
         Attributes(
             path=["hardware", "cpu"],
             inventory_attributes={
@@ -60,6 +60,37 @@ def test_inventory_win_cpuinfo(section: wci._Section) -> None:
                 "cpus": 2,
                 "cores": 8,
                 "threads": 8,
+            },
+        ),
+    ]
+
+
+def test_inventorize_win_cpuinfo_ignores_foreign_lines() -> None:
+    # Another tool on the host writes its own messages into the section.
+    section = wci.parse_win_cpuinfo(
+        [
+            ["[AGENTGATEWAY] Agent accepted rewriter-request with status", " 'OK' - 200"],
+            ["[AGENTGATEWAY] Stopping Agent Gateway"],
+            ["Architecture", " 9"],
+            ["DeviceID", " CPU0"],
+            ["Manufacturer", " GenuineIntel"],
+            ["Name", " Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz"],
+            ["NumberOfCores", " 1"],
+            ["NumberOfLogicalProcessors", " 1"],
+        ]
+    )
+    assert list(wci.inventorize_win_cpuinfo(section)) == [
+        Attributes(
+            path=["hardware", "cpu"],
+            inventory_attributes={
+                "arch": "x86_64",
+                "vendor": "intel",
+                "model": "Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz",
+                "cores_per_cpu": 1,
+                "threads_per_cpu": 1,
+                "cpus": 1,
+                "cores": 1,
+                "threads": 1,
             },
         ),
     ]

@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 # Here are livestatus filters isolated out of the visuals GUI logic. They shall
 # then later be replaced using the new query helpers.
 
@@ -11,14 +14,18 @@ import time
 from collections.abc import Callable
 from typing import Literal, override
 
-import livestatus
-
-from cmk.gui.config import active_config
+import cmk.livestatus_client as livestatus
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.num_split import cmp_version
-from cmk.gui.type_defs import FilterHeader, FilterHTTPVariables, Row, Rows, VisualContext
+from cmk.gui.type_defs import (
+    FilterHeader,
+    FilterHTTPVariables,
+    Row,
+    Rows,
+    VisualContext,
+)
 from cmk.gui.utils.labels import (
     encode_label_groups_for_livestatus,
     encode_labels_for_livestatus,
@@ -28,8 +35,8 @@ from cmk.gui.utils.labels import (
     parse_labels_value,
 )
 from cmk.gui.utils.user_errors import user_errors
-from cmk.utils.labels import LabelGroups
-from cmk.utils.tags import TagGroupID
+from cmk.ruleset_matcher.labels import LabelGroups
+from cmk.ruleset_matcher.tags import TagConfig, TagGroupID
 
 SitesOptions = list[tuple[str, str]]
 
@@ -54,7 +61,7 @@ class Query:
     ):
         self.ident = ident
         self.request_vars = request_vars
-        self.livestatus_query = livestatus_query or (lambda x: "")
+        self.livestatus_query = livestatus_query or (lambda x: "")  # noqa: ARG005
         self.rows_filter = rows_filter or (lambda _ctx, rows: rows)
 
     def filter(self, value: FilterHTTPVariables) -> FilterHeader:
@@ -88,9 +95,14 @@ class MultipleOptionsQuery(Query):
             # jump directly because selection is empty filter
             return self.livestatus_query(value)
 
-        if all(value.values()):  # everything on, skip filter
+        # Normalize: fill in missing option keys with "" so partial contexts (e.g. from URL
+        # variables or builtin view definitions that only store the active/checked values) behave
+        # in the same way as full contexts.
+        normalized = {var: value.get(var, "") for var, _ in self.options}
+        # nothing or everything selected -> no filter
+        if not any(normalized.values()) or all(normalized.values()):
             return ""
-        return self.livestatus_query(value)
+        return self.livestatus_query(normalized)
 
 
 # Tri State filter
@@ -166,7 +178,7 @@ class TristateQuery(SingleOptionQuery):
             ident=ident,
             filter_code=lambda pick: filter_code(pick == "1"),
             filter_row=(
-                lambda pick, row: (filter_row(pick == "1", row) if filter_row is not None else True)
+                lambda pick, row: filter_row(pick == "1", row) if filter_row is not None else True
             ),
             options=options or default_tri_state_options(),
         )
@@ -187,10 +199,12 @@ def host_service_perfdata_toggle(on: bool) -> FilterHeader:
     return "Filter: service_scheduled_downtime_depth = 0\nFilter: host_scheduled_downtime_depth = 0\nAnd: 2\n"
 
 
-def staleness(obj: Literal["host", "service"]) -> Callable[[bool], FilterHeader]:
+def staleness(
+    obj: Literal["host", "service"], staleness_threshold: Callable[[], float]
+) -> Callable[[bool], FilterHeader]:
     def toggler(on: bool) -> FilterHeader:
         operator = ">=" if on else "<"
-        return f"Filter: {obj}_staleness {operator} {active_config.staleness_threshold:0.2f}\n"
+        return f"Filter: {obj}_staleness {operator} {staleness_threshold():0.2f}\n"
 
     return toggler
 
@@ -263,7 +277,7 @@ def time_filter_options() -> SitesOptions:
     choices += [
         ("abs", _("Date (YYYY-MM-DD)")),
         ("ts", _("Timestamp (YYYY-MM-DD HH:mm:ss)")),
-        ("unix", _("UNIX timestamp")),
+        ("unix", _("Unix timestamp")),
     ]
     return choices
 
@@ -334,12 +348,9 @@ class NumberRangeQuery(Query):
 def value_in_range(value: int | float, bounds: MaybeBounds) -> bool:
     from_value, to_value = bounds
 
-    if from_value and value < from_value:
-        return False
-
-    if to_value and value > to_value:
-        return False
-    return True
+    # FIXME: `0`/`0.0` bounds are falsy and get skipped like `None`; prefer `is None` checks if
+    # zero should be a valid bound.
+    return (not from_value or from_value <= value) and (not to_value or value <= to_value)
 
 
 def column_value_in_range(row: Row, column: str, bounds: MaybeBounds) -> bool:
@@ -360,11 +371,14 @@ def version_in_range(
     ident: str, request_vars: list[str], context: VisualContext, rows: Rows
 ) -> Rows:
     values = context.get(ident, {})
-    from_version, to_version = (values.get(v) for v in request_vars)
+    from_version, to_version = (values.get(v, "").strip() for v in request_vars)
+    if not from_version and not to_version:
+        return rows
 
     new_rows = []
     for row in rows:
-        version = row.get(ident, "")
+        if (version := row.get(ident)) is None:
+            continue
         if from_version and cmp_version(version, from_version) == -1:
             continue
         if to_version and cmp_version(version, to_version) == 1:
@@ -416,18 +430,20 @@ class TimeQuery(NumberRangeQuery):
             return None
 
 
-class KubernetesQuery(Query):
+class LabelQuery(Query):
     def __init__(
         self,
         *,
         ident: str,
-        kubernetes_object_type: str,
+        label_base: str,
+        object_type: str,
     ):
         super().__init__(ident=ident, request_vars=[ident])
         self.column = "host_labels"
         self.link_columns: list[str] = []
         self.negateable = False
-        self._kubernetes_object_type = kubernetes_object_type
+        self._label_base = label_base
+        self._object_type = object_type
 
     @override
     def filter(self, value: FilterHTTPVariables) -> FilterHeader:
@@ -436,7 +452,7 @@ class KubernetesQuery(Query):
                 column=self.column,
                 labels=[
                     Label(
-                        f"cmk/kubernetes/{self._kubernetes_object_type}",
+                        f"{self._label_base}{self._object_type}",
                         filter_value,
                         False,
                     )
@@ -511,7 +527,7 @@ def re_ignorecase(text: str, varprefix: str) -> re.Pattern:
             _(
                 "Your search statement is not valid. You need to provide a regular "
                 "expression (regex). For example you need to use <tt>\\\\</tt> instead of <tt>\\</tt> "
-                "if you like to search for a single backslash."
+                "if you want to search for a single backslash."
             ),
         )
 
@@ -536,7 +552,28 @@ class HostnameOrAliasQuery(TextQuery):
     def _filter(self, value: FilterHTTPVariables) -> FilterHeader:
         host = livestatus.lqencode(value[self.request_vars[0]])
 
-        return lq_logic("Filter:", [f"host_name {self.op} {host}", f"alias {self.op} {host}"], "Or")
+        return lq_logic(
+            "Filter:", [f"host_name {self.op} {host}", f"host_alias {self.op} {host}"], "Or"
+        )
+
+
+class EventHostQuery(TextQuery):
+    def __init__(self) -> None:
+        super().__init__(ident="event_host", column="event_host", op="=")
+        self.link_columns = ["event_host", "event_core_host"]
+
+    @override
+    def _filter(self, value: FilterHTTPVariables) -> FilterHeader:
+        # The Event Console stores the host name as it arrived in "event_host" and the
+        # canonical name from the monitoring in "event_core_host". A trap sender is often
+        # only known by its IP address, so match either of them.
+        host = livestatus.lqencode(value[self.request_vars[0]])
+
+        return lq_logic(
+            "Filter:",
+            [f"event_host {self.op} {host}", f"event_core_host {self.op} {host}"],
+            "Or",
+        )
 
 
 class OptEventEffectiveContactgroupQuery(TextQuery):
@@ -621,7 +658,7 @@ def address_families(family: str) -> FilterHeader:
         case "6_only":
             return f"Filter: tags = {v6_key_val_str}\nFilter: tags != {v4_key_val_str}\n"
         case _:
-            raise ValueError()
+            raise ValueError
 
 
 def ip_address_families_options() -> SitesOptions:
@@ -648,6 +685,26 @@ class MultipleQuery(TextQuery):
         joiner = "And" if negate else "Or"
 
         return lq_logic(f"Filter: {self.column} {negate}{self.op}", self.selection(value), joiner)
+
+    @override
+    def filter_table(self, context: VisualContext, rows: Rows) -> Rows:
+        """Apply this filter to rows that Livestatus did not filter for us
+
+        Rows without the column are none of our business and are kept: the caller did not
+        ask for this column, or it does not exist in its table (BI aggregations).
+        """
+        if self.op != ">=":
+            # ">=" is Livestatus' "contains" on a list column. Other operators compare the
+            # column as a whole, which this implementation does not cover.
+            return rows
+        if not (selection := set(self.selection(context.get(self.ident, {})))):
+            return rows
+        negate = bool(self._negate_symbol(context.get(self.ident, {})))
+        return [
+            row
+            for row in rows
+            if self.column not in row or bool(set(row[self.column]) & selection) is not negate
+        ]
 
 
 class AllLabelGroupsQuery(Query):
@@ -684,9 +741,11 @@ class TagsQuery(ABCTagsQuery):
         self,
         *,
         object_type: Literal["host", "service"],
+        tags: Callable[[], TagConfig],
     ):
         self.object_type = object_type
         self.column = f"{object_type}_tags"
+        self._get_tags = tags
 
         self.count = 3
         self.var_prefix = "%s_tag" % object_type
@@ -710,7 +769,7 @@ class TagsQuery(ABCTagsQuery):
             num += 1
 
             op = value.get(prefix + "_op")
-            tag_group = active_config.tags.get_tag_group(TagGroupID(value.get(prefix + "_grp", "")))
+            tag_group = self._get_tags().get_tag_group(TagGroupID(value.get(prefix + "_grp", "")))
 
             if tag_group and op:
                 tag = value.get(prefix + "_val", "")
@@ -758,10 +817,7 @@ def service_state_filter(prefix: str, value: FilterHTTPVariables) -> FilterHeade
         if request_var.endswith("p"):
             headers.append("Filter: service_has_been_checked = 1\n")
         else:
-            if prefix == "hd":
-                column = "service_last_hard_state"
-            else:
-                column = "service_state"
+            column = "service_last_hard_state" if prefix == "hd" else "service_state"
             headers.append(
                 "Filter: %s = %s\n"
                 "Filter: service_has_been_checked = 1\n"
@@ -942,11 +998,12 @@ def log_class_filter(value: FilterHTTPVariables) -> FilterHeader:
     return lq_logic("Filter: class =", toggled, "Or")
 
 
+# Legacy display hint plug-ins may import this function. Keep it until the
+# legacy display hint API is removed in 3.1.0.
 def if_oper_status_filter_table(ident: str, context: VisualContext, rows: Rows) -> Rows:
     values = context.get(ident, {})
 
     def _add_row(row: Row) -> bool:
-        # Apply filter if and only if a filter value is set
         if (oper_status := row.get("invinterface_oper_status")) is not None and (
             filter_key := "%s_%d" % (ident, oper_status)
         ) in values:

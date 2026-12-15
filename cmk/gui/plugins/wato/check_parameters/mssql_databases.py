@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState, TextInput
 
 
-def _parameter_valuespec_mssql_databases():
+def _parameter_valuespec_mssql_databases() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -41,7 +41,7 @@ def _parameter_valuespec_mssql_databases():
                         ("on", MonitoringState(title=_("Auto close on"), default_value=1)),
                         ("off", MonitoringState(title=_("Auto close off"))),
                     ],
-                    title=_("Map auto close status"),
+                    title=_("Map auto-close status"),
                     optional_keys=[],
                 ),
             ),
@@ -52,7 +52,7 @@ def _parameter_valuespec_mssql_databases():
                         ("on", MonitoringState(title=_("Auto shrink on"), default_value=1)),
                         ("off", MonitoringState(title=_("Auto shrink off"))),
                     ],
-                    title=_("Map auto shrink status"),
+                    title=_("Map auto-shrink status"),
                     optional_keys=[],
                 ),
             ),
@@ -67,6 +67,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Database identifier"), allow_empty=False),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_databases,
-        title=lambda: _("MSSQL Databases properties"),
+        title=lambda: _("MSSQL databases properties"),
     )
 )

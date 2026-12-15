@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -10,36 +11,33 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersApplications,
 )
 from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
-from cmk.gui.valuespec import Dictionary, Integer, Migrate, TextInput
+from cmk.gui.valuespec import Dictionary, Integer, TextInput
 
 
-def _item_spec_msexch_copyqueue():
+def _item_spec_msexch_copyqueue() -> TextInput:
     return TextInput(
         title=_("Database name"),
         help=_("The database name on the Mailbox Server."),
     )
 
 
-def _parameter_valuespec_msexch_copyqueue():
-    return Migrate(
-        valuespec=Dictionary(
-            help=_(
-                "This rule sets upper levels to the number of transaction logs waiting to be copied "
-                "and inspected on your Exchange Mailbox Servers in a Database Availability Group "
-                "(DAG). This is also known as the CopyQueue length."
-            ),
-            elements=[
-                (
-                    "levels",
-                    SimpleLevels(
-                        spec=Integer,
-                        title=_("Upper levels for CopyQueue length"),
-                    ),
-                ),
-            ],
-            optional_keys=[],
+def _parameter_valuespec_msexch_copyqueue() -> Dictionary:
+    return Dictionary(
+        help=_(
+            "This rule sets upper levels to the number of transaction logs waiting to be copied "
+            "and inspected on your Exchange Mailbox Servers in a Database Availability Group "
+            "(DAG). This is also known as the CopyQueue length."
         ),
-        migrate=lambda p: p if isinstance(p, dict) else {"levels": p},
+        elements=[
+            (
+                "levels",
+                SimpleLevels(
+                    spec=Integer,
+                    title=_("Upper levels for CopyQueue length"),
+                ),
+            ),
+        ],
+        optional_keys=[],
     )
 
 

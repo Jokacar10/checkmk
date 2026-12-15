@@ -1,0 +1,34 @@
+
+
+per-file notification_configuration.py=file:/component_owners/notifications/OWNERS_DEFINITION
+per-file notification_configuration.py=set noparent
+per-file notification_rules.py=file:/component_owners/notifications/OWNERS_DEFINITION
+per-file notification_rules.py=set noparent
+per-file agent_bakery.py=file:/component_owners/agent_bakery_updater/OWNERS_DEFINITION
+per-file agent_bakery.py=set noparent
+per-file cloud_quick_setups.py=file:/component_owners/quick_setup/OWNERS_DEFINITION
+per-file cloud_quick_setups.py=set noparent
+per-file create_relay.py=file:/component_owners/relay/OWNERS_DEFINITION
+per-file create_relay.py=set noparent
+per-file edit_role.py=file:/component_owners/user_management_and_authentication/OWNERS_DEFINITION
+per-file edit_role.py=set noparent
+per-file licensing.py=file:/component_owners/licensing/OWNERS_DEFINITION
+per-file licensing.py=set noparent
+per-file managed_robots.py=file:/component_owners/synthetic_monitoring/OWNERS_DEFINITION
+per-file managed_robots.py=set noparent
+per-file mkp_manager.py=file:/component_owners/mkp_tool/OWNERS_DEFINITION
+per-file mkp_manager.py=set noparent
+per-file saml_connections.py=file:/component_owners/user_management_and_authentication/OWNERS_DEFINITION
+per-file saml_connections.py=set noparent
+per-file signature_keys.py=file:/component_owners/agent_bakery_updater/OWNERS_DEFINITION
+per-file signature_keys.py=set noparent
+per-file support_diagnostics.py=file:/component_owners/diagnostics/OWNERS_DEFINITION
+per-file support_diagnostics.py=set noparent
+
+# Please
+#  - don't add individual owners here but provide a reference to an OWNERS_DEFINITION file instead
+#  - consider a `per-file <PATH>=set noparent` line for each `per-file` rule
+#
+# Find information about code-owners (+ find-owners syntax) here:
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners-cookbook.html
+#  - https://android-review.googlesource.com/plugins/code-owners/Documentation/backend-find-owners.html#syntax

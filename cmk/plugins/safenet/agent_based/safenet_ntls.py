@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 import time
 from typing import TypedDict
@@ -72,7 +73,7 @@ def parse_safenet_ntls(string_table: StringTable) -> Section | None:
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_ntls_connrate(section: Section) -> DiscoveryResult:
+def discover_safenet_ntls_connrate(section: Section) -> DiscoveryResult:
     if section:
         yield Service(item="successful")
         yield Service(item="failed")
@@ -104,7 +105,7 @@ check_plugin_safenet_ntls_connrate = CheckPlugin(
     name="safenet_ntls_connrate",
     service_name="NTLS Connection Rate: %s",
     sections=["safenet_ntls"],
-    discovery_function=inventory_safenet_ntls_connrate,
+    discovery_function=discover_safenet_ntls_connrate,
     check_function=check_safenet_ntls_connrate,
 )
 
@@ -125,7 +126,7 @@ check_plugin_safenet_ntls_connrate = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_ntls_expiration(section: Section) -> DiscoveryResult:
+def discover_safenet_ntls_expiration(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -141,7 +142,7 @@ check_plugin_safenet_ntls_expiration = CheckPlugin(
     name="safenet_ntls_expiration",
     service_name="NTLS Expiration Date",
     sections=["safenet_ntls"],
-    discovery_function=inventory_safenet_ntls_expiration,
+    discovery_function=discover_safenet_ntls_expiration,
     check_function=check_safenet_ntls_expiration,
 )
 
@@ -156,7 +157,7 @@ check_plugin_safenet_ntls_expiration = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_ntls_links(section: Section) -> DiscoveryResult:
+def discover_safenet_ntls_links(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -175,7 +176,7 @@ check_plugin_safenet_ntls_links = CheckPlugin(
     name="safenet_ntls_links",
     service_name="NTLS Links",
     sections=["safenet_ntls"],
-    discovery_function=inventory_safenet_ntls_links,
+    discovery_function=discover_safenet_ntls_links,
     check_function=check_safenet_ntls_links,
     check_ruleset_name="safenet_ntls_links",
     check_default_parameters=CheckParamT(levels=("no_levels", None)),
@@ -198,7 +199,7 @@ check_plugin_safenet_ntls_links = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_ntls_clients(section: Section) -> DiscoveryResult:
+def discover_safenet_ntls_clients(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -217,7 +218,7 @@ check_plugin_safenet_ntls_clients = CheckPlugin(
     name="safenet_ntls_clients",
     service_name="NTLS Clients",
     sections=["safenet_ntls"],
-    discovery_function=inventory_safenet_ntls_clients,
+    discovery_function=discover_safenet_ntls_clients,
     check_function=check_safenet_ntls_clients,
     check_ruleset_name="safenet_ntls_clients",
     check_default_parameters=CheckParamT(levels=("no_levels", None)),
@@ -240,7 +241,7 @@ check_plugin_safenet_ntls_clients = CheckPlugin(
 #   '----------------------------------------------------------------------'
 
 
-def inventory_safenet_ntls(section: Section) -> DiscoveryResult:
+def discover_safenet_ntls(section: Section) -> DiscoveryResult:
     if section:
         yield Service()
 
@@ -274,6 +275,6 @@ check_plugin_safenet_ntls = CheckPlugin(
     name="safenet_ntls",
     service_name="NTLS Operation Status",
     sections=["safenet_ntls"],
-    discovery_function=inventory_safenet_ntls,
+    discovery_function=discover_safenet_ntls,
     check_function=check_safenet_ntls,
 )

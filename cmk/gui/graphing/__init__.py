@@ -2,46 +2,327 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+from cmk.png_renderer import RenderingFailure
 
-from cmk.gui.pages import PageEndpoint, PageRegistry
-from cmk.gui.valuespec import AutocompleterRegistry
-from cmk.gui.watolib.config_domain_name import ConfigVariableRegistry
-
-from ._autocompleter import metrics_autocompleter
-from ._explicit_graphs import ExplicitGraphSpecification
-from ._graph_specification import graph_specification_registry
-from ._graph_templates import TemplateGraphSpecification
-from ._metric_operation import (
-    metric_operation_registry,
-    MetricOpConstant,
-    MetricOpConstantNA,
-    MetricOpOperator,
-    MetricOpRRDSource,
+from ._autocompleter import LivestatusQueryFunc, metrics_of_query, monitored_metrics_autocompleter
+from ._built_graphs import BuiltGraph, DiscoveredGraphs
+from ._decoding import context_from_json, ensure_type
+from ._evaluation_options import EvaluationOptions
+from ._frontend import (
+    DEFAULT_INTERACTION,
+    default_time_range_seconds,
+    EngineDisplayOptions,
+    global_time_picker_props,
+    global_time_picker_refresh,
+    render_engine_graph_group,
+    render_global_time_picker,
+    render_graph_error_html,
+    resolve_default_time_range_seconds,
+    STATIC_INTERACTION,
+    stored_time_range_seconds,
+    to_cmk_time_series_graph,
+    user_first_day_of_week,
 )
-from ._metrics import registered_metric_ids_and_titles
-from ._perfometer import get_first_matching_perfometer
+from ._graph_choices import graph_choices, GraphChoices, GraphPluginChoice
+from ._graph_codec import (
+    COMMUNITY_QUANTITY_SPECS,
+    GraphCodec,
+    QuantityCodec,
+    QuantitySpec,
+)
+from ._graph_dispatch import (
+    evaluate_built_graphs,
+    EvaluatedGraphs,
+    graph_dispatcher_registry,
+    graph_request_of,
+    GraphDispatcher,
+    GraphDispatcherRegistry,
+    legacy_graph_id,
+    metric_name_of,
+    serialize_graphs,
+)
+from ._graph_display_config import (
+    GraphDestinations,
+    GraphDisplayConfigBase,
+    GraphDisplayConfigHTML,
+    GraphRenderOptions,
+    GraphTitleFormat,
+    HTML_SIZE_PER_EX,
+    resolve_size,
+)
+from ._graph_evaluation import EvaluateGraph, requested_window
+from ._graph_png_input import PngGraph, PngOptions, PngTexts
+from ._graph_png_settings import (
+    compute_image_graph_ranges,
+    graph_image_render_options,
+    GraphDisplayConfigImage,
+    png_options,
+    png_texts,
+)
+from ._graph_png_size import compute_png_size_mm, mm_per_ex
+from ._graph_ranges import compute_graph_ranges_for_width, GraphRanges
+from ._graph_specification import (
+    AnnotatedHostName,
+    graph_specification_registry,
+    GraphConsolidationFunction,
+    GraphEnvironment,
+    GraphExportRequest,
+    GraphSpecification,
+    parse_graph_specification,
+    site_time_zone,
+    StoredGraphSpecification,
+)
+from ._graph_templates import (
+    build_template_graphs,
+    discover_template_graphs,
+    get_graph_plugin_choices,
+    get_graph_plugin_from_id,
+    MKGraphNotFound,
+    resolve_graph_id_from_index,
+    TEMPLATE_KIND,
+    TemplateGraphSpecification,
+)
+from ._legacy_graph_spec import empty_graph_spec, evaluated_to_graph_spec, GraphSpec
+from ._line_types import LineType
+from ._metric_data import (
+    evaluated_metrics,
+    EvaluatedMetric,
+    merge_rrd_columns,
+    rrd_column_names,
+)
+from ._metric_query import (
+    AttributeGroup,
+    canonical_mapping_key,
+    consolidation_function_from_wire,
+    ConsolidationFunction,
+    GaugeAvg,
+    GaugeLast,
+    GaugeMax,
+    GaugeMin,
+    GraphLineGroupByKey,
+    HistogramCountDelta,
+    HistogramCountRate,
+    HistogramCountRaw,
+    HistogramFractionBelow,
+    HistogramFractionBetween,
+    HistogramPreserveFractionBelow,
+    HistogramPreserveFractionBetween,
+    HistogramPreserveQuantile,
+    HistogramQuantile,
+    HistogramSumDelta,
+    HistogramSumRate,
+    HistogramSumRaw,
+    QueryData,
+    QueryDataError,
+    QueryDataKey,
+    QueryDataLimit,
+    QueryDataTimeSeries,
+    QueryDataValue,
+    SumDelta,
+    SumLastRaw,
+    SumRate,
+)
+from ._metric_spec import registered_metric_ids_and_titles
+from ._metric_visitor import MetricVisitor
+from ._notification_graph_images import AjaxGraphImagesForNotifications
+from ._perfometers import (
+    evaluated_perfometer,
+    perfometer_label,
+)
+from ._plugins import (
+    load_plugins,
+    registered_graphs,
+    registered_metrics,
+    registered_perfometers,
+    registered_translations,
+)
+from ._png_rendering import render_pngs
+from ._popup import PageHostServiceGraphPopup
+from ._prediction_graphs import prediction_graph_dispatcher
 from ._settings import ConfigVariableGraphTimeranges
-from ._valuespecs import PageVsAutocomplete
-
-
-def register(
-    page_registry: PageRegistry,
-    config_variable_registry: ConfigVariableRegistry,
-    autocompleter_registry: AutocompleterRegistry,
-) -> None:
-    page_registry.register(PageEndpoint("ajax_vs_unit_resolver", PageVsAutocomplete))
-    metric_operation_registry.register(MetricOpConstant)
-    metric_operation_registry.register(MetricOpConstantNA)
-    metric_operation_registry.register(MetricOpOperator)
-    metric_operation_registry.register(MetricOpRRDSource)
-    graph_specification_registry.register(ExplicitGraphSpecification)
-    graph_specification_registry.register(TemplateGraphSpecification)
-    config_variable_registry.register(ConfigVariableGraphTimeranges)
-    autocompleter_registry.register_autocompleter("monitored_metrics", metrics_autocompleter)
-
+from ._source import (
+    FetchDiagnostics,
+    HOST_PSEUDO_SERVICE,
+    QueryLimitReached,
+    rrd_fetch_data,
+    RRDFetchMetricNames,
+    RRDFetchPerformanceData,
+    RRDFetchTimeSeries,
+)
+from ._telemetry_metrics_registry import (
+    BackendQueryBuilderProtocol,
+    FetchTimeSeriesProtocol,
+    telemetry_metrics_backend_registry,
+    TELEMETRY_METRICS_KEY,
+    TelemetryMetricsBackend,
+)
+from ._unit_format import unit_to_unit_format
+from ._unit_specification import unit_from_specification, unit_to_specification
+from ._user_specific_unit import (
+    get_temperature_unit,
+    user_specific_unit,
+)
+from ._valuespecs import (
+    id_from_unit,
+    MetricName,
+    migrate_graph_render_options_title_format,
+    PageVsAutocomplete,
+    ValuesWithUnits,
+    vs_graph_render_option_elements,
+    vs_graph_render_options,
+)
 
 __all__ = [
-    "get_first_matching_perfometer",
-    "register",
+    "AjaxGraphImagesForNotifications",
+    "GraphDisplayConfigBase",
+    "AnnotatedHostName",
+    "AttributeGroup",
+    "BackendQueryBuilderProtocol",
+    "build_template_graphs",
+    "BuiltGraph",
+    "canonical_mapping_key",
+    "COMMUNITY_QUANTITY_SPECS",
+    "context_from_json",
+    "compute_graph_ranges_for_width",
+    "compute_image_graph_ranges",
+    "compute_png_size_mm",
+    "ConfigVariableGraphTimeranges",
+    "consolidation_function_from_wire",
+    "ConsolidationFunction",
+    "DEFAULT_INTERACTION",
+    "default_time_range_seconds",
+    "discover_template_graphs",
+    "DiscoveredGraphs",
+    "empty_graph_spec",
+    "EngineDisplayOptions",
+    "ensure_type",
+    "evaluate_built_graphs",
+    "evaluated_metrics",
+    "evaluated_perfometer",
+    "evaluated_to_graph_spec",
+    "EvaluatedGraphs",
+    "EvaluationOptions",
+    "EvaluatedMetric",
+    "graph_request_of",
+    "EvaluateGraph",
+    "requested_window",
+    "rrd_fetch_data",
+    "FetchDiagnostics",
+    "FetchTimeSeriesProtocol",
+    "GaugeAvg",
+    "GaugeLast",
+    "GaugeMax",
+    "GaugeMin",
+    "get_graph_plugin_choices",
+    "get_graph_plugin_from_id",
+    "get_temperature_unit",
+    "global_time_picker_props",
+    "global_time_picker_refresh",
+    "graph_choices",
+    "graph_dispatcher_registry",
+    "graph_image_render_options",
+    "graph_specification_registry",
+    "GraphChoices",
+    "GraphCodec",
+    "GraphConsolidationFunction",
+    "GraphDestinations",
+    "GraphDispatcher",
+    "GraphDispatcherRegistry",
+    "GraphDisplayConfigHTML",
+    "GraphDisplayConfigImage",
+    "GraphEnvironment",
+    "GraphExportRequest",
+    "GraphLineGroupByKey",
+    "GraphPluginChoice",
+    "GraphRanges",
+    "GraphRenderOptions",
+    "GraphSpec",
+    "GraphSpecification",
+    "StoredGraphSpecification",
+    "GraphTitleFormat",
+    "HistogramCountDelta",
+    "HistogramCountRate",
+    "HistogramCountRaw",
+    "HistogramFractionBelow",
+    "HistogramFractionBetween",
+    "HistogramPreserveFractionBelow",
+    "HistogramPreserveFractionBetween",
+    "HistogramPreserveQuantile",
+    "HistogramQuantile",
+    "HistogramSumDelta",
+    "HistogramSumRate",
+    "HistogramSumRaw",
+    "HOST_PSEUDO_SERVICE",
+    "HTML_SIZE_PER_EX",
+    "id_from_unit",
+    "legacy_graph_id",
+    "load_plugins",
+    "metric_name_of",
+    "LineType",
+    "LivestatusQueryFunc",
+    "merge_rrd_columns",
+    "TELEMETRY_METRICS_KEY",
+    "telemetry_metrics_backend_registry",
+    "TelemetryMetricsBackend",
+    "MetricName",
+    "monitored_metrics_autocompleter",
+    "metrics_of_query",
+    "MetricVisitor",
+    "migrate_graph_render_options_title_format",
+    "MKGraphNotFound",
+    "mm_per_ex",
+    "PageHostServiceGraphPopup",
+    "PageVsAutocomplete",
+    "parse_graph_specification",
+    "perfometer_label",
+    "png_options",
+    "png_texts",
+    "PngGraph",
+    "PngOptions",
+    "PngTexts",
+    "prediction_graph_dispatcher",
+    "QuantityCodec",
+    "QuantitySpec",
+    "QueryData",
+    "QueryDataError",
+    "QueryDataKey",
+    "QueryDataLimit",
+    "QueryDataTimeSeries",
+    "QueryDataValue",
+    "QueryLimitReached",
+    "registered_graphs",
     "registered_metric_ids_and_titles",
+    "registered_metrics",
+    "registered_perfometers",
+    "registered_translations",
+    "render_engine_graph_group",
+    "render_global_time_picker",
+    "resolve_default_time_range_seconds",
+    "render_graph_error_html",
+    "render_pngs",
+    "RenderingFailure",
+    "resolve_graph_id_from_index",
+    "resolve_size",
+    "rrd_column_names",
+    "RRDFetchMetricNames",
+    "RRDFetchTimeSeries",
+    "RRDFetchPerformanceData",
+    "serialize_graphs",
+    "STATIC_INTERACTION",
+    "stored_time_range_seconds",
+    "SumDelta",
+    "SumLastRaw",
+    "SumRate",
+    "TEMPLATE_KIND",
+    "TemplateGraphSpecification",
+    "to_cmk_time_series_graph",
+    "unit_to_unit_format",
+    "user_first_day_of_week",
+    "unit_from_specification",
+    "unit_to_specification",
+    "user_specific_unit",
+    "ValuesWithUnits",
+    "vs_graph_render_option_elements",
+    "vs_graph_render_options",
+    "site_time_zone",
 ]

@@ -3,14 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 import typing
 from collections.abc import Mapping
-from typing import Any
 
 from cmk.ccc.version import Edition
 from cmk.gui.fields.base import BaseSchema as BaseSchema
-from cmk.utils.livestatus_helpers import tables
-from cmk.utils.livestatus_helpers.expressions import (
+from cmk.livestatus_client import tables
+from cmk.livestatus_client.expressions import (
     And,
     BinaryExpression,
     LiteralExpression,
@@ -20,55 +20,14 @@ from cmk.utils.livestatus_helpers.expressions import (
     QueryExpression,
     UnaryExpression,
 )
-from cmk.utils.livestatus_helpers.types import Column, Table
+from cmk.livestatus_client.types import Column, Table
 
 
-def tree_to_expr(
-    filter_dict: QueryExpression | typing.Mapping[str, Any], table: Any = None
+def tree_to_expr(  # type: ignore[explicit-any]
+    filter_dict: QueryExpression | typing.Mapping[str, typing.Any],
+    table: object = None,
 ) -> QueryExpression:
     """Turn a filter-dict into a QueryExpression.
-
-    Examples:
-
-        >>> tree_to_expr({'op': '=', 'left': 'hosts.name', 'right': 'example.com'})
-        Filter(name = example.com)
-
-        >>> tree_to_expr({'op': '!=', 'left': 'hosts.name', 'right': 'example.com'})
-        Filter(name != example.com)
-
-        >>> tree_to_expr({'op': '!=', 'left': 'name', 'right': 'example.com'}, 'hosts')
-        Filter(name != example.com)
-
-        >>> tree_to_expr({'op': 'and', \
-                          'expr': [{'op': '=', 'left': 'hosts.name', 'right': 'example.com'}, \
-                          {'op': '=', 'left': 'hosts.state', 'right': '0'}]})
-        And(Filter(name = example.com), Filter(state = 0))
-
-        >>> tree_to_expr({'op': 'or', \
-                          'expr': [{'op': '=', 'left': 'hosts.name', 'right': 'example.com'}, \
-                          {'op': '=', 'left': 'hosts.name', 'right': 'heute'}]})
-        Or(Filter(name = example.com), Filter(name = heute))
-
-        >>> tree_to_expr({'op': 'not', \
-                          'expr': {'op': '=', 'left': 'hosts.name', 'right': 'example.com'}})
-        Not(Filter(name = example.com))
-
-        >>> tree_to_expr({'op': 'not', \
-                          'expr': {'op': 'not', \
-                                   'expr': {'op': '=', \
-                                            'left': 'hosts.name', \
-                                            'right': 'example.com'}}})
-        Not(Not(Filter(name = example.com)))
-
-        >>> from cmk.utils.livestatus_helpers.tables import Hosts
-        >>> tree_to_expr({'op': 'not', 'expr': Hosts.name == 'example.com'})
-        Not(Filter(name = example.com))
-
-        >>> tree_to_expr({'op': 'no_way', \
-                          'expr': {'op': '=', 'left': 'hosts.name', 'right': 'example.com'}})
-        Traceback (most recent call last):
-        ...
-        ValueError: Unknown operator: no_way
 
     Args:
         filter_dict:
@@ -141,11 +100,45 @@ def _lookup_column(table_name: str | type[Table], column_name: str) -> UnaryExpr
     return column.expr
 
 
-def _table_name(table: type[Table]) -> str:
+def _table_name(table: object) -> str:
     if isinstance(table, str):
         return table
+    if isinstance(table, type) and issubclass(table, Table):
+        return table.__tablename__
+    raise TypeError(f"Not a table: {table!r}")
 
-    return table.__tablename__
+
+def get_multiple_edition_description(editions: typing.Container[Edition]) -> str:
+    """Get an *untranslated* description for multiple editions."""
+    ordered_editions = tuple(
+        edition for edition in Edition.__members__.values() if edition in editions
+    )
+    special_cases = {
+        tuple(Edition.__members__.values()): "all",
+        (
+            Edition.COMMUNITY,
+            Edition.PRO,
+            Edition.ULTIMATE,
+            Edition.ULTIMATEMT,
+        ): "all self-hosted editions",
+        (
+            Edition.PRO,
+            Edition.ULTIMATE,
+            Edition.ULTIMATEMT,
+            Edition.CLOUD,
+        ): "all commercial editions",
+    }
+    if special_case := special_cases.get(ordered_editions):
+        return special_case
+
+    edition_titles = {
+        Edition.COMMUNITY: "Community",
+        Edition.PRO: "Pro",
+        Edition.ULTIMATE: "Ultimate",
+        Edition.ULTIMATEMT: "Ultimate with multi-tenancy",
+        Edition.CLOUD: "Cloud",
+    }
+    return ", ".join(edition_titles[edition] for edition in ordered_editions)
 
 
 def edition_field_description(
@@ -157,35 +150,28 @@ def edition_field_description(
     """
 
     Example:
-        >>> edition_field_description("This is a test description.", supported_editions={Edition.CEE}, field_required=True)
-        '[Enterprise edition only] This is a test description. This field is required for the following editions: Enterprise.'
+        >>> edition_field_description("This is a test description.", supported_editions={Edition.PRO}, field_required=True)
+        '[Only in editions: Pro] This is a test description. This field is required for the following editions: Pro.'
 
-        >>> edition_field_description("This is a test description.", supported_editions={Edition.CEE, Edition.CCE}, field_required=True)
-        '[Enterprise, Cloud editions only] This is a test description. This field is required for the following editions: Enterprise, Cloud.'
+        >>> edition_field_description("This is a test description.", supported_editions={Edition.PRO, Edition.ULTIMATE}, field_required=True)
+        '[Only in editions: Pro, Ultimate] This is a test description. This field is required for the following editions: Pro, Ultimate.'
 
     """
-    if not supported_editions and not excluded_editions:
-        raise ValueError("Either supported_editions or excluded_editions must be provided.")
-
     if supported_editions and excluded_editions:
         raise ValueError("supported_editions and excluded_editions are mutually exclusive.")
 
     if supported_editions:
-        ordered_editions = [
-            edition for edition in Edition.__members__.values() if edition in supported_editions
-        ]
+        editions: typing.Container[Edition] = supported_editions
     elif excluded_editions:
-        ordered_editions = [
+        editions = [
             edition for edition in Edition.__members__.values() if edition not in excluded_editions
         ]
+    else:
+        raise ValueError("Either supported_editions or excluded_editions must be provided.")
 
-    edition_capitalized_titles = ", ".join(
-        [edition.value.long.capitalize() for edition in ordered_editions]
-    )
-    description = f"[{edition_capitalized_titles} edition{'s' if len(ordered_editions) > 1 else ''} only] {description}"
+    editions_string = get_multiple_edition_description(editions)
+    description = f"[Only in editions: {editions_string}] {description}"
 
     if field_required:
-        description += (
-            f" This field is required for the following editions: {edition_capitalized_titles}."
-        )
+        description += f" This field is required for the following editions: {editions_string}."
     return description

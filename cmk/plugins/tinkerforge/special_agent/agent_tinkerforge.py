@@ -3,6 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
+"""agent_tinkerforge
+
+Checkmk special agent for monitoring Tinkerforge.
+"""
+
 ###################################################
 # plug-in to retrieve data from tinkerforge devices.
 #
@@ -32,15 +39,19 @@
 ##################
 # developer notes:
 #
-# Support for individual bricklets has to be added in init_device_handlers.
+# Support for individual bricklets has to be added in _DEVICE_HANDLERS.
 #  Currently the bricklets included in the Starter Kit: Server Room Monitoring are
 #  implemented
 
 import os
 import sys
 import time
+from collections.abc import Callable, Mapping
 from optparse import OptionParser
 from pathlib import Path
+from typing import Any, Final
+
+lazy from tinkerforge.ip_connection import IPConnection  # type: ignore[import-not-found]
 
 DEFAULT_SETTINGS = {
     "host": "localhost",
@@ -55,11 +66,18 @@ segment_display_unit = ""
 segment_display = None
 
 
-def id_to_string(identifier):
+def id_to_string(identifier: Any) -> str:
     return f"{identifier.connected_uid}.{identifier.position}.{identifier.uid}"
 
 
-def print_generic(settings, sensor_type, ident, factor, unit, *values):
+def print_generic(
+    settings: Mapping[str, Any],
+    sensor_type: str,
+    ident: Any,
+    factor: float,
+    unit: str,
+    *values: Any,
+) -> None:
     if ident.uid == settings["segment_display_uid"]:
         global segment_display_value, segment_display_unit
         segment_display_value = int(values[0] * factor)
@@ -71,8 +89,8 @@ def print_generic(settings, sensor_type, ident, factor, unit, *values):
     )
 
 
-def print_ambient_light(conn, settings, uid):
-    from tinkerforge.bricklet_ambient_light import (  # type: ignore[import-not-found]
+def print_ambient_light(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_ambient_light import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletAmbientLight,
     )
 
@@ -80,8 +98,8 @@ def print_ambient_light(conn, settings, uid):
     print_generic(settings, "ambient", br.get_identity(), 0.01, "L", br.get_illuminance())
 
 
-def print_ambient_light_v2(conn, settings, uid):
-    from tinkerforge.bricklet_ambient_light_v2 import (  # type: ignore[import-not-found]
+def print_ambient_light_v2(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_ambient_light_v2 import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletAmbientLightV2,
     )
 
@@ -89,8 +107,8 @@ def print_ambient_light_v2(conn, settings, uid):
     print_generic(settings, "ambient", br.get_identity(), 0.01, "L", br.get_illuminance())
 
 
-def print_temperature(conn, settings, uid):
-    from tinkerforge.bricklet_temperature import (  # type: ignore[import-not-found]
+def print_temperature(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_temperature import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletTemperature,
     )
 
@@ -100,8 +118,8 @@ def print_temperature(conn, settings, uid):
     )
 
 
-def print_temperature_ext(conn, settings, uid):
-    from tinkerforge.bricklet_ptc import (  # type: ignore[import-not-found]
+def print_temperature_ext(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_ptc import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletPTC,
     )
 
@@ -116,8 +134,8 @@ def print_temperature_ext(conn, settings, uid):
     )
 
 
-def print_humidity(conn, settings, uid):
-    from tinkerforge.bricklet_humidity import (  # type: ignore[import-not-found]
+def print_humidity(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_humidity import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletHumidity,
     )
 
@@ -125,8 +143,8 @@ def print_humidity(conn, settings, uid):
     print_generic(settings, "humidity", br.get_identity(), 0.1, "RH", br.get_humidity())
 
 
-def print_master(conn, settings, uid):
-    from tinkerforge.brick_master import (  # type: ignore[import-not-found]
+def print_master(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.brick_master import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickMaster,
     )
 
@@ -143,8 +161,8 @@ def print_master(conn, settings, uid):
     )
 
 
-def print_motion_detector(conn, settings, uid):
-    from tinkerforge.bricklet_motion_detector import (  # type: ignore[import-not-found]
+def print_motion_detector(conn: IPConnection, settings: Mapping[str, Any], uid: str) -> None:
+    from tinkerforge.bricklet_motion_detector import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletMotionDetector,
     )
 
@@ -152,7 +170,7 @@ def print_motion_detector(conn, settings, uid):
     print_generic(settings, "motion", br.get_identity(), 1.0, "", br.get_motion_detected())
 
 
-def display_on_segment(conn, settings, text):
+def display_on_segment(conn: IPConnection, settings: Mapping[str, Any], text: str) -> None:
     #        0x01
     #       ______
     #      |      |
@@ -181,7 +199,7 @@ def display_on_segment(conn, settings, text):
         "\N{DEGREE SIGN}": 0x63,
     }
 
-    from tinkerforge.bricklet_segment_display_4x7 import (  # type: ignore[import-not-found]
+    from tinkerforge.bricklet_segment_display_4x7 import (  # type: ignore[import-not-found]  # ruff: ignore[import-outside-top-level]
         BrickletSegmentDisplay4x7,
     )
 
@@ -199,43 +217,31 @@ def display_on_segment(conn, settings, text):
     br.set_segments(segments, settings["segment_display_brightness"], False)
 
 
-def init_device_handlers():
-    device_handlers = {}
-
-    # storing the dev_id is not necessary but may save a little time as otherwise the module
-    # needs to be imported just to find out this id. If the bricklet is present the module
-    # gets imported anyway of course
-    for dev_id, module_name, clazz, handler in [
-        (13, "brick_master", "BrickMaster", print_master),
-        (21, "bricklet_ambient_light", "BrickletAmbientLight", print_ambient_light),
-        (259, "bricklet_ambient_light_v2", "BrickletAmbientLightV2", print_ambient_light_v2),
-        (216, "bricklet_temperature", "BrickletTemperature", print_temperature),
-        (226, "bricklet_ptc", "BrickletPTC", print_temperature_ext),
-        (27, "bricklet_humidity", "BrickletHumidity", print_humidity),
-        (233, "bricklet_motion_detector", "BrickletMotionDetector", print_motion_detector),
-    ]:
-        if dev_id is not None:
-            device_handlers[dev_id] = handler
-        else:
-            module = __import__("tinkerforge." + module_name)
-            sub_module = module.__dict__[module_name]
-            device_handlers[sub_module.__dict__[clazz].DEVICE_IDENTIFIER] = handler
-
-    return device_handlers
+# The keys are the DEVICE_IDENTIFIERs of the bricklet classes. Hard coding them saves
+# importing the modules just to find out the IDs.
+_DEVICE_HANDLERS: Final[Mapping[int, Callable[[IPConnection, Mapping[str, Any], str], None]]] = {
+    13: print_master,  # BrickMaster
+    21: print_ambient_light,  # BrickletAmbientLight
+    259: print_ambient_light_v2,  # BrickletAmbientLightV2
+    216: print_temperature,  # BrickletTemperature
+    226: print_temperature_ext,  # BrickletPTC
+    27: print_humidity,  # BrickletHumidity
+    233: print_motion_detector,  # BrickletMotionDetector
+}
 
 
 def enumerate_callback(
-    conn,
-    device_handlers,
-    settings,
-    uid,
-    connected_uid,
-    position,
-    hardware_version,
-    firmware_version,
-    device_identifier,
-    enumeration_type,
-):
+    conn: IPConnection,
+    device_handlers: Mapping[int, Callable[[IPConnection, Mapping[str, Any], str], None]],
+    settings: Mapping[str, Any],
+    uid: str,
+    connected_uid: str,  # noqa: ARG001
+    position: str,  # noqa: ARG001
+    hardware_version: tuple[int, int, int],  # noqa: ARG001
+    firmware_version: tuple[int, int, int],  # noqa: ARG001
+    device_identifier: int,
+    enumeration_type: int,  # noqa: ARG001
+) -> None:
     if device_identifier == 237:
         global segment_display
         segment_display = uid
@@ -243,21 +249,22 @@ def enumerate_callback(
         device_handlers[device_identifier](conn, settings, uid)
 
 
-def read_config():
+def read_config() -> dict[str, Any]:
     settings = DEFAULT_SETTINGS
     if (cfg_path := Path(os.getenv("MK_CONFDIR", "/etc/check_mk"), "tinkerforge.cfg")).is_file():
-        exec(cfg_path.read_text(), settings, settings)  # nosec B102 # BNS:aee528
+        exec(cfg_path.read_text(), settings, settings)  # noqa: S102
     return settings
 
 
-def main():
+def main() -> int | None:
     # host = "localhost"
     # port = 4223
     # segment_display_uid = "abc"         # uid of the sensor to display on the 7-segment display
     # segment_display_brightness = 2      # brightness of the 7-segment display (0-7)
 
     settings = read_config()
-    parser = OptionParser()
+    prog, description = __doc__.split("\n\n", maxsplit=1)
+    parser = OptionParser(prog=prog, description=description)
     parser.add_option(
         "--host",
         dest="host",
@@ -298,9 +305,7 @@ def main():
     }
 
     try:
-        from tinkerforge.ip_connection import (  # type: ignore[import-not-found]
-            IPConnection,
-        )
+        from tinkerforge.ip_connection import IPConnection  # ruff: ignore[import-outside-top-level]
     except ImportError:
         sys.stdout.write("<<<tinkerforge:sep(44)>>>\n")
         sys.stdout.write("master,0.0.0,tinkerforge api isn't installed\n")
@@ -313,23 +318,21 @@ def main():
         sys.stderr.write("%s\n" % e)
         return 1
 
-    device_handlers = init_device_handlers()
-
     try:
         sys.stdout.write("<<<tinkerforge:sep(44)>>>\n")
 
         def cb(
-            uid,
-            connected_uid,
-            position,
-            hardware_version,
-            firmware_version,
-            device_identifier,
-            enumeration_type,
-        ):
+            uid: str,
+            connected_uid: str,
+            position: str,
+            hardware_version: tuple[int, int, int],
+            firmware_version: tuple[int, int, int],
+            device_identifier: int,
+            enumeration_type: int,
+        ) -> None:
             enumerate_callback(
                 conn,
-                device_handlers,
+                _DEVICE_HANDLERS,
                 settings,
                 uid,
                 connected_uid,
@@ -357,3 +360,7 @@ def main():
     finally:
         conn.disconnect()
     return None
+
+
+if __name__ == "__main__":
+    main()

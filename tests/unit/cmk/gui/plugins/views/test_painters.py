@@ -3,34 +3,53 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
 import datetime
+import html
+import json
+import re
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import pytest
 import time_machine
+from werkzeug.test import create_environ
 
-import cmk.ccc.version as cmk_version
+from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
 from cmk.gui import sites
-from cmk.gui.config import active_config
-from cmk.gui.http import request
-from cmk.gui.logged_in import user
-from cmk.gui.painter.v0 import all_painters
-from cmk.gui.painter.v0.painters import _paint_custom_notes
+from cmk.gui.config import Config
+from cmk.gui.display_options import DisplayOptions
+from cmk.gui.http import Request, request, Response
+from cmk.gui.logged_in import LoggedInUser, user, UserDefaultConfig
+from cmk.gui.painter import PainterConfig, PainterContext
+from cmk.gui.painter.helpers import RenderLink
+from cmk.gui.painter.painters import _paint_custom_notes
+from cmk.gui.painter_options import PainterOptions
+from cmk.gui.theme import make_theme
 from cmk.gui.type_defs import ColumnSpec, Row
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.host_relations import (
+    dump_resolved_relations,
+    RELATIONS_CUSTOM_VARIABLE,
+    ResolvedRelation,
+)
 from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.view import View
 from cmk.gui.views.page_edit_view import painters_of_datasource
 from cmk.gui.visual_link import render_link_to_view
-from cmk.inventory.structured_data import deserialize_tree
-from cmk.utils import paths
-from cmk.utils.livestatus_helpers.testing import MockLiveStatusConnection
+from cmk.inventory.serialization import deserialize_tree
+from cmk.livestatus_client import SiteConfigurations
+from cmk.livestatus_client.testing import MockLiveStatusConnection
 from cmk.utils.paths import default_config_dir
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName
+from cmk.web.utils.request_cache import RequestCache
+from tests.testlib.unit.fake_site import no_site_configuration
 
 
 @pytest.fixture(name="live")
@@ -68,840 +87,9 @@ def fixture_livestatus_test_config(
     return live
 
 
-@pytest.mark.usefixtures("load_config")
-def test_registered_painters() -> None:
-    painters = all_painters(active_config.tags.tag_groups).keys()
-    expected_painters = [
-        "aggr_acknowledged",
-        "aggr_assumed_state",
-        "aggr_group",
-        "aggr_hosts",
-        "aggr_hosts_services",
-        "aggr_icons",
-        "aggr_in_downtime",
-        "aggr_name",
-        "aggr_output",
-        "aggr_real_state",
-        "aggr_state",
-        "aggr_state_num",
-        "aggr_treestate",
-        "aggr_treestate_boxed",
-        "aggr_treestate_frozen_diff",
-        "alert_stats_crit",
-        "alert_stats_ok",
-        "alert_stats_problem",
-        "alert_stats_unknown",
-        "alert_stats_warn",
-        "alias",
-        "check_manpage",
-        "comment_author",
-        "comment_comment",
-        "comment_entry_type",
-        "comment_expires",
-        "comment_id",
-        "comment_time",
-        "comment_what",
-        "crash_exception",
-        "crash_ident",
-        "crash_time",
-        "crash_type",
-        "crash_source",
-        "crash_version",
-        "downtime_author",
-        "downtime_comment",
-        "downtime_duration",
-        "downtime_end_time",
-        "downtime_entry_time",
-        "downtime_fixed",
-        "downtime_id",
-        "downtime_origin",
-        "downtime_start_time",
-        "downtime_type",
-        "downtime_what",
-        "event_application",
-        "event_comment",
-        "event_contact",
-        "event_contact_groups",
-        "event_count",
-        "event_effective_contact_groups",
-        "event_facility",
-        "event_first",
-        "event_history_icons",
-        "event_host",
-        "event_host_in_downtime",
-        "event_icons",
-        "event_id",
-        "event_ipaddress",
-        "event_last",
-        "event_match_groups",
-        "event_owner",
-        "event_phase",
-        "event_pid",
-        "event_priority",
-        "event_rule_id",
-        "event_sl",
-        "event_state",
-        "event_text",
-        "hg_alias",
-        "hg_name",
-        "hg_num_hosts_down",
-        "hg_num_hosts_pending",
-        "hg_num_hosts_unreach",
-        "hg_num_hosts_up",
-        "hg_num_services",
-        "hg_num_services_crit",
-        "hg_num_services_ok",
-        "hg_num_services_pending",
-        "hg_num_services_unknown",
-        "hg_num_services_warn",
-        "history_addinfo",
-        "history_line",
-        "history_time",
-        "history_what",
-        "history_what_explained",
-        "history_who",
-        "host",
-        "host_acknowledged",
-        "host_address",
-        "host_address_families",
-        "host_address_family",
-        "host_addresses",
-        "host_addresses_additional",
-        "host_attempt",
-        "host_black",
-        "host_check_age",
-        "host_check_command",
-        "host_check_command_expanded",
-        "host_check_duration",
-        "host_check_interval",
-        "host_check_latency",
-        "host_check_type",
-        "host_childs",
-        "host_comments",
-        "host_contact_groups",
-        "host_contacts",
-        "host_custom_notes",
-        "host_custom_variable",
-        "host_custom_vars",
-        "host_docker_node",
-        "host_filename",
-        "host_flapping",
-        "host_graphs",
-        "host_group_memberlist",
-        "host_icons",
-        "host_in_downtime",
-        "host_in_notifper",
-        "host_ipv4_address",
-        "host_ipv6_address",
-        "host_is_active",
-        "host_is_stale",
-        "host_kubernetes_cluster",
-        "host_kubernetes_daemonset",
-        "host_kubernetes_deployment",
-        "host_kubernetes_namespace",
-        "host_kubernetes_node",
-        "host_kubernetes_statefulset",
-        "host_labels",
-        "host_last_notification",
-        "host_next_check",
-        "host_next_notification",
-        "host_normal_interval",
-        "host_notes_url",
-        "host_notification_number",
-        "host_notification_postponement_reason",
-        "host_notifications_enabled",
-        "host_notifper",
-        "host_parents",
-        "host_perf_data",
-        "host_plugin_output",
-        "host_pnpgraph",
-        "host_retry_interval",
-        "host_servicelevel",
-        "host_services",
-        "host_specific_metric",
-        "host_staleness",
-        "host_state",
-        "host_state_age",
-        "host_state_onechar",
-        "host_tag_address_family",
-        "host_tag_agent",
-        "host_tag_piggyback",
-        "host_tag_snmp_ds",
-        "host_tags",
-        "host_tags_with_titles",
-        "host_with_state",
-        "hostgroup_hosts",
-        "inv",
-        "inv_hardware",
-        "inv_hardware_chassis",
-        "inv_hardware_components",
-        "inv_hardware_components_backplanes",
-        "inv_hardware_components_chassis",
-        "inv_hardware_components_containers",
-        "inv_hardware_components_fans",
-        "inv_hardware_components_modules",
-        "inv_hardware_components_others",
-        "inv_hardware_components_psus",
-        "inv_hardware_components_sensors",
-        "inv_hardware_components_stacks",
-        "inv_hardware_components_unknowns",
-        "inv_hardware_cpu",
-        "inv_hardware_cpu_arch",
-        "inv_hardware_cpu_bus_speed_canonical",
-        "inv_hardware_cpu_cache_size_canonical",
-        "inv_hardware_cpu_cores",
-        "inv_hardware_cpu_cores_per_cpu",
-        "inv_hardware_cpu_cpu_max_capa",
-        "inv_hardware_cpu_cpus",
-        "inv_hardware_cpu_entitlement",
-        "inv_hardware_cpu_implementation_mode",
-        "inv_hardware_cpu_logical_cpus",
-        "inv_hardware_cpu_max_speed_canonical",
-        "inv_hardware_cpu_model",
-        "inv_hardware_cpu_nodes",
-        "inv_hardware_cpu_sharing_mode",
-        "inv_hardware_cpu_smt_threads",
-        "inv_hardware_cpu_threads",
-        "inv_hardware_cpu_threads_per_cpu",
-        "inv_hardware_cpu_type",
-        "inv_hardware_cpu_voltage",
-        "inv_hardware_firmware",
-        "inv_hardware_firmware_redfish",
-        "inv_hardware_memory",
-        "inv_hardware_memory_arrays",
-        "inv_hardware_memory_arrays_devices",
-        "inv_hardware_memory_total_ram_usable_canonical",
-        "inv_hardware_memory_total_swap_canonical",
-        "inv_hardware_memory_total_vmalloc_canonical",
-        "inv_hardware_nwadapter",
-        "inv_hardware_storage",
-        "inv_hardware_storage_controller",
-        "inv_hardware_storage_controller_version",
-        "inv_hardware_storage_disks",
-        "inv_hardware_storage_disks_size",
-        "inv_hardware_system",
-        "inv_hardware_system_device_number",
-        "inv_hardware_system_description",
-        "inv_hardware_system_expresscode",
-        "inv_hardware_system_mac_address",
-        "inv_hardware_system_manufacturer",
-        "inv_hardware_system_model",
-        "inv_hardware_system_model_name",
-        "inv_hardware_system_node_name",
-        "inv_hardware_system_nodes",
-        "inv_hardware_system_partition_name",
-        "inv_hardware_system_pki_appliance_version",
-        "inv_hardware_system_product",
-        "inv_hardware_system_serial",
-        "inv_hardware_system_serial_number",
-        "inv_hardware_system_type",
-        "inv_hardware_system_software_version",
-        "inv_hardware_system_license_key_list",
-        "inv_hardware_uploaded_files",
-        "inv_hardware_uploaded_files_call_progress_tones",
-        "inv_hardware_video",
-        "inv_hardware_volumes",
-        "inv_hardware_volumes_physical_volumes",
-        "inv_networking",
-        "inv_networking_addresses",
-        "inv_networking_available_ethernet_ports",
-        "inv_networking_interfaces",
-        "inv_networking_hostname",
-        "inv_networking_kube",
-        "inv_networking_routes",
-        "inv_networking_sip_interfaces",
-        "inv_networking_total_ethernet_ports",
-        "inv_networking_total_interfaces",
-        "inv_networking_tunnels",
-        "inv_networking_wlan",
-        "inv_networking_wlan_controller",
-        "inv_networking_wlan_controller_accesspoints",
-        "inv_software",
-        "inv_software_applications",
-        "inv_software_applications_azure",
-        "inv_software_applications_azure_application_gateways",
-        "inv_software_applications_azure_application_gateways_rules",
-        "inv_software_applications_azure_application_gateways_rules_backends",
-        "inv_software_applications_azure_application_gateways_rules_listeners",
-        "inv_software_applications_azure_application_gateways_rules_listeners_private_ips",
-        "inv_software_applications_azure_application_gateways_rules_listeners_public_ips",
-        "inv_software_applications_azure_load_balancers",
-        "inv_software_applications_azure_load_balancers_inbound_nat_rules",
-        "inv_software_applications_azure_load_balancers_inbound_nat_rules_backend_ip_configs",
-        "inv_software_applications_azure_load_balancers_inbound_nat_rules_private_ips",
-        "inv_software_applications_azure_load_balancers_inbound_nat_rules_public_ips",
-        "inv_software_applications_azure_load_balancers_outbound_rules",
-        "inv_software_applications_azure_load_balancers_outbound_rules_backend_pools",
-        "inv_software_applications_azure_load_balancers_outbound_rules_backend_pools_addresses",
-        "inv_software_applications_check_mk",
-        "inv_software_applications_check_mk_cluster",
-        "inv_software_applications_check_mk_cluster_is_cluster",
-        "inv_software_applications_check_mk_cluster_nodes",
-        "inv_software_applications_check_mk_num_hosts",
-        "inv_software_applications_check_mk_num_services",
-        "inv_software_applications_check_mk_sites",
-        "inv_software_applications_check_mk_versions",
-        "inv_software_applications_checkmk-agent",
-        "inv_software_applications_checkmk-agent_version",
-        "inv_software_applications_checkmk-agent_agentdirectory",
-        "inv_software_applications_checkmk-agent_datadirectory",
-        "inv_software_applications_checkmk-agent_spooldirectory",
-        "inv_software_applications_checkmk-agent_pluginsdirectory",
-        "inv_software_applications_checkmk-agent_localdirectory",
-        "inv_software_applications_checkmk-agent_agentcontroller",
-        "inv_software_applications_checkmk-agent_local_checks",
-        "inv_software_applications_checkmk-agent_plugins",
-        "inv_software_applications_citrix",
-        "inv_software_applications_citrix_controller",
-        "inv_software_applications_citrix_controller_controller_version",
-        "inv_software_applications_citrix_vm",
-        "inv_software_applications_citrix_vm_agent_version",
-        "inv_software_applications_citrix_vm_catalog",
-        "inv_software_applications_citrix_vm_desktop_group_name",
-        "inv_software_applications_docker",
-        "inv_software_applications_docker_container",
-        "inv_software_applications_docker_container_networks",
-        "inv_software_applications_docker_container_node_name",
-        "inv_software_applications_docker_container_ports",
-        "inv_software_applications_docker_containers",
-        "inv_software_applications_docker_images",
-        "inv_software_applications_docker_networks",
-        "inv_software_applications_docker_networks_containers",
-        "inv_software_applications_docker_node_labels",
-        "inv_software_applications_docker_num_containers_paused",
-        "inv_software_applications_docker_num_containers_running",
-        "inv_software_applications_docker_num_containers_stopped",
-        "inv_software_applications_docker_num_containers_total",
-        "inv_software_applications_docker_num_images",
-        "inv_software_applications_docker_registry",
-        "inv_software_applications_docker_swarm_manager",
-        "inv_software_applications_docker_swarm_node_id",
-        "inv_software_applications_docker_swarm_state",
-        "inv_software_applications_docker_version",
-        "inv_software_applications_fortinet",
-        "inv_software_applications_fortinet_fortigate_high_availability",
-        "inv_software_applications_fortinet_fortisandbox",
-        "inv_software_applications_fritz",
-        "inv_software_applications_fritz_auto_disconnect_time",
-        "inv_software_applications_fritz_dns_server_1",
-        "inv_software_applications_fritz_dns_server_2",
-        "inv_software_applications_fritz_link_type",
-        "inv_software_applications_fritz_upnp_config_enabled",
-        "inv_software_applications_fritz_voip_dns_server_1",
-        "inv_software_applications_fritz_voip_dns_server_2",
-        "inv_software_applications_fritz_wan_access_type",
-        "inv_software_applications_ibm_mq",
-        "inv_software_applications_ibm_mq_channels",
-        "inv_software_applications_ibm_mq_managers",
-        "inv_software_applications_ibm_mq_queues",
-        "inv_software_applications_mobileiron",
-        "inv_software_applications_mobileiron_partition_name",
-        "inv_software_applications_mobileiron_registration_state",
-        "inv_software_applications_kube",
-        "inv_software_applications_kube_metadata",
-        "inv_software_applications_kube_metadata_name",
-        "inv_software_applications_kube_metadata_namespace",
-        "inv_software_applications_kube_metadata_object",
-        "inv_software_applications_kube_cluster",
-        "inv_software_applications_kube_cluster_version",
-        "inv_software_applications_kube_containers",
-        "inv_software_applications_kube_daemonset",
-        "inv_software_applications_kube_daemonset_match_expressions",
-        "inv_software_applications_kube_daemonset_match_labels",
-        "inv_software_applications_kube_daemonset_strategy",
-        "inv_software_applications_kube_statefulset",
-        "inv_software_applications_kube_statefulset_strategy",
-        "inv_software_applications_kube_statefulset_match_expressions",
-        "inv_software_applications_kube_statefulset_match_labels",
-        "inv_software_applications_kube_deployment",
-        "inv_software_applications_kube_deployment_strategy",
-        "inv_software_applications_kube_deployment_match_labels",
-        "inv_software_applications_kube_deployment_match_expressions",
-        "inv_software_applications_kube_labels",
-        "inv_software_applications_kube_node",
-        "inv_software_applications_kube_node_architecture",
-        "inv_software_applications_kube_node_container_runtime_version",
-        "inv_software_applications_kube_node_kernel_version",
-        "inv_software_applications_kube_node_kube_proxy_version",
-        "inv_software_applications_kube_node_kubelet_version",
-        "inv_software_applications_kube_node_operating_system",
-        "inv_software_applications_kube_node_os_image",
-        "inv_software_applications_kube_pod",
-        "inv_software_applications_kube_pod_dns_policy",
-        "inv_software_applications_kube_pod_host_ip",
-        "inv_software_applications_kube_pod_host_network",
-        "inv_software_applications_kube_pod_node",
-        "inv_software_applications_kube_pod_pod_ip",
-        "inv_software_applications_kube_pod_qos_class",
-        "inv_software_applications_mssql",
-        "inv_software_applications_mssql_instances",
-        "inv_software_applications_oracle",
-        "inv_software_applications_oracle_dataguard_stats",
-        "inv_software_applications_oracle_instance",
-        "inv_software_applications_oracle_pga",
-        "inv_software_applications_oracle_recovery_area",
-        "inv_software_applications_oracle_sga",
-        "inv_software_applications_oracle_systemparameter",
-        "inv_software_applications_oracle_tablespaces",
-        "inv_software_applications_podman",
-        "inv_software_applications_podman_container",
-        "inv_software_applications_podman_container_hostname",
-        "inv_software_applications_podman_container_labels",
-        "inv_software_applications_podman_container_pod",
-        "inv_software_applications_podman_containers",
-        "inv_software_applications_podman_containers_exited",
-        "inv_software_applications_podman_containers_paused",
-        "inv_software_applications_podman_containers_running",
-        "inv_software_applications_podman_containers_stopped",
-        "inv_software_applications_podman_images",
-        "inv_software_applications_podman_images_num",
-        "inv_software_applications_podman_mode",
-        "inv_software_applications_podman_network",
-        "inv_software_applications_podman_network_gateway",
-        "inv_software_applications_podman_network_ip_address",
-        "inv_software_applications_podman_network_mac_address",
-        "inv_software_applications_podman_registry",
-        "inv_software_applications_podman_version",
-        "inv_software_applications_synthetic_monitoring",
-        "inv_software_applications_synthetic_monitoring_plans",
-        "inv_software_applications_synthetic_monitoring_tests",
-        "inv_software_applications_vmwareesx",
-        "inv_software_bios",
-        "inv_software_bios_date",
-        "inv_software_bios_vendor",
-        "inv_software_bios_version",
-        "inv_software_configuration",
-        "inv_software_configuration_organisation",
-        "inv_software_configuration_organisation_address",
-        "inv_software_configuration_organisation_network_id",
-        "inv_software_configuration_organisation_organisation_id",
-        "inv_software_configuration_organisation_organisation_name",
-        "inv_software_configuration_snmp_info",
-        "inv_software_configuration_snmp_info_contact",
-        "inv_software_configuration_snmp_info_location",
-        "inv_software_configuration_snmp_info_name",
-        "inv_software_firmware",
-        "inv_software_firmware_platform_level",
-        "inv_software_firmware_vendor",
-        "inv_software_firmware_version",
-        "inv_software_kernel_config",
-        "inv_software_os",
-        "inv_software_os_arch",
-        "inv_software_os_build",
-        "inv_software_os_install_date",
-        "inv_software_os_kernel_version",
-        "inv_software_os_name",
-        "inv_software_os_service_pack",
-        "inv_software_os_service_packs",
-        "inv_software_os_type",
-        "inv_software_os_vendor",
-        "inv_software_os_version",
-        "inv_software_packages",
-        "invbackplane_description",
-        "invbackplane_index",
-        "invbackplane_location",
-        "invbackplane_manufacturer",
-        "invbackplane_model",
-        "invbackplane_name",
-        "invbackplane_serial",
-        "invbackplane_software",
-        "invchassis_description",
-        "invchassis_index",
-        "invchassis_location",
-        "invchassis_manufacturer",
-        "invchassis_model",
-        "invchassis_name",
-        "invchassis_serial",
-        "invchassis_software",
-        "invcmksites_apache",
-        "invcmksites_autostart",
-        "invcmksites_check_helper_usage",
-        "invcmksites_check_mk_helper_usage",
-        "invcmksites_checker_helper_usage",
-        "invcmksites_cmc",
-        "invcmksites_crontab",
-        "invcmksites_dcd",
-        "invcmksites_fetcher_helper_usage",
-        "invcmksites_liveproxyd",
-        "invcmksites_livestatus_usage",
-        "invcmksites_mkeventd",
-        "invcmksites_mknotifyd",
-        "invcmksites_nagios",
-        "invcmksites_npcd",
-        "invcmksites_num_hosts",
-        "invcmksites_num_services",
-        "invcmksites_rrdcached",
-        "invcmksites_site",
-        "invcmksites_stunnel",
-        "invcmksites_used_version",
-        "invcmksites_xinetd",
-        "invcmkversions_demo",
-        "invcmkversions_edition",
-        "invcmkversions_num_sites",
-        "invcmkversions_number",
-        "invcmkversions_version",
-        "invcontainer_description",
-        "invcontainer_index",
-        "invcontainer_location",
-        "invcontainer_manufacturer",
-        "invcontainer_model",
-        "invcontainer_name",
-        "invcontainer_serial",
-        "invcontainer_software",
-        "invdockercontainers_creation",
-        "invdockercontainers_id",
-        "invdockercontainers_image",
-        "invdockercontainers_labels",
-        "invdockercontainers_name",
-        "invdockercontainers_status",
-        "invdockerimages_amount_containers",
-        "invdockerimages_creation",
-        "invdockerimages_id",
-        "invdockerimages_labels",
-        "invdockerimages_repodigests",
-        "invdockerimages_repotags",
-        "invdockerimages_size",
-        "inventory_tree",
-        "invfan_description",
-        "invfan_index",
-        "invfan_location",
-        "invfan_manufacturer",
-        "invfan_model",
-        "invfan_name",
-        "invfan_serial",
-        "invfan_software",
-        "invfirmwareredfish_component",
-        "invfirmwareredfish_description",
-        "invfirmwareredfish_location",
-        "invfirmwareredfish_updateable",
-        "invfirmwareredfish_version",
-        "invhist_changed",
-        "invhist_delta",
-        "invhist_new",
-        "invhist_removed",
-        "invhist_time",
-        "invibmmqchannels_monchl",
-        "invibmmqchannels_name",
-        "invibmmqchannels_qmgr",
-        "invibmmqchannels_status",
-        "invibmmqchannels_type",
-        "invibmmqmanagers_ha",
-        "invibmmqmanagers_instname",
-        "invibmmqmanagers_instver",
-        "invibmmqmanagers_name",
-        "invibmmqmanagers_standby",
-        "invibmmqmanagers_status",
-        "invibmmqqueues_altered",
-        "invibmmqqueues_created",
-        "invibmmqqueues_maxdepth",
-        "invibmmqqueues_maxmsgl",
-        "invibmmqqueues_monq",
-        "invibmmqqueues_name",
-        "invibmmqqueues_qmgr",
-        "invinterface_admin_status",
-        "invinterface_alias",
-        "invinterface_available",
-        "invinterface_description",
-        "invinterface_index",
-        "invinterface_last_change",
-        "invinterface_oper_status",
-        "invinterface_phys_address",
-        "invinterface_port_type",
-        "invinterface_speed",
-        "invinterface_vlans",
-        "invinterface_vlantype",
-        "invkernelconfig_name",
-        "invkernelconfig_value",
-        "invmodule_bootloader",
-        "invmodule_description",
-        "invmodule_firmware",
-        "invmodule_ha_status",
-        "invmodule_index",
-        "invmodule_license_key_list",
-        "invmodule_location",
-        "invmodule_manufacturer",
-        "invmodule_model",
-        "invmodule_name",
-        "invmodule_serial",
-        "invmodule_software",
-        "invmodule_software_version",
-        "invmodule_type",
-        "invoradataguardstats_db_unique",
-        "invoradataguardstats_role",
-        "invoradataguardstats_sid",
-        "invoradataguardstats_switchover",
-        "invorainstance_db_creation_time",
-        "invorainstance_db_uptime",
-        "invorainstance_logins",
-        "invorainstance_logmode",
-        "invorainstance_openmode",
-        "invorainstance_pname",
-        "invorainstance_sid",
-        "invorainstance_version",
-        "invorapga_aggregate_pga_auto_target",
-        "invorapga_aggregate_pga_target_parameter",
-        "invorapga_bytes_processed",
-        "invorapga_extra_bytes_read_written",
-        "invorapga_global_memory_bound",
-        "invorapga_maximum_pga_allocated",
-        "invorapga_maximum_pga_used_for_auto_workareas",
-        "invorapga_maximum_pga_used_for_manual_workareas",
-        "invorapga_sid",
-        "invorapga_total_freeable_pga_memory",
-        "invorapga_total_pga_allocated",
-        "invorapga_total_pga_inuse",
-        "invorapga_total_pga_used_for_auto_workareas",
-        "invorapga_total_pga_used_for_manual_workareas",
-        "invorarecoveryarea_flashback",
-        "invorarecoveryarea_sid",
-        "invorasga_buf_cache_size",
-        "invorasga_data_trans_cache_size",
-        "invorasga_fixed_size",
-        "invorasga_free_mem_avail",
-        "invorasga_granule_size",
-        "invorasga_in_mem_area_size",
-        "invorasga_java_pool_size",
-        "invorasga_large_pool_size",
-        "invorasga_max_size",
-        "invorasga_redo_buffer",
-        "invorasga_shared_io_pool_size",
-        "invorasga_shared_pool_size",
-        "invorasga_sid",
-        "invorasga_start_oh_shared_pool",
-        "invorasga_streams_pool_size",
-        "invorasystemparameter_isdefault",
-        "invorasystemparameter_name",
-        "invorasystemparameter_sid",
-        "invorasystemparameter_value",
-        "invoratablespace_autoextensible",
-        "invoratablespace_current_size",
-        "invoratablespace_free_space",
-        "invoratablespace_increment_size",
-        "invoratablespace_max_size",
-        "invoratablespace_name",
-        "invoratablespace_num_increments",
-        "invoratablespace_sid",
-        "invoratablespace_type",
-        "invoratablespace_used_size",
-        "invoratablespace_version",
-        "invother_description",
-        "invother_index",
-        "invother_location",
-        "invother_manufacturer",
-        "invother_model",
-        "invother_name",
-        "invother_serial",
-        "invother_software",
-        "invpsu_description",
-        "invpsu_index",
-        "invpsu_location",
-        "invpsu_manufacturer",
-        "invpsu_model",
-        "invpsu_name",
-        "invpsu_serial",
-        "invpsu_software",
-        "invsensor_description",
-        "invsensor_index",
-        "invsensor_location",
-        "invsensor_manufacturer",
-        "invsensor_model",
-        "invsensor_name",
-        "invsensor_serial",
-        "invsensor_software",
-        "invstack_description",
-        "invstack_index",
-        "invstack_location",
-        "invstack_manufacturer",
-        "invstack_model",
-        "invstack_name",
-        "invstack_serial",
-        "invstack_software",
-        "invswpac_arch",
-        "invswpac_install_date",
-        "invswpac_name",
-        "invswpac_package_type",
-        "invswpac_package_version",
-        "invswpac_path",
-        "invswpac_size",
-        "invswpac_summary",
-        "invswpac_vendor",
-        "invswpac_version",
-        "invsyntheticmonitoringtests_application",
-        "invsyntheticmonitoringtests_bottom_level_suite_name",
-        "invsyntheticmonitoringtests_plan_id",
-        "invsyntheticmonitoringtests_suite_name",
-        "invsyntheticmonitoringtests_test_item",
-        "invsyntheticmonitoringtests_test_name",
-        "invsyntheticmonitoringtests_top_level_suite_name",
-        "invsyntheticmonitoringtests_variant",
-        "invsyntheticmonitoringplans_application",
-        "invsyntheticmonitoringplans_plan_id",
-        "invsyntheticmonitoringplans_suite_name",
-        "invsyntheticmonitoringplans_variant",
-        "invtunnels_index",
-        "invtunnels_linkpriority",
-        "invtunnels_peerip",
-        "invtunnels_peername",
-        "invtunnels_sourceip",
-        "invtunnels_tunnelinterface",
-        "invunknown_description",
-        "invunknown_index",
-        "invunknown_location",
-        "invunknown_manufacturer",
-        "invunknown_model",
-        "invunknown_name",
-        "invunknown_serial",
-        "invunknown_software",
-        "log_attempt",
-        "log_command",
-        "log_comment",
-        "log_contact_name",
-        "log_date",
-        "log_details_history",
-        "log_icon",
-        "log_lineno",
-        "log_message",
-        "log_options",
-        "log_plugin_output",
-        "log_state",
-        "log_state_info",
-        "log_state_type",
-        "log_time",
-        "log_type",
-        "log_what",
-        "num_problems",
-        "num_services",
-        "num_services_crit",
-        "num_services_ok",
-        "num_services_pending",
-        "num_services_unknown",
-        "num_services_warn",
-        "perfometer",
-        "service_custom_variable",
-        "service_description",
-        "service_discovery_check",
-        "service_discovery_service",
-        "service_discovery_state",
-        "service_display_name",
-        "service_graphs",
-        "service_icons",
-        "service_labels",
-        "service_specific_metric",
-        "service_state",
-        "service_tags",
-        "service_tags_with_titles",
-        "sg_alias",
-        "sg_name",
-        "sg_num_services",
-        "sg_num_services_crit",
-        "sg_num_services_ok",
-        "sg_num_services_pending",
-        "sg_num_services_unknown",
-        "sg_num_services_warn",
-        "sg_services",
-        "site_icon",
-        "sitealias",
-        "sitename_plain",
-        "svc_acknowledged",
-        "svc_attempt",
-        "svc_check_age",
-        "svc_check_cache_info",
-        "svc_check_command",
-        "svc_check_command_expanded",
-        "svc_check_duration",
-        "svc_check_interval",
-        "svc_check_latency",
-        "svc_check_period",
-        "svc_check_type",
-        "svc_comments",
-        "svc_contact_groups",
-        "svc_contacts",
-        "svc_custom_notes",
-        "svc_custom_vars",
-        "svc_flapping",
-        "svc_group_memberlist",
-        "svc_in_downtime",
-        "svc_in_notifper",
-        "svc_is_active",
-        "svc_is_stale",
-        "svc_last_notification",
-        "svc_last_time_ok",
-        "svc_long_plugin_output",
-        "svc_metrics",
-        "svc_next_check",
-        "svc_next_notification",
-        "svc_normal_interval",
-        "svc_notes_url",
-        "svc_notification_number",
-        "svc_notification_postponement_reason",
-        "svc_notifications_enabled",
-        "svc_notifper",
-        "svc_perf_data",
-        "svc_perf_val01",
-        "svc_perf_val02",
-        "svc_perf_val03",
-        "svc_perf_val04",
-        "svc_perf_val05",
-        "svc_perf_val06",
-        "svc_perf_val07",
-        "svc_perf_val08",
-        "svc_perf_val09",
-        "svc_perf_val10",
-        "svc_plugin_output",
-        "svc_pnpgraph",
-        "svc_retry_interval",
-        "svc_servicelevel",
-        "svc_staleness",
-        "svc_state_age",
-        "wato_folder_abs",
-        "wato_folder_plain",
-        "wato_folder_rel",
-    ]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected_painters += [
-            "svc_metrics_forecast",
-            "svc_metrics_hist",
-            "sla_fixed",
-            "sla_specific",
-            "ntop_host_details",
-            "ntop_ports",
-            "ntop_protocol_breakdown",
-            "ntop_top_peers",
-            "deployment_downloaded_hash",
-            "deployment_icons",
-            "deployment_installed_hash",
-            "deployment_last_contact",
-            "deployment_last_download",
-            "deployment_last_error",
-            "deployment_target_hash",
-            "downtime_recurring",
-        ]
-
-    if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
-        expected_painters += [
-            "host_customer",
-            "customer_id",
-            "customer_name",
-            "customer_num_hosts",
-            "customer_num_hosts_down",
-            "customer_num_hosts_pending",
-            "customer_num_hosts_unreach",
-            "customer_num_hosts_up",
-            "customer_num_services",
-            "customer_num_services_crit",
-            "customer_num_services_ok",
-            "customer_num_services_pending",
-            "customer_num_services_unknown",
-            "customer_num_services_warn",
-        ]
-
-    assert set(painters) == set(expected_painters)
-
-
 @pytest.fixture(name="service_painter_idents")
 def fixture_service_painter_names() -> list[str]:
-    return sorted(list(painters_of_datasource("services", UserPermissions({}, {}, {}, [])).keys()))
+    return sorted(painters_of_datasource("services").keys())
 
 
 @pytest.mark.usefixtures("request_context", "patch_theme")
@@ -919,18 +107,184 @@ def test_service_painters(
             _test_painter(painter_ident, live)
 
 
-def _test_painter(painter_ident: str, live: MockLiveStatusConnection) -> None:
-    _set_expected_queries(painter_ident, live)
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_host_custom_attributes_leave_out_the_host_relations() -> None:
+    """The relations have a column of their own, which only names hosts the user may see."""
+    (cell,) = _view_of(ColumnSpec(name="host_custom_vars"), "hosts").row_cells
+    relations = dump_resolved_relations(
+        [ResolvedRelation(kind="management", direction="parent", host="hidden-board", site="s")]
+    )
+    row = {"host_custom_variables": {"OWNER": "team-a", RELATIONS_CUSTOM_VARIABLE: relations}}
 
-    name, params = _painter_name_spec(painter_ident)
+    _tdclass, content = cell.render(
+        row,
+        partial(render_link_to_view, request=request, user_permissions=_NO_PERMISSIONS),
+        user,
+    )
 
-    view = View(
+    assert "team-a" in str(content)
+    assert "hidden-board" not in str(content)
+    assert "hidden-board" not in str(cell.render_for_csv_export(row, user))
+    assert "hidden-board" not in str(cell.render_for_json_export(row, user))
+    assert "hidden-board" not in str(cell.painter().group_by(row, cell, cell.painter_context()))
+
+
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_host_docker_node_groups_containers_by_their_node(live: MockLiveStatusConnection) -> None:
+    groups = _docker_node_groups(
+        live,
+        {
+            "web": "Container running on node node1",
+            "db": "Container running on node node1",
+            "cache": "Container running on node node2",
+        },
+    )
+
+    assert groups["web"] == groups["db"] != groups["cache"]
+
+
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_host_docker_node_ignores_what_follows_the_node_in_the_status_output(
+    live: MockLiveStatusConnection,
+) -> None:
+    groups = _docker_node_groups(
+        live,
+        {
+            "broken": "Container exited on node node1(!!), Error: OCI runtime failed(!!)",
+            "duplicate": "Found data from multiple Docker nodes - see service details for more"
+            " information",
+        },
+    )
+
+    assert groups == {"broken": "node1", "duplicate": ""}
+
+
+def _docker_node_groups(
+    live: MockLiveStatusConnection, status_outputs: dict[str, str]
+) -> dict[str, object]:
+    live.add_table(
+        "services",
+        [
+            {
+                "host_name": host_name,
+                "check_command": "check_mk-docker_container_status",
+                "service_plugin_output": output,
+            }
+            for host_name, output in status_outputs.items()
+        ],
+    )
+    live.expect_query(
+        "GET services\nColumns: host_name service_plugin_output\n"
+        "Filter: check_command = check_mk-docker_container_status"
+    )
+    (cell,) = _view_of(ColumnSpec(name="host_docker_node"), "hosts").row_cells
+    painter = cell.painter()
+    assert painter.row_extender is not None
+    # Each container runs another image, so the labels differ from row to row.
+    rows: Sequence[Row] = [
+        {
+            "host_name": host_name,
+            "host_labels": {"cmk/docker_object": "container", "cmk/docker_image": host_name},
+        }
+        for host_name in status_outputs
+    ]
+    with live(expect_status_query=False):
+        rows = painter.row_extender(rows)
+    return {row["host_name"]: painter.group_by(row, cell, cell.painter_context()) for row in rows}
+
+
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_svc_pnpgraph_embeds_a_graph_for_a_service_with_metrics(
+    live: MockLiveStatusConnection,
+) -> None:
+    assert _embedded_service_graphs(live, perf_data="x=5", metrics=["x"])
+
+
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_svc_pnpgraph_embeds_no_graph_for_a_service_without_perfdata(
+    live: MockLiveStatusConnection,
+) -> None:
+    # Also holds if the painter leaves out the empty graph group altogether.
+    assert _embedded_service_graphs(live, perf_data="", metrics=[]) == []
+
+
+def _embedded_service_graphs(
+    live: MockLiveStatusConnection, *, perf_data: str, metrics: list[str]
+) -> list[object]:
+    """The graphs of every ``cmk-graph-group`` element the service graphs cell renders."""
+    # The engine resolves the metric names with this query, the painter reads the row.
+    live.add_table(
+        "services",
+        [
+            {
+                "host_name": "abc",
+                "description": "Interface 3",
+                "perf_data": perf_data,
+                "metrics": metrics,
+                "check_command": "check_mk-foo",
+            }
+        ],
+    )
+    live.expect_query(
+        "GET services\nColumns: host_name description perf_data metrics check_command\n"
+        "Filter: host_name = abc\nFilter: description = Interface 3\nAnd: 2"
+    )
+    row = {
+        **_service_row(),
+        "service_perf_data": perf_data,
+        "service_metrics": metrics,
+        "service_check_command": "check_mk-foo",
+    }
+    (cell,) = _view_of(ColumnSpec(name="svc_pnpgraph"), "services").row_cells
+
+    with live(expect_status_query=False):
+        _tdclass, content = cell.render(
+            row,
+            partial(render_link_to_view, request=request, user_permissions=_NO_PERMISSIONS),
+            user,
+        )
+
+    return [
+        *json.loads(html.unescape(match.group(1)))["graphs"]
+        for match in re.finditer(r'<cmk-graph-group data="([^"]*)"', str(content))
+    ]
+
+
+_NO_PERMISSIONS = UserPermissions({}, {}, {}, [])
+
+
+def _painter_context_of_the_fake_site() -> PainterContext:
+    painter_request = Request(create_environ())
+    return PainterContext(
+        config=PainterConfig.from_config(
+            Config(sites=SiteConfigurations({SiteId("NO_SITE"): no_site_configuration()}))
+        ),
+        request=painter_request,
+        painter_options=PainterOptions(
+            Config(),
+            painter_request,
+            LoggedInUser(
+                None,
+                _NO_PERMISSIONS,
+                defaults=UserDefaultConfig(
+                    users={}, default_language="en", default_show_mode="default"
+                ),
+            ),
+        ),
+        theme=make_theme(validate_choices=False),
+        url_renderer=RenderLink(painter_request, Response(), DisplayOptions()),
+        user_permissions=_NO_PERMISSIONS,
+    )
+
+
+def _view_of(column: ColumnSpec, datasource: str) -> View:
+    return View(
         view_name="",
         view_spec={
             "group_painters": [],
-            "painters": [ColumnSpec(name=name, parameters=params)],
+            "painters": [column],
             "sorters": [],
-            "datasource": "services",
+            "datasource": datasource,
             "browser_reload": 30,
             "column_headers": "pergroup",
             "description": "",
@@ -946,7 +300,7 @@ def _test_painter(painter_ident: str, live: MockLiveStatusConnection) -> None:
             "title": "Test view",
             "topic": "overview",
             "sort_index": 20,
-            "icon": "folder",
+            "icon": DynamicIconName("folder"),
             "user_sortable": True,
             "single_infos": [],
             "context": {},
@@ -957,12 +311,25 @@ def _test_painter(painter_ident: str, live: MockLiveStatusConnection) -> None:
             "main_menu_search_terms": [],
         },
         context={},
-        user_permissions=UserPermissions({}, {}, {}, []),
+        painter_context=_painter_context_of_the_fake_site(),
+        request_cache=RequestCache(Config()),
     )
+
+
+def _test_painter(painter_ident: str, live: MockLiveStatusConnection) -> None:
+    _set_expected_queries(painter_ident, live)
+
+    name, params = _painter_name_spec(painter_ident)
+
+    view = _view_of(ColumnSpec(name=name, parameters=params), "services")
 
     row = _service_row()
     for cell in view.row_cells:
-        _tdclass, content = cell.render(row, partial(render_link_to_view, request=request), user)
+        _tdclass, content = cell.render(
+            row,
+            partial(render_link_to_view, request=request, user_permissions=_NO_PERMISSIONS),
+            user,
+        )
         assert isinstance(content, str | HTML)
 
         if isinstance(content, str) and "<" in content:
@@ -1849,38 +1216,27 @@ def _painter_name_spec(painter_ident):
 
 
 def _set_expected_queries(painter_ident, live):
-    if painter_ident == "inv":
-        # TODO: Why is it querying twice?
+    if painter_ident in ("service_graphs", "svc_pnpgraph", "host_graphs", "host_pnpgraph"):
+        # Every graph painter renders through the engine, which resolves the metric names
+        # during the render. The row carries a service_description, so the host painters
+        # address the same service as the service ones.
         live.expect_query(
-            "GET hosts\nColumns: host_name\nLocaltime: 1523811000\nOutputFormat: json\nKeepAlive: on\nResponseHeader: fixed16"
+            "GET services\nColumns: host_name description perf_data metrics check_command\n"
+            "Filter: host_name = abc\nFilter: description = Interface 3\nAnd: 2"
         )
-        return
-    if painter_ident == "svc_long_plugin_output":
-        live.add_table(
-            "status",
-            [
-                {
-                    "max_long_output_size": 2000,
-                }
-            ],
-        )
-        live.expect_query(
-            "GET status\nColumns: max_long_output_size\nLocaltime: 1523811000\nOutputFormat: python3\nKeepAlive: on\nResponseHeader: fixed16",
-        )
-        return
 
 
-def _load_notes_into_files(notes_dirs: list[Path], notes: list[dict[str, Any]]) -> list[str]:
+def _load_notes_into_files(notes_dirs: list[Path], notes: list[dict[str, object]]) -> list[str]:
     expected_notes: list[str] = []
 
     for path in notes_dirs:
         path.mkdir(parents=True, exist_ok=True)
 
     for note in notes:
-        with open(note["file"], "w") as f:
-            f.write(note["content"])
+        with open(str(note["file"]), "w") as f:
+            f.write(str(note["content"]))
             if note["on_response"]:
-                expected_notes.append(note["content"])
+                expected_notes.append(str(note["content"]))
 
     return expected_notes
 
@@ -1946,14 +1302,17 @@ def test_paint_custom_notes(
     notes_file: Path,
     row: Row,
     notes: list[str],
-    request_context: None,
 ) -> None:
     notes_dir.mkdir(parents=True)
     with open(notes_file, "w") as f:
         f.write("<hr>".join(notes))
 
     assert notes_file.read_text() == str(
-        _paint_custom_notes(notes_type, row, config=active_config)[1]
+        _paint_custom_notes(
+            notes_type,
+            row,
+            site_configs=SiteConfigurations({SiteId("NO_SITE"): no_site_configuration()}),
+        )[1]
     )
 
 
@@ -2177,8 +1536,7 @@ def test_paint_custom_notes_file_inclusion_and_html_tags(
     host_name: str,
     service_name: str | None,
     notes_dirs: list[Path],
-    notes: list[dict[str, Any]],
-    request_context: None,
+    notes: list[dict[str, object]],
 ) -> None:
     expected_notes: list[str] = _load_notes_into_files(notes_dirs, notes)
 
@@ -2189,7 +1547,11 @@ def test_paint_custom_notes_file_inclusion_and_html_tags(
         "host_address": "127.0.0.1",
     }
 
-    displayed_custom_notes = _paint_custom_notes(object_type, row, config=active_config)[1]
+    displayed_custom_notes = _paint_custom_notes(
+        object_type,
+        row,
+        site_configs=SiteConfigurations({SiteId("NO_SITE"): no_site_configuration()}),
+    )[1]
     assert isinstance(displayed_custom_notes, HTML)
 
     notes_as_string = str(displayed_custom_notes)

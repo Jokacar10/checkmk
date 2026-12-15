@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _item_spec_db2_counters():
+def _item_spec_db2_counters() -> TextInput:
     return TextInput(
         title=_("Instance"), help=_("DB2 instance followed by database name, e.g db2taddm:CMDBS1")
     )
 
 
-def _parameter_valuespec_db2_counters():
+def _parameter_valuespec_db2_counters() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule allows you to configure limits for the deadlocks and lockwaits "
@@ -56,6 +56,6 @@ rulespec_registry.register(
         item_spec=_item_spec_db2_counters,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_db2_counters,
-        title=lambda: _("DB2 Counters"),
+        title=lambda: _("DB2 counters"),
     )
 )

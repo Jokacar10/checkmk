@@ -2,6 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+
 """Business intelligence (BI)
 
 BI is used in Checkmk to set up a tree based on the status of hosts and services as branches and to
@@ -13,18 +17,20 @@ You can find an introduction to BI in the
 [Checkmk guide](https://docs.checkmk.com/latest/en/bi.html).
 """
 
-import http
-import http.client
 from collections.abc import Mapping
+from contextlib import suppress
+from http import HTTPStatus
 from typing import Any
 
 from cmk import fields
 from cmk.bi.aggregation import BIAggregation, BIAggregationSchema
 from cmk.bi.computer import BIAggregationFilter
-from cmk.bi.lib import BIStates, NodeResultBundle, ReqBoolean, ReqList, ReqString
+from cmk.bi.fields import ReqBoolean, ReqList, ReqString
+from cmk.bi.lib import BIState, NodeResultBundle
 from cmk.bi.packs import (
     AggregationNotFoundException,
     BIAggregationPack,
+    BIAggregationPacks,
     DeleteErrorUsedByAggregation,
     DeleteErrorUsedByRule,
     PackNotFoundException,
@@ -34,13 +40,20 @@ from cmk.bi.rule import BIRule, BIRuleSchema
 from cmk.bi.schema import Schema
 from cmk.bi.trees import BICompiledRule
 from cmk.gui import fields as gui_fields
-from cmk.gui.bi import BIManager, get_cached_bi_packs
+from cmk.gui.bi._cron import reset_compile_bi_aggregations_scheduling
+from cmk.gui.exceptions import RequestTimeout
 from cmk.gui.http import Response
+from cmk.gui.i18n import _
 from cmk.gui.logged_in import user
 from cmk.gui.openapi.restful_objects import constructors, Endpoint, response_schemas
 from cmk.gui.openapi.restful_objects.registry import EndpointRegistry
 from cmk.gui.openapi.utils import ProblemException, serve_json
-from cmk.gui.utils import permission_verification as permissions
+from cmk.gui.utils.timeout_manager import timeout_manager
+from cmk.web.utils import permission_verification as permissions
+
+from .._packs import get_cached_bi_packs
+from .._valuespecs import may_use_rules_in_pack
+from ..bi_manager import BIManager
 
 BI_RULE_ID = {
     "rule_id": fields.String(
@@ -61,9 +74,14 @@ BI_PACK_ID = {
     ),
 }
 
+# Bounds how long a single request may occupy an Apache worker. Stays below the
+# timeout of the proxy connection from system Apache to site Apache, see
+# `omdlib.system_apache`, so that a proxied client still receives our response.
+_AGGREGATION_STATE_TIMEOUT = 90
 
-def _make_error(message):
-    return ProblemException(404, http.client.responses[404], message)
+
+def _make_error(message: str) -> ProblemException:
+    return ProblemException(HTTPStatus.NOT_FOUND, HTTPStatus.NOT_FOUND.phrase, message)
 
 
 #   .--Rules---------------------------------------------------------------.
@@ -110,6 +128,16 @@ RW_BI_ADMIN_PERMISSIONS = permissions.AllPerm(
     [
         *RW_BI_RULES_PERMISSION.perms,
         permissions.Perm("wato.bi_admin"),
+    ]
+)
+
+# `may_use_rules_in_pack` -> `is_contact_for_pack` calls `user.may("wato.bi_admin")`, so the
+# permission-verification framework needs that permission declared here (optional, since being a
+# contact of the pack is an equally valid way to satisfy the check).
+RW_BI_RULES_WITH_OPTIONAL_ADMIN_PERMISSION = permissions.AllPerm(
+    [
+        *RW_BI_RULES_PERMISSION.perms,
+        permissions.Optional(permissions.Perm("wato.bi_admin")),
     ]
 )
 
@@ -190,6 +218,7 @@ def _update_bi_rule(params: Mapping[str, Any], must_exist: bool) -> Response:
     bi_rule = BIRule(rule_config)
     target_pack.add_rule(bi_rule)
     bi_packs.save_config()
+    reset_compile_bi_aggregations_scheduling()
 
     data = {"pack_id": bi_rule.pack_id}
     data.update(bi_rule.schema()().dump(bi_rule))
@@ -203,8 +232,8 @@ def _update_bi_rule(params: Mapping[str, Any], must_exist: bool) -> Response:
     path_params=[BI_RULE_ID],
     convert_response=False,
     output_empty=True,
-    permissions_required=RW_BI_RULES_PERMISSION,
-    additional_status_codes=[409],
+    permissions_required=RW_BI_RULES_WITH_OPTIONAL_ADMIN_PERMISSION,
+    additional_status_codes=[HTTPStatus.CONFLICT],
 )
 def delete_bi_rule(params: Mapping[str, Any]) -> Response:
     """Delete BI rule"""
@@ -212,17 +241,32 @@ def delete_bi_rule(params: Mapping[str, Any]) -> Response:
     user.need_permission("wato.bi_rules")
     bi_packs = get_cached_bi_packs()
     bi_packs.load_config()
-    try:
-        bi_rule = bi_packs.get_rule_mandatory(params["rule_id"])
-    except RuleNotFoundException:
-        raise _make_error("Unknown bi_rule: %s" % params["rule_id"])
 
+    def ensure_rule_accessible(rule_id: str) -> None:
+        # Return a 404 (rather than 403) when the rule does not exist or sits in a pack the user
+        # may not use, so we don't disclose the existence of rules in inaccessible packs.
+        with suppress(RuleNotFoundException):
+            if (bi_pack := bi_packs.get_pack_of_rule(rule_id)) and may_use_rules_in_pack(bi_pack):
+                bi_packs.get_rule_mandatory(rule_id)
+                return
+        raise _make_error(
+            _(
+                "Could not delete BI rule '%(rule_id)s'. It has to exist and you need either wato.bi_admin"
+                " permissions or permissions to modify the parent BI pack to delete a BI rule."
+            )
+            % {"rule_id": rule_id}
+        )
+
+    ensure_rule_accessible(params["rule_id"])
     try:
-        bi_packs.delete_rule(bi_rule.id)
+        bi_packs.delete_rule(params["rule_id"])
     except (DeleteErrorUsedByRule, DeleteErrorUsedByAggregation) as e:
-        raise ProblemException(status=409, title=http.client.responses[409], detail=e.args[0])
+        raise ProblemException(
+            status=HTTPStatus.CONFLICT, title=HTTPStatus.CONFLICT.phrase, detail=e.args[0]
+        )
     bi_packs.save_config()
-    return Response(status=204)
+    reset_compile_bi_aggregations_scheduling()
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 #   .--Aggregations--------------------------------------------------------.
@@ -258,10 +302,10 @@ class BIAggregationStateResponseSchema(Schema):
     missing_sites = fields.List(
         fields.String(),
         description="The missing sites",
-        example=["beta", "heute"],
+        example=["beta", "mysite"],
     )
     missing_aggr = fields.List(
-        fields.String(), description="the missing aggregations", example=["Host heute"]
+        fields.String(), description="the missing aggregations", example=["Host central"]
     )
 
 
@@ -276,6 +320,11 @@ class BIAggregationStateResponseSchema(Schema):
     tag_group="Monitoring",
     skip_locking=True,
     update_config_generation=False,
+    additional_status_codes=[
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        HTTPStatus.GATEWAY_TIMEOUT,
+    ],
 )
 def bi_aggregation_state_post(params: Mapping[str, Any]) -> Response:
     """Get the state of BI aggregations"""
@@ -299,6 +348,11 @@ def bi_aggregation_state_post(params: Mapping[str, Any]) -> Response:
     response_schema=BIAggregationStateResponseSchema,
     permissions_required=RO_PERMISSIONS,
     tag_group="Monitoring",
+    additional_status_codes=[
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        HTTPStatus.GATEWAY_TIMEOUT,
+    ],
 )
 def bi_aggregation_state_get(params: Mapping[str, Any]) -> Response:
     """Get the state of BI aggregations"""
@@ -311,7 +365,43 @@ def bi_aggregation_state_get(params: Mapping[str, Any]) -> Response:
 def _aggregation_state(
     filter_names: list[str] | None = None, filter_groups: list[str] | None = None
 ) -> dict[str, object]:
-    bi_manager = BIManager()
+    """Compute the aggregation state, bounded by a request timeout.
+
+    State fetching is an unbounded operation. Without a timeout it keeps the
+    Apache worker busy indefinitely, letting requests stack up until the site
+    stops responding.
+    """
+    timeout_manager.enable_timeout(_AGGREGATION_STATE_TIMEOUT)
+    try:
+        return _compute_aggregation_state(filter_names, filter_groups)
+    except RequestTimeout:
+        raise ProblemException(
+            status=HTTPStatus.GATEWAY_TIMEOUT,
+            title=HTTPStatus.GATEWAY_TIMEOUT.phrase,
+            detail=(
+                "Computing the aggregation state timed out "
+                f"after {_AGGREGATION_STATE_TIMEOUT} seconds."
+            ),
+        )
+    finally:
+        timeout_manager.disable_timeout()
+
+
+def _compute_aggregation_state(
+    filter_names: list[str] | None, filter_groups: list[str] | None
+) -> dict[str, object]:
+    bi_manager = BIManager(run_compile_check=False)
+    if (
+        not bi_manager.compiler.compiled_aggregations
+        and BIAggregationPacks.get_num_enabled_aggregations()
+    ):
+        # Not compiled yet (e.g. right after a site restart, since the compilation cache lives
+        # in tmpfs). Signal "no data yet" instead of pretending no aggregations exist.
+        raise ProblemException(
+            status=HTTPStatus.SERVICE_UNAVAILABLE,
+            title=HTTPStatus.SERVICE_UNAVAILABLE.phrase,
+            detail="BI aggregations have not been compiled yet. Retry later.",
+        )
     bi_aggregation_filter = BIAggregationFilter(
         [],
         [],
@@ -330,7 +420,7 @@ def _aggregation_state(
         if actual_result.custom_infos:
             own_infos["custom"] = actual_result.custom_infos
 
-        if actual_result.state not in [BIStates.OK, BIStates.PENDING]:
+        if actual_result.state not in [BIState.OK, BIState.PENDING]:
             node_instance = node_result_bundle.instance
             line_tokens = []
             if isinstance(node_instance, BICompiledRule):
@@ -348,10 +438,10 @@ def _aggregation_state(
             own_infos["error"] = {"state": actual_result.state, "output": ", ".join(line_tokens)}
 
         nested_infos = [
-            x
-            for y in node_result_bundle.nested_results
-            for x in [collect_infos(y, is_single_host_aggregation)]
-            if x is not None
+            info
+            for nested_result in node_result_bundle.nested_results
+            for info in [collect_infos(nested_result, is_single_host_aggregation)]
+            if info is not None
         ]
 
         if own_infos or nested_infos:
@@ -363,7 +453,10 @@ def _aggregation_state(
     for _compiled_aggregation, node_result_bundles in results:
         for node_result_bundle in node_result_bundles:
             aggr_title = node_result_bundle.instance.properties.title
-            required_hosts = [x[1] for x in node_result_bundle.instance.get_required_hosts()]
+            required_hosts = [
+                required_host[1]
+                for required_host in node_result_bundle.instance.get_required_hosts()
+            ]
             is_single_host_aggregation = len(required_hosts) == 1
             aggregations[aggr_title] = {
                 "state": node_result_bundle.actual_result.state,
@@ -375,13 +468,13 @@ def _aggregation_state(
                 "infos": collect_infos(node_result_bundle, is_single_host_aggregation),
             }
 
-    have_sites = {x[0] for x in bi_manager.status_fetcher.states}
+    have_sites = {state[0] for state in bi_manager.status_fetcher.states}
     missing_aggregations = []
     required_sites = set()
     required_aggregations = bi_manager.computer.get_required_aggregations(bi_aggregation_filter)
     for _bi_aggregation, branches in required_aggregations:
         for branch in branches:
-            branch_sites = {x[0] for x in branch.required_elements()}
+            branch_sites = {required_element[0] for required_element in branch.required_elements}
             required_sites.update(branch_sites)
             if branch.properties.title not in aggregations:
                 missing_aggregations.append(branch.properties.title)
@@ -470,6 +563,7 @@ def _update_bi_aggregation(params: Mapping[str, Any], must_exist: bool) -> Respo
     bi_aggregation = BIAggregation(aggregation_config)
     target_pack.add_aggregation(bi_aggregation)
     bi_packs.save_config()
+    reset_compile_bi_aggregations_scheduling()
 
     data = {"pack_id": bi_aggregation.pack_id}
     data.update(bi_aggregation.schema()().dump(bi_aggregation))
@@ -498,7 +592,8 @@ def delete_bi_aggregation(params: Mapping[str, Any]) -> Response:
 
     bi_packs.delete_aggregation(bi_aggregation.id)
     bi_packs.save_config()
-    return Response(status=204)
+    reset_compile_bi_aggregations_scheduling()
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 #   .--Packs---------------------------------------------------------------.
@@ -519,7 +614,7 @@ def delete_bi_aggregation(params: Mapping[str, Any]) -> Response:
     response_schema=response_schemas.DomainObjectCollection,
     permissions_required=RO_PERMISSIONS,
 )
-def get_bi_packs(params: Mapping[str, Any]) -> Response:
+def get_bi_packs(params: Mapping[str, Any]) -> Response:  # noqa: ARG001
     """Show all BI packs"""
     user.need_permission("wato.bi_rules")
     bi_packs = get_cached_bi_packs()
@@ -630,7 +725,8 @@ def delete_bi_pack(params: Mapping[str, Any]) -> Response:
         )
     bi_packs.delete_pack(pack_id)
     bi_packs.save_config()
-    return Response(status=204)
+    reset_compile_bi_aggregations_scheduling()
+    return Response(status=HTTPStatus.NO_CONTENT)
 
 
 class BIPackEndpointSchema(Schema):
@@ -709,22 +805,23 @@ def _update_bi_pack(params: Mapping[str, Any], must_exist: bool) -> Response:
     new_pack = BIAggregationPack(pack_config)
     bi_packs.add_pack(new_pack)
     bi_packs.save_config()
+    reset_compile_bi_aggregations_scheduling()
     return serve_json(BIPackEndpointSchema().dump(new_pack.serialize()))
 
 
-def register(endpoint_registry: EndpointRegistry, *, ignore_duplicates: bool) -> None:
-    endpoint_registry.register(get_bi_rule, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(put_bi_rule, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(post_bi_rule, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_bi_rule, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bi_aggregation_state_post, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(bi_aggregation_state_get, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(get_bi_aggregation, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(put_bi_aggregation, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(post_bi_aggregation, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_bi_aggregation, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(get_bi_packs, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(get_bi_pack, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(delete_bi_pack, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(put_bi_pack, ignore_duplicates=ignore_duplicates)
-    endpoint_registry.register(post_bi_pack, ignore_duplicates=ignore_duplicates)
+def register(endpoint_registry: EndpointRegistry) -> None:
+    endpoint_registry.register(get_bi_rule)
+    endpoint_registry.register(put_bi_rule)
+    endpoint_registry.register(post_bi_rule)
+    endpoint_registry.register(delete_bi_rule)
+    endpoint_registry.register(bi_aggregation_state_post)
+    endpoint_registry.register(bi_aggregation_state_get)
+    endpoint_registry.register(get_bi_aggregation)
+    endpoint_registry.register(put_bi_aggregation)
+    endpoint_registry.register(post_bi_aggregation)
+    endpoint_registry.register(delete_bi_aggregation)
+    endpoint_registry.register(get_bi_packs)
+    endpoint_registry.register(get_bi_pack)
+    endpoint_registry.register(delete_bi_pack)
+    endpoint_registry.register(put_bi_pack)
+    endpoint_registry.register(post_bi_pack)

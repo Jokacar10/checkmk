@@ -2,6 +2,8 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 from collections.abc import Generator
 
 import pytest
@@ -22,7 +24,7 @@ from tests.unit.cmk.gui.openapi.framework.factories import (
 def endpoint_family() -> Generator[str]:
     """Fixture to register an endpoint family before each test."""
     family = EndpointFamilyFactory.build(name="test_family", doc_group="Setup")
-    endpoint_family_registry.register(family, ignore_duplicates=False)
+    endpoint_family_registry.register(family)
     yield family.name
     endpoint_family_registry.unregister(family.name)
 
@@ -66,19 +68,19 @@ def test_register_versioned_endpoint(endpoint_family: str) -> None:
     )
 
     test_registry = VersionedEndpointRegistry()
-    test_registry.register(endpoint, ignore_duplicates=False)
+    test_registry.register(endpoint)
 
     endpoint_key = (endpoint_family, endpoint.metadata.link_relation)
-    assert len(test_registry._versions) == 2
-    assert endpoint_key in test_registry._versions[APIVersion.V1]
-    assert endpoint_key in test_registry._versions[APIVersion.UNSTABLE]
+    assert len(test_registry._versions) == 2  # noqa: SLF001
+    assert endpoint_key in test_registry._versions[APIVersion.V1]  # noqa: SLF001
+    assert endpoint_key in test_registry._versions[APIVersion.UNSTABLE]  # noqa: SLF001
 
 
 def test_invalid_double_registration(endpoint_family: str) -> None:
     endpoint = VersionedEndpointFactory.build(doc=EndpointDocFactory.build(family=endpoint_family))
 
     test_registry = VersionedEndpointRegistry()
-    test_registry.register(endpoint, ignore_duplicates=False)
+    test_registry.register(endpoint)
 
     with pytest.raises(RuntimeError, match="Endpoint with key"):
-        test_registry.register(endpoint, ignore_duplicates=False)
+        test_registry.register(endpoint)

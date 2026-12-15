@@ -1,6 +1,18 @@
-// Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
-// This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
-// conditions defined in the file COPYING, which is part of this source code package.
+// Copyright (C) 2025 Checkmk GmbH
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
 
 use crate::utils::read_file;
 use anyhow::{anyhow, Result};
@@ -45,6 +57,10 @@ pub trait Get {
         T: std::convert::TryFrom<i64>;
     fn get_pathbuf(&self, key: &str) -> Option<PathBuf>;
     fn get_string_vector(&self, key: &str, default: &[&str]) -> Vec<String>;
+
+    /// Returns `None` when the key is absent, so an absent list can be
+    /// detected: to inherit a default instead of overriding it with `[]`.
+    fn get_optional_string_vector(&self, key: &str) -> Option<Vec<String>>;
 
     fn get_yaml_vector(&self, key: &str) -> Vec<Yaml>;
 
@@ -92,7 +108,6 @@ impl Get for Yaml {
 
         let value = &self[key];
         if value.is_badvalue() {
-            log::debug!("{key} no vector, using default {default:?}");
             return default.iter().filter_map(map_str).collect();
         }
         if let Some(v) = value.as_vec() {
@@ -108,6 +123,14 @@ impl Get for Yaml {
         } else {
             log::error!("Bad value in {key} {:?} (expected vector)", value);
             vec![]
+        }
+    }
+
+    fn get_optional_string_vector(&self, key: &str) -> Option<Vec<String>> {
+        if self[key].is_badvalue() {
+            None
+        } else {
+            Some(self.get_string_vector(key, &[]))
         }
     }
 
@@ -226,5 +249,24 @@ vector:
         .unwrap();
         let z = yaml[0].get_string_vector("bad", &["1", "", "2"]);
         assert_eq!(z, ["aa", "bb"]);
+    }
+
+    #[test]
+    fn test_get_opt_string_vector() {
+        // Absent key -> None, so a caller can inherit a default instead of overriding.
+        let yaml = load_from_str("some: 1").unwrap();
+        assert_eq!(yaml[0].get_optional_string_vector("bad"), None);
+        // Present list -> Some(parsed).
+        let yaml = load_from_str("bad: [a, '3']").unwrap();
+        assert_eq!(
+            yaml[0].get_optional_string_vector("bad"),
+            Some(vec!["a".to_string(), "3".to_string()])
+        );
+        // Present but empty -> Some(empty): an explicit override, distinct from absent.
+        let yaml = load_from_str("bad: []").unwrap();
+        assert_eq!(
+            yaml[0].get_optional_string_vector("bad"),
+            Some(Vec::<String>::new())
+        );
     }
 }

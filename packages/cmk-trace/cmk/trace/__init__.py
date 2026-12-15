@@ -5,8 +5,18 @@
 
 """Provides functionality to enable tracing in the Python components of Checkmk"""
 
+# Workaround for https://github.com/open-telemetry/opentelemetry-python/issues/5789
+# (opentelemetry-sdk >= 1.44.0): Imported for its fork handlers, which have to be registered before
+# the ones of a TracerProvider. The TracerProvider runs a ThreadPoolExecutor in the child after
+# os.fork(). This deadlocks when this module registered its handlers later, because then its lock
+# acquired before the fork is not yet reset in the child at this point.
+# Remove this import once we use an opentelemetry-sdk release which contains the fix
+# https://github.com/open-telemetry/opentelemetry-python/pull/5790.
+import concurrent.futures.thread  # noqa: F401
+import json
 import socket
 from collections.abc import Mapping
+from pathlib import Path
 
 from opentelemetry import trace
 from opentelemetry.context.context import Context as Context
@@ -25,7 +35,7 @@ from ._propagate import (
 from ._propagate import (
     extract_context_from_environment as extract_context_from_environment,
 )
-from ._tracer import Tracer
+from ._tracer import Tracer as Tracer
 
 # Re-export 3rd party names to avoid direct dependencies in the code
 Span = trace.Span
@@ -70,6 +80,21 @@ def init_tracing(
     return provider
 
 
+def resource_attributes_from_config(omd_root: Path) -> dict[str, str]:
+    """Get site specific tracing resource attributes
+
+    Users can extend the builtin tracing resource attributes. This is useful
+    for example to add environment specific attributes to the tracing spans.
+    """
+    attributes_path = omd_root / "etc" / "omd" / "resource_attributes_from_config.json"
+    try:
+        # TODO: "Wishful typing" ahead! Some validation is needed...
+        attrs: dict[str, str] = json.loads(attributes_path.read_text())
+        return attrs
+    except OSError:
+        return {}
+
+
 def get_tracer(name: str | None = None) -> Tracer:
     t = trace.get_tracer(name if name else "cmk.trace")
     return Tracer(t)
@@ -88,7 +113,7 @@ def _init_tracer_provider(
     host_name: str,
     extra_resource_attributes: Mapping[str, str],
 ) -> TracerProvider:
-    provider = TracerProvider(
+    return TracerProvider(
         resource=Resource(
             attributes={
                 "service.name": service_name,
@@ -100,4 +125,3 @@ def _init_tracer_provider(
             }
         )
     )
-    return provider

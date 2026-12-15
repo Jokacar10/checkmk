@@ -3,15 +3,15 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# ruff: noqa: ARG001  # Unused fixtures are needed for setup side effects
+
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 import pytest
 import time_machine
 
-from cmk.agent_based.v1.type_defs import StringTable
-from cmk.agent_based.v2 import CheckResult, Metric, render, Result, State
+from cmk.agent_based.v2 import CheckResult, Metric, render, Result, State, StringTable
 from cmk.plugins.fileinfo.lib.fileinfo_lib import (
     _cast_value,
     _fileinfo_check_conjunctions,
@@ -27,6 +27,8 @@ from cmk.plugins.fileinfo.lib.fileinfo_lib import (
     FileinfoItem,
     MetricInfo,
     parse_fileinfo,
+    PatternConfig,
+    Patterns,
 )
 
 
@@ -138,19 +140,34 @@ def test_parse_fileinfo(info: StringTable, expected_result: Fileinfo) -> None:
     "group_patterns, filename, reftime, expected_result",
     [
         (
-            [("name", "~filename*")],
+            [
+                PatternConfig(
+                    group_name="name",
+                    pattern_configs=Patterns(include_pattern="~filename*", exclude_pattern=""),
+                )
+            ],
             "filename_aa",
             123456,
-            {"name": ["~filename*"]},
+            {"name": [("~filename*", "")]},
         ),
         (
-            [("name", ("", "filename*"))],
+            [
+                PatternConfig(
+                    group_name="name",
+                    pattern_configs=Patterns(include_pattern="", exclude_pattern="filename*"),
+                )
+            ],
             "filename_aa",
             123456,
             {},
         ),
         (
-            [("name", ("~(file)", ""))],
+            [
+                PatternConfig(
+                    group_name="name",
+                    pattern_configs=Patterns(include_pattern="~(file)", exclude_pattern=""),
+                )
+            ],
             "file1file2file3",
             123456,
             {"name": [("~~file", "")]},
@@ -158,7 +175,7 @@ def test_parse_fileinfo(info: StringTable, expected_result: Fileinfo) -> None:
     ],
 )
 def test_fileinfo_groups_get_group_name(
-    group_patterns: list[tuple[str, str | tuple[str, str]]],
+    group_patterns: list[PatternConfig],
     filename: str,
     reftime: int,
     expected_result: Mapping[str, Sequence[str | tuple[str, str]]],
@@ -171,7 +188,12 @@ def test_fileinfo_groups_get_group_name(
     "group_patterns, filename, reftime, expected_result",
     [
         (
-            [("name %s", "~filename*")],
+            [
+                PatternConfig(
+                    group_name="name %s",
+                    pattern_configs=Patterns(include_pattern="~filename*", exclude_pattern=""),
+                )
+            ],
             "filename_aa",
             123456,
             {"name": ["~filename*"]},
@@ -179,7 +201,7 @@ def test_fileinfo_groups_get_group_name(
     ],
 )
 def test_fileinfo_groups_get_group_name_error(
-    group_patterns: list[tuple[str, str | tuple[str, str]]],
+    group_patterns: list[PatternConfig],
     filename: str,
     reftime: int,
     expected_result: Mapping[str, Sequence[str]],
@@ -187,7 +209,7 @@ def test_fileinfo_groups_get_group_name_error(
     with pytest.raises(RuntimeError) as e:
         fileinfo_groups_get_group_name(group_patterns, filename, reftime)
 
-    message = f"Invalid entry in inventory_fileinfo_groups: group name '{group_patterns[0][0]}' contains 1 times '%s', but regular expression '{group_patterns[0][1]}' contains only 0 subexpression(s)."
+    message = f"Invalid entry in inventory_fileinfo_groups: group name '{group_patterns[0]['group_name']}' contains 1 times '%s', but regular expression '{group_patterns[0]['pattern_configs']['include_pattern']}' contains only 0 subexpression(s)."
 
     assert e.value.args[0] == message
 
@@ -256,7 +278,7 @@ def test_fileinfo_groups_get_group_name_error(
 )
 @time_machine.travel("2021-07-12 12:00")
 def test_check_fileinfo_data(
-    file_stat: FileinfoItem, reftime: int, params: dict[str, Any], expected_result: CheckResult
+    file_stat: FileinfoItem, reftime: int, params: dict[str, object], expected_result: CheckResult
 ) -> None:
     result = list(check_fileinfo_data(file_stat, reftime, params))
 
@@ -574,7 +596,7 @@ def test_check_fileinfo_groups_data(
         ),
     ],
 )
-def test__fileinfo_check_function(
+def test__fileinfo_check_function(  # type: ignore[misc]
     check_definition: list[MetricInfo], params: Mapping[str, object], expected_result: CheckResult
 ) -> None:
     result = list(_fileinfo_check_function(check_definition, params))
@@ -603,7 +625,7 @@ def test__fileinfo_check_function(
         ),
     ],
 )
-def test__fileinfo_check_conjunctions(
+def test__fileinfo_check_conjunctions(  # type: ignore[misc]
     check_definition: list[MetricInfo], params: Mapping[str, object], expected_result: CheckResult
 ) -> None:
     result = list(_fileinfo_check_conjunctions(check_definition, params))
@@ -615,12 +637,14 @@ def _set_local2gmtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "localtime", time.gmtime)
 
 
-def test_fileinfo_process_date_both_macros_replaced(local2gmtime: None) -> None:
+@pytest.mark.usefixtures("local2gmtime")
+def test_fileinfo_process_date_both_macros_replaced() -> None:
     assert (
         fileinfo_process_date(r"\\hi\there\($DATE:%Y$|$YESTERDAY:%Y$).log", 0)
         == r"\\hi\there\(1970|1969).log"
     )
 
 
-def test_fileinfo_process_date_multiple_occurances_replaced(local2gmtime: None) -> None:
+@pytest.mark.usefixtures("local2gmtime")
+def test_fileinfo_process_date_multiple_occurances_replaced() -> None:
     assert fileinfo_process_date(r"$DATE:%w$.$DATE:%Y$", -17502393600) == "3.1415"

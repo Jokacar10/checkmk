@@ -2,9 +2,13 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Mapping
 from typing import Literal
 
+from cmk.ccc.site import SiteId
 from cmk.gui.http import HTTPMethod
 from cmk.gui.openapi.restful_objects.constructors import link_rel
 from cmk.gui.openapi.restful_objects.type_defs import LinkRelation
@@ -26,9 +30,9 @@ class LinkModel:
         description="The (absolute) address of the related resource. Any characters that are invalid in URLs must be URL encoded.",
         example="https://.../api_resource",
     )
-    method: Literal["GET", "POST", "PUT", "DELETE"] = api_field(
+    method: Literal["GET", "POST", "PUT", "DELETE", "PATCH"] = api_field(
         title="Method",
-        description="The HTTP method to use to traverse the link (get, post, put or delete)",
+        description="The HTTP method to use to traverse the link (get, post, put, delete or patch)",
         example="GET",
     )
     type: str = api_field(
@@ -64,7 +68,7 @@ class LinkModel:
         # these might have to be changed to a dataclass but let's see
         parameters: dict[str, str] | None = None,
         body_params: dict[str, str | None] | None = None,
-    ) -> "LinkModel":
+    ) -> LinkModel:
         link_obj = link_rel(
             rel=rel,
             href=href,
@@ -75,11 +79,12 @@ class LinkModel:
             body_params=body_params,
         )
         # make mypy happy
-        methods: Mapping[str, Literal["GET", "POST", "PUT", "DELETE"]] = {
+        methods: Mapping[str, Literal["GET", "POST", "PUT", "DELETE", "PATCH"]] = {
             "get": "GET",
             "post": "POST",
             "put": "PUT",
             "delete": "DELETE",
+            "patch": "PATCH",
         }
         return cls(
             rel=link_obj["rel"],
@@ -128,6 +133,24 @@ class DomainObjectModel(LinkableModel):
 
 
 @api_model
+class TitledDomainObjectModel(DomainObjectModel):
+    """A domain object whose endpoints always supply a title.
+
+    Not every domain object has one: a registration token or a metadata
+    collection has nothing meaningful to show. Those keep using
+    ``DomainObjectModel``, where the title stays optional. Endpoints that do
+    always set a title use this model instead, so the generated schema marks
+    the field required and consumers need no fallback.
+    """
+
+    title: str = api_field(
+        title="Title",
+        description="A human readable title of this object. Can be used for user interfaces.",
+        example="My Host",
+    )
+
+
+@api_model
 class DomainObjectCollectionModel(LinkableModel):
     id: str = api_field(description="The name of this collection.")
     domainType: str = api_field(description="The domain type of the objects in the collection.")
@@ -142,6 +165,22 @@ class DomainObjectCollectionModel(LinkableModel):
         description="Additional attributes alongside the collection.",
         default_factory=ApiOmitted,
     )
+
+
+@api_model
+class MultiSiteCollectionExtensions:
+    unreachable_sites: list[SiteId] = api_field(
+        description="The IDs of the sites that could not be reached. Their objects are missing from the collection.",
+        example=["remote_1"],
+    )
+    incomplete: bool = api_field(
+        description="Whether objects are missing from the collection. True when a site could not be reached.",
+        example=True,
+    )
+
+    @classmethod
+    def create(cls, unreachable_sites: list[SiteId]) -> MultiSiteCollectionExtensions:
+        return cls(unreachable_sites=unreachable_sites, incomplete=bool(unreachable_sites))
 
 
 @api_model

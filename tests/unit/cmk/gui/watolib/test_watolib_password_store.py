@@ -9,8 +9,9 @@ import pytest
 
 import cmk.gui.watolib.password_store
 from cmk.gui import userdb
+from cmk.gui.logged_in import user
 from cmk.gui.watolib.password_store import join_password_specs, PasswordStore, split_password_specs
-from cmk.utils.password_store import Password
+from cmk.utils.password_store import PasswordConfig
 
 
 @pytest.fixture
@@ -24,7 +25,7 @@ def mock_update_passwords_merged_file(monkeypatch: pytest.MonkeyPatch) -> Iterab
 
 
 def test_join_password_specs() -> None:
-    meta_data: dict[str, Password] = {
+    meta_data: dict[str, PasswordConfig] = {
         "asd": {
             "title": "Title",
             "comment": "Comment",
@@ -49,7 +50,7 @@ def test_join_password_specs() -> None:
 
 
 def test_join_password_missing_password() -> None:
-    meta_data: dict[str, Password] = {
+    meta_data: dict[str, PasswordConfig] = {
         "asd": {
             "title": "Title",
             "comment": "Comment",
@@ -63,7 +64,7 @@ def test_join_password_missing_password() -> None:
 
 
 def test_join_password_specs_missing_meta_data() -> None:
-    meta_data: dict[str, Password] = {}
+    meta_data: dict[str, PasswordConfig] = {}
     passwords = {"asd": "$ecret"}
     assert not join_password_specs(meta_data, passwords)
 
@@ -103,7 +104,7 @@ def fixture_store() -> PasswordStore:
 @pytest.mark.usefixtures("mock_update_passwords_merged_file")
 def test_password_store_save(store: PasswordStore) -> None:
     entries = {
-        "ding": Password(
+        "ding": PasswordConfig(
             {
                 "title": "Title",
                 "comment": "Comment",
@@ -122,7 +123,7 @@ def test_password_store_save(store: PasswordStore) -> None:
 @pytest.fixture(name="test_store")
 def fixture_test_store(store: PasswordStore) -> PasswordStore:
     entries = {
-        "ding": Password(
+        "ding": PasswordConfig(
             {
                 "title": "Title",
                 "comment": "Comment",
@@ -142,7 +143,7 @@ def fixture_test_store(store: PasswordStore) -> PasswordStore:
 def test_password_store_filter_usable_entries_by_permission(
     test_store: PasswordStore,
 ) -> None:
-    assert test_store.filter_usable_entries(test_store.load_for_reading()) != {}
+    assert test_store.filter_usable_entries(test_store.load_for_reading(), user) != {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -150,7 +151,7 @@ def test_password_store_filter_usable_entries_by_permission(
 def test_password_store_filter_usable_entries_not_permitted(
     test_store: PasswordStore,
 ) -> None:
-    assert test_store.filter_usable_entries(test_store.load_for_reading()) == {}
+    assert test_store.filter_usable_entries(test_store.load_for_reading(), user) == {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -158,8 +159,8 @@ def test_password_store_filter_usable_entries_not_permitted(
 def test_password_store_filter_usable_entries_shared_with_user_group(
     test_store: PasswordStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group2"])
-    assert test_store.filter_usable_entries(test_store.load_for_reading()) != {}
+    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group2"])  # noqa: ARG005
+    assert test_store.filter_usable_entries(test_store.load_for_reading(), user) != {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -167,8 +168,8 @@ def test_password_store_filter_usable_entries_shared_with_user_group(
 def test_password_store_filter_usable_entries_owned_by_user_group(
     test_store: PasswordStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group1"])
-    assert test_store.filter_usable_entries(test_store.load_for_reading()) != {}
+    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group1"])  # noqa: ARG005
+    assert test_store.filter_usable_entries(test_store.load_for_reading(), user) != {}
 
 
 @pytest.mark.usefixtures("with_admin_login")
@@ -176,7 +177,7 @@ def test_password_store_filter_usable_entries_owned_by_user_group(
 def test_password_store_filter_editable_entries_by_permission(
     test_store: PasswordStore,
 ) -> None:
-    assert test_store.filter_editable_entries(test_store.load_for_reading()) != {}
+    assert test_store.filter_editable_entries(test_store.load_for_reading(), user) != {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -184,7 +185,7 @@ def test_password_store_filter_editable_entries_by_permission(
 def test_password_store_filter_editable_entries_not_permitted(
     test_store: PasswordStore,
 ) -> None:
-    assert test_store.filter_editable_entries(test_store.load_for_reading()) == {}
+    assert test_store.filter_editable_entries(test_store.load_for_reading(), user) == {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -192,8 +193,8 @@ def test_password_store_filter_editable_entries_not_permitted(
 def test_password_store_filter_editable_entries_shared_with_user_group(
     test_store: PasswordStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group2"])
-    assert test_store.filter_editable_entries(test_store.load_for_reading()) == {}
+    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group2"])  # noqa: ARG005
+    assert test_store.filter_editable_entries(test_store.load_for_reading(), user) == {}
 
 
 @pytest.mark.usefixtures("with_user_login")
@@ -201,5 +202,5 @@ def test_password_store_filter_editable_entries_shared_with_user_group(
 def test_password_store_filter_editable_entries_owned_by_user_group(
     test_store: PasswordStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group1"])
-    assert test_store.filter_editable_entries(test_store.load_for_reading()) != {}
+    monkeypatch.setattr(userdb, "contactgroups_of_user", lambda u: ["group1"])  # noqa: ARG005
+    assert test_store.filter_editable_entries(test_store.load_for_reading(), user) != {}

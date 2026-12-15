@@ -2,8 +2,8 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 from collections.abc import Callable
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,7 +12,7 @@ from cmk.gui.valuespec import Dictionary
 from cmk.gui.wato.pages._password_store_valuespecs import (
     IndividualOrStoredPassword,
 )
-from cmk.gui.watolib.hosts_and_folders import Folder, folder_tree
+from cmk.gui.watolib.hosts_and_folders import Folder, FolderTree
 from cmk.gui.watolib.rulesets import (
     AllRulesets,
     Rule,
@@ -25,7 +25,7 @@ from cmk.gui.watolib.rulespecs import Rulespec
 
 
 @pytest.fixture(name="allrulesets_with_rules_in_multiple_files")
-def fixture_allrulesets_with_rules_in_multiple_files() -> AllRulesets:
+def fixture_allrulesets_with_rules_in_multiple_files(tree: FolderTree) -> AllRulesets:
     rule_name = "special_agents:foo_rule"
 
     ruleset = Ruleset(
@@ -45,7 +45,6 @@ def fixture_allrulesets_with_rules_in_multiple_files() -> AllRulesets:
             is_optional=False,
             is_deprecated=False,
             deprecation_planned=False,
-            is_cloud_and_managed_edition_only=False,
             is_for_services=False,
             is_binary_ruleset=False,
             factory_default={
@@ -59,11 +58,10 @@ def fixture_allrulesets_with_rules_in_multiple_files() -> AllRulesets:
             doc_references=None,
         ),
     )
-    tree = folder_tree()
     root_folder = tree.root_folder()
     sub_folder = Folder(
-        tree=tree,  # type: ignore[abstract]
-        name="Sub",
+        tree=tree,
+        name="sub",
         folder_id="sub",
         folder_path="sub",
         parent_folder=root_folder,
@@ -75,7 +73,7 @@ def fixture_allrulesets_with_rules_in_multiple_files() -> AllRulesets:
         num_hosts=0,
         hosts=None,
     )
-    root_folder._subfolders["sub"] = sub_folder
+    root_folder._subfolders["sub"] = sub_folder  # noqa: SLF001
     tree.all_folders = lambda: {"": root_folder, "sub": sub_folder}  # type: ignore[method-assign]
     ruleset.append_rule(
         folder=root_folder,
@@ -111,22 +109,21 @@ def fixture_allrulesets_with_rules_in_multiple_files() -> AllRulesets:
             },
         ),
     )
-    return AllRulesets(rulesets={rule_name: ruleset})
+    return AllRulesets(rulesets={rule_name: ruleset}, tree=tree)
 
 
 @pytest.mark.parametrize(
     ["callback"],
     [
         pytest.param(None, id="Successful hook call"),
-        pytest.param(lambda *args, **kwargs: 1 / 0, id="Exception in hook call"),
+        pytest.param(lambda *args, **kwargs: 1 / 0, id="Exception in hook call"),  # noqa: ARG005
     ],
 )
-@pytest.mark.usefixtures("request_context")
 @patch("cmk.gui.watolib.rulesets.update_merged_password_file")
-def test_all_rulesets_save(
+def test_all_rulesets_save(  # type: ignore[explicit-any, misc]
     updated_password_file_automation: MagicMock,
     allrulesets_with_rules_in_multiple_files: AllRulesets,
-    callback: Callable[..., Any] | None,
+    callback: Callable[..., object] | None,
 ) -> None:
     updated_password_file_automation.side_effect = callback
 

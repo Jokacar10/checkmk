@@ -1,0 +1,2 @@
+source: registry.suse.com/suse/sle15:15.7
+tag: int-registry.lan.checkmk.net/ci-build-images/sle15:15.7-image-alias-master-0628fdbe8df

@@ -2,6 +2,10 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="type-arg"
+
 import multiprocessing as mp
 import threading
 import traceback
@@ -10,13 +14,12 @@ from typing import Literal, NamedTuple, NewType, override
 
 from pydantic import BaseModel
 
-from livestatus import SiteConfigurations
-
 import cmk.ccc.resulttype as result
 from cmk.automations.results import ServiceDiscoveryResult as AutomationDiscoveryResult
-from cmk.ccc import store
+from cmk.ccc import fileio
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
+from cmk.ccc.user import UserId
 from cmk.checkengine.discovery import (
     DiscoveryReport,
     DiscoverySettingFlags,
@@ -24,7 +27,7 @@ from cmk.checkengine.discovery import (
     DiscoveryValueSpecModel,
     TransitionCounter,
 )
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     AlreadyRunningError,
     BackgroundJob,
     BackgroundProcessInterface,
@@ -32,12 +35,20 @@ from cmk.gui.background_job import (
     JobTarget,
 )
 from cmk.gui.exceptions import MKUserError
+from cmk.gui.form_specs.unstable.legacy_converter import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
+)
+from cmk.gui.form_specs.unstable.legacy_converter import Tuple as FSTuple
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.job_scheduler_client import StartupError
 from cmk.gui.logged_in import user
-from cmk.gui.utils import gen_id
+from cmk.gui.permissions import all_permissions
+from cmk.gui.type_defs import AnnotatedUserId, CustomHostAttrSpec
+from cmk.gui.utils.configuration_lock import lock_checkmk_configuration
+from cmk.gui.utils.misc import gen_id
 from cmk.gui.utils.request_context import copy_request_context
+from cmk.gui.utils.roles import UserPermissions, UserPermissionSerializableConfig
 from cmk.gui.valuespec import (
     CascadingDropdown,
     Checkbox,
@@ -48,22 +59,35 @@ from cmk.gui.valuespec import (
     Tuple,
     ValueSpec,
 )
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
 from cmk.gui.watolib.automations import (
-    LocalAutomationConfig,
     make_automation_config,
-    RemoteAutomationConfig,
 )
-from cmk.gui.watolib.changes import add_service_change
 from cmk.gui.watolib.check_mk_automations import discovery
-from cmk.gui.watolib.config_domain_name import (
-    config_domain_registry,
-    generate_hosts_to_update_settings,
-)
 from cmk.gui.watolib.config_domain_name import (
     CORE as CORE_DOMAIN,
 )
-from cmk.gui.watolib.hosts_and_folders import disk_or_search_folder_from_request, folder_tree, Host
-from cmk.utils.paths import configuration_lockfile, tmp_run_dir
+from cmk.gui.watolib.config_domain_name import (
+    generate_hosts_to_update_settings,
+)
+from cmk.gui.watolib.hosts_and_folders import (
+    FolderTree,
+    Host,
+    HostsAndFoldersConfig,
+)
+from cmk.gui.watolib.pending_changes import (
+    Change,
+    ChangeScope,
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
+from cmk.livestatus_client import SiteConfigurations
+from cmk.ruleset_matcher.tags import TagConfig, TagConfigSpec
+from cmk.rulesets.v1 import form_specs as fs
+from cmk.rulesets.v1 import Label, Title
+from cmk.utils.automation_config import LocalAutomationConfig, RemoteAutomationConfig
+from cmk.utils.paths import tmp_run_dir
 
 DoFullScan = NewType("DoFullScan", bool)
 
@@ -199,6 +223,152 @@ def vs_bulk_discovery(render_form: bool = False, include_subfolders: bool = True
     )
 
 
+_UPDATE_EVERYTHING_FLAGS = DiscoverySettingFlags(
+    add_new_services=True,
+    remove_vanished_services=True,
+    update_host_labels=True,
+    update_changed_service_labels=True,
+    update_changed_service_parameters=True,
+)
+
+
+def _fs_bulk_discovery_mode() -> TransformDataForLegacyFormatOrRecomposeFunction:
+    """The stored format is (ident, flags) for both idents, but the
+    "update_everything" flags are not editable, so the form only carries the
+    ident there and the flags are restored on the way back to disk."""
+
+    def from_disk(value: object) -> tuple[str, object]:
+        ident, flags = _migrate_automatic_rediscover_parameters(value)  # type: ignore[arg-type]
+        return (ident, True) if ident == "update_everything" else (ident, flags)
+
+    def to_disk(value: object) -> tuple[str, DiscoverySettingFlags]:
+        assert isinstance(value, tuple)
+        ident, flags = value
+        if ident == "update_everything":
+            return ident, _UPDATE_EVERYTHING_FLAGS
+        return ident, flags
+
+    return TransformDataForLegacyFormatOrRecomposeFunction(
+        wrapped_form_spec=fs.CascadingSingleChoice(
+            title=Title("Parameters"),
+            prefill=fs.DefaultValue("update_everything"),
+            elements=[
+                fs.CascadingSingleChoiceElement(
+                    name="update_everything",
+                    title=Title("Refresh all services and host labels (tabula rasa)"),
+                    parameter_form=fs.FixedValue(value=True, label=Label("")),
+                ),
+                fs.CascadingSingleChoiceElement(
+                    name="custom",
+                    title=Title("Custom service configuration update"),
+                    parameter_form=fs.Dictionary(
+                        elements={
+                            "add_new_services": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.BooleanChoice(
+                                    label=Label("Monitor undecided services"),
+                                    prefill=fs.DefaultValue(False),
+                                ),
+                            ),
+                            "remove_vanished_services": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.BooleanChoice(
+                                    label=Label("Remove vanished services"),
+                                    prefill=fs.DefaultValue(False),
+                                ),
+                            ),
+                            "update_changed_service_labels": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.BooleanChoice(
+                                    label=Label("Update service labels"),
+                                    prefill=fs.DefaultValue(False),
+                                ),
+                            ),
+                            "update_changed_service_parameters": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.BooleanChoice(
+                                    label=Label("Update service parameters"),
+                                    prefill=fs.DefaultValue(False),
+                                ),
+                            ),
+                            "update_host_labels": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.BooleanChoice(
+                                    label=Label("Update host labels"),
+                                    prefill=fs.DefaultValue(False),
+                                ),
+                            ),
+                        },
+                    ),
+                ),
+            ],
+        ),
+        from_disk=from_disk,
+        to_disk=to_disk,
+    )
+
+
+def fs_bulk_discovery() -> fs.Dictionary:
+    """FormSpec counterpart of vs_bulk_discovery() for the global setting.
+
+    The bulk discovery page still uses the valuespec, so both have to produce
+    the same stored format."""
+    return fs.Dictionary(
+        title=Title("Bulk discovery"),
+        elements={
+            "mode": fs.DictElement(required=True, parameter_form=_fs_bulk_discovery_mode()),
+            "selection": fs.DictElement(
+                required=True,
+                parameter_form=FSTuple(
+                    title=Title("Selection"),
+                    elements=[
+                        fs.BooleanChoice(
+                            label=Label("Include all subfolders"),
+                            prefill=fs.DefaultValue(True),
+                        ),
+                        fs.BooleanChoice(
+                            label=Label("Only include hosts that failed on previous discovery"),
+                            prefill=fs.DefaultValue(False),
+                        ),
+                        fs.BooleanChoice(
+                            label=Label("Only include hosts with a failed discovery check"),
+                            prefill=fs.DefaultValue(False),
+                        ),
+                        fs.BooleanChoice(
+                            label=Label("Exclude hosts where the agent is unreachable"),
+                            prefill=fs.DefaultValue(False),
+                        ),
+                    ],
+                ),
+            ),
+            "performance": fs.DictElement(
+                required=True,
+                parameter_form=FSTuple(
+                    title=Title("Performance options"),
+                    elements=[
+                        fs.BooleanChoice(
+                            label=Label("Do a full service scan"),
+                            prefill=fs.DefaultValue(True),
+                        ),
+                        fs.Integer(
+                            label=Label("Number of hosts to handle at once"),
+                            prefill=fs.DefaultValue(10),
+                        ),
+                    ],
+                ),
+            ),
+            "error_handling": fs.DictElement(
+                required=True,
+                parameter_form=fs.BooleanChoice(
+                    title=Title("Error handling"),
+                    label=Label("Ignore errors in single check plug-ins"),
+                    prefill=fs.DefaultValue(True),
+                ),
+            ),
+        },
+    )
+
+
 def _migrate_automatic_rediscover_parameters(
     param: tuple[Literal["update_everything", "custom"], Mapping[str, bool] | None],
 ) -> DiscoveryValueSpecModel:
@@ -246,15 +416,14 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
     def gui_title(cls) -> str:
         return _("Bulk discovery")
 
-    def __init__(self) -> None:
+    def __init__(self, *, back_url: str | None = None) -> None:
         job_id = f"{self.job_prefix}-{gen_id()}"
         super().__init__(job_id)
+        self._details_back_url = back_url
 
     @override
-    def _back_url(self) -> str:
-        return disk_or_search_folder_from_request(
-            request.var("folder"), request.get_ascii_input("host")
-        ).url()
+    def _back_url(self) -> str | None:
+        return self._details_back_url
 
     def do_execute(
         self,
@@ -263,15 +432,34 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         ignore_errors: IgnoreErrors,
         tasks: Sequence[DiscoveryTask],
         job_interface: BackgroundProcessInterface,
+        user_permission_config: UserPermissionSerializableConfig,
         *,
         pprint_value: bool,
         debug: bool,
         use_git: bool,
+        activation_site_configs: SiteConfigurations,
+        local_site: SiteId,
+        acting_user: UserId | None,
+        tree: FolderTree,
     ) -> None:
+        if not tasks:
+            job_interface.send_result_message(
+                _("The selected options do not match any hosts, nothing to do.")
+            )
+            return
         job_interface.send_progress_update(_("Waiting to acquire lock"))
-        with job_interface.gui_context(), store.locked(self.lock_file):
+        with (
+            job_interface.gui_context(
+                UserPermissions.from_serialized_config(
+                    user_permission_config,
+                    all_permissions(),
+                )
+            ),
+            fileio.locked(self.lock_file),
+        ):
             job_interface.send_progress_update(_("Acquired lock"))
             self._do_execute(
+                tree,
                 mode,
                 do_scan,
                 ignore_errors,
@@ -280,10 +468,14 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
                 pprint_value=pprint_value,
                 debug=debug,
                 use_git=use_git,
+                activation_site_configs=activation_site_configs,
+                local_site=local_site,
+                acting_user=acting_user,
             )
 
     def _do_execute(
         self,
+        tree: FolderTree,
         mode: DiscoverySettings,
         do_scan: DoFullScan,
         ignore_errors: IgnoreErrors,
@@ -293,6 +485,9 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         pprint_value: bool,
         debug: bool,
         use_git: bool,
+        activation_site_configs: SiteConfigurations,
+        local_site: SiteId,
+        acting_user: UserId | None,
     ) -> None:
         self._initialize_statistics(
             num_hosts_total=sum(len(task.host_names) for task in tasks),
@@ -303,10 +498,28 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         for task in tasks:
             tasks_by_site.setdefault(task.site_id, []).append(task)
 
+        pending_changes = PendingChanges(
+            activation_sites=activation_site_configs,
+            local_site=local_site,
+            acting_user=acting_user,
+            store=PendingChangesStore(),
+            hooks=(
+                make_audit_log_change_hook(use_git=use_git),
+                index_update_change_hook,
+            ),
+        )
+
         result_queue: mp.Queue[_DiscoveryTaskResult | None] = mp.Queue()
         result_processing_thread = threading.Thread(
             target=copy_request_context(self._process_discovery_results),
-            args=(result_queue, len(tasks_by_site), job_interface, pprint_value, use_git),
+            args=(
+                tree,
+                result_queue,
+                len(tasks_by_site),
+                job_interface,
+                pprint_value,
+                pending_changes,
+            ),
         )
 
         def run(site_tasks: list[DiscoveryTask]) -> None:
@@ -329,40 +542,46 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         job_interface.send_progress_update(_("Bulk discovery finished."))
 
         job_interface.send_progress_update(
-            _("Hosts: %d total (%d succeeded, %d skipped, %d failed)")
-            % (
-                self._num_hosts_total,
-                self._num_hosts_succeeded,
-                self._num_hosts_skipped,
-                self._num_hosts_failed,
+            _(
+                "Hosts: %(total)d total (%(succeeded)d succeeded, %(skipped)d skipped, %(failed)d failed)"
             )
+            % {
+                "total": self._num_hosts_total,
+                "succeeded": self._num_hosts_succeeded,
+                "skipped": self._num_hosts_skipped,
+                "failed": self._num_hosts_failed,
+            }
         )
         job_interface.send_progress_update(
-            _("Host labels: %d total (%d added, %d changed, %d removed, %d kept)")
-            % (
-                self._num_host_labels.total,
-                self._num_host_labels.new,
-                self._num_host_labels.changed,
-                self._num_host_labels.removed,
-                self._num_host_labels.kept,
+            _(
+                "Host labels: %(total)d total (%(added)d added, %(changed)d changed, %(removed)d removed, %(kept)d kept)"
             )
+            % {
+                "total": self._num_host_labels.total,
+                "added": self._num_host_labels.new,
+                "changed": self._num_host_labels.changed,
+                "removed": self._num_host_labels.removed,
+                "kept": self._num_host_labels.kept,
+            }
         )
         job_interface.send_progress_update(
-            _("Services: %d total (%d added, %d changed, %d removed, %d kept)")
-            % (
-                self._num_services.total,
-                self._num_services.new,
-                self._num_services.changed,
-                self._num_services.removed,
-                self._num_services.kept,
+            _(
+                "Services: %(total)d total (%(added)d added, %(changed)d changed, %(removed)d removed, %(kept)d kept)"
             )
+            % {
+                "total": self._num_services.total,
+                "added": self._num_services.new,
+                "changed": self._num_services.changed,
+                "removed": self._num_services.removed,
+                "kept": self._num_services.kept,
+            }
         )
 
-        job_interface.send_result_message(_("Bulk discovery successful"))
+        job_interface.send_result_message(_("Bulk discovery finished"))
 
     def _run_discovery_tasks(
         self,
-        queue: "mp.Queue[_DiscoveryTaskResult | None]",
+        queue: mp.Queue[_DiscoveryTaskResult | None],
         site_tasks: list[DiscoveryTask],
         mode: DiscoverySettings,
         do_scan: DoFullScan,
@@ -414,25 +633,28 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
     ) -> None:
         self._num_hosts_failed += len(task.host_names)
         if task.site_id:
-            msg = _("Error during discovery of %s on site %s") % (
-                ", ".join(task.host_names),
-                task.site_id,
-            )
+            msg = _("Error during discovery of %(host_names)s on site %(site_id)s") % {
+                "host_names": ", ".join(task.host_names),
+                "site_id": task.site_id,
+            }
         else:
-            msg = _("Error during discovery of %s") % (", ".join(task.host_names))
-        self._logger.warning(f"{msg}, Error: {exception[0]}")
+            msg = _("Error during discovery of %(host_names)s") % {
+                "host_names": ", ".join(task.host_names)
+            }
+        self._logger.warning("%(msg)s, Error: %(error)s", {"msg": msg, "error": exception[0]})
         job_interface.send_progress_update(f"{msg}, Error: {exception[0]}")
 
         # only show traceback on debug
-        self._logger.debug(f"Traceback: {exception[1]}")
+        self._logger.debug("Traceback: %(traceback)s", {"traceback": exception[1]})
 
     def _process_discovery_results(
         self,
-        results: "mp.Queue[_DiscoveryTaskResult | None]",
+        tree: FolderTree,
+        results: mp.Queue[_DiscoveryTaskResult | None],
         n_task_threads: int,
         job_interface: BackgroundProcessInterface,
         pprint_value: bool,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
         remaining_threads = n_task_threads
         while True:
@@ -449,11 +671,12 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
             elif result.result:
                 try:
                     self._process_discovery_result(
+                        tree,
                         result.task,
                         result.result,
                         job_interface,
                         pprint_value=pprint_value,
-                        use_git=use_git,
+                        pending_changes=pending_changes,
                     )
                 except Exception as exc:
                     self._process_discovery_error(
@@ -464,17 +687,17 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
 
     def _process_discovery_result(
         self,
+        tree: FolderTree,
         task: DiscoveryTask,
         response: AutomationDiscoveryResult,
         job_interface: BackgroundProcessInterface,
         *,
         pprint_value: bool,
-        use_git: bool,
+        pending_changes: PendingChanges,
     ) -> None:
         # The following code updates the host config. The progress from loading the Setup folder
         # until it has been saved needs to be locked.
-        with store.lock_checkmk_configuration(configuration_lockfile):
-            tree = folder_tree()
+        with lock_checkmk_configuration():
             tree.invalidate_caches()
             folder = tree.folder(task.folder_path)
             hosts = folder.hosts()
@@ -484,7 +707,7 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
                     hosts[hostname],
                     response.hosts[hostname],
                     pprint_value=pprint_value,
-                    use_git=use_git,
+                    pending_changes=pending_changes,
                 )
                 job_interface.send_progress_update(
                     f"[{count}/{self._num_hosts_total}] {hostname}: {msg}"
@@ -495,7 +718,12 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         self._num_host_labels += result.host_labels
 
     def _process_discovery_result_for_host(
-        self, host: Host, result: DiscoveryReport, *, pprint_value: bool, use_git: bool
+        self,
+        host: Host,
+        result: DiscoveryReport,
+        *,
+        pprint_value: bool,
+        pending_changes: PendingChanges,
     ) -> str:
         if result.error_text == "":
             self._num_hosts_skipped += 1
@@ -504,54 +732,56 @@ class BulkDiscoveryBackgroundJob(BackgroundJob):
         if result.error_text is not None:
             self._num_hosts_failed += 1
             if not host.locked():
-                host.set_discovery_failed(pprint_value=pprint_value)
-            return _("discovery failed: %s") % result.error_text
+                host.set_discovery_failed(pprint_value=pprint_value, acting_user=user)
+            return _("discovery failed: %(error_text)s") % {"error_text": result.error_text}
 
         self._num_hosts_succeeded += 1
 
-        add_service_change(
-            action_name="bulk-discovery",
-            text=_(
-                "Discovery on host %s: %d services (%d added, %d changed, %d removed, %d kept)"
-                "and %d host labels (%d added, %d changed, %d removed, %d kept)"
-            )
-            % (
-                host.name(),
-                result.services.total,
-                result.services.new,
-                result.services.changed,
-                result.services.removed,
-                result.services.kept,
-                result.host_labels.total,
-                result.host_labels.new,
-                result.host_labels.changed,
-                result.host_labels.removed,
-                result.host_labels.kept,
+        pending_changes.add(
+            Change(
+                action_name="bulk-discovery",
+                text=_(
+                    "Discovery on host %(host)s: %(services_total)d services (%(services_added)d added, %(services_changed)d changed, %(services_removed)d removed, %(services_kept)d kept)"
+                    "and %(labels_total)d host labels (%(labels_added)d added, %(labels_changed)d changed, %(labels_removed)d removed, %(labels_kept)d kept)"
+                )
+                % {
+                    "host": host.name(),
+                    "services_total": result.services.total,
+                    "services_added": result.services.new,
+                    "services_changed": result.services.changed,
+                    "services_removed": result.services.removed,
+                    "services_kept": result.services.kept,
+                    "labels_total": result.host_labels.total,
+                    "labels_added": result.host_labels.new,
+                    "labels_changed": result.host_labels.changed,
+                    "labels_removed": result.host_labels.removed,
+                    "labels_kept": result.host_labels.kept,
+                },
+                object_ref=host.object_ref(),
+                diff_text=result.diff_text,
+                domains=[CORE_DOMAIN],
+                domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
             ),
-            user_id=user.id,
-            object_ref=host.object_ref(),
-            domains=[config_domain_registry[CORE_DOMAIN]],
-            domain_settings={CORE_DOMAIN: generate_hosts_to_update_settings([host.name()])},
-            site_id=host.site_id(),
-            diff_text=result.diff_text,
-            use_git=use_git,
+            ChangeScope.sites([host.site_id()]),
         )
 
         if not host.locked():
-            host.clear_discovery_failed(pprint_value=pprint_value)
+            host.clear_discovery_failed(pprint_value=pprint_value, acting_user=user)
 
         return _("discovery successful")
 
 
 def prepare_hosts_for_discovery(
-    hostnames: Sequence[str], site_configs: SiteConfigurations
+    tree: FolderTree, hostnames: Sequence[str], site_configs: SiteConfigurations
 ) -> list[DiscoveryHost]:
     hosts_to_discover = []
     for host_name in hostnames:
-        host = Host.host(HostName(host_name))
+        host = tree.host(HostName(host_name))
         if host is None:
-            raise MKUserError(None, _("The host '%s' does not exist") % host_name)
-        host.permissions.need_permission("write")
+            raise MKUserError(
+                None, _("The host '%(host_name)s' does not exist") % {"host_name": host_name}
+            )
+        host.permissions.need_permission("write", user)
         hosts_to_discover.append(
             DiscoveryHost(
                 site_id := host.site_id(),
@@ -570,10 +800,18 @@ def start_bulk_discovery(
     do_full_scan: DoFullScan,
     ignore_errors: IgnoreErrors,
     bulk_size: BulkSize,
+    user_permission_config: UserPermissionSerializableConfig,
     *,
     pprint_value: bool,
     debug: bool,
     use_git: bool,
+    activation_site_configs: SiteConfigurations,
+    site_configs: SiteConfigurations,
+    wato_hide_folders_without_read_permissions: bool,
+    wato_host_attrs: Sequence[CustomHostAttrSpec],
+    tags: TagConfigSpec,
+    local_site: SiteId,
+    acting_user: UserId | None,
 ) -> result.Result[None, AlreadyRunningError | StartupError]:
     """Start a bulk discovery job with the given options
 
@@ -610,16 +848,24 @@ def start_bulk_discovery(
                 do_full_scan=do_full_scan,
                 ignore_errors=ignore_errors,
                 tasks=tasks,
+                user_permission_config=user_permission_config,
                 pprint_value=pprint_value,
                 debug=debug,
                 use_git=use_git,
+                activation_site_configs=activation_site_configs,
+                local_site=local_site,
+                acting_user=acting_user,
+                site_configs=site_configs,
+                wato_hide_folders_without_read_permissions=wato_hide_folders_without_read_permissions,
+                wato_host_attrs=wato_host_attrs,
+                tags=tags,
             ),
         ),
         InitialStatusArgs(
             title=job.gui_title(),
             lock_wato=False,
             stoppable=False,
-            user=str(user.id) if user.id else None,
+            user=str(acting_user) if acting_user else None,
         ),
     )
 
@@ -629,23 +875,45 @@ class BulkDiscoveryJobArgs(BaseModel, frozen=True):
     do_full_scan: DoFullScan
     ignore_errors: IgnoreErrors
     tasks: Sequence[DiscoveryTask]
+    user_permission_config: UserPermissionSerializableConfig
     pprint_value: bool
     debug: bool
     use_git: bool
+    activation_site_configs: SiteConfigurations
+    local_site: SiteId
+    acting_user: AnnotatedUserId | None
+    site_configs: SiteConfigurations
+    wato_hide_folders_without_read_permissions: bool
+    wato_host_attrs: Sequence[CustomHostAttrSpec]
+    tags: TagConfigSpec
 
 
 def bulk_discovery_job_entry_point(
     job_interface: BackgroundProcessInterface, args: BulkDiscoveryJobArgs
 ) -> None:
+    # The job acts on the configuration of the request that started it, so the tree is built
+    # from the values that request put into the job arguments.
     BulkDiscoveryBackgroundJob().do_execute(
         args.discovery_mode,
         args.do_full_scan,
         args.ignore_errors,
         args.tasks,
         job_interface,
+        user_permission_config=args.user_permission_config,
         pprint_value=args.pprint_value,
         debug=args.debug,
         use_git=args.use_git,
+        activation_site_configs=args.activation_site_configs,
+        local_site=args.local_site,
+        acting_user=args.acting_user,
+        tree=FolderTree(
+            config=HostsAndFoldersConfig(
+                wato_hide_folders_without_read_permissions=args.wato_hide_folders_without_read_permissions,
+                wato_host_attrs=args.wato_host_attrs,
+                tags=TagConfig.from_config(args.tags),
+                sites=args.site_configs,
+            )
+        ),
     )
 
 

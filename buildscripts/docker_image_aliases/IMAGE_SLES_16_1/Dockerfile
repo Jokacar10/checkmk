@@ -1,0 +1,1 @@
+FROM int-registry.lan.checkmk.net/ci-build-images/bci-base@sha256:7a8757a6a3ac860ced7f4b578cd234442bb0f8d9eb994ce3404aa58d5b979186

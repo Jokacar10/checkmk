@@ -3,29 +3,26 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import cmk.ccc.version as cmk_version
-from cmk.ccc import store
 from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.version import Edition
 from cmk.gui.breadcrumb import make_main_menu_breadcrumb
 from cmk.gui.config import Config
-from cmk.gui.customer import customer_api
 from cmk.gui.display_options import display_options
 from cmk.gui.exceptions import FinalizeRequest, MKAuthException, MKUserError
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
-from cmk.gui.i18n import _
-from cmk.gui.utils.flashed_messages import get_flashed_messages_with_categories
-from cmk.gui.utils.transaction_manager import transactions
+from cmk.gui.pages import PageContext
+from cmk.gui.utils.configuration_lock import lock_checkmk_configuration
 from cmk.gui.utils.user_errors import user_errors
 from cmk.gui.watolib import read_only
 from cmk.gui.watolib.activate_changes import update_config_generation
 from cmk.gui.watolib.git import do_git_commit
 from cmk.gui.watolib.mode import mode_registry, WatoMode
+from cmk.gui.watolib.setup_access import ensure_provider_site, ensure_setup_enabled
 from cmk.gui.watolib.sidebar_reload import is_sidebar_reload_needed
-from cmk.utils import paths
-from cmk.utils.paths import configuration_lockfile
+from cmk.web.utils.flashed_messages import get_flashed_messages_with_categories
 
-from .pages._html_elements import initialize_wato_html_head, wato_html_footer, wato_html_head
+from .pages._html_elements import wato_html_head, wato_html_page
 from .pages.not_implemented import ModeNotImplemented
 
 # .
@@ -53,29 +50,16 @@ from .pages.not_implemented import ModeNotImplemented
 #   `----------------------------------------------------------------------'
 
 
-def page_handler(config: Config) -> None:
-    initialize_wato_html_head()
-
-    if not config.wato_enabled:
-        raise MKGeneralException(
-            _(
-                "Setup is disabled. Please set <tt>wato_enabled = True</tt>"
-                " in your <tt>multisite.mk</tt> if you want to use Setup."
-            )
-        )
+def page_handler(edition: Edition, ctx: PageContext) -> None:
+    ensure_setup_enabled(ctx.config)
 
     current_mode = request.get_str_input_mandatory("mode")
     # Backup has to be accessible for remote sites, otherwise the user has no
     # chance to configure a backup for remote sites.
-    # config.current_customer can not be checked with CRE repos
-    if (
-        cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME
-        and not customer_api().is_provider(config.current_customer)
-        and not current_mode.startswith(("backup", "edit_backup"))
-    ):
-        raise MKGeneralException(_("Checkmk can only be configured on the managers central site."))
+    if not current_mode.startswith(("backup", "edit_backup")):
+        ensure_provider_site(ctx.config)
 
-    mode_instance = mode_registry.get(current_mode, ModeNotImplemented)()
+    mode_instance = mode_registry.get(current_mode, ModeNotImplemented)(edition, ctx)
     mode_instance.ensure_permissions()
 
     display_options.load_from_html(request, html)
@@ -83,21 +67,20 @@ def page_handler(config: Config) -> None:
     if display_options.disabled(display_options.N):
         html.add_body_css_class("inline")
 
-    # If we do an action, we acquire an exclusive lock on the complete Setup.
-    if transactions.is_transaction():
-        with store.lock_checkmk_configuration(configuration_lockfile):
-            _wato_page_handler(config, current_mode, mode_instance)
-    else:
-        _wato_page_handler(config, current_mode, mode_instance)
+    with wato_html_page(show_body_end=display_options.enabled(display_options.H)):
+        # If we do an action, we acquire an exclusive lock on the complete Setup.
+        if request.has_var("_transid"):
+            with lock_checkmk_configuration():
+                _wato_page_handler(ctx.config, current_mode, mode_instance)
+        else:
+            _wato_page_handler(ctx.config, current_mode, mode_instance)
 
 
-def _wato_page_handler(config: Config, current_mode: str, mode: WatoMode) -> None:
+def _wato_page_handler(config: Config, current_mode: str, mode: WatoMode[object]) -> None:
     # Do actions (might switch mode)
-    if transactions.is_transaction():
+    if request.has_var("_transid"):
         try:
-            if read_only.is_enabled(config.wato_read_only) and not read_only.may_override(
-                config.wato_read_only
-            ):
+            if read_only.blocks_changes(config.wato_read_only):
                 raise MKUserError(None, read_only.message(config.wato_read_only))
 
             result = mode.action(config)
@@ -136,7 +119,7 @@ def _wato_page_handler(config: Config, current_mode: str, mode: WatoMode) -> Non
     )
 
     if read_only.is_enabled(config.wato_read_only) and (
-        not transactions.is_transaction() or read_only.may_override(config.wato_read_only)
+        not request.has_var("_transid") or read_only.may_override(config.wato_read_only)
     ):
         html.show_warning(read_only.message(config.wato_read_only))
 
@@ -151,10 +134,21 @@ def _wato_page_handler(config: Config, current_mode: str, mode: WatoMode) -> Non
             flashed=True,
         )
 
-    # Show content
-    mode.handle_page(config)
+    # Catch known user-input failures here so wato_html_page still closes the
+    # page. wato_html_head opens `<div class="wato">` (and the surrounding
+    # main_navigation chrome via make_header); only wato_html_page closes
+    # them on a normal exit. A bare-propagating user-input error would hand the
+    # response to the WSGI exception renderer, which assumes the page has
+    # not been opened yet and would leave .wato (and behind it content_area /
+    # main_page_content) unclosed.
+    try:
+        mode.handle_page(config)
+    except MKUserError as e:
+        html.user_error(e)
+    except MKAuthException as e:
+        html.user_error(MKUserError(None, e.args[0]))
+    except MKGeneralException as e:
+        html.show_error(str(e))
 
     if is_sidebar_reload_needed():
         html.reload_whole_page()
-
-    wato_html_footer(show_body_end=display_options.enabled(display_options.H))

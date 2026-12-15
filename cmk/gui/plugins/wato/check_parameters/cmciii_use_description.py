@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     HostRulespec,
@@ -10,9 +11,10 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, DropdownChoice
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_discovery_cmciii():
+def _valuespec_discovery_cmciii() -> Dictionary:
     return Dictionary(
         title=_("Rittal CMC III discovery"),
         elements=[
@@ -40,7 +42,7 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="discovery_cmciii",
+        name=RuleGroup.DiscoveryParameters("discovery_cmciii"),
         valuespec=_valuespec_discovery_cmciii,
     )
 )

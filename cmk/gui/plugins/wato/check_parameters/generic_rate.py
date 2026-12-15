@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, TextInput, Tuple
 
 
-def _parameter_valuespec_generic_rate():
+def _parameter_valuespec_generic_rate() -> Dictionary:
     return Dictionary(
         elements=[
             (

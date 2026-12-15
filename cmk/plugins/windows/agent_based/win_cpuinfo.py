@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from dataclasses import asdict, dataclass
 
 from cmk.agent_based.v2 import (
@@ -33,7 +34,7 @@ def _parse_speed(v: str) -> float | None:  # into Hz (float)
     if not v or v == "Unknown":
         return None
 
-    match v.split()[:2]:
+    match v.split()[:2]:  # type: ignore[exhaustive-match]
         case [value, "GHz"]:
             return float(value) * 1000.0**3
         case [value] | [value, "MHz"]:
@@ -49,14 +50,14 @@ def _parse_speed(v: str) -> float | None:  # into Hz (float)
 def _parse_voltage(v: str) -> float | None:
     if not v or v == "Unknown":
         return None
-    return float(v.split()[0])
+    return float(v.split(maxsplit=1)[0])
 
 
 def parse_win_cpuinfo(string_table: StringTable) -> _Section:
     section = _Section()
 
-    for key, value in ((k.strip(), v.strip()) for k, v in string_table):
-        match key:
+    for key, value in ((k.strip(), ":".join(v).strip()) for k, *v in string_table if v):
+        match key:  # type: ignore[exhaustive-match]
             case "NumberOfCores":
                 if value:
                     section.cores_per_cpu = int(value)
@@ -102,7 +103,7 @@ agent_section_win_cpuinfo = AgentSection(
 )
 
 
-def inventory_win_cpuinfo(section: _Section) -> InventoryResult:
+def inventorize_win_cpuinfo(section: _Section) -> InventoryResult:
     yield Attributes(
         path=["hardware", "cpu"],
         inventory_attributes={k: v for k, v in asdict(section).items() if v is not None},
@@ -111,5 +112,5 @@ def inventory_win_cpuinfo(section: _Section) -> InventoryResult:
 
 inventory_plugin_win_cpuinfo = InventoryPlugin(
     name="win_cpuinfo",
-    inventory_function=inventory_win_cpuinfo,
+    inventory_function=inventorize_win_cpuinfo,
 )

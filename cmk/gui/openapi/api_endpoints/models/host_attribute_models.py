@@ -2,46 +2,56 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from collections.abc import Sequence
-from typing import Annotated, Literal
 
-from pydantic import AfterValidator, WithJsonSchema
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Callable, Sequence
+from typing import Annotated, Literal, override, Self
+
+from pydantic import AfterValidator, model_validator, PlainSerializer, WithJsonSchema
 
 from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.ccc.site import SiteId
 from cmk.ccc.version import Edition
-from cmk.gui.fields.utils import edition_field_description
 from cmk.gui.openapi.api_endpoints.models.attributes import (
     FolderCustomHostAttributesAndTagGroupsModel,
-    HostContactGroupModel,
+    HostContactGroupRequestModel,
+    HostContactGroupResponseModel,
     HostLabels,
+    ipmi_credentials_or_none,
     IPMIParametersModel,
     LockedByModel,
     MetaDataModel,
+    metrics_association_from_internal,
+    metrics_association_to_internal,
+    MetricsAssociationModel,
     NetworkScanModel,
     NetworkScanResultModel,
-    OTelMetricsAssociationEnabledModel,
-    OTelMetricsAssociationFilterModel,
-    OTelMetricsAssociationModel,
+    render_view_site,
+    snmp_community_or_none,
     SNMPCredentialsConverter,
     SNMPCredentialsModel,
+    validate_custom_attributes_and_tag_groups,
 )
-from cmk.gui.openapi.endpoints._common.host_attribute_schemas import built_in_tag_group_config
 from cmk.gui.openapi.framework.model import api_field, api_model, ApiOmitted
+from cmk.gui.openapi.framework.model.common_fields import AnnotatedHostName
 from cmk.gui.openapi.framework.model.converter import (
     HostAddressConverter,
     HostConverter,
+    SiteIdConverter,
     TypedPlainValidator,
 )
 from cmk.gui.openapi.framework.model.restrict_editions import RestrictEditions
+from cmk.gui.openapi.framework.model.restrict_features import RestrictFeatures
+from cmk.gui.utils.host_relation_kinds import known_relations, RELATION_KINDS
+from cmk.gui.utils.host_relations import RelationDirection, RelationLink, relations_or_empty
 from cmk.gui.watolib.builtin_attributes import HostAttributeLabels, HostAttributeWaitingForDiscovery
-from cmk.gui.watolib.host_attributes import (
-    HostAttributes,
-    OTelMetricsAssociationEnabled,
-    OTelMetricsAssociationFilter,
-)
+from cmk.gui.watolib.host_attributes import HostAttributes
+from cmk.licensing.basics.options import OptionName
+from cmk.ruleset_matcher.tags import BuiltinTagConfig, TagGroupID
 from cmk.utils.agent_registration import HostAgentConnectionMode
-from cmk.utils.tags import TagGroupID
+
+_built_in_tag_group_config = BuiltinTagConfig()
 
 HostNameOrIPv4 = Annotated[
     HostAddress,
@@ -55,8 +65,28 @@ HostNameOrIPv6 = Annotated[
 ]
 
 
+class RelayValidationHook:
+    """Validates a relay id; installed by the nonfree relay registration when the relay feature
+    is licensed.
+
+    Community code must not import the nonfree relay module, so the existence check is delegated
+    to this hook. It defaults to rejecting every value, making relay unavailable unless the
+    feature wired in a real validator."""
+
+    validate_relay_id: Callable[[str], bool] = lambda _relay_id: False
+
+
+def _validate_relay(value: str | ApiOmitted) -> str | ApiOmitted:
+    # Existence is delegated to a hook the nonfree relay module installs. Licensing is enforced by
+    # the RestrictFeatures validator (which runs first), so unlicensed requests never reach here
+    # with a value.
+    if value and not RelayValidationHook.validate_relay_id(value):
+        raise ValueError(f"The specified relay does not exist: {value!r}")
+    return value
+
+
 def _validate_tag_id(tag_id: str, built_in_tag_group_id: TagGroupID) -> str:
-    tag_group = built_in_tag_group_config.get_tag_group(built_in_tag_group_id)
+    tag_group = _built_in_tag_group_config.get_tag_group(built_in_tag_group_id)
     assert tag_group is not None
 
     if tag_id not in [
@@ -65,6 +95,43 @@ def _validate_tag_id(tag_id: str, built_in_tag_group_id: TagGroupID) -> str:
         raise ValueError(f"Tag ID '{tag_id}' is not valid for tag group '{built_in_tag_group_id}'.")
 
     return tag_id
+
+
+@api_model
+class HostRelationModel:
+    kind: str = api_field(
+        description=f"The kind of the relation. Known kinds: {', '.join(RELATION_KINDS)}.",
+        example="management",
+    )
+    direction: RelationDirection = api_field(
+        description=(
+            "The end of the relation this host sits at. For `management`, `parent` is the "
+            "management board and `child` the OS host."
+        ),
+        example="parent",
+    )
+    host: AnnotatedHostName = api_field(description="The related host.", example="srv-01")
+
+    @staticmethod
+    def from_internal(link: RelationLink) -> HostRelationModel:
+        return HostRelationModel(kind=link["kind"], direction=link["direction"], host=link["host"])
+
+    def to_internal(self) -> RelationLink:
+        return {"kind": self.kind, "direction": self.direction, "host": self.host}
+
+
+def _validate_relation_kinds(relations: list[HostRelationModel]) -> list[HostRelationModel]:
+    for relation in relations:
+        if (kind := RELATION_KINDS.get(relation.kind)) is None:
+            raise ValueError(
+                f"Unknown relation kind {relation.kind!r}. Known kinds: {', '.join(RELATION_KINDS)}."
+            )
+        if relation.direction not in kind.directions():
+            raise ValueError(
+                f"The relation kind {relation.kind!r} has no direction {relation.direction!r}."
+                f" Its directions: {', '.join(kind.directions())}."
+            )
+    return relations
 
 
 @api_model(slots=False)
@@ -122,22 +189,22 @@ class BaseHostAttributeModel:
         description="Add a comment or describe this host", default_factory=ApiOmitted
     )
 
-    site: SiteId | ApiOmitted = api_field(
-        description="The site that should monitor this host.", default_factory=ApiOmitted
+    site: Annotated[SiteId, TypedPlainValidator(str, SiteIdConverter.should_exist)] | ApiOmitted = (
+        api_field(description="The site that should monitor this host.", default_factory=ApiOmitted)
     )
 
     parents: (
         Sequence[
             Annotated[
                 HostName,
-                TypedPlainValidator(str, HostConverter.host_name),
+                TypedPlainValidator(str, HostConverter().host_name),
                 WithJsonSchema({"type": "string"}, mode="serialization"),
             ]
         ]
         | ApiOmitted
     ) = api_field(description="A list of parents of this host.", default_factory=ApiOmitted)
 
-    contactgroups: HostContactGroupModel | ApiOmitted = api_field(
+    contactgroups: HostContactGroupRequestModel | ApiOmitted = api_field(
         description="Only members of the contact groups listed here have Setup permission for the host/folder. Optionally, you can make these contact groups automatically monitor contacts. The assignment of hosts to contact groups can also be defined by rules.",
         default_factory=ApiOmitted,
     )
@@ -159,23 +226,25 @@ class BaseHostAttributeModel:
     )
 
     bake_agent_package: Annotated[
-        bool | ApiOmitted, RestrictEditions(excluded_editions={Edition.CRE})
+        bool | ApiOmitted,
+        RestrictFeatures(option_name=OptionName.BAKERY, which_field="bake_agent_package"),
     ] = api_field(
-        description=edition_field_description(
-            "Bake agent packages for this folder even if it is empty.",
-            excluded_editions={Edition.CRE},
-        ),
+        description="Bake agent packages for this folder even if it is empty. Requires the agent bakery feature to be licensed.",
         default_factory=ApiOmitted,
     )
     cmk_agent_connection: Annotated[
         Literal["push-agent", "pull-agent"] | ApiOmitted,
-        RestrictEditions(excluded_editions={Edition.CRE}),
+        RestrictFeatures(
+            option_name=OptionName.AGENT_REGISTRATION,
+            which_field="cmk_agent_connection",
+        ),
     ] = api_field(
-        description=edition_field_description(
+        description=(
             "This configures the communication direction of this host.\n"
             f" * `{HostAgentConnectionMode.PULL.value}` (default) - The server will try to contact the monitored host and pull the data by initializing a TCP connection\n"
-            f" * `{HostAgentConnectionMode.PUSH.value}` - the host is expected to send the data to the monitoring server without being triggered\n",
-            excluded_editions={Edition.CRE},
+            f" * `{HostAgentConnectionMode.PUSH.value}` - the host is expected to send the data to the monitoring server without being triggered\n"
+            "\n"
+            "Requires the agent registration feature to be licensed."
         ),
         default_factory=ApiOmitted,
     )
@@ -185,9 +254,9 @@ class BaseHostAttributeModel:
         default_factory=ApiOmitted,
     )
 
-    otel_metrics_association: Annotated[
-        OTelMetricsAssociationModel | ApiOmitted,
-        RestrictEditions(supported_editions={Edition.CCE, Edition.CME, Edition.CSE}),
+    metrics_association: Annotated[
+        MetricsAssociationModel | ApiOmitted,
+        RestrictEditions(supported_editions={Edition.ULTIMATE, Edition.ULTIMATEMT, Edition.CLOUD}),
     ] = api_field(
         description="Configuration for associating OpenTelemetry metrics with this host.",
         default_factory=ApiOmitted,
@@ -199,7 +268,7 @@ class BaseHostAttributeModel:
     )
 
     waiting_for_discovery: bool | ApiOmitted = api_field(
-        description=HostAttributeWaitingForDiscovery()._help_text(),
+        description=HostAttributeWaitingForDiscovery()._help_text(),  # noqa: SLF001
         default_factory=ApiOmitted,
     )
 
@@ -225,11 +294,11 @@ class BaseHostAttributeModel:
         default_factory=ApiOmitted,
     )
 
-    management_snmp_community: SNMPCredentialsModel | ApiOmitted = api_field(
+    management_snmp_community: SNMPCredentialsModel | None | ApiOmitted = api_field(
         description="SNMP credentials", default_factory=ApiOmitted
     )
 
-    management_ipmi_credentials: IPMIParametersModel | ApiOmitted = api_field(
+    management_ipmi_credentials: IPMIParametersModel | None | ApiOmitted = api_field(
         description="IPMI credentials", default_factory=ApiOmitted
     )
 
@@ -245,6 +314,16 @@ class BaseHostAttributeModel:
 
     inventory_failed: bool | ApiOmitted = api_field(
         description="Whether or not the last bulk discovery failed. It is set to True once it fails and unset in case a later discovery succeeds.",
+        default_factory=ApiOmitted,
+    )
+
+    relay: Annotated[
+        str | ApiOmitted,
+        RestrictFeatures(option_name=OptionName.RELAY, which_field="relay"),
+        AfterValidator(_validate_relay),
+    ] = api_field(
+        description="The relay ID through which this host is monitored, if not empty. "
+        "Requires the relay feature to be licensed.",
         default_factory=ApiOmitted,
     )
 
@@ -274,7 +353,7 @@ class BaseHostAttributeModel:
 
 
 @api_model
-class HostViewAttributeModel(
+class HostAttributeResponseModel(
     BaseHostAttributeModel, BaseHostTagGroupModel, FolderCustomHostAttributesAndTagGroupsModel
 ):
     network_scan_result: NetworkScanResultModel | ApiOmitted = api_field(
@@ -283,12 +362,40 @@ class HostViewAttributeModel(
     meta_data: MetaDataModel | ApiOmitted = api_field(
         description="Read only access to configured metadata.", default_factory=ApiOmitted
     )
+    # Override the input model with the read-only variant, whose flags are always rendered.
+    contactgroups: HostContactGroupResponseModel | ApiOmitted = api_field(
+        description="Only members of the contact groups listed here have Setup permission for the host/folder. Optionally, you can make these contact groups automatically monitor contacts. The assignment of hosts to contact groups can also be defined by rules.",
+        default_factory=ApiOmitted,
+    )
+    # Read-only: the site may no longer exist, so render it instead of validating existence.
+    site: Annotated[SiteId, PlainSerializer(render_view_site, return_type=str)] | ApiOmitted = (
+        api_field(
+            description="The site that should monitor this host.",
+            default_factory=ApiOmitted,
+        )
+    )
+    # Read-only: an effective (or explicitly unset) ``snmp_community`` is rendered as ``None``
+    # rather than omitted, matching the previous implementation.
+    snmp_community: SNMPCredentialsModel | None | ApiOmitted = api_field(  # type: ignore[assignment]
+        description="The SNMP access configuration. A configured SNMP v1/v2 community here will have precedence over any configured SNMP community rule. For this attribute to take effect, the attribute `tag_snmp_ds` needs to be set first.",
+        default_factory=ApiOmitted,
+    )
+    # Read-only: render the stored relay id as-is. The input model validates its existence and the
+    # license, but on read the referenced relay may no longer exist, so we must not re-validate -
+    # mirroring ``site``.
+    relay: str | ApiOmitted = api_field(
+        description="The relay ID through which this host is monitored, if not empty.",
+        default_factory=ApiOmitted,
+    )
+    relations: list[HostRelationModel] | ApiOmitted = api_field(
+        description="The relations of this host to other hosts.", default_factory=ApiOmitted
+    )
 
     @staticmethod
     def from_internal(
         value: HostAttributes, static_attributes: set[str]
-    ) -> "HostViewAttributeModel":
-        return HostViewAttributeModel(
+    ) -> HostAttributeResponseModel:
+        return HostAttributeResponseModel(
             alias=value.get("alias", ApiOmitted()),
             site=value.get("site", ApiOmitted()),
             meta_data=MetaDataModel.from_internal(value["meta_data"])
@@ -298,7 +405,7 @@ class HostViewAttributeModel(
             if "network_scan_result" in value
             else ApiOmitted(),
             parents=value["parents"] if "parents" in value else ApiOmitted(),
-            contactgroups=HostContactGroupModel.from_internal(value["contactgroups"])
+            contactgroups=HostContactGroupResponseModel.from_internal(value["contactgroups"])
             if "contactgroups" in value
             else ApiOmitted(),
             ipaddress=value.get("ipaddress", ApiOmitted()),
@@ -307,27 +414,16 @@ class HostViewAttributeModel(
             additional_ipv6addresses=value.get("additional_ipv6addresses", ApiOmitted()),
             bake_agent_package=value.get("bake_agent_package", ApiOmitted()),
             cmk_agent_connection=value.get("cmk_agent_connection", ApiOmitted()),
-            snmp_community=BaseHostAttributeModel.snmp_community_from_internal(
-                value["snmp_community"]
-            )
-            if "snmp_community" in value
-            else ApiOmitted(),
-            otel_metrics_association=(
-                "disabled"
-                if otel_metrics_assoc[0] == "disabled"
-                else OTelMetricsAssociationEnabledModel(
-                    attribute_filters=[
-                        OTelMetricsAssociationFilterModel(
-                            attribute_type=attribute_filter["attribute_type"],
-                            attribute_key=attribute_filter["attribute_key"],
-                            attribute_value=attribute_filter["attribute_value"],
-                        )
-                        for attribute_filter in otel_metrics_assoc[1]["attribute_filters"]
-                    ],
-                )
-            )
-            if (otel_metrics_assoc := value.get("otel_metrics_association"))
-            else ApiOmitted(),
+            snmp_community=(
+                snmp_community_or_none(value["snmp_community"])
+                if "snmp_community" in value
+                else ApiOmitted()
+            ),
+            metrics_association=(
+                metrics_association_from_internal(value["metrics_association"])
+                if "metrics_association" in value
+                else ApiOmitted()
+            ),
             labels=dict(value["labels"]) if "labels" in value else ApiOmitted(),
             waiting_for_discovery=value.get("waiting_for_discovery", ApiOmitted()),
             network_scan=NetworkScanModel.from_internal(value["network_scan"])
@@ -339,16 +435,16 @@ class HostViewAttributeModel(
             if "management_protocol" in value
             else ApiOmitted(),
             management_address=value.get("management_address", ApiOmitted()),
-            management_snmp_community=SNMPCredentialsConverter.from_internal(
-                value["management_snmp_community"]
-            )
-            if "management_snmp_community" in value
-            else ApiOmitted(),
-            management_ipmi_credentials=IPMIParametersModel.from_internal(
-                value["management_ipmi_credentials"]
-            )
-            if "management_ipmi_credentials" in value
-            else ApiOmitted(),
+            management_snmp_community=(
+                snmp_community_or_none(value["management_snmp_community"])
+                if "management_snmp_community" in value
+                else ApiOmitted()
+            ),
+            management_ipmi_credentials=(
+                ipmi_credentials_or_none(value["management_ipmi_credentials"])
+                if "management_ipmi_credentials" in value
+                else ApiOmitted()
+            ),
             tag_agent=value.get("tag_agent", ApiOmitted()),
             tag_piggyback=value.get("tag_piggyback", ApiOmitted()),
             tag_snmp_ds=value.get("tag_snmp_ds", ApiOmitted()),
@@ -361,18 +457,32 @@ class HostViewAttributeModel(
                 if "locked_by" in value
                 else ApiOmitted()
             ),
+            inventory_failed=value.get("inventory_failed", ApiOmitted()),
+            relay=value.get("relay", ApiOmitted()),
+            relations=[
+                HostRelationModel.from_internal(link)
+                for link in known_relations(relations_or_empty(value["relations"]))
+            ]
+            if "relations" in value
+            else ApiOmitted(),
             dynamic_fields={
                 k: v
                 for k, v in value.items()
-                if (k not in static_attributes or k == "tag_criticality") and isinstance(v, str)
+                if (k not in static_attributes or k == "tag_criticality")
+                and (isinstance(v, str) or v is None)
             },
         )
 
 
 @api_model
-class HostUpdateAttributeModel(
+class HostAttributeRequestModel(
     BaseHostAttributeModel, BaseHostTagGroupModel, FolderCustomHostAttributesAndTagGroupsModel
 ):
+    @model_validator(mode="after")
+    def _validate_dynamic_fields(self) -> Self:
+        validate_custom_attributes_and_tag_groups(self.dynamic_fields)
+        return self
+
     def to_internal(self) -> HostAttributes:
         attributes = HostAttributes()
         if not isinstance(self.alias, ApiOmitted):
@@ -397,28 +507,18 @@ class HostUpdateAttributeModel(
             attributes["cmk_agent_connection"] = self.cmk_agent_connection
         if not isinstance(self.snmp_community, ApiOmitted):
             attributes["snmp_community"] = self.snmp_community_to_internal(self.snmp_community)
-        if not isinstance(self.otel_metrics_association, ApiOmitted):
-            attributes["otel_metrics_association"] = (
-                ("disabled", None)
-                if self.otel_metrics_association == "disabled"
-                else (
-                    "enabled",
-                    OTelMetricsAssociationEnabled(
-                        attribute_filters=[
-                            OTelMetricsAssociationFilter(
-                                attribute_type=attribute_filter.attribute_type,
-                                attribute_key=attribute_filter.attribute_key,
-                                attribute_value=attribute_filter.attribute_value,
-                            )
-                            for attribute_filter in self.otel_metrics_association.attribute_filters
-                        ],
-                    ),
-                )
+        if not isinstance(self.metrics_association, ApiOmitted):
+            attributes["metrics_association"] = metrics_association_to_internal(
+                self.metrics_association
             )
         if not isinstance(self.labels, ApiOmitted):
             attributes["labels"] = self.labels
         if not isinstance(self.waiting_for_discovery, ApiOmitted):
             attributes["waiting_for_discovery"] = self.waiting_for_discovery
+        if not isinstance(self.inventory_failed, ApiOmitted):
+            attributes["inventory_failed"] = self.inventory_failed
+        if not isinstance(self.relay, ApiOmitted):
+            attributes["relay"] = self.relay
         if not isinstance(self.network_scan, ApiOmitted):
             attributes["network_scan"] = self.network_scan.to_internal()
         if not isinstance(self.management_protocol, ApiOmitted):
@@ -428,13 +528,21 @@ class HostUpdateAttributeModel(
         if not isinstance(self.management_address, ApiOmitted):
             attributes["management_address"] = self.management_address
         if not isinstance(self.management_snmp_community, ApiOmitted):
-            attributes["management_snmp_community"] = self.snmp_community_to_internal(
-                self.management_snmp_community
+            # ``None`` clears the credential; the HostAttributes TypedDict types the value as
+            # non-optional, but storing ``None`` is valid at runtime.
+            management_snmp = (
+                None
+                if self.management_snmp_community is None
+                else self.snmp_community_to_internal(self.management_snmp_community)
             )
+            attributes["management_snmp_community"] = management_snmp  # type: ignore[typeddict-item]
         if not isinstance(self.management_ipmi_credentials, ApiOmitted):
-            attributes["management_ipmi_credentials"] = (
-                self.management_ipmi_credentials.to_internal()
+            management_ipmi = (
+                None
+                if self.management_ipmi_credentials is None
+                else self.management_ipmi_credentials.to_internal()
             )
+            attributes["management_ipmi_credentials"] = management_ipmi  # type: ignore[typeddict-item]
         if not isinstance(self.tag_agent, ApiOmitted):
             attributes["tag_agent"] = self.tag_agent
         if not isinstance(self.tag_piggyback, ApiOmitted):
@@ -452,4 +560,35 @@ class HostUpdateAttributeModel(
             for k, v in self.dynamic_fields.items():
                 attributes[k] = v  # type: ignore[literal-required]
 
+        return attributes
+
+
+@api_model
+class HostConfigAttributeRequestModel(HostAttributeRequestModel):
+    """Host attributes for the host endpoints, including relations.
+
+    Templates that create many hosts, like a DCD connector's, use the base model: there one value
+    would apply to all hosts.
+    """
+
+    relations: (
+        Annotated[list[HostRelationModel], AfterValidator(_validate_relation_kinds)] | ApiOmitted
+    ) = api_field(
+        description=(
+            "The relations of this host to other hosts. Saving the host also writes the other "
+            "half of each relation to the related host. The monitoring follows the half stored "
+            "at the parent end, e.g. on the management board; the half at the child end is a "
+            "copy. A full replacement of the attributes removes the relations it does not name "
+            "from both hosts. Relations of a kind this version does not know are neither shown "
+            "nor removed."
+        ),
+        default_factory=ApiOmitted,
+    )
+
+    @override
+    def to_internal(self) -> HostAttributes:
+        # slots=True recreates the class, which breaks the zero-argument super().
+        attributes = HostAttributeRequestModel.to_internal(self)
+        if not isinstance(self.relations, ApiOmitted):
+            attributes["relations"] = [relation.to_internal() for relation in self.relations]
         return attributes

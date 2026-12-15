@@ -4,6 +4,7 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Callable, Sequence
+from typing import override
 
 from cmk.ccc.plugin_registry import Registry
 from cmk.gui.type_defs import Rows
@@ -20,7 +21,7 @@ def post_process_rows(
 
     For example:
         - Add HW/SW Inventory data when needed
-        - Add SLA data when needed (Enterprise editions only)
+        - Add SLA data when needed (Commercial editions only)
     """
     if not rows:
         return
@@ -33,6 +34,7 @@ RowPostProcessor = Callable[[View, Sequence[Filter], Rows], None]
 
 
 class RowPostProcessorRegistry(Registry[RowPostProcessor]):
+    @override
     def plugin_name(self, instance: RowPostProcessor) -> str:
         return f"{instance.__module__}.{instance.__name__}"
 

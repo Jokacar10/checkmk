@@ -5,11 +5,10 @@ conditions defined in the file COPYING, which is part of this source code packag
 -->
 
 <script setup lang="ts">
-import usei18n from '@/lib/i18n'
-
-import CmkIcon from '@/components/CmkIcon.vue'
-import CmkHeading from '@/components/typography/CmkHeading.vue'
-import CmkParagraph from '@/components/typography/CmkParagraph.vue'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
+import CmkHeading from 'cmk-ui-library/components/typography/CmkHeading.vue'
+import CmkParagraph from 'cmk-ui-library/components/typography/CmkParagraph.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
 
 import StepsProgressBar, { type StepsProgressBarProps } from './StepsProgressBar.vue'
 
@@ -26,7 +25,7 @@ const { completedSteps = 1, totalSteps = 5 } = defineProps<StepsProgressBarProps
         {{ _t('Welcome to Checkmk!') }}
       </CmkHeading>
       <CmkParagraph class="welcome-banner__subtitle">
-        {{ _t('Get started with Checkmk in 5 easy steps.') }}
+        {{ _t('Explore essential concepts of Checkmk and begin your monitoring journey.') }}
       </CmkParagraph>
       <StepsProgressBar :completed-steps="completedSteps" :total-steps="totalSteps" />
     </div>

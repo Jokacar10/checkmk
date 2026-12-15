@@ -19,7 +19,7 @@ from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
 from cmk.gui.valuespec import Dictionary, Integer
 
 
-def _parameter_valuespec_mcafee_web_gateway_misc():
+def _parameter_valuespec_mcafee_web_gateway_misc() -> Dictionary:
     return Dictionary(
         elements=[
             (

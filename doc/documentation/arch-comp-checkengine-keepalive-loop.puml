@@ -1,0 +1,20 @@
+@startuml
+participant CMC
+participant "do_keepalive()" as loop
+participant Executor
+participant Observer
+
+loop Check cycle
+   CMC -> loop : command line
+   CMC -> loop : timeout
+   CMC -> loop : payload
+   loop -> Executor : from_cmdline() + unpack(payload) + __call__(job)
+   Executor --> loop : status + output
+   loop -> CMC : formatted result
+   loop -> Observer : check_resources()
+   alt memory exceeded
+      Observer -> Observer : os.execvp() restart
+   end
+end
+@enduml
+

@@ -20,6 +20,9 @@ namespace cma::ac {
 constexpr std::string_view kLegacyPullFile{"allow-legacy-pull"};
 constexpr std::string_view kControllerFlagFile{"controller-flag"};
 constexpr std::string_view kCmkAgentUninstall{"cmk_agent_uninstall.txt"};
+/// `activated` of the UpdateConfig the bakery writes, see the technical design
+/// of the updater in the agent controller, section 4.2.
+constexpr std::string_view kUpdaterActivatedKey{"activated"};
 // keep old definition here!
 constexpr std::string_view kCmkAgentMarkerNewDeprecated{
     "Check MK monitoring and management Service - "};  // Keep!
@@ -55,6 +58,16 @@ bool IsControllerFlagFileExists();
 std::filesystem::path LegacyPullFile();
 std::filesystem::path ControllerFlagFile();
 std::filesystem::path TomlConfigFile();
+std::filesystem::path UpdateTomlConfigFile();
+
+/// Whether the integrated agent updater is activated for this host.
+///
+/// @param update_toml the configuration to read, UpdateTomlConfigFile() in
+///   production
+///
+/// @return false when the file is absent, unreadable, does not set
+/// `activated`, or sets it to anything but `true`
+bool IsIntegratedUpdaterActivated(const std::filesystem::path &update_toml);
 
 // config
 uint16_t GetConfiguredAgentChannelPort(Modus modus);
@@ -63,21 +76,24 @@ bool GetConfiguredCheck();
 bool GetConfiguredAllowElevated();
 bool IsConfiguredEmergencyOnCrash();
 
-/// To be called once when cap is installed
+/// To be called once when cap is installed, before the controller is started
+///
+/// The controller reads allow-legacy-pull only at its own startup, so the
+/// artifacts have to be in place by then.
 ///
 /// marker contains uninstall information
 /// always remove marker file
-/// controller_exists is determined by caller
+/// controller_enabled is determined by caller
 /// creates controller-flag allow-pull-mode
 /// According to https://jira.lan.tribe29.com/browse/CMK-10073
-/// if !controler_exists
+/// if !controller_enabled
 /// - does nothing
 /// else
 /// - creates legacy-pull if no controller flag
 /// - create controller flag
 ///
 void CreateArtifacts(const std::filesystem::path &marker,
-                     bool controller_exists) noexcept;
+                     bool controller_enabled) noexcept;
 }  // namespace cma::ac
 
 #endif  // AGENT_CONTROLLER_H

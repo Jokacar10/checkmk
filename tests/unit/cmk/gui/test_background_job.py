@@ -8,16 +8,14 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import override
 
 import pytest
 from opentelemetry import trace as otel_trace
 from pydantic import BaseModel
 
-import cmk.ccc.version as cmk_version
-import cmk.gui.log
-import cmk.utils.log
 import cmk.utils.paths
-from cmk.gui.background_job import (
+from cmk.gui.background_job.job import (
     BackgroundJob,
     BackgroundJobDefines,
     BackgroundProcessInterface,
@@ -37,44 +35,13 @@ from tests.testlib.common.utils import wait_until
 tracer = get_tracer()
 
 
-def test_registered_background_jobs() -> None:
-    expected_jobs = [
-        "ActivateChangesSchedulerBackgroundJob",
-        "ParentScanBackgroundJob",
-        "RenameHostsBackgroundJob",
-        "RenameHostBackgroundJob",
-        "FetchAgentOutputBackgroundJob",
-        "OMDConfigChangeBackgroundJob",
-        "BulkDiscoveryBackgroundJob",
-        "UserSyncBackgroundJob",
-        "ServiceDiscoveryBackgroundJob",
-        "CheckmkAutomationBackgroundJob",
-        "DiagnosticsDumpBackgroundJob",
-        "SearchIndexBackgroundJob",
-        "SpecGeneratorBackgroundJob",
-        "AutodiscoveryBackgroundJob",
-        "QuickSetupStageActionBackgroundJob",
-        "QuickSetupActionBackgroundJob",
-    ]
-
-    if cmk_version.edition(cmk.utils.paths.omd_root) is not cmk_version.Edition.CRE:
-        expected_jobs += [
-            "BakeAgentsBackgroundJob",
-            "SignAgentsBackgroundJob",
-            "ReportingBackgroundJob",
-            "LicensingOnlineVerificationBackgroundJob",
-        ]
-
-    assert sorted(job_registry.keys()) == sorted(expected_jobs)
-
-
 def test_registered_background_jobs_attributes() -> None:
     for job_class in job_registry.values():
         assert isinstance(job_class.job_prefix, str)
         assert isinstance(job_class.gui_title(), str)
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse]
 def job_base_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     var_dir = tmp_path
 
@@ -95,6 +62,7 @@ class DummyBackgroundJob(BackgroundJob):
     job_prefix = "dummy_job"
 
     @classmethod
+    @override
     def gui_title(cls) -> str:
         return "Dummy Job"
 
@@ -103,11 +71,11 @@ class DummyBackgroundJob(BackgroundJob):
 
         super().__init__(self.job_prefix)
 
-    def execute_hello(self, job_interface: BackgroundProcessInterface, args: NoArgs) -> None:
+    def execute_hello(self, job_interface: BackgroundProcessInterface, args: NoArgs) -> None:  # noqa: ARG002
         job_interface.send_progress_update("Hallo :-)")
         self.finish_hello_event.wait()
 
-    def execute_endless(self, job_interface: BackgroundProcessInterface, args: NoArgs) -> None:
+    def execute_endless(self, job_interface: BackgroundProcessInterface, args: NoArgs) -> None:  # noqa: ARG002
         job_interface.send_progress_update("Hanging loop")
         while not job_interface.stop_event.is_set():
             time.sleep(0.1)
@@ -430,8 +398,10 @@ def test_tracing_with_background_job(tmp_path: Path) -> None:
         terminate_signal_file.touch()
         try:
             wait_until(
-                lambda: job.get_status().state
-                not in [JobStatusStates.INITIALIZED, JobStatusStates.RUNNING],
+                lambda: (
+                    job.get_status().state
+                    not in [JobStatusStates.INITIALIZED, JobStatusStates.RUNNING]
+                ),
                 timeout=20,
                 interval=0.1,
             )
@@ -455,14 +425,14 @@ def test_tracing_with_background_job(tmp_path: Path) -> None:
 
 @pytest.fixture(name="reset_global_tracer_provider")
 def _fixture_reset_global_tracer_provider() -> Iterator[None]:
-    provider_orig = otel_trace._TRACER_PROVIDER
+    provider_orig = otel_trace._TRACER_PROVIDER  # noqa: SLF001
     try:
-        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
-        otel_trace._TRACER_PROVIDER = None
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False  # noqa: SLF001
+        otel_trace._TRACER_PROVIDER = None  # noqa: SLF001
         yield
     finally:
-        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
-        otel_trace._TRACER_PROVIDER = provider_orig
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = False  # noqa: SLF001
+        otel_trace._TRACER_PROVIDER = provider_orig  # noqa: SLF001
 
 
 class JobArgs(BaseModel, frozen=True):
@@ -483,6 +453,7 @@ class InMemorySpanExporter(SpanExporter):
         self._lock = threading.Lock()
         self._spans: list[ReadableSpan] = []
 
+    @override
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         with self._lock:
             self._spans += spans
@@ -493,6 +464,7 @@ class InMemorySpanExporter(SpanExporter):
         with self._lock:
             return self._spans
 
+    @override
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return True
 
@@ -503,11 +475,13 @@ class JobSpanExporter(SpanExporter):
     def __init__(self, path: Path) -> None:
         self.path = path
 
+    @override
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         for span in spans:
             with self.path.open("a+") as f:
                 f.write(str(span.name) + "\n")
         return SpanExportResult.SUCCESS
 
+    @override
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return True

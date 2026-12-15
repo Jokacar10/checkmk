@@ -2,38 +2,43 @@
 # Copyright (C) 2021 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="type-arg"
+
 """The user can change own 2FA related settings on this page"""
 
 import abc
+import binascii
 import datetime
 import http.client as http_client
 import json
 import time
-from base64 import b32decode, b32encode
+from base64 import b32decode, b32encode, b64decode
 from collections.abc import Sequence
 from http import HTTPStatus
-from typing import assert_never, Literal
+from typing import assert_never, Literal, override
 from urllib import parse
 from uuid import uuid4
 
-import fido2
 import fido2.features
 from fido2.server import Fido2Server
 from fido2.webauthn import (
     AttestedCredentialData,
+    AuthenticationResponse,
     AuthenticatorAssertionResponse,
     AuthenticatorAttachment,
     AuthenticatorAttestationResponse,
     PublicKeyCredentialRpEntity,
     PublicKeyCredentialUserEntity,
+    RegistrationResponse,
     UserVerificationRequirement,
 )
 
-from livestatus import SiteConfigurations
-
 from cmk.ccc.exceptions import MKGeneralException
+from cmk.ccc.jsontype import JsonSerializable
 from cmk.ccc.site import omd_site
 from cmk.ccc.user import UserId
+from cmk.ccc.version import Edition
 from cmk.crypto.password import Password
 from cmk.crypto.password_hashing import PasswordHash
 from cmk.crypto.totp import TOTP
@@ -42,68 +47,74 @@ from cmk.gui.breadcrumb import Breadcrumb, BreadcrumbItem, make_simple_page_brea
 from cmk.gui.config import Config
 from cmk.gui.crash_handler import handle_exception_as_gui_crash_report
 from cmk.gui.ctx_stack import g
-from cmk.gui.exceptions import MKUserError
-from cmk.gui.htmllib.header import make_header
+from cmk.gui.exceptions import HTTPRedirect, MKHTTPException, MKUserError
+from cmk.gui.header import make_header
+from cmk.gui.htmllib.generator import ClickAction
 from cmk.gui.htmllib.html import html
-from cmk.gui.http import request, response
+from cmk.gui.http import Request, response
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
 from cmk.gui.logged_in import LoggedInUser, user
 from cmk.gui.main_menu import main_menu_registry
 from cmk.gui.page_menu import (
-    make_javascript_link,
     make_simple_form_page_menu,
     make_simple_link,
     PageMenu,
+    PageMenuData,
     PageMenuDropdown,
     PageMenuEntry,
     PageMenuTopic,
+    PageMenuVue,
 )
-from cmk.gui.pages import Page, PageEndpoint, PageRegistry
-from cmk.gui.permissions import permission_registry
+from cmk.gui.pages import Page, PageContext, PageEndpoint, PageRegistry
 from cmk.gui.session import session
 from cmk.gui.site_config import has_distributed_setup_remote_sites, is_distributed_setup_remote_site
 from cmk.gui.table import Table, table_element
-from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import (
     TotpCredential,
     TwoFactorCredentials,
     WebAuthnActionState,
     WebAuthnCredential,
 )
+from cmk.gui.user_connection_config_types import UserConnectionConfig
 from cmk.gui.userdb import (
     get_user_attributes,
     is_two_factor_backup_code_valid,
     is_two_factor_login_enabled,
     load_two_factor_credentials,
+    LoginTimeoutStore,
     make_two_factor_backup_codes,
     on_failed_login,
     user_locked,
     UserAttribute,
     UserSpec,
 )
+from cmk.gui.userdb.session import (
+    active_sessions,
+    load_session_infos,
+    save_session_infos,
+)
 from cmk.gui.userdb.store import save_custom_attr, save_two_factor_credentials
-from cmk.gui.utils.flashed_messages import flash, get_flashed_messages
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.roles import UserPermissions
 from cmk.gui.utils.security_log_events import TwoFactorEvent, TwoFactorEventType, TwoFAFailureEvent
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import (
-    DocReference,
-    make_confirm_delete_link,
-    makeactionuri,
-    makeuri,
-    makeuri_contextless,
-)
 from cmk.gui.utils.user_errors import user_errors
-from cmk.gui.utils.user_security_message import SecurityNotificationEvent, send_security_message
 from cmk.gui.valuespec import Dictionary, FixedValue, TextInput
+from cmk.gui.verify_requirements import verify_requirements
+from cmk.gui.wato.pages._user_security_message import (
+    SecurityNotificationEvent,
+    send_security_message,
+)
 from cmk.gui.watolib.mode import redirect
-from cmk.utils.jsontype import JsonSerializable
-from cmk.utils.log.security_event import log_security_event
+from cmk.livestatus_client import SiteConfigurations
+from cmk.utils.security_event import log_security_event
+from cmk.web.utils.confirm_links import make_confirm_delete_link
+from cmk.web.utils.doc_references import DocReference
+from cmk.web.utils.flashed_messages import flash, get_flashed_messages
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import IconNames, StaticIcon
+from cmk.web.utils.urls import makeactionuri, makeuri_contextless
 
 from .page_menu import page_menu_dropdown_user_related
-from .verify_requirements import verify_requirements
 
 # NOTE: In fido2 >= 2.0.0, this feature has been removed and is enabled per default, see
 # https://github.com/Yubico/python-fido2/blob/main/doc/Migration_1-2.adoc#removal-of-featureswebauthn_json_mapping
@@ -112,9 +123,8 @@ if _webauthn_json_mapping := getattr(fido2.features, "webauthn_json_mapping", No
     _webauthn_json_mapping.enabled = True
 
 
-def make_fido2_server() -> Fido2Server:
-    rp_id = request.host
-    logger.debug("Using %r as relaying party ID", rp_id)
+def make_fido2_server(rp_id: str) -> Fido2Server:
+    logger.debug("Using %(rp_id)r as relaying party ID", {"rp_id": rp_id})
     # apparently the browsers allow localhost as a secure domain, but the
     # Fido2Server does not. We do not really care if the rp_id is also the
     # origin sent from the browser. We feel the browser is supposed to check
@@ -135,15 +145,39 @@ def _log_event_usermanagement(event: TwoFactorEventType) -> None:
     )
 
 
-def _log_event_auth(two_factor_method: str) -> None:
+def _log_event_auth(remote_ip: str | None, two_factor_method: str) -> None:
     log_security_event(
         TwoFAFailureEvent(
             user_error="Failed two factor authentication",
             two_fa_method=two_factor_method,
             username=user.id,
-            remote_ip=request.remote_ip,
+            remote_ip=remote_ip,
         )
     )
+
+
+class UserTimedOutError(MKHTTPException):
+    """Raised if a user is currently timed out."""
+
+
+class UserLockedError(MKHTTPException):
+    """Raised if a user is locked."""
+
+
+def _validate_timeout_lockout(
+    user_id: UserId,
+    user_spec: UserSpec,
+    time_based_lock_out_enabled: bool,
+    remote_ip: str | None,
+    now: datetime.datetime,
+) -> None:
+    """
+    Order here matters to prevent username enumeration. This may change if we choose to remove lockout error on auth request being displayed.
+    """
+    if time_based_lock_out_enabled and LoginTimeoutStore().timeout_status(user_id, remote_ip, now):
+        raise UserTimedOutError
+    if user_locked(user_id, user_spec):
+        raise UserLockedError
 
 
 def _handle_failed_auth(
@@ -151,24 +185,46 @@ def _handle_failed_auth(
     user_spec: UserSpec,
     user_attributes: Sequence[tuple[str, UserAttribute]],
     lock_on_logon_failures: int | None,
+    time_based_lock_out_enabled: bool,
     log_logon_failures: bool,
+    user_connections: Sequence[UserConnectionConfig],
+    pprint_value: bool,
+    now: datetime.datetime,
 ) -> None:
     on_failed_login(
         user_id,
         user_attributes,
-        now=datetime.datetime.now(),
+        user_connections,
+        now=now,
         lock_on_logon_failures=lock_on_logon_failures,
+        time_based_lock_out_enabled=time_based_lock_out_enabled,
         log_logon_failures=log_logon_failures,
+        pprint_value=pprint_value,
     )
-    if user_locked(user_id, user_spec):
-        session.invalidate()
-        session.persist()
-        raise MKUserError(None, _("User is locked"), HTTPStatus.UNAUTHORIZED)
 
 
 def _handle_success_auth(user_id: UserId) -> None:
-    session.session_info.two_factor_completed = True
+    session.check_and_update_session_state()
     save_custom_attr(user_id, "num_failed_logins", 0)
+
+
+def _sync_valid_session_2fa_checking() -> None:
+    # If 2fa is already enabled then no need force other sessions into a
+    # require 2fa state.
+    if is_two_factor_login_enabled(session.user.ident):
+        return
+
+    all_user_sessions_infos = active_sessions(
+        load_session_infos(session.user.ident, lock=True), datetime.datetime.now()
+    )
+
+    updated_infos = {}
+    for id, session_info in all_user_sessions_infos.items():  # noqa: A001
+        if session_info.session_state == "logged_in" and id != session.session_info.session_id:
+            session_info.session_state = "second_factor_auth_needed"
+        updated_infos[id] = session_info
+
+    save_session_infos(session.user.ident, updated_infos)
 
 
 def _sec_notification_event_from_2fa_event(
@@ -194,11 +250,15 @@ def _sec_notification_event_from_2fa_event(
 
 
 def _handle_revoke_all_backup_codes(
-    user: LoggedInUser, credentials: TwoFactorCredentials, site_configs: SiteConfigurations
+    request: Request,
+    user: LoggedInUser,
+    credentials: TwoFactorCredentials,
+    site_configs: SiteConfigurations,
 ) -> None:
     credentials["backup_codes"] = []
     flash(_("All backup codes have been deleted"))
     _save_credentials_all_sites(
+        request,
         user,
         "user_two_factor_overview.py",
         credentials,
@@ -208,6 +268,7 @@ def _handle_revoke_all_backup_codes(
 
 
 def _save_credentials_all_sites(
+    request: Request,
     user: LoggedInUser,
     origtarget: str,
     credentials: TwoFactorCredentials,
@@ -232,25 +293,32 @@ def _save_credentials_all_sites(
 overview_page_name: str = "user_two_factor_overview"
 
 
-def register(page_registry: PageRegistry) -> None:
-    page_registry.register(PageEndpoint(overview_page_name, UserTwoFactorOverview))
-    page_registry.register(PageEndpoint("user_two_factor_enforce", UserTwoFactorEnforce))
-    page_registry.register(PageEndpoint("user_two_factor_edit_credential", EditCredentialAlias))
-    page_registry.register(PageEndpoint("user_webauthn_register_begin", UserWebAuthnRegisterBegin))
+def register(edition: Edition, page_registry: PageRegistry) -> None:
+    page_registry.register(PageEndpoint(overview_page_name, UserTwoFactorOverview(edition)))
+    page_registry.register(PageEndpoint("user_two_factor_enforce", UserTwoFactorEnforce(edition)))
+    page_registry.register(PageEndpoint("user_two_factor_edit_credential", EditCredentialAlias()))
     page_registry.register(
-        PageEndpoint("user_webauthn_register_complete", UserWebAuthnRegisterComplete)
+        PageEndpoint("user_webauthn_register_begin", UserWebAuthnRegisterBegin())
     )
-    page_registry.register(PageEndpoint("user_login_two_factor", UserLoginTwoFactor))
-    page_registry.register(PageEndpoint("user_webauthn_login_begin", UserWebAuthnLoginBegin))
-    page_registry.register(PageEndpoint("user_webauthn_login_complete", UserWebAuthnLoginComplete))
-    page_registry.register(PageEndpoint("user_totp_register", RegisterTotpSecret))
+    page_registry.register(
+        PageEndpoint("user_webauthn_register_complete", UserWebAuthnRegisterComplete())
+    )
+    page_registry.register(PageEndpoint("user_login_two_factor", UserLoginTwoFactor()))
+    page_registry.register(PageEndpoint("user_webauthn_login_begin", UserWebAuthnLoginBegin()))
+    page_registry.register(
+        PageEndpoint("user_webauthn_login_complete", UserWebAuthnLoginComplete())
+    )
+    page_registry.register(PageEndpoint("user_totp_register", RegisterTotpSecret()))
 
 
 class UserTwoFactorOverview(Page):
+    def __init__(self, edition: Edition) -> None:
+        self._edition = edition
+
     def _page_title(self) -> str:
         return _("Two-factor authentication")
 
-    def _action(self, config: Config) -> None:
+    def _action(self, request: Request, config: Config) -> None:
         assert user.id is not None
         credentials = load_two_factor_credentials(user.id)
 
@@ -259,6 +327,7 @@ class UserTwoFactorOverview(Page):
                 del credentials["webauthn_credentials"][credential_id]
                 flash(_("Selected credential has been deleted"))
                 _save_credentials_all_sites(
+                    request,
                     user,
                     "user_two_factor_overview.py",
                     credentials,
@@ -269,6 +338,7 @@ class UserTwoFactorOverview(Page):
                 del credentials["totp_credentials"][credential_id]
                 flash(_("Selected credential has been deleted"))
                 _save_credentials_all_sites(
+                    request,
                     user,
                     "user_two_factor_overview.py",
                     credentials,
@@ -277,19 +347,18 @@ class UserTwoFactorOverview(Page):
                 )
             else:
                 return
-            if not is_two_factor_login_enabled(user.id):
-                session.session_info.two_factor_completed = False
-                if credentials["backup_codes"]:
-                    _handle_revoke_all_backup_codes(user, credentials, config.sites)
+            if not is_two_factor_login_enabled(user.id) and credentials["backup_codes"]:
+                _handle_revoke_all_backup_codes(request, user, credentials, config.sites)
 
         if request.has_var("_delete_codes"):
-            _handle_revoke_all_backup_codes(user, credentials, config.sites)
+            _handle_revoke_all_backup_codes(request, user, credentials, config.sites)
 
         if request.has_var("_backup_codes"):
             codes = make_two_factor_backup_codes()
             credentials["backup_codes"] = [pwhashed for _password, pwhashed in codes]
             flash(self.flash_new_backup_codes(codes))
             _save_credentials_all_sites(
+                request,
                 user,
                 "user_two_factor_overview.py",
                 credentials,
@@ -318,13 +387,18 @@ class UserTwoFactorOverview(Page):
         copy_button = html.render_input(
             "copy codes",
             type_="button",
-            onclick=f"cmk.utils.copy_to_clipboard({json.dumps(backup_codes)}, {json.dumps(success_message)})",
             value=_("Copy codes to clipboard"),
             class_=["button buttonlink"],
+            **ClickAction(
+                action="copy_to_clipboard",
+                arguments={"text": backup_codes, "success_msg": success_message},
+            ).data_attributes(),
         )
         return HTML.empty().join([header_msg, message1, codesdiv, message2, copy_button])
 
-    def _page_menu(self, breadcrumb: Breadcrumb) -> PageMenu:
+    def _page_menu(
+        self, request: Request, sites: SiteConfigurations, breadcrumb: Breadcrumb
+    ) -> PageMenu:
         assert user.id is not None
         credentials = load_two_factor_credentials(user.id)
         registered_credentials = list(credentials["webauthn_credentials"].keys()) + list(
@@ -343,7 +417,8 @@ class UserTwoFactorOverview(Page):
         if backup_codes_given:
             backup_codes_item = make_simple_link(
                 make_confirm_delete_link(
-                    url=makeactionuri(request, transactions, [("_backup_codes", "SET")]),
+                    i18n=_,
+                    url=makeactionuri(request, transactions.get(), [("_backup_codes", "SET")]),
                     title=_("Regenerate backup codes"),
                     confirm_button=_("Regenerate codes"),
                     message="Generating backup codes automatically invalidates existing codes",
@@ -351,7 +426,7 @@ class UserTwoFactorOverview(Page):
             )
         else:
             backup_codes_item = make_simple_link(
-                makeactionuri(request, transactions, [("_backup_codes", "SET")]),
+                makeactionuri(request, transactions.get(), [("_backup_codes", "SET")]),
             )
 
         page_menu: PageMenu = PageMenu(
@@ -365,7 +440,7 @@ class UserTwoFactorOverview(Page):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Register authenticator app"),
-                                    icon_name="2fa",
+                                    icon_name=StaticIcon(IconNames.twofa),
                                     item=make_simple_link("user_totp_register.py"),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -375,8 +450,11 @@ class UserTwoFactorOverview(Page):
                                 ),
                                 PageMenuEntry(
                                     title=_("Register security token"),
-                                    icon_name="2fa",
-                                    item=make_javascript_link("cmk.webauthn.register()"),
+                                    icon_name=StaticIcon(IconNames.twofa),
+                                    item=PageMenuVue(
+                                        component_name="cmk-webauthn-register-button",
+                                        data=PageMenuData(),
+                                    ),
                                     is_shortcut=True,
                                     is_suggested=True,
                                     description=_(
@@ -391,7 +469,7 @@ class UserTwoFactorOverview(Page):
                                         if backup_codes_given
                                         else _("Generate backup codes")
                                     ),
-                                    icon_name="2fa_backup_codes",
+                                    icon_name=StaticIcon(IconNames.twofa_backup_codes),
                                     item=backup_codes_item,
                                     is_enabled=enable_backup_codes,
                                     is_shortcut=True,
@@ -405,7 +483,9 @@ class UserTwoFactorOverview(Page):
                         ),
                     ],
                 ),
-                page_menu_dropdown_user_related(page_name=overview_page_name, show_shortcuts=False),
+                page_menu_dropdown_user_related(
+                    self._edition, sites, page_name=overview_page_name, show_shortcuts=False
+                ),
             ],
             breadcrumb=breadcrumb,
         )
@@ -414,6 +494,7 @@ class UserTwoFactorOverview(Page):
 
     def _render_credentials_table_rows(
         self,
+        request: Request,
         credentials: dict[str, TotpCredential] | dict[str, WebAuthnCredential],
         what: Literal["totp", "webauthn"],
         table: Table,
@@ -423,20 +504,22 @@ class UserTwoFactorOverview(Page):
 
         table.groupheader(title + (f" ({len(credentials)})" if credentials else ""))
         if credentials:
-            self._show_registered_credentials(credentials, what, table)
+            self._show_registered_credentials(request, credentials, what, table)
         else:
             table.row()
             table.cell(
                 "",
                 html.render_i(
-                    _("Click on 'Register %s' to enable two-factor authentication via %s.")
-                    % (name, name)
+                    _(
+                        "Click on 'Register %(name)s' to enable two-factor authentication via %(name)s."
+                    )
+                    % {"name": name}
                 ),
                 colspan=2,
             )
 
     def _render_backup_codes_table_rows(
-        self, backup_codes: list[PasswordHash], table: Table
+        self, request: Request, backup_codes: list[PasswordHash], table: Table
     ) -> None:
         table.groupheader(
             _("Backup codes") + (f" ({len(backup_codes)}/10)" if backup_codes else "")
@@ -459,8 +542,9 @@ class UserTwoFactorOverview(Page):
                 ),
             )
 
-            invalidate_codes_url = make_confirm_delete_link(
-                url=makeactionuri(request, transactions, [("_delete_codes", "")]),
+            invalidate_codes_link = make_confirm_delete_link(
+                i18n=_,
+                url=makeactionuri(request, transactions.get(), [("_delete_codes", "")]),
                 title=_("Invalidate all backup codes"),
                 confirm_button=_("Invalidate all"),
             )
@@ -468,9 +552,9 @@ class UserTwoFactorOverview(Page):
                 html.render_input(
                     "invalidate_codes",
                     type_="button",
-                    onclick="location.href=%s" % json.dumps(invalidate_codes_url),
                     value=_("Invalidate all codes"),
                     class_=["button buttonlink"],
+                    **ClickAction.confirm(invalidate_codes_link).data_attributes(),
                 ),
             )
         else:
@@ -486,10 +570,10 @@ class UserTwoFactorOverview(Page):
             "",
             backup_codes_content
             + backup_codes_info
-            + (invalidate_codes_button if backup_codes else ""),
+            + (invalidate_codes_button if backup_codes else ""),  # type: ignore[possibly-undefined]
         )
 
-    def _show_form(self, config: Config) -> None:
+    def _show_form(self, request: Request, config: Config) -> None:
         assert user.id is not None
 
         if is_distributed_setup_remote_site(config.sites):
@@ -512,36 +596,63 @@ class UserTwoFactorOverview(Page):
         html.div("", id_="webauthn_message")
         html.open_div(class_="two_factor_overview")
 
-        with table_element(sortable=False, omit_headers=not bool(totp_credentials)) as table:
-            self._render_credentials_table_rows(totp_credentials, "totp", table)
+        with table_element(
+            sortable=False,
+            omit_headers=not bool(totp_credentials),
+            limit=config.table_row_limit,
+        ) as table:
+            self._render_credentials_table_rows(request, totp_credentials, "totp", table)
             if totp_credentials and webauthn_credentials:  # render both in one table
-                self._render_credentials_table_rows(webauthn_credentials, "webauthn", table)
+                self._render_credentials_table_rows(
+                    request, webauthn_credentials, "webauthn", table
+                )
 
         if not (totp_credentials and webauthn_credentials):
             with table_element(
-                sortable=False, omit_headers=(not bool(webauthn_credentials))
+                sortable=False,
+                omit_headers=(not bool(webauthn_credentials)),
+                limit=config.table_row_limit,
             ) as table:
-                self._render_credentials_table_rows(webauthn_credentials, "webauthn", table)
+                self._render_credentials_table_rows(
+                    request, webauthn_credentials, "webauthn", table
+                )
 
-        with table_element(sortable=False, omit_headers=True) as table:
-            self._render_backup_codes_table_rows(backup_codes, table)
+        with table_element(
+            sortable=False, omit_headers=True, limit=config.table_row_limit
+        ) as table:
+            self._render_backup_codes_table_rows(request, backup_codes, table)
 
         html.close_div()
         html.footer()
 
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         verify_requirements(
-            UserPermissions.from_config(config, permission_registry),
+            ctx.user_permissions,
             "general.manage_2fa",
-            config.wato_enabled,
+            ctx.config.wato_enabled,
         )
         title = self._page_title()
         breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_user(), self._page_title())
-        make_header(html, title, breadcrumb, self._page_menu(breadcrumb))
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=self._page_menu(ctx.request, ctx.config.sites, breadcrumb),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-        if transactions.check_transaction():
+        if transactions.check_transaction(ctx.request):
             try:
-                self._action(config)
+                self._action(ctx.request, ctx.config)
             except MKUserError as e:
                 user_errors.add(e)
 
@@ -550,11 +661,12 @@ class UserTwoFactorOverview(Page):
 
         html.show_user_errors()
 
-        self._show_form(config)
+        self._show_form(ctx.request, ctx.config)
 
     @classmethod
     def _show_registered_credentials(
         cls,
+        request: Request,
         two_factor_credentials: (dict[str, TotpCredential] | dict[str, WebAuthnCredential]),
         what: Literal["totp", "webauthn"],
         table: Table,
@@ -571,7 +683,7 @@ class UserTwoFactorOverview(Page):
                     filename="user_two_factor_edit_credential.py",
                 ),
                 _("Edit this credential"),
-                "edit",
+                StaticIcon(IconNames.edit),
             )
 
             delete_title = (
@@ -580,16 +692,17 @@ class UserTwoFactorOverview(Page):
                 + (f" '{alias}'" if (alias := credential["alias"]) else "")
             )
             delete_url = make_confirm_delete_link(
+                i18n=_,
                 url=makeactionuri(
                     request,
-                    transactions,
+                    transactions.get(),
                     [("_delete_credential", credential["credential_id"])],
                 ),
                 title=delete_title,
                 message=_("Registered at ")
                 + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(credential["registered_at"])),
             )
-            html.icon_button(delete_url, delete_title, "delete")
+            html.icon_button(delete_url, delete_title, StaticIcon(IconNames.delete))
 
             table.cell(_("Alias"), credential["alias"])
             table.cell(
@@ -599,13 +712,16 @@ class UserTwoFactorOverview(Page):
 
 
 class UserTwoFactorEnforce(Page):
+    def __init__(self, edition: Edition) -> None:
+        self._edition = edition
+
     def _page_title(self) -> str:
         return _("Two-factor authentication")
 
     def _action(self) -> None:
         assert user.id is not None
 
-    def _page_menu(self, breadcrumb: Breadcrumb) -> PageMenu:
+    def _page_menu(self, sites: SiteConfigurations, breadcrumb: Breadcrumb) -> PageMenu:
         assert user.id is not None
 
         page_menu: PageMenu = PageMenu(
@@ -619,7 +735,7 @@ class UserTwoFactorEnforce(Page):
                             entries=[
                                 PageMenuEntry(
                                     title=_("Register authenticator app"),
-                                    icon_name="2fa",
+                                    icon_name=StaticIcon(IconNames.twofa),
                                     item=make_simple_link("user_totp_register.py"),
                                     is_shortcut=True,
                                     is_suggested=True,
@@ -629,8 +745,11 @@ class UserTwoFactorEnforce(Page):
                                 ),
                                 PageMenuEntry(
                                     title=_("Register security token"),
-                                    icon_name="2fa",
-                                    item=make_javascript_link("cmk.webauthn.register()"),
+                                    icon_name=StaticIcon(IconNames.twofa),
+                                    item=PageMenuVue(
+                                        component_name="cmk-webauthn-register-button",
+                                        data=PageMenuData(),
+                                    ),
                                     is_shortcut=True,
                                     is_suggested=True,
                                     description=_(
@@ -643,7 +762,9 @@ class UserTwoFactorEnforce(Page):
                         ),
                     ],
                 ),
-                page_menu_dropdown_user_related(page_name=overview_page_name, show_shortcuts=False),
+                page_menu_dropdown_user_related(
+                    self._edition, sites, page_name=overview_page_name, show_shortcuts=False
+                ),
             ],
             breadcrumb=breadcrumb,
         )
@@ -664,8 +785,8 @@ class UserTwoFactorEnforce(Page):
         table.cell(
             "",
             html.render_i(
-                _("Click on 'Register %s' to enable two-factor authentication via %s.")
-                % (name, name)
+                _("Click on 'Register %(name)s' to enable two-factor authentication via %(name)s.")
+                % {"name": name}
             ),
             colspan=2,
         )
@@ -697,24 +818,44 @@ class UserTwoFactorEnforce(Page):
         )
         html.open_div(class_="two_factor_overview")
 
-        with table_element(sortable=False, omit_headers=not bool(totp_credentials)) as table:
+        with table_element(
+            sortable=False,
+            omit_headers=not bool(totp_credentials),
+            limit=config.table_row_limit,
+        ) as table:
             self._render_credentials_table_rows(totp_credentials, "totp", table)
             self._render_credentials_table_rows(webauthn_credentials, "webauthn", table)
 
         html.close_div()
         html.footer()
 
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         verify_requirements(
-            UserPermissions.from_config(config, permission_registry),
+            ctx.user_permissions,
             "general.manage_2fa",
-            config.wato_enabled,
+            ctx.config.wato_enabled,
         )
         title = self._page_title()
         breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_user(), self._page_title())
-        make_header(html, title, breadcrumb, self._page_menu(breadcrumb))
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=self._page_menu(ctx.config.sites, breadcrumb),
+            show_main_navigation=False,
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-        if transactions.check_transaction():
+        if transactions.check_transaction(ctx.request):
             try:
                 self._action()
             except MKUserError as e:
@@ -725,16 +866,12 @@ class UserTwoFactorEnforce(Page):
 
         html.show_user_errors()
 
-        self._show_form(config)
+        self._show_form(ctx.config)
 
 
 class RegisterTotpSecret(Page):
     def _page_title(self) -> str:
         return _("Register authenticator app")
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.secret: bytes | None = None
 
     def _breadcrumb(self) -> Breadcrumb:
         breadcrumb = make_simple_page_breadcrumb(main_menu_registry.menu_user(), self._page_title())
@@ -743,21 +880,21 @@ class RegisterTotpSecret(Page):
             BreadcrumbItem(
                 title=_("Two-factor authentication"),
                 url="user_two_factor_overview.py",
+                id="user_two_factor_overview",
             ),
         )
         return breadcrumb
 
     def _page_menu(self, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = make_simple_form_page_menu(
+        return make_simple_form_page_menu(
             _("Profile"),
             breadcrumb,
             form_name="register_totp",
             button_name="_save",
             add_cancel_link=True,
         )
-        return menu
 
-    def _action(self, config: Config) -> None:
+    def _action(self, request: Request, config: Config, secret: bytes) -> None:
         auth_code_vs = TextInput(allow_empty=False)
         auth_code = auth_code_vs.from_html_vars("auth_code")
         auth_code_vs.validate_value(auth_code, "auth_code")
@@ -765,8 +902,7 @@ class RegisterTotpSecret(Page):
         assert user.id is not None
         credentials = load_two_factor_credentials(user.id, lock=True)
 
-        self.secret = b32decode(request.get_ascii_input_mandatory("_otp"))
-        otp = TOTP(self.secret)
+        otp = TOTP(secret)
 
         alias = TextInput().from_html_vars("alias")
         now_time = otp.calculate_generation(datetime.datetime.now())
@@ -774,7 +910,7 @@ class RegisterTotpSecret(Page):
             totp_uuid = str(uuid4())
             credentials["totp_credentials"][totp_uuid] = {
                 "credential_id": totp_uuid,
-                "secret": self.secret,
+                "secret": secret,
                 "version": 1,
                 "registered_at": int(time.time()),
                 "alias": alias or "",
@@ -789,9 +925,11 @@ class RegisterTotpSecret(Page):
                 # set at login. We want them to then enter the main site after a successful TOTP add.
                 session.session_info.two_factor_required = False
                 origtarget = "index.py"
-            session.session_info.two_factor_completed = True
             flash(_("Registration successful"))
+            _sync_valid_session_2fa_checking()
+            session.check_and_update_session_state()
             _save_credentials_all_sites(
+                request,
                 user,
                 origtarget,
                 credentials,
@@ -802,13 +940,11 @@ class RegisterTotpSecret(Page):
             raise redirect(origtarget)
         flash(_("Failed"))
 
-    def _show_form(self) -> None:
+    def _show_registration_form(self, secret: bytes) -> None:
         assert user.id is not None
         assert user.alias is not None
 
-        if not self.secret:
-            self.secret = TOTP.generate_secret()
-        base32_secret = b32encode(self.secret).decode()
+        base32_secret = b32encode(secret).decode()
 
         with html.form_context("register_totp", method="POST"):
             html.prevent_password_auto_completion()
@@ -833,27 +969,30 @@ class RegisterTotpSecret(Page):
             html.open_div()
             html.span("Secret: ")
             html.a(
-                html.render_span(base32_secret) + html.render_icon("insert"),
-                href="javascript:void(0)",
-                onclick="cmk.utils.copy_to_clipboard(%s, %s);"
-                % (
-                    json.dumps(base32_secret),
-                    json.dumps(_("Successfully copied to clipboard")),
-                ),
+                html.render_span(base32_secret)
+                + html.render_static_icon(StaticIcon(IconNames.insert)),
+                href="#",
                 title=_("Copy secret to clipboard"),
                 class_="copy_to_clipboard",
+                **ClickAction(
+                    action="copy_to_clipboard",
+                    arguments={
+                        "text": base32_secret,
+                        "success_msg": _("Successfully copied to clipboard"),
+                    },
+                ).data_attributes(),
             )
             html.close_div()
 
-            forms.header("2. %s" % _("Enter authentication code"), foldable=False, css="wide")
+            forms.header("2. %s" % _("Enter one-time password (OTP)"), foldable=False, css="wide")
             forms.section(legend=False)
             html.span(
                 _(
                     "Open the two-factor authenticator app on your device and enter the shown "
-                    "authentication code below."
+                    "one-time password (OTP) below."
                 )
             )
-            forms.section(_("Authentication code (OTP / TOTP)"), is_required=True)
+            forms.section(_("One-time password (OTP / TOTP)"), is_required=True)
             TextInput().render_input("auth_code", "")
 
             forms.header("3. %s" % _("Enter alias (optional)"), foldable=False, css="wide")
@@ -864,23 +1003,42 @@ class RegisterTotpSecret(Page):
 
             forms.end()
             html.close_div()
-            html.hidden_field("_otp", base32_secret)
+            html.hidden_field("_totp_secret", base32_secret)
             html.hidden_fields()
         html.footer()
 
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         verify_requirements(
-            UserPermissions.from_config(config, permission_registry),
+            ctx.user_permissions,
             "general.manage_2fa",
-            config.wato_enabled,
+            ctx.config.wato_enabled,
         )
         title = self._page_title()
         breadcrumb = self._breadcrumb()
-        make_header(html, title, breadcrumb, self._page_menu(breadcrumb))
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=self._page_menu(breadcrumb),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-        if transactions.check_transaction():
+        previous_secret: bytes | None = None
+        if transactions.check_transaction(ctx.request):
             try:
-                self._action(config)
+                previous_secret = b32decode(ctx.request.get_ascii_input_mandatory("_totp_secret"))
+                self._action(ctx.request, ctx.config, previous_secret)
+            except binascii.Error:
+                user_errors.add(MKUserError("_totp_secret", _("Invalid secret")))
             except MKUserError as e:
                 user_errors.add(e)
 
@@ -889,7 +1047,9 @@ class RegisterTotpSecret(Page):
 
         html.show_user_errors()
 
-        self._show_form()
+        # Keep the previous secret in case of a failed attempt (scanned but wrong code entered).
+        # Don't store secrets in the page instance, as that is reused across requests (VULNM-166).
+        self._show_registration_form(previous_secret or TOTP.generate_secret())
 
 
 class EditCredentialAlias(Page):
@@ -903,21 +1063,21 @@ class EditCredentialAlias(Page):
             BreadcrumbItem(
                 title=_("Two-factor authentication"),
                 url="user_two_factor_overview.py",
+                id="user_two_factor_overview",
             ),
         )
         return breadcrumb
 
     def _page_menu(self, breadcrumb: Breadcrumb) -> PageMenu:
-        menu = make_simple_form_page_menu(
+        return make_simple_form_page_menu(
             _("Profile"),
             breadcrumb,
             form_name="profile",
             button_name="_save",
             add_cancel_link=True,
         )
-        return menu
 
-    def _action(self, config: Config) -> None:
+    def _action(self, request: Request, config: Config) -> None:
         assert user.id is not None
         credentials = load_two_factor_credentials(user.id, lock=True)
 
@@ -939,6 +1099,7 @@ class EditCredentialAlias(Page):
 
         flash(_("Successfully changed the credential."))
         _save_credentials_all_sites(
+            request,
             user,
             "user_two_factor_overview.py",
             credentials,
@@ -948,7 +1109,7 @@ class EditCredentialAlias(Page):
 
         raise redirect("user_two_factor_overview.py")
 
-    def _show_form(self) -> None:
+    def _show_form(self, request: Request) -> None:
         assert user.id is not None
         credentials = load_two_factor_credentials(user.id)
 
@@ -980,19 +1141,34 @@ class EditCredentialAlias(Page):
             html.hidden_fields()
         html.footer()
 
-    def page(self, config: Config) -> None:
+    @override
+    def page(self, ctx: PageContext) -> None:
         verify_requirements(
-            UserPermissions.from_config(config, permission_registry),
+            ctx.user_permissions,
             "general.manage_2fa",
-            config.wato_enabled,
+            ctx.config.wato_enabled,
         )
         title = self._page_title()
         breadcrumb = self._breadcrumb()
-        make_header(html, title, breadcrumb, self._page_menu(breadcrumb))
+        make_header(
+            html,
+            title=title,
+            breadcrumb=breadcrumb,
+            page_menu=self._page_menu(breadcrumb),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
+        )
 
-        if transactions.check_transaction():
+        if transactions.check_transaction(ctx.request):
             try:
-                self._action(config)
+                self._action(ctx.request, ctx.config)
             except MKUserError as e:
                 user_errors.add(e)
 
@@ -1001,7 +1177,7 @@ class EditCredentialAlias(Page):
 
         html.show_user_errors()
 
-        self._show_form()
+        self._show_form(ctx.request)
 
     def _display_time(self, epoch_time: int) -> str:
         return time.strftime(
@@ -1030,10 +1206,11 @@ class EditCredentialAlias(Page):
 
 
 class JsonPage(Page, abc.ABC):
-    def handle_page(self, config: Config) -> None:
+    @override
+    def handle_page(self, ctx: PageContext) -> None:
         try:
             response.set_content_type("application/json")
-            response.set_data(json.dumps(self.page(config)))
+            response.set_data(json.dumps(self.page(ctx)))
         except MKGeneralException as e:
             response.status_code = http_client.BAD_REQUEST
             response.set_data(str(e))
@@ -1042,13 +1219,19 @@ class JsonPage(Page, abc.ABC):
             handle_exception_as_gui_crash_report(
                 plain_error=True,
                 show_crash_link=getattr(g, "may_see_crash_reports", False),
+                debug=ctx.config.debug,
+                inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+                load_frontend_vue=ctx.config.load_frontend_vue,
+                custom_style_sheet=ctx.config.custom_style_sheet,
+                screenshotmode=ctx.config.screenshotmode,
             )
             response.set_data(str(e))
 
     @abc.abstractmethod
-    def page(self, config: Config) -> JsonSerializable:
+    @override
+    def page(self, ctx: PageContext) -> JsonSerializable:
         """Override this to implement the page functionality"""
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 def _serialize_webauthn_state(state: dict) -> WebAuthnActionState:
@@ -1065,15 +1248,17 @@ def _serialize_webauthn_state(state: dict) -> WebAuthnActionState:
 
 
 class UserWebAuthnRegisterBegin(JsonPage):
-    def page(self, config: Config) -> JsonSerializable:
+    @override
+    def page(self, ctx: PageContext) -> JsonSerializable:
         assert user.id is not None
 
         if not session.two_factor_enforced(
-            UserPermissions.from_config(config, permission_registry)
+            user.ident,
+            ctx.user_permissions,
         ):
             user.need_permission("general.manage_2fa")
 
-        registration_data, state = make_fido2_server().register_begin(
+        registration_data, state = make_fido2_server(ctx.request.host).register_begin(
             PublicKeyCredentialUserEntity(
                 name=user.id,
                 id=user.id.encode("utf-8"),
@@ -1088,32 +1273,39 @@ class UserWebAuthnRegisterBegin(JsonPage):
         )
 
         session.session_info.webauthn_action_state = _serialize_webauthn_state(state)
-        logger.debug("Registration data: %r", registration_data)
+        logger.debug(
+            "Registration data: %(registration_data)r",
+            {"registration_data": registration_data},
+        )
         return dict(registration_data)
 
 
 class UserWebAuthnRegisterComplete(JsonPage):
-    def page(self, config: Config) -> JsonSerializable:
+    @override
+    def page(self, ctx: PageContext) -> JsonSerializable:
         assert user.id is not None
 
         if not session.two_factor_enforced(
-            UserPermissions.from_config(config, permission_registry)
+            user.ident,
+            ctx.user_permissions,
         ):
             user.need_permission("general.manage_2fa")
 
-        raw_data = request.get_data()
-        logger.debug("Raw request: %r", raw_data)
-        data = AuthenticatorAttestationResponse.from_dict(json.loads(raw_data))
-        logger.debug("Client data: %r", data.client_data)
-        logger.debug("Attestation object: %r", data.attestation_object)
-
+        raw_data = ctx.request.get_data()
+        logger.debug("Raw request: %(raw_data)r", {"raw_data": raw_data})
+        json_data = json.loads(raw_data)
+        data = AuthenticatorAttestationResponse.from_dict(json_data)
+        logger.debug("Client data: %(client_data)r", {"client_data": data.client_data})
+        logger.debug(
+            "Attestation object: %(attestation_object)r",
+            {"attestation_object": data.attestation_object},
+        )
         try:
-            auth_data = make_fido2_server().register_complete(
+            auth_data = make_fido2_server(ctx.request.host).register_complete(
                 state=session.session_info.webauthn_action_state,
-                response={  # TODO: Passing a RegistrationResponse would be nicer here.
-                    "client_data": data.client_data,
-                    "attestation_object": data.attestation_object,
-                },
+                response=RegistrationResponse(
+                    raw_id=b64decode(json_data["credentialId"]), response=data
+                ),
             )
         except ValueError as e:
             if "Invalid origin in ClientData" in str(e):
@@ -1142,10 +1334,11 @@ class UserWebAuthnRegisterComplete(JsonPage):
         save_two_factor_credentials(user.id, credentials)
         _log_event_usermanagement(TwoFactorEventType.webauthn_add_)
         send_security_message(user.id, SecurityNotificationEvent.webauthn_added)
-        session.session_info.two_factor_completed = True
+        _sync_valid_session_2fa_checking()
+        session.check_and_update_session_state()
         flash(_("Registration successful"))
         navigation_json = {"status": "OK", "redirect": False, "replicate": False}
-        if has_distributed_setup_remote_sites(config.sites):
+        if has_distributed_setup_remote_sites(ctx.config.sites):
             navigation_json["replicate"] = True
         if session.session_info.two_factor_required:
             session.session_info.two_factor_required = False
@@ -1154,267 +1347,215 @@ class UserWebAuthnRegisterComplete(JsonPage):
 
 
 class UserLoginTwoFactor(Page):
-    @classmethod
-    def _render_backup_link(cls, origtarget: str) -> None:
-        html.open_div(class_="button_text")
-        html.a(
-            _("Use backup code"),
-            href=makeuri(request, [("_mode", "backup"), ("_origtarget", origtarget)]),
-        )
-        html.close_div()
+    @override
+    def handle_page(self, ctx: PageContext) -> None:
+        """Override to handle both HTML and JSON responses"""
+        if ctx.request.has_var("_totp_code") or ctx.request.has_var("_backup_code"):
+            self._handle_json_verification(ctx)
+        else:
+            self.page(ctx)
 
-    @classmethod
-    def _render_totp_link(cls, origtarget: str) -> None:
-        html.open_div(class_="button_text")
-        html.a(
-            _("Use authenticator app"),
-            href=makeuri(request, [("_mode", "totp"), ("_origtarget", origtarget)]),
-        )
-        html.close_div()
+    def _set_json_response(self, status_code: int, data: dict) -> None:
+        response.status_code = status_code
+        response.set_data(json.dumps(data))
 
-    @classmethod
-    def _render_totp(cls, available_methods: set[str]) -> None:
-        html.p(_("Enter the six-digit code from your authenticator app to log in."))
-        with html.form_context(
-            "totp_login",
-            method="POST",
-            add_transid=False,
-            action="user_login_two_factor.py",
-        ):
-            html.prevent_password_auto_completion()
-            html.hidden_field(
-                "_origtarget",
-                origtarget := request.get_url_input("_origtarget", "index.py"),
+    def _handle_json_verification(self, ctx: PageContext) -> None:
+        """Handle JSON API request for code verification"""
+        response.set_content_type("application/json")
+        try:
+            credentials = self._get_credentials()
+            self._check_totp_and_backup(
+                ctx.request,
+                self._get_available_methods(credentials),
+                credentials,
+                ctx.config.sites,
+                get_user_attributes(ctx.config.wato_user_attrs),
+                ctx.config.lock_on_logon_failures,
+                ctx.config.time_based_lock_out_enabled,
+                ctx.config.log_logon_failures,
+                ctx.config.user_connections,
+                ctx.config.wato_pprint_config,
             )
-
-            html.open_div(id_="code_input")
-            html.label("%s:" % _("Two-factor code"), for_="_totp_code")
-            html.password_input("_totp_code", size=None)
-            html.close_div()
-
-            html.open_div(class_="button_text")
-            html.button("_use_totp_code", _("Submit"), cssclass="hot")
-            html.close_div()
-
-            if "backup_codes" in available_methods:
-                cls._render_backup_link(origtarget)
-
-            html.hidden_fields()
-
-    @classmethod
-    def _render_backup(cls, available_methods: set[str]) -> None:
-        html.p(_("Use one of your backup codes to sign in."))
-        with html.form_context(
-            "backup_code_login",
-            method="POST",
-            add_transid=False,
-            action="user_login_two_factor.py",
-        ):
-            html.prevent_password_auto_completion()
-            html.hidden_field(
-                "_origtarget",
-                origtarget := request.get_url_input("_origtarget", "index.py"),
+            self._set_json_response(
+                http_client.UNAUTHORIZED,
+                {"message": _("Invalid code provided"), "reason": "invalid_code"},
             )
-
-            html.open_div(id_="code_input")
-            html.label("%s:" % _("Backup code"), for_="_backup_code")
-            html.password_input("_backup_code", size=None)
-            html.close_div()
-
-            html.open_div(class_="button_text")
-            html.button("_use_backup_code", _("Use backup code"), cssclass="hot")
-            html.close_div()
-
-            if "totp_credentials" in available_methods:
-                cls._render_totp_link(origtarget)
-
-            html.hidden_fields()
-
-    @classmethod
-    def _render_webauthn(cls, available_methods: set[str]) -> None:
-        html.p(_("Please follow your browser's instructions for authentication."))
-        html.prevent_password_auto_completion()
-        html.hidden_field(
-            "_origtarget",
-            origtarget := request.get_url_input("_origtarget", "index.py"),
-        )
-        html.div("", id_="webauthn_message")
-        html.javascript("cmk.webauthn.login()")
-
-        if "backup_codes" in available_methods:
-            html.open_div(class_="button_text")
-            html.buttonlink(
-                text=_("Use backup code"),
-                href=makeuri(request, [("_mode", "backup"), ("_origtarget", origtarget)]),
-                class_=["mode_button"],
+        except HTTPRedirect as e:
+            self._set_json_response(http_client.OK, {"status": "OK", "redirect": e.url})
+        except UserTimedOutError:
+            self._set_json_response(
+                http_client.UNAUTHORIZED, {"message": _("User is timed out"), "reason": "timed_out"}
             )
-            html.close_div()
-        if "totp_credentials" in available_methods:
-            cls._render_totp_link(origtarget)
-
-        html.hidden_fields()
-
-    @classmethod
-    def _render_multiple_methods(cls, available_methods: set[str]) -> None:
-        html.p(
-            _(
-                "You have multiple methods enabled. Please select the security method you want "
-                "to use to log in."
+        except UserLockedError:
+            self._set_json_response(
+                http_client.UNAUTHORIZED, {"message": _("User is locked"), "reason": "locked"}
             )
-        )
-        html.hidden_field(
-            "_origtarget",
-            origtarget := request.get_url_input("_origtarget", "index.py"),
-        )
-        if "totp_credentials" in available_methods:
-            html.open_div(class_="button_text")
-            html.buttonlink(
-                text=_("Authenticator app"),
-                href=makeuri(request, [("_mode", "totp"), ("_origtarget", origtarget)]),
-                class_=["mode_button"],
-            )
-            html.close_div()
-        if "webauthn_credentials" in available_methods:
-            html.open_div(class_="button_text")
-            html.buttonlink(
-                text=_("Security token"),
-                href=makeuri(request, [("_mode", "webauthn"), ("_origtarget", origtarget)]),
-                class_=["mode_button"],
-            )
-            html.close_div()
-        if "backup_codes" in available_methods:
-            cls._render_backup_link(origtarget)
+        except MKUserError as e:
+            status_code = getattr(e, "status", http_client.BAD_REQUEST)
+            self._set_json_response(status_code, {"message": str(e), "reason": "invalid_code"})
+        except Exception as e:
+            self._set_json_response(http_client.INTERNAL_SERVER_ERROR, {"message": str(e)})
 
-        html.hidden_fields()
+    def _get_credentials(self) -> TwoFactorCredentials:
+        assert user.id is not None
+        return load_two_factor_credentials(user.id)
+
+    def _get_available_methods(self, credentials: TwoFactorCredentials | None = None) -> set[str]:
+        if credentials is None:
+            credentials = self._get_credentials()
+        return {method_name for method_name, m in credentials.items() if m}
 
     @classmethod
     def _check_totp_and_backup(
         cls,
+        request: Request,
         available_methods: set[str],
         credentials: TwoFactorCredentials,
         site_configs: SiteConfigurations,
         user_attributes: Sequence[tuple[str, UserAttribute]],
         lock_on_logon_failures: int | None,
+        time_based_lock_out_enabled: bool,
         log_logon_failures: bool,
+        user_connections: Sequence[UserConnectionConfig],
+        pprint_value: bool,
     ) -> None:
         assert user.id is not None
-        if "totp_credentials" in available_methods:
-            if totp_code := request.get_validated_type_input(Password, "_totp_code"):
-                totp_credential = credentials["totp_credentials"]
-                for credential in totp_credential:
-                    otp = TOTP(totp_credential[credential]["secret"])
-                    if otp.check_totp(
-                        totp_code.raw_bytes.decode(),
-                        otp.calculate_generation(datetime.datetime.now()),
-                    ):
-                        _handle_success_auth(user.id)
-                        raise redirect(request.get_url_input("_origtarget", "index.py"))
-                _log_event_auth("Authenticator application (TOTP)")
-                _handle_failed_auth(
-                    user.id,
-                    user.attributes,
-                    user_attributes,
-                    lock_on_logon_failures,
-                    log_logon_failures,
-                )
-                raise MKUserError(None, _("Invalid code provided"), HTTPStatus.UNAUTHORIZED)
-
-        if "backup_codes" in available_methods:
-            if backup_code := request.get_validated_type_input(Password, "_backup_code"):
-                if is_two_factor_backup_code_valid(user.id, backup_code):
-                    _log_event_usermanagement(TwoFactorEventType.backup_used)
-                    send_security_message(user.id, SecurityNotificationEvent.backup_used)
+        _validate_timeout_lockout(
+            user.id,
+            user.attributes,
+            time_based_lock_out_enabled,
+            request.remote_ip,
+            datetime.datetime.now(),
+        )
+        if "totp_credentials" in available_methods and (
+            totp_code := request.get_validated_type_input(Password, "_totp_code")
+        ):
+            totp_credential = credentials["totp_credentials"]
+            for credential in totp_credential:
+                otp = TOTP(totp_credential[credential]["secret"])
+                if otp.check_totp(
+                    totp_code.raw_bytes.decode(),
+                    otp.calculate_generation(datetime.datetime.now()),
+                ):
                     _handle_success_auth(user.id)
-                    if has_distributed_setup_remote_sites(site_configs):
-                        raise redirect(
-                            makeuri_contextless(
-                                request,
-                                [("back", "dashboard.py")],
-                                filename="user_profile_replicate.py",
-                            )
-                        )
                     raise redirect(request.get_url_input("_origtarget", "index.py"))
-                _log_event_auth("Backup code")
-                _handle_failed_auth(
-                    user.id,
-                    user.attributes,
-                    user_attributes,
-                    lock_on_logon_failures,
-                    log_logon_failures,
-                )
-                raise MKUserError(None, _("Invalid code provided"), HTTPStatus.UNAUTHORIZED)
+            _log_event_auth(request.remote_ip, "Authenticator application (TOTP)")
+            _handle_failed_auth(
+                user.id,
+                user_attributes,
+                lock_on_logon_failures,
+                time_based_lock_out_enabled,
+                log_logon_failures,
+                user_connections,
+                pprint_value,
+                datetime.datetime.now(),
+            )
+            raise MKUserError(None, _("Invalid code provided"), HTTPStatus.UNAUTHORIZED)
 
-    def page(self, config: Config) -> None:
+        if "backup_codes" in available_methods and (
+            backup_code := request.get_validated_type_input(Password, "_backup_code")
+        ):
+            if is_two_factor_backup_code_valid(user.id, backup_code):
+                _log_event_usermanagement(TwoFactorEventType.backup_used)
+                send_security_message(user.id, SecurityNotificationEvent.backup_used)
+                _handle_success_auth(user.id)
+                if has_distributed_setup_remote_sites(site_configs):
+                    raise redirect(
+                        makeuri_contextless(
+                            request,
+                            [("back", "dashboard.py")],
+                            filename="user_profile_replicate.py",
+                        )
+                    )
+                raise redirect(request.get_url_input("_origtarget", "index.py"))
+            _log_event_auth(request.remote_ip, "Backup code")
+            _handle_failed_auth(
+                user.id,
+                user_attributes,
+                lock_on_logon_failures,
+                time_based_lock_out_enabled,
+                log_logon_failures,
+                user_connections,
+                pprint_value,
+                datetime.datetime.now(),
+            )
+            raise MKUserError(None, _("Invalid code provided"), HTTPStatus.UNAUTHORIZED)
+
+    @override
+    def page(self, ctx: PageContext) -> None:
         assert user.id is not None
 
         html.render_headfoot = False
-        html.add_body_css_class("login")
         html.add_body_css_class("two_factor")
-        make_header(html, _("Two-factor authentication"), Breadcrumb())
-        mode = request.get_url_input("_mode", "")
-
-        html.open_div(id_="login")
-
-        html.open_div(id_="login_window")
-
-        html.open_a(href="https://checkmk.com", class_="login_window_logo_link")
-        html.img(
-            src=theme.detect_icon_path(
-                icon_name=("login_logo" if theme.has_custom_logo("login_logo") else "checkmk_logo"),
-                prefix="",
-            ),
-            id_="logo",
+        make_header(
+            html,
+            title=_("Two-factor authentication"),
+            breadcrumb=Breadcrumb(),
+            debug=ctx.config.debug,
+            lang=user.language,
+            inject_js_profiling_code=ctx.config.inject_js_profiling_code,
+            show_main_navigation=False,
+            load_frontend_vue=ctx.config.load_frontend_vue,
+            custom_style_sheet=ctx.config.custom_style_sheet,
+            screenshotmode=ctx.config.screenshotmode,
+            inline_help_as_text=user.inline_help_as_text,
+            hide_suggestions=not user.get_tree_state("suggestions", "all", True),
+            user_role_ids=user.role_ids,
         )
-        html.close_a()
 
         if not is_two_factor_login_enabled(user.id):
             raise MKGeneralException(_("Two-factor authentication not enabled"))
 
         credentials = load_two_factor_credentials(user.id)
         available_methods = {method_name for method_name, m in credentials.items() if m}
-        html.h1(_("Two-factor authentication"))
-        if (
-            "webauthn_credentials" in available_methods
-            and "totp_credentials" in available_methods
-            and not mode
-        ):
-            self._render_multiple_methods(available_methods)
-        # TOTP
-        elif "totp_credentials" in available_methods and (mode == "totp" or not mode):
-            self._render_totp(available_methods)
-        # WebAuthn
-        elif "webauthn_credentials" in available_methods and (mode == "webauthn" or not mode):
-            self._render_webauthn(available_methods)
-        # Backup
-        elif "backup_codes" in available_methods and (mode == "backup" or not mode):
-            self._render_backup(available_methods)
 
-        self._check_totp_and_backup(
-            available_methods,
-            credentials,
-            config.sites,
-            get_user_attributes(config.wato_user_attrs),
-            config.lock_on_logon_failures,
-            config.log_logon_failures,
+        available_methods_data = {
+            "totp_credentials": "totp_credentials" in available_methods,
+            "webauthn_credentials": "webauthn_credentials" in available_methods,
+            "backup_codes": "backup_codes" in available_methods,
+        }
+
+        html.open_div(id_="login")
+        html.open_div(id_="login_window")
+
+        html.vue_component(
+            "cmk-two-factor-authentication",
+            data={"availableMethods": available_methods_data},
         )
 
-        if user_errors:
-            html.open_div(id_="login_error")
-            html.show_user_errors()
-            html.close_div()
+        html.close_div()
+        html.close_div()
 
-        html.close_div()
-        html.close_div()
+        # Handle authentication attempts
+        try:
+            self._check_totp_and_backup(
+                ctx.request,
+                available_methods,
+                credentials,
+                ctx.config.sites,
+                get_user_attributes(ctx.config.wato_user_attrs),
+                ctx.config.lock_on_logon_failures,
+                ctx.config.time_based_lock_out_enabled,
+                ctx.config.log_logon_failures,
+                ctx.config.user_connections,
+                ctx.config.wato_pprint_config,
+            )
+        except UserTimedOutError:
+            raise MKUserError(None, _("User is timed out"), HTTPStatus.UNAUTHORIZED)
+        except UserLockedError:
+            raise MKUserError(None, _("User is locked"), HTTPStatus.UNAUTHORIZED)
+
         html.footer()
 
 
 class UserWebAuthnLoginBegin(JsonPage):
-    def page(self, config: Config) -> JsonSerializable:
+    @override
+    def page(self, ctx: PageContext) -> JsonSerializable:
         assert user.id is not None
 
         if not is_two_factor_login_enabled(user.id):
             raise MKGeneralException(_("Two-factor authentication not enabled"))
-        auth_data, state = make_fido2_server().authenticate_begin(
+        auth_data, state = make_fido2_server(ctx.request.host).authenticate_begin(
             [
                 AttestedCredentialData.unpack_from(v["credential_data"])[0]
                 for v in load_two_factor_credentials(user.id)["webauthn_credentials"].values()
@@ -1423,47 +1564,61 @@ class UserWebAuthnLoginBegin(JsonPage):
         )
 
         session.session_info.webauthn_action_state = _serialize_webauthn_state(state)
-        logger.debug("Authentication data: %r", auth_data)
+        logger.debug("Authentication data: %(auth_data)r", {"auth_data": auth_data})
         return dict(auth_data)
 
 
 class UserWebAuthnLoginComplete(JsonPage):
-    def page(self, config: Config) -> JsonSerializable:
+    @override
+    def page(self, ctx: PageContext) -> JsonSerializable:
         assert user.id is not None
 
         if not is_two_factor_login_enabled(user.id):
             raise MKGeneralException(_("Two-factor authentication not enabled"))
-
-        data = AuthenticatorAssertionResponse.from_dict(json.loads(request.get_data()))
-        logger.debug("ClientData: %r", data.client_data)
-        logger.debug("AuthenticatorData: %r", data.authenticator_data)
-
         try:
-            make_fido2_server().authenticate_complete(
+            _validate_timeout_lockout(
+                user.id,
+                user.attributes,
+                ctx.config.time_based_lock_out_enabled,
+                ctx.request.remote_ip,
+                datetime.datetime.now(),
+            )
+            json_data = json.loads(ctx.request.get_data())
+            data = AuthenticatorAssertionResponse.from_dict(json_data)
+            logger.debug("ClientData: %(client_data)r", {"client_data": data.client_data})
+            logger.debug(
+                "AuthenticatorData: %(authenticator_data)r",
+                {"authenticator_data": data.authenticator_data},
+            )
+            make_fido2_server(ctx.request.host).authenticate_complete(
                 state=session.session_info.webauthn_action_state,
                 credentials=[
                     AttestedCredentialData.unpack_from(v["credential_data"])[0]
                     for v in load_two_factor_credentials(user.id)["webauthn_credentials"].values()
                 ],
-                response={  # TODO: Passing an AuthenticationResponse would be nicer here.
-                    "credential_id": data.credential_id,
-                    "client_data": data.client_data,
-                    "auth_data": data.authenticator_data,
-                    "signature": data.signature,
-                },
+                response=AuthenticationResponse(
+                    raw_id=b64decode(json_data["credentialId"]), response=data
+                ),
             )
-        except BaseException:
-            _log_event_auth("Webauthn")
+        except UserTimedOutError:
+            raise MKUserError(None, _("User is timed out"), HTTPStatus.UNAUTHORIZED)
+        except UserLockedError:
+            raise MKUserError(None, _("User is locked"), HTTPStatus.UNAUTHORIZED)
+        except ValueError:
+            _log_event_auth(ctx.request.remote_ip, "Webauthn")
             _handle_failed_auth(
                 user.id,
-                user.attributes,
-                get_user_attributes(config.wato_user_attrs),
-                config.lock_on_logon_failures,
-                config.log_logon_failures,
+                get_user_attributes(ctx.config.wato_user_attrs),
+                ctx.config.lock_on_logon_failures,
+                ctx.config.time_based_lock_out_enabled,
+                ctx.config.log_logon_failures,
+                ctx.config.user_connections,
+                ctx.config.wato_pprint_config,
+                datetime.datetime.now(),
             )
-            raise
+            raise MKUserError(None, _("WebAuthn login failed"), HTTPStatus.UNAUTHORIZED)
 
         session.session_info.webauthn_action_state = None
-        session.session_info.two_factor_completed = True
+        session.check_and_update_session_state()
         save_custom_attr(user.id, "num_failed_logins", 0)
         return {"status": "OK"}

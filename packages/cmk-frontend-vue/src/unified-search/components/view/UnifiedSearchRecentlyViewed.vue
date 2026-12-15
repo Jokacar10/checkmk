@@ -4,18 +4,17 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import { type UnifiedSearchResultItem } from 'cmk-shared-typing/typescript/unified_search'
+import CmkButton from 'cmk-ui-library/components/CmkButton/CmkButton.vue'
+import CmkHeading from 'cmk-ui-library/components/typography/CmkHeading.vue'
+import usei18n from 'cmk-ui-library/lib/i18n'
+import { immediateWatch } from 'cmk-ui-library/lib/watch'
 import { ref } from 'vue'
 
-import usei18n from '@/lib/i18n'
-import { type UnifiedSearchResultElement } from '@/lib/unified-search/providers/unified'
-import { HistoryEntry } from '@/lib/unified-search/searchHistory'
-import { immediateWatch } from '@/lib/watch'
-
-import CmkHeading from '@/components/typography/CmkHeading.vue'
-
-import { getSearchUtils } from '../../providers/search-utils'
-import ResultItem from '../result/ResultItem.vue'
-import ResultList from '../result/ResultList.vue'
+import ResultItem from '@/unified-search/components/result/ResultItem.vue'
+import ResultList from '@/unified-search/components/result/ResultList.vue'
+import { HistoryEntry } from '@/unified-search/lib/searchHistory'
+import { getSearchUtils } from '@/unified-search/providers/search-utils'
 
 const { _t } = usei18n()
 
@@ -23,7 +22,7 @@ const recentlyViewed = ref<HistoryEntry[]>([])
 
 const searchUtils = getSearchUtils()
 
-function handleItemClick(item: UnifiedSearchResultElement) {
+function handleItemClick(item: UnifiedSearchResultItem) {
   searchUtils.history?.add(new HistoryEntry(searchUtils.query.toQueryLike(), item))
   searchUtils.closeSearch()
 }
@@ -48,10 +47,17 @@ immediateWatch(
 </script>
 
 <template>
-  <div v-if="recentlyViewed.length > 0" class="recently-viewed">
+  <div
+    v-if="recentlyViewed.length > 0"
+    class="recently-viewed"
+    role="region"
+    :aria-label="_t('Recently viewed')"
+  >
     <CmkHeading type="h4" class="result-heading">
       {{ _t('Recently viewed') }}
-      <button
+      <CmkButton
+        variant="text"
+        size="small"
         @click.stop="
           () => {
             searchUtils.history?.resetEntries()
@@ -60,22 +66,23 @@ immediateWatch(
         "
       >
         {{ _t('Clear all') }}
-      </button>
+      </CmkButton>
     </CmkHeading>
     <ResultList>
       <ResultItem
         v-for="(item, idx) in recentlyViewed"
         ref="recently-viewed-item"
-        :key="item.element.url"
+        :key="`${item.element.title}:${item.element.target.url}`"
         :idx="idx"
         :title="item.element.title"
         :context="item.element.context"
-        :icon="searchUtils.mapIcon(item.element.topic, item.element.provider)"
-        :inline-buttons="item.element.inlineButtons"
-        :url="item.element.url"
+        :icon="item.element.icon"
+        :inline_buttons="item.element.inline_buttons"
+        :target="item.element.target"
         :html="searchUtils.highlightQuery(item.element.title)"
         :breadcrumb="searchUtils.breadcrumb(item.element.provider, item.element.topic)"
         :focus="isFocused(idx)"
+        :zebra="true"
         @keydown.enter="
           () => {
             handleItemClick(item.element)
@@ -94,28 +101,10 @@ immediateWatch(
 <style scoped>
 /* stylelint-disable-next-line checkmk/vue-bem-naming-convention */
 .result-heading {
-  margin-bottom: var(--spacing);
   display: flex;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-}
-
-button {
-  font-weight: normal;
-  background: transparent;
-  margin-right: 0;
-  text-decoration: underline;
-  border: 1px solid transparent;
-
-  &:hover {
-    background-color: var(--ux-theme-5);
-    text-decoration: none;
-  }
-
-  &:focus {
-    border: 1px solid var(--success);
-  }
 }
 
 /* stylelint-disable-next-line checkmk/vue-bem-naming-convention */

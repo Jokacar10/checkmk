@@ -4,18 +4,17 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
-import json
 from typing import Literal
 
 from cmk.gui.htmllib.html import html
+from cmk.gui.htmllib.type_defs import CSSSpec
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _, _l
-from cmk.gui.type_defs import CSSSpec
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.mobile import is_mobile
-from cmk.gui.utils.speaklater import LazyString
 from cmk.gui.utils.transaction_manager import transactions
-from cmk.gui.utils.urls import makeuri
+from cmk.web.utils.html import HTML
+from cmk.web.utils.speaklater import LazyString
+from cmk.web.utils.urls import makeuri
 
 
 def confirm_with_preview(
@@ -39,7 +38,7 @@ def confirm_with_preview(
     """
     if request.var("_do_actions") == _("Cancel"):
         # User has pressed "Cancel", now invalidate the unused transid
-        transactions.check_transaction()
+        transactions.check_transaction(request)
         return None  # None --> "Cancel"
 
     if not any(request.has_var(varname) for _title, varname in confirm_options):
@@ -48,7 +47,9 @@ def confirm_with_preview(
             html.open_center()
         html.open_div(class_="really " + (" ".join(class_) if class_ is not None else ""))
         html.write_text_permissive(msg)
-        with html.form_context("confirm", method=method, add_transid=False):
+        with html.form_context(
+            "confirm", method=method, action=makeuri(request, []), add_transid=False
+        ):
             html.hidden_fields(add_action_vars=True)
             for title, varname in confirm_options:
                 html.button(varname, title, "really")
@@ -60,7 +61,7 @@ def confirm_with_preview(
         return False  # False --> "Dialog shown, no answer yet"
 
     # Now check the transaction. True: "Yes", None --> Browser reload of "yes" page
-    return True if transactions.check_transaction() else None
+    return True if transactions.check_transaction(request) else None
 
 
 # TODO Try to replace all call sites of confirm_with_preview() with command_confirm_dialog()
@@ -72,16 +73,18 @@ def command_confirm_dialog(
     confirm_button: LazyString = _l("Confirm"),
     cancel_button: LazyString = _l("Cancel"),
     deny_button: LazyString | None = None,
-    deny_js_function: str | None = None,
+    deny_popup_id: str | None = None,
 ) -> bool | None:
     if any(request.has_var(varname) for _title, varname in confirm_options):
-        return True if transactions.check_transaction() else None
+        return True if transactions.check_transaction(request) else None
     mobile = is_mobile(request, response)
 
     if mobile:
         html.open_center()
 
-    with html.form_context("confirm", method="POST", add_transid=False):
+    with html.form_context(
+        "confirm", method="POST", action=makeuri(request, []), add_transid=False
+    ):
         html.hidden_fields(add_action_vars=True)
         for title, varname in confirm_options:
             html.hidden_field(varname, title)
@@ -96,38 +99,37 @@ def command_confirm_dialog(
         if mobile
         else makeuri(
             request=request,
-            addvars=[("_do_actions", "no")],
+            addvars=[],
             delvars=["filled_in", "_transid"],
         )
     )
     deny_button_config = (
         {}
-        if deny_button is None and deny_js_function is None
+        if deny_button is None and deny_popup_id is None
         else {
             "denyButtonText": str(deny_button or _l("Deny")),
             "showDenyButton": True,
         }
     )
-    html.javascript(
-        "cmk.forms.confirm_dialog(%s, function() {const form = document.getElementById('form_confirm');form.submit()}, %s, %s)"
-        % (
-            json.dumps(
-                {
-                    "title": command_title,
-                    "html": str(command_html),
-                    "confirmButtonText": str(confirm_button),
-                    "cancelButtonText": str(cancel_button),
-                    "icon": icon_class,
-                    "customClass": {
-                        "confirmButton": "confirm_%s" % icon_class,
-                        "icon": "confirm_icon confirm_%s" % icon_class,
-                    },
-                    **deny_button_config,
-                }
-            ),
-            f"function() {{location.href = {json.dumps(cancel_url)}}}",
-            deny_js_function if deny_js_function is not None else "null",
-        )
+    html.call_ts_function(
+        function_name="confirm_dialog_form_submit",
+        arguments={
+            "dialog_options": {
+                "title": command_title,
+                "html": str(command_html),
+                "confirmButtonText": str(confirm_button),
+                "cancelButtonText": str(cancel_button),
+                "icon": icon_class,
+                "customClass": {
+                    "confirmButton": "confirm_%s" % icon_class,
+                    "icon": "confirm_icon confirm_%s" % icon_class,
+                },
+                **deny_button_config,
+            },
+            "form_id": "form_confirm",
+            "cancel_url": cancel_url,
+            "deny_popup_id": deny_popup_id,
+        },
     )
 
     if mobile:

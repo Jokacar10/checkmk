@@ -2,22 +2,22 @@
 
 ## Goals
 
-* pull from corporate registry whenever possible
-** no Docker:pull operation should use the global Docker hub by default
-* allow reproducability of exact images for every branch
-** instead of (volatile) global names for images (e.g. `busybox:latest`) their SHAs should be used
-** a git tracable text file contains mapping from aliases to image SHAs
-* avoid redundancy
-** updating one alias should be done in exactly one file
-* allow parallelization
-** alias -> SHA mapping must not be part of global docker state
-* allow work from outside of corporate network
-** using the Docker hub should still be possible
+- pull from corporate registry whenever possible
+  - no Docker:pull operation should use the global Docker hub by default
+- allow reproducability of exact images for every branch
+  - instead of (volatile) global names for images (e.g. `busybox:latest`) their SHAs should be used
+  - a git tracable text file contains mapping from aliases to image SHAs
+- avoid redundancy
+  - updating one alias should be done in exactly one file
+- allow parallelization
+  - alias -> SHA mapping must not be part of global docker state
+- allow work from outside of corporate network
+  - using the Docker hub should still be possible
 
 see:
+
 - Jira ticket: CMK-8148
 - https://superuser.com/questions/1658083
-
 
 ## Usage
 
@@ -41,7 +41,7 @@ the image alias (preferably uppper case and prefixed with "`IMAGE_`" for consist
 This step has to be performed for every branch, e.g. `master`, `2.4.0`, `2.3.0`
 
 Remember to login to the registry once by
-`docker login artifacts.lan.tribe29.com:4000 --username USER.NAME` to create the required
+`docker login int-registry.lan.checkmk.net --username USER.NAME` to create the required
 `~/.docker/config.json` file
 
 ```bash
@@ -52,7 +52,7 @@ Remember to login to the registry once by
 In case of a SUSE image you might need to pull it from the SUSE registry and use the following command
 
 ```bash
-./register.py IMAGES_SLES_15SP5 registry.suse.com/suse/sle15:15.5
+./register.py IMAGES_SLES_15SP7 registry.suse.com/suse/sle15:15.7
 ```
 
 A directory named after the image alias containing a `Dockerfile` and `meta.yml` gets created.

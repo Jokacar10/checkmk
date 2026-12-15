@@ -10,7 +10,7 @@ use crate::platform;
 use crate::platform::registry::get_instances;
 use crate::platform::InstanceInfo;
 use crate::types::{
-    CertPath, HostName, InstanceAlias, InstanceName, MaxConnections, MaxQueries, Port,
+    CertPath, ClusterName, HostName, InstanceAlias, InstanceName, MaxConnections, MaxQueries, Port,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::hash_map::DefaultHasher;
@@ -38,6 +38,7 @@ pub struct Config {
 pub struct Options {
     max_connections: MaxConnections,
     max_queries: MaxQueries,
+    ignore_inactive_local_instances: bool,
 }
 
 impl Default for Options {
@@ -45,6 +46,7 @@ impl Default for Options {
         Self {
             max_connections: defaults::MAX_CONNECTIONS.into(),
             max_queries: defaults::MAX_QUERIES.into(),
+            ignore_inactive_local_instances: defaults::IGNORE_INACTIVE_LOCAL_INSTANCES,
         }
     }
 }
@@ -54,6 +56,7 @@ impl Options {
         Self {
             max_connections,
             max_queries: defaults::MAX_QUERIES.into(),
+            ignore_inactive_local_instances: defaults::IGNORE_INACTIVE_LOCAL_INSTANCES,
         }
     }
 
@@ -63,6 +66,10 @@ impl Options {
 
     pub fn max_queries(&self) -> MaxQueries {
         self.max_queries.clone()
+    }
+
+    pub fn ignore_inactive_local_instances(&self) -> bool {
+        self.ignore_inactive_local_instances
     }
 
     pub fn from_yaml(yaml: &Yaml) -> Result<Option<Self>> {
@@ -80,6 +87,10 @@ impl Options {
                 })
                 .into(),
             max_queries: defaults::MAX_QUERIES.into(),
+            ignore_inactive_local_instances: options.get_bool(
+                keys::IGNORE_INACTIVE_LOCAL_INSTANCES,
+                defaults::IGNORE_INACTIVE_LOCAL_INSTANCES,
+            ),
         }))
     }
 }
@@ -283,20 +294,23 @@ fn get_additional_registry_instances(
             }
 
             Some(CustomInstance::from_registry(
-                &registry_instance_info.name,
+                &registry_instance_info,
                 auth,
                 conn,
-                &registry_instance_info.final_host(),
-                &registry_instance_info.final_port(),
             ))
         })
         .collect::<Vec<CustomInstance>>()
 }
 
 pub fn is_local_endpoint(auth: &Authentication, conn: &Connection) -> bool {
-    auth.auth_type() == &AuthType::Integrated
-        || conn.hostname() == HostName::from("localhost".to_owned())
-        || conn.hostname() == HostName::from("127.0.0.1".to_owned())
+    auth.auth_type() == &AuthType::Integrated || is_local_hostname(conn)
+}
+
+pub fn is_local_hostname(conn: &Connection) -> bool {
+    let h = conn.hostname();
+    h == HostName::from("localhost".to_owned())
+        || h == HostName::from("127.0.0.1".to_owned())
+        || h == HostName::from("::1".to_owned())
 }
 
 #[derive(PartialEq, Debug, Clone)]
@@ -439,13 +453,14 @@ impl Backend {
 pub struct Connection {
     hostname: HostName,
     fail_over_partner: Option<String>,
-    port: Port,
+    port: Option<Port>,
     socket: Option<PathBuf>,
     trust_server_certificate: bool,
     tls: Option<ConnectionTls>,
     timeout: u64,
     backend: Backend,
     exclude_databases: Vec<String>,
+    force_local_host: bool,
 }
 
 impl Connection {
@@ -456,6 +471,7 @@ impl Connection {
         }
         Ok(Some(
             Self {
+                force_local_host: conn.get_bool(keys::FORCE_LOCAL_HOST, false),
                 hostname: conn
                     .get_string(keys::HOSTNAME)
                     .map(|s| {
@@ -469,10 +485,7 @@ impl Connection {
                     .to_lowercase()
                     .into(),
                 fail_over_partner: conn.get_string(keys::FAIL_OVER_PARTNER),
-                port: Port(conn.get_int::<u16>(keys::PORT).unwrap_or_else(|| {
-                    log::debug!("no port specified, using default");
-                    defaults::CONNECTION_PORT
-                })),
+                port: conn.get_int::<u16>(keys::PORT).map(Port),
                 socket: conn.get_pathbuf(keys::SOCKET),
                 trust_server_certificate: conn.get_bool(
                     keys::TRUST_SERVER_CERTIFICATE,
@@ -489,7 +502,7 @@ impl Connection {
                         .unwrap_or_default()
                         .to_lowercase();
                     Backend::from_string(value.as_str()).unwrap_or_else(|| {
-                        log::error!("Unknown backend '{}'", &value);
+                        log::error!("Unknown backend '{}'", value);
                         Backend::default()
                     })
                 },
@@ -499,12 +512,16 @@ impl Connection {
         ))
     }
     pub fn hostname(&self) -> HostName {
-        self.hostname.clone()
+        if self.force_local_host {
+            HostName::from("localhost".to_owned())
+        } else {
+            self.hostname.clone()
+        }
     }
     pub fn fail_over_partner(&self) -> Option<&String> {
         self.fail_over_partner.as_ref()
     }
-    pub fn port(&self) -> Port {
+    pub fn port(&self) -> Option<Port> {
         self.port.clone()
     }
     pub fn sql_browser_port(&self) -> Option<u16> {
@@ -546,13 +563,14 @@ impl Default for Connection {
         Self {
             hostname: defaults::CONNECTION_HOST_NAME.to_string().into(),
             fail_over_partner: None,
-            port: Port(defaults::CONNECTION_PORT),
+            port: None,
             socket: None,
             trust_server_certificate: defaults::TRUST_SERVER_CERTIFICATE,
             tls: None,
             timeout: defaults::CONNECTION_TIMEOUT,
             backend: Backend::default(),
             exclude_databases: vec![],
+            force_local_host: false,
         }
     }
 }
@@ -613,7 +631,7 @@ impl Endpoint {
         &self.conn
     }
 
-    pub fn port(&self) -> Port {
+    pub fn port(&self) -> Option<Port> {
         self.conn.port()
     }
 
@@ -627,7 +645,7 @@ impl Endpoint {
 
     pub fn dump_compact(&self) -> String {
         format!(
-            "host: {} port: {} user: {} auth: {:?}",
+            "host: {} port: {:?} user: {} auth: {:?}",
             self.hostname(),
             self.port(),
             self.auth().username(),
@@ -720,6 +738,7 @@ pub struct CustomInstance {
     name: InstanceName,
     auth: Authentication,
     conn: Connection,
+    cluster_name: Option<ClusterName>,
     alias: Option<InstanceAlias>,
     piggyback: Option<Piggyback>,
     tcp: bool,
@@ -747,6 +766,7 @@ impl CustomInstance {
             name,
             auth,
             conn,
+            cluster_name: None,
             alias: yaml.get_string(keys::ALIAS).map(InstanceAlias::from),
             piggyback: Piggyback::from_yaml(yaml, sections)?,
             tcp,
@@ -754,25 +774,24 @@ impl CustomInstance {
     }
 
     pub fn from_registry(
-        name: &InstanceName,
+        instance_info: &InstanceInfo,
         main_auth: &Authentication,
         main_conn: &Connection,
-        hostname: &Option<HostName>,
-        port: &Option<Port>,
     ) -> Self {
         let (auth, conn) = CustomInstance::make_registry_auth_and_conn(
             main_auth,
             main_conn,
-            hostname,
-            port.as_ref().unwrap_or(&Port::from(0)),
+            &instance_info.final_host(),
+            &instance_info.final_port(),
         );
         Self {
-            name: name.clone(),
+            name: instance_info.name.clone(),
             auth,
             conn,
+            cluster_name: instance_info.cluster_name.clone(),
             alias: None,
             piggyback: None,
-            tcp: port.is_some(),
+            tcp: instance_info.final_port().is_some(),
         }
     }
 
@@ -802,7 +821,13 @@ impl CustomInstance {
                 );
             }
         }
-        Ok((auth, conn))
+        Ok((
+            auth,
+            Connection {
+                force_local_host: conn.force_local_host || main_conn.force_local_host,
+                ..conn
+            },
+        ))
     }
 
     /// Make auth and conn for custom instance using windows registry
@@ -810,7 +835,7 @@ impl CustomInstance {
         main_auth: &Authentication,
         main_conn: &Connection,
         hostname: &Option<HostName>,
-        port: &Port,
+        port: &Option<Port>,
     ) -> (Authentication, Connection) {
         let conn = Connection {
             hostname: hostname
@@ -831,6 +856,9 @@ impl CustomInstance {
     }
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+    pub fn cluster_name(&self) -> Option<&ClusterName> {
+        self.cluster_name.as_ref()
     }
     pub fn endpoint(&self) -> Endpoint {
         Endpoint::new(&self.auth, &self.conn)
@@ -913,6 +941,7 @@ mssql:
   main: # mandatory, to be used if no specific config
     options:
       max_connections: 5
+      ignore_inactive_local_instances: true
     authentication: # mandatory
       username: "foo" # mandatory
       password: "bar" # optional
@@ -1117,6 +1146,28 @@ piggyback:
         let s = Options::default();
         assert_eq!(s.max_connections(), MAX_CONNECTIONS.into());
         assert_eq!(s.max_queries(), MAX_QUERIES.into());
+        assert!(!s.ignore_inactive_local_instances());
+    }
+
+    #[test]
+    fn test_options_ignore_inactive_local_instances_default() {
+        let yaml = create_yaml("options:\n  max_connections: 3");
+        let opts = Options::from_yaml(&yaml).unwrap().unwrap();
+        assert!(!opts.ignore_inactive_local_instances());
+    }
+
+    #[test]
+    fn test_options_ignore_inactive_local_instances_true() {
+        let yaml = create_yaml("options:\n  ignore_inactive_local_instances: true");
+        let opts = Options::from_yaml(&yaml).unwrap().unwrap();
+        assert!(opts.ignore_inactive_local_instances());
+    }
+
+    #[test]
+    fn test_options_ignore_inactive_local_instances_false() {
+        let yaml = create_yaml("options:\n  ignore_inactive_local_instances: false");
+        let opts = Options::from_yaml(&yaml).unwrap().unwrap();
+        assert!(!opts.ignore_inactive_local_instances());
     }
 
     #[test]
@@ -1202,7 +1253,7 @@ authentication:
             .unwrap();
         assert_eq!(c.hostname(), "alice".to_string().into());
         assert_eq!(c.fail_over_partner(), Some(&"bob".to_owned()));
-        assert_eq!(c.port(), Port(9999));
+        assert_eq!(c.port(), Some(Port(9999)));
         assert_eq!(c.socket(), Some(&PathBuf::from(r"C:\path\to\file_socket")));
         assert!(!c.trust_server_certificate());
         assert_eq!(c.timeout(), Duration::from_secs(341));
@@ -1214,6 +1265,34 @@ authentication:
         );
         assert_eq!(c.backend(), &Backend::default());
         assert!(c.exclude_databases().is_empty());
+    }
+
+    fn connection_force_local_host(param: Option<bool>) -> String {
+        format!(
+            r#"
+connection:
+  hostname: "alice"
+  {}
+"#,
+            match param {
+                Some(v) => format!("force_local_host: {}", if v { "yes" } else { "no" }),
+                None => "".to_string(),
+            }
+        )
+    }
+
+    #[test]
+    fn test_connection_force_local_host_from_yaml() {
+        for (inp, expected) in [
+            (connection_force_local_host(Some(true)), "localhost"),
+            (connection_force_local_host(Some(false)), "alice"),
+            (connection_force_local_host(None), "alice"),
+        ] {
+            let c = Connection::from_yaml(&create_yaml(&inp), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(c.hostname(), expected.to_string().into());
+        }
     }
 
     #[test]
@@ -1256,7 +1335,7 @@ authentication:
             .unwrap();
         assert_eq!(c.hostname(), "alice".to_string().into());
         assert_eq!(c.fail_over_partner(), None);
-        assert_eq!(c.port(), Port(9999));
+        assert_eq!(c.port(), Some(Port(9999)));
         assert_eq!(c.socket(), None);
         assert_eq!(c.timeout(), Duration::from_secs(341));
         let tls = c.tls().unwrap();
@@ -1452,6 +1531,32 @@ discovery:
         assert_eq!(instance.piggyback().unwrap().sections().cache_age(), 123);
     }
 
+    #[test]
+    fn test_custom_instance_always_localhost() {
+        let a = Authentication {
+            username: "ux".to_string(),
+            auth_type: AuthType::SqlServer,
+            ..Default::default()
+        };
+        let instance = CustomInstance::from_yaml(
+            &create_yaml(data::INSTANCE),
+            &a,
+            &Connection {
+                force_local_host: true,
+                ..Default::default()
+            },
+            &Sections::default(),
+        )
+        .unwrap();
+        assert_eq!(instance.name().to_string(), "INST1");
+        assert_eq!(instance.auth().username(), "u1");
+        assert_eq!(instance.conn().hostname(), "localhost".to_string().into());
+        assert_eq!(instance.calc_real_host(), "localhost".to_string().into());
+        assert_eq!(instance.alias(), &Some("a1".to_string().into()));
+        assert_eq!(instance.piggyback().unwrap().hostname(), "Piggy");
+        assert_eq!(instance.piggyback().unwrap().sections().cache_age(), 123);
+    }
+
     fn expected_count_in_registry() -> usize {
         #[cfg(windows)]
         return 3;
@@ -1544,7 +1649,8 @@ connection:
     fn test_config() {
         let mut c = Config::from_string(data::TEST_CONFIG).unwrap().unwrap();
         clean_config_from_custom_instances(&mut c);
-        assert_eq!(c.options(), &Options::new(5.into()));
+        assert_eq!(c.options().max_connections(), 5.into());
+        assert!(c.options().ignore_inactive_local_instances());
         assert_eq!(c.instances().len(), 2 + expected_count_in_registry());
         assert!(c.instances()[0].piggyback().is_some());
         assert_eq!(
@@ -1565,7 +1671,7 @@ connection:
         assert_eq!(&inst2.auth().username, "u");
         assert_eq!(inst2.auth().auth_type, AuthType::SqlServer);
         assert_eq!(inst2.conn().hostname, HostName::from("local".to_string()));
-        assert_eq!(inst2.conn().port, Port(500));
+        assert_eq!(inst2.conn().port, Some(Port(500)));
         assert_eq!(inst2.conn().backend(), &Backend::Tcp);
         assert_eq!(inst2.conn().exclude_databases(), &vec!["master", "model"]);
         assert_eq!(c.mode(), &Mode::Socket);
@@ -1581,7 +1687,7 @@ connection:
         assert_eq!(c.auth().access_token().unwrap(), "baz");
         assert_eq!(c.conn().hostname(), "localhost".to_string().into());
         assert_eq!(c.conn().fail_over_partner().unwrap(), "localhost2");
-        assert_eq!(c.conn().port(), Port(defaults::CONNECTION_PORT));
+        assert_eq!(c.conn().port(), Some(Port(defaults::CONNECTION_PORT)));
         assert!(!c.conn().trust_server_certificate());
         assert_eq!(
             c.conn().socket().unwrap(),
@@ -1642,7 +1748,7 @@ connection:
         // nothing found
         fn print_array(a: &[CustomInstance]) -> String {
             a.iter()
-                .map(|i| format!("{}: {}-{}", i.name(), i.conn().port(), i.is_tcp()))
+                .map(|i| format!("{}: {:?}-{}", i.name(), i.conn().port(), i.is_tcp()))
                 .collect::<Vec<String>>()
                 .join(", ")
         }
@@ -1654,7 +1760,7 @@ connection:
         assert_eq!(full.len(), 3);
         assert!(full.iter().all(|i| i.is_tcp()), "{:?}", print_array(&full));
         assert!(
-            full.iter().all(|i| i.conn().port() >= Port(1433)),
+            full.iter().all(|i| i.conn().port().unwrap() >= Port(1433)),
             "{:?}",
             print_array(&full)
         );
@@ -1667,7 +1773,7 @@ connection:
         let a = get_additional_registry_instances(&found, &auth, &conn);
         let a = filter_from_custom_instances(a);
         assert_eq!(a.len(), 2);
-        assert!(a.iter().all(|i| i.conn().port() > Port(10000)));
+        assert!(a.iter().all(|i| i.conn().port().unwrap() > Port(10000)));
     }
 
     #[cfg(windows)]

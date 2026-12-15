@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 """Mode for displaying and modifying the rule based host and service
 parameters. This is a host/service overview page over all things that can be
@@ -10,51 +11,65 @@ modified via rules."""
 
 import functools
 from collections.abc import Callable, Collection, Container, Iterator
+from typing import override
 
 import cmk.gui.view_utils
 from cmk.automations.results import AnalyseServiceResult, ServiceInfo
 from cmk.ccc.hostaddress import HostName
+from cmk.checkengine.helper_interface import HelperMode
 from cmk.gui import forms
 from cmk.gui.breadcrumb import Breadcrumb
 from cmk.gui.config import Config
 from cmk.gui.exceptions import MKUserError
+from cmk.gui.form_specs import (
+    DefaultValue,
+)
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
 from cmk.gui.page_menu import PageMenu, PageMenuDropdown, PageMenuEntry, PageMenuTopic
-from cmk.gui.type_defs import PermissionName
-from cmk.gui.utils.html import HTML
-from cmk.gui.valuespec import Tuple, ValueSpecText
+from cmk.gui.valuespec import ValueSpecText
 from cmk.gui.wato.pages.hosts import ModeEditHost, page_menu_host_entries
 from cmk.gui.watolib.automations import (
-    LocalAutomationConfig,
     make_automation_config,
-    RemoteAutomationConfig,
 )
 from cmk.gui.watolib.check_mk_automations import analyse_host, analyse_service
 from cmk.gui.watolib.hosts_and_folders import (
     Folder,
     folder_from_request,
-    folder_preserving_link,
     Host,
+    make_folder_tree,
 )
 from cmk.gui.watolib.mode import ModeRegistry, WatoMode
-from cmk.gui.watolib.rulesets import AllRulesets, Rule, Ruleset
+from cmk.gui.watolib.rulesets import (
+    AllRulesets,
+    matching_host_rules,
+    Rule,
+    Ruleset,
+    service_id_of,
+)
 from cmk.gui.watolib.rulespecs import (
     AllowAll,
     get_rulegroup,
     get_rulespec_allow_list,
+    ManualCheckParameterRulespec,
     Rulespec,
     rulespec_group_registry,
     rulespec_registry,
     RulespecAllowList,
 )
 from cmk.gui.watolib.utils import mk_repr
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.ruleset_matcher.definition import RuleGroup
+from cmk.ruleset_matcher.labels import Labels, LabelSources
+from cmk.utils.automation_config import LocalAutomationConfig, RemoteAutomationConfig
 from cmk.utils.servicename import Item
+from cmk.web.utils.html import HTML
+from cmk.web.utils.permission_verification import PermissionName
 
 from ._status_links import make_service_status_link
+from .rulesets import render_value_model_readonly
 
 
 def register(mode_registry: ModeRegistry) -> None:
@@ -69,34 +84,43 @@ class ModeObjectParameters(WatoMode):
     _PARAMETERS_OMIT: list = []
 
     @classmethod
+    @override
     def name(cls) -> str:
         return "object_parameters"
 
     @staticmethod
+    @override
     def static_permissions() -> Collection[PermissionName]:
         return ["hosts", "rulesets"]
 
     @classmethod
+    @override
     def parent_mode(cls) -> type[WatoMode] | None:
         return ModeEditHost
 
-    def _from_vars(self):
+    @override
+    def _from_vars(self) -> None:
         self._hostname = request.get_validated_type_input_mandatory(HostName, "host")
-        host = folder_from_request(request.var("folder"), self._hostname).host(self._hostname)
+        self._tree = make_folder_tree(self._ctx.config)
+        host = folder_from_request(self._tree, request.var("folder"), self._hostname).host(
+            self._hostname
+        )
         if host is None:
             raise MKUserError("host", _("The given host does not exist."))
         self._host: Host = host
-        self._host.permissions.need_permission("read")
+        self._host.permissions.need_permission("read", user)
 
         # TODO: Validate?
         self._service = request.get_str_input("service")
 
+    @override
     def title(self) -> str:
         title = _("Effective parameters of") + " " + self._hostname
         if self._service:
             title += " / " + self._service
         return title
 
+    @override
     def page_menu(self, config: Config, breadcrumb: Breadcrumb) -> PageMenu:
         return PageMenu(
             dropdowns=[
@@ -128,8 +152,9 @@ class ModeObjectParameters(WatoMode):
         if self._service:
             yield make_service_status_link(self._host.name(), self._service)
 
+    @override
     def page(self, config: Config) -> None:
-        all_rulesets = AllRulesets.load_all_rulesets()
+        all_rulesets = AllRulesets.load_all_rulesets(self._tree)
         for_host: bool = not self._service
 
         # Object type specific detail information
@@ -151,44 +176,55 @@ class ModeObjectParameters(WatoMode):
                 debug=config.debug,
             )
 
-        last_maingroup = None
         allow_list = get_rulespec_allow_list()
         irrelevant_rulesets = _get_irrelevant_rulesets(self._service)
-        for groupname in sorted(rulespec_group_registry.get_host_rulespec_group_names(for_host)):
-            maingroup = groupname.split("/")[0]
+        rulespecs = [
+            (groupname.split("/")[0], rulespec)
+            for groupname in sorted(rulespec_group_registry.get_host_rulespec_group_names(for_host))
             for rulespec in sorted(
                 rulespec_registry.get_by_group(groupname), key=lambda x: x.title or ""
-            ):
-                if rulespec.name in irrelevant_rulesets:
-                    continue
+            )
+            if rulespec.name not in irrelevant_rulesets
+            and allow_list.is_visible(rulespec.name)
+            # Skip the rules that are not for hosts/services
+            and (rulespec.item_type == "service") != (not self._service)
+        ]
 
-                if not allow_list.is_visible(rulespec.name):
-                    continue
+        # One automation call matches the host against all host rulesets of the page
+        host_rule_matches = matching_host_rules(
+            self._hostname,
+            [
+                all_rulesets.get(rulespec.name)
+                for _maingroup, rulespec in rulespecs
+                if not rulespec.is_for_services
+            ],
+            debug=config.debug,
+        )
 
-                if (rulespec.item_type == "service") == (not self._service):
-                    continue  # This rule is not for hosts/services
-
-                # Open form for that group here, if we know that we have at least one rule
-                if last_maingroup != maingroup:
-                    last_maingroup = maingroup
-                    rulegroup = get_rulegroup(maingroup)
-                    forms.header(
-                        rulegroup.title,
-                        isopen=maingroup == "monconf",
-                        narrow=True,
-                        css="rulesettings",
-                    )
-                    html.help(rulegroup.help)
-
-                self._output_analysed_ruleset(
-                    all_rulesets,
-                    rulespec,
-                    svc_desc_or_item=self._service,
-                    svc_desc=self._service,
-                    service_result=service_result,
-                    known_settings=None,
-                    debug=config.debug,
+        last_maingroup = None
+        for maingroup, rulespec in rulespecs:
+            # Open form for that group here, if we know that we have at least one rule
+            if last_maingroup != maingroup:
+                last_maingroup = maingroup
+                rulegroup = get_rulegroup(maingroup)
+                forms.header(
+                    rulegroup.title,
+                    isopen=maingroup == "monconf",
+                    narrow=True,
+                    css="rulesettings",
                 )
+                html.help(rulegroup.help)
+
+            self._output_analysed_ruleset(
+                all_rulesets,
+                rulespec,
+                svc_desc_or_item=self._service,
+                svc_desc=self._service,
+                service_result=service_result,
+                known_settings=None,
+                matching_rule_ids=host_rule_matches.get(rulespec.name),
+                debug=config.debug,
+            )
 
         forms.end()
 
@@ -255,7 +291,9 @@ class ModeObjectParameters(WatoMode):
         checkgroup = serviceinfo["checkgroup"]
 
         if (checktype := serviceinfo["checktype"]) in NOTDISPLAYABLE:
-            reason = _("Check parameters for check type '%s' can not be displayed") % checktype
+            reason = _("Check parameters for check type '%(checktype)s' cannot be displayed") % {
+                "checktype": checktype
+            }
         else:
             reason = _("This check is not configurable via Setup")
 
@@ -316,26 +354,29 @@ class ModeObjectParameters(WatoMode):
             render_labels()
             return
 
-        if RuleGroup.StaticChecks(checkgroup) in rulespec_registry:
+        if RuleGroup.StaticChecks(checkgroup) not in rulespec_registry:
+            # Neither checkgroup_parameters nor static_checks rulespec is registered
+            # (e.g. third-party plugins like infortend_chassis1).
             not_configurable_render()
+            render_labels()
             return
 
         rulespec = rulespec_registry[RuleGroup.StaticChecks(checkgroup)]
-        url = folder_preserving_link(
+        url = self._host.folder().url(
             [
                 ("mode", "edit_ruleset"),
                 ("varname", RuleGroup.StaticChecks(checkgroup)),
                 ("host", self._hostname),
-            ]
+            ],
         )
-        assert isinstance(rulespec.valuespec, Tuple)
+        assert isinstance(rulespec, ManualCheckParameterRulespec)
         self._render_rule_reason(
             _("Parameters"),
             url,
             _("Determined by discovery"),
             "",
             False,
-            rulespec.valuespec._elements[2].value_to_html(serviceinfo["parameters"]),
+            render_value_model_readonly(rulespec.parameter_value_model, serviceinfo["parameters"]),
         )
         render_labels()
 
@@ -351,9 +392,7 @@ class ModeObjectParameters(WatoMode):
     ) -> None:
         checkgroup = serviceinfo["checkgroup"]
         rulespec = rulespec_registry.get("static_checks:" + checkgroup)
-        if rulespec is None or (
-            rulespec_allow_list is not None and not rulespec_allow_list.is_visible(rulespec.name)
-        ):
+        if rulespec is None or not rulespec_allow_list.is_visible(rulespec.name):
             html.write_text_permissive(_("This check is not configurable via Setup"))
             return
 
@@ -376,9 +415,9 @@ class ModeObjectParameters(WatoMode):
             service_result=service_result,
             debug=debug,
         )
-        assert isinstance(rulespec.valuespec, Tuple)
+        assert isinstance(rulespec, ManualCheckParameterRulespec)
         html.write_text_permissive(
-            rulespec.valuespec._elements[2].value_to_html(serviceinfo["parameters"])
+            render_value_model_readonly(rulespec.parameter_value_model, serviceinfo["parameters"])
         )
         html.close_td()
         html.close_tr()
@@ -391,7 +430,7 @@ class ModeObjectParameters(WatoMode):
         all_rulesets: AllRulesets,
         rulespec_allow_list: RulespecAllowList | AllowAll,
         service_result: AnalyseServiceResult,
-        render_labels: Callable[[], None],
+        render_labels: Callable[[], None],  # noqa: ARG002
         *,
         debug: bool,
     ) -> None:
@@ -399,7 +438,7 @@ class ModeObjectParameters(WatoMode):
         rulespec = rulespec_registry[
             (
                 "periodic_discovery"
-                if checktype == "check-mk-inventory"
+                if checktype == HelperMode.DISCOVERY.check_command
                 else RuleGroup.ActiveChecks(checktype)
             )
         ]
@@ -433,22 +472,23 @@ class ModeObjectParameters(WatoMode):
         if origin_rule_result is None:
             raise MKUserError(
                 None,
-                _("Failed to determine origin rule of %s / %s") % (self._hostname, self._service),
+                _("Failed to determine origin rule of %(hostname)s / %(service)s")
+                % {"hostname": self._hostname, "service": self._service},
             )
         rule_folder, rule_index, rule = origin_rule_result
 
-        url = folder_preserving_link(
-            [("mode", "edit_ruleset"), ("varname", "custom_checks"), ("host", self._hostname)]
+        url = self._host.folder().url(
+            [("mode", "edit_ruleset"), ("varname", "custom_checks"), ("host", self._hostname)],
         )
-        forms.section(HTMLWriter.render_a(_("Command Line"), href=url))
-        url = folder_preserving_link(
+        forms.section(HTMLWriter.render_a(_("Command line"), href=url))
+        url = self._host.folder().url(
             [
                 ("mode", "edit_rule"),
                 ("varname", "custom_checks"),
                 ("rule_folder", rule_folder.path()),
                 ("rule_id", rule.id),
                 ("host", self._hostname),
-            ]
+            ],
         )
 
         html.open_table(class_="setting")
@@ -471,8 +511,8 @@ class ModeObjectParameters(WatoMode):
     def _get_custom_check_origin_rule(
         self,
         ruleset: Ruleset,
-        hostname: str,
-        svc_desc: str,
+        hostname: str,  # noqa: ARG002
+        svc_desc: str,  # noqa: ARG002
         service_result: AnalyseServiceResult,
         *,
         debug: bool,
@@ -497,7 +537,7 @@ class ModeObjectParameters(WatoMode):
 
         return None
 
-    def _show_labels(self, labels, object_type, label_sources):
+    def _show_labels(self, labels: Labels, object_type: str, label_sources: LabelSources) -> None:
         forms.section(_("Effective labels"))
         html.open_table(class_="setting")
         html.open_tr()
@@ -551,13 +591,19 @@ class ModeObjectParameters(WatoMode):
         service_result: AnalyseServiceResult | None,
         known_settings: object | None,
         *,
+        matching_rule_ids: Container[str] | None = None,
         debug: bool,
     ) -> None:
+        """Render the ruleset's effective value for the host or service
+
+        `matching_rule_ids` are the rules of the ruleset that match the host, when the caller
+        already knows them. Otherwise the ruleset is matched here.
+        """
         if known_settings is None:
             known_settings = self._PARAMETERS_UNKNOWN
 
         def rule_url(rule: Rule) -> str:
-            return folder_preserving_link(
+            return self._host.folder().url(
                 [
                     ("mode", "edit_rule"),
                     ("varname", varname),
@@ -569,31 +615,36 @@ class ModeObjectParameters(WatoMode):
                         mk_repr(svc_desc_or_item).decode() if svc_desc_or_item else "",
                     ),
                     ("service", mk_repr(svc_desc).decode() if svc_desc else ""),
-                ]
+                ],
             )
 
         varname = rulespec.name
-        valuespec = rulespec.valuespec
+        value_model = rulespec.value_model
 
-        url = folder_preserving_link(
+        url = self._host.folder().url(
             [
                 ("mode", "edit_ruleset"),
                 ("varname", varname),
                 ("host", self._hostname),
                 ("item", mk_repr(svc_desc_or_item).decode()),
                 ("service", mk_repr(svc_desc).decode()),
-            ]
+            ],
         )
 
         forms.section(HTMLWriter.render_a(rulespec.title, url))
 
         ruleset = all_rulesets.get(varname)
-        setting, rules = ruleset.analyse_ruleset(
-            self._hostname,
-            svc_desc_or_item,
-            svc_desc,
-            service_labels=service_result.labels if service_result else {},
-            debug=debug,
+        setting, rules = (
+            ruleset.analyse_matching_rules(matching_rule_ids)
+            if matching_rule_ids is not None
+            else ruleset.analyse_ruleset(
+                self._hostname,
+                svc_desc_or_item,
+                svc_desc,
+                service_labels=service_result.labels if service_result else {},
+                service_id=service_id_of(service_result),
+                debug=debug,
+            )
         )
 
         html.open_table(class_="setting")
@@ -604,7 +655,11 @@ class ModeObjectParameters(WatoMode):
         if len(rules) == 1:
             rule_folder, rule_index, rule = rules[0]
             url = rule_url(rule)
-            html.a(_("Rule %d in %s") % (rule_index + 1, rule_folder.title()), href=rule_url(rule))
+            html.a(
+                _("Rule %(nr)d in %(folder)s")
+                % {"nr": rule_index + 1, "folder": rule_folder.title()},
+                href=rule_url(rule),
+            )
 
         elif len(rules) > 1:
             html.a("%d %s" % (len(rules), _("Rules")), href=url)
@@ -619,8 +674,8 @@ class ModeObjectParameters(WatoMode):
         if isinstance(known_settings, dict) and "tp_computed_params" in known_settings:
             computed_at = known_settings["tp_computed_params"]["computed_at"]
             html.write_text_permissive(
-                _("Time specific parameters computed at %s")
-                % cmk.utils.render.date_and_time(computed_at)
+                _("Time-specific parameters computed at %(computed_at)s")
+                % {"computed_at": cmk.utils.render.date_and_time(computed_at)}
             )
             html.br()
             known_settings = known_settings["tp_computed_params"]["params"]
@@ -638,17 +693,20 @@ class ModeObjectParameters(WatoMode):
 
         elif known_settings is not self._PARAMETERS_UNKNOWN:
             try:
-                html.write_text_permissive(valuespec.value_to_html(known_settings))
+                html.write_text_permissive(render_value_model_readonly(value_model, known_settings))
             except Exception as e:
                 if debug:
                     raise
-                html.write_text_permissive(_("Invalid parameter %r: %s") % (known_settings, e))
+                html.write_text_permissive(
+                    _("Invalid parameter %(known_settings)r: %(e)s")
+                    % {"known_settings": known_settings, "e": e}
+                )
 
         elif not rules:  # show the default value
             if rulespec.factory_default is not Rulespec.NO_FACTORY_DEFAULT:
                 # If there is a factory default then show that one
                 setting = rulespec.factory_default
-                html.write_text_permissive(valuespec.value_to_html(setting))
+                html.write_text_permissive(render_value_model_readonly(value_model, setting))
 
             elif ruleset.match_type() in ("all", "list"):
                 # Rulesets that build lists are empty if no rule matches
@@ -656,7 +714,7 @@ class ModeObjectParameters(WatoMode):
 
             else:
                 # Else we use the default value of the valuespec
-                html.write_text_permissive(valuespec.value_to_html(valuespec.default_value()))
+                html.write_text_permissive(render_value_model_readonly(value_model, DefaultValue()))
 
         # We have a setting
         elif ruleset.match_type() == "all":
@@ -664,11 +722,11 @@ class ModeObjectParameters(WatoMode):
                 raise ValueError(f"Expected list, got {setting}")
             html.write_html(
                 HTML.without_escaping(", ").join(
-                    [valuespec.value_to_html(value) for value in setting]
+                    [render_value_model_readonly(value_model, value) for value in setting]
                 )
             )
         else:
-            html.write_text_permissive(valuespec.value_to_html(setting))
+            html.write_text_permissive(render_value_model_readonly(value_model, setting))
 
         html.close_td()
         html.close_tr()
@@ -676,7 +734,7 @@ class ModeObjectParameters(WatoMode):
 
 
 def _get_irrelevant_rulesets(service: str | None) -> Container[str]:
-    match service:
+    match service:  # type: ignore[exhaustive-match]
         case "Check_MK Discovery":
             return {
                 # These two are not considered for the discovery service.

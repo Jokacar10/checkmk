@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::{str::FromStr, time::Duration};
 use tracing_subscriber::filter::LevelFilter;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(version = version::VERSION)]
 /// check_httpv2
 pub struct Cli {
@@ -216,6 +216,10 @@ pub struct Cli {
     #[arg(short = 'e', long)]
     pub status_code: Vec<StatusCode>,
 
+    /// State to report if expected body/headers string/regex conditions fail
+    #[arg(long)]
+    pub content_search_fail_state: Option<ContentSearchFailState>,
+
     /// Use TLS version for HTTPS requests.
     ///
     /// Not relevant for HTTP connections without TLS.
@@ -231,6 +235,14 @@ pub struct Cli {
     /// Please note that tls10 and tls11 are not activated in the openssl-backend by default.
     #[arg(long, conflicts_with = "tls_version")]
     pub min_tls_version: Option<TlsVersion>,
+
+    /// Enable compatibility mode
+    ///
+    /// Switches to native-tls backend instead of rustls.
+    ///
+    /// This option is not compatible with TLS 1.3.
+    #[arg(long, default_value_t = false)]
+    pub tls_compatibility_mode: bool,
 
     /// Print HTTP headers to stderr.
     #[arg(long, default_value_t = false)]
@@ -263,6 +275,18 @@ impl Cli {
             1 => LevelFilter::INFO,
             _ => LevelFilter::OFF,
         }
+    }
+
+    pub fn validate(&self) -> AnyhowResult<()> {
+        if self.tls_compatibility_mode {
+            if matches!(self.tls_version, Some(TlsVersion::Tls13)) {
+                bail!("Enforcing TLS 1.3 is not possible in compatibility mode.");
+            }
+            if matches!(self.min_tls_version, Some(TlsVersion::Tls13)) {
+                bail!("Minimum TLS 1.3 is not possible in compatibility mode");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -304,6 +328,14 @@ pub enum OnRedirect {
 pub enum ForceIP {
     Ipv4,
     Ipv6,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+pub enum ContentSearchFailState {
+    Ok,
+    Warning,
+    Critical,
+    Unknown,
 }
 
 #[derive(Args, Debug)]
@@ -524,5 +556,46 @@ mod tests {
             parse_string_header_pair("NaMe:VaLüE").unwrap(),
             ("name".to_string(), "VaLüE".to_string())
         );
+    }
+
+    #[test]
+    fn test_validate_compatibility_mode() {
+        let mut cli = Cli::parse_from(&[
+            "check_httpv2",
+            "--url",
+            "https://example.com",
+            "--tls-compatibility-mode",
+            "--tls-version",
+            "tls13",
+        ]);
+        assert!(cli.validate().is_err());
+        assert_eq!(
+            cli.validate().unwrap_err().to_string(),
+            "Enforcing TLS 1.3 is not possible in compatibility mode."
+        );
+
+        cli = Cli::parse_from(&[
+            "check_httpv2",
+            "--url",
+            "https://example.com",
+            "--tls-compatibility-mode",
+            "--min-tls-version",
+            "tls13",
+        ]);
+        assert!(cli.validate().is_err());
+        assert_eq!(
+            cli.validate().unwrap_err().to_string(),
+            "Minimum TLS 1.3 is not possible in compatibility mode"
+        );
+
+        cli = Cli::parse_from(&[
+            "check_httpv2",
+            "--url",
+            "https://example.com",
+            "--tls-compatibility-mode",
+            "--tls-version",
+            "tls12",
+        ]);
+        assert!(cli.validate().is_ok());
     }
 }

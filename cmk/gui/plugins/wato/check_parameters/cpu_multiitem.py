@@ -10,9 +10,10 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, DropdownChoice
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _valuespec_cpu_utilization_multiitem_discovery():
+def _valuespec_cpu_utilization_multiitem_discovery() -> Dictionary:
     return Dictionary(
         title=_("CPU multi item discovery"),
         help=_(
@@ -43,7 +44,7 @@ def _valuespec_cpu_utilization_multiitem_discovery():
 rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
-        name="cpu_utilization_multiitem_discovery",
+        name=RuleGroup.DiscoveryParameters("cpu_utilization_multiitem_discovery"),
         valuespec=_valuespec_cpu_utilization_multiitem_discovery,
     )
 )

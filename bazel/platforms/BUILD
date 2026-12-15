@@ -19,6 +19,44 @@ platform(
     ],
 )
 
+platform(
+    name = "aarch64-linux-musl",
+    constraint_values = [
+        ":musl",
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+platform(
+    name = "x86_64-windows",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+)
+
+platform(
+    name = "x86_64-windows-msvc",
+    constraint_values = [
+        ":msvc",
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+    # Targeting windows-msvc implies the static CRT: platform flags apply to
+    # every Rust compile in the configuration — dependencies included, like
+    # the [target.'cfg(...)'] rustflags of a plain cargo build — while exec
+    # tools (proc-macros, build scripts) stay unaffected. They take
+    # precedence over the command line, rc files and transitions, so the
+    # invariant cannot be overridden by accident; static_crt_test() asserts
+    # it on the shipped binaries. The matching CRT link libraries and the
+    # /MD -> /MT rewrite for cc-built C sources live in
+    # //bazel/toolchains/cc/clang/xwin/args.
+    flags = [
+        "--@rules_rust//rust/settings:extra_rustc_flags=-Ctarget-feature=+crt-static",
+    ],
+)
+
 constraint_setting(
     name = "linker",
     default_constraint_value = ":linker_unknown",
@@ -26,6 +64,11 @@ constraint_setting(
 
 constraint_value(
     name = "musl",
+    constraint_setting = ":linker",
+)
+
+constraint_value(
+    name = "msvc",
     constraint_setting = ":linker",
 )
 
@@ -59,5 +102,13 @@ constraint_value(
 constraint_value(
     name = "hermeticity_unknown",
     constraint_setting = ":hermeticity",
+    visibility = ["//visibility:public"],
+)
+
+# Config setting using the same constraint_value (hermetic) as //bazel/toolchains/cc/gcc/hermetic
+# This allows select() statements to detect when hermetic platform is active
+config_setting(
+    name = "is_hermetic",
+    constraint_values = [":hermetic"],
     visibility = ["//visibility:public"],
 )

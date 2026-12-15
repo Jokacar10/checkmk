@@ -1,6 +1,7 @@
 // Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
+#![allow(dead_code)]
 use anyhow::Result;
 use assert_cmd::output::OutputError;
 use assert_cmd::Command;
@@ -18,28 +19,31 @@ use tempfile::NamedTempFile;
 pub use tempfile::TempDir;
 use yaml_rust2::YamlLoader;
 
-static CONTROLLER_COMMAND_PATH: OnceLock<OsString> = OnceLock::new();
+static BIN_COMMAND_PATH: OnceLock<OsString> = OnceLock::new();
 
 #[cfg(not(feature = "build_system_bazel"))]
-fn controller_command_path_impl() -> OsString {
+fn bin_command_path_impl() -> OsString {
     let path = assert_cmd::cargo::cargo_bin("mk-sql");
     assert!(path.is_file());
     path.into()
 }
 
 #[cfg(feature = "build_system_bazel")]
-fn controller_command_path_impl() -> OsString {
+fn bin_command_path_impl() -> OsString {
     let cwd = std::env::current_dir().unwrap();
     // Binary has same name as parent directory
+    #[cfg(not(windows))]
     let relative_path: std::path::PathBuf = ["packages", "mk-sql", "mk-sql"].iter().collect();
+    #[cfg(windows)]
+    let relative_path: std::path::PathBuf = ["packages", "mk-sql", "mk-sql.exe"].iter().collect();
     let path = cwd.join(relative_path);
     assert!(path.is_file());
     path.into()
 }
 
 pub fn run_bin() -> Command {
-    let controller_command_path = CONTROLLER_COMMAND_PATH.get_or_init(controller_command_path_impl);
-    Command::new(controller_command_path)
+    let bin_command_path = BIN_COMMAND_PATH.get_or_init(bin_command_path_impl);
+    Command::new(bin_command_path)
 }
 
 pub fn run_bin_error() -> Output {
@@ -94,6 +98,25 @@ connection:
             .unwrap();
 
         Endpoint::new(&auth, &conn)
+    }
+}
+
+/// Checks the computer name the endpoint's server reports: the local
+/// computer's for a loopback endpoint, otherwise the first label of the
+/// endpoint's host name. For an IP address only a non-empty name can be
+/// checked.
+pub fn assert_computer_name(reported: &str, endpoint_host: &str) {
+    let expected = match endpoint_host {
+        "localhost" | "127.0.0.1" | "::1" | "." => std::env::var("COMPUTERNAME").ok(),
+        host if host.parse::<std::net::IpAddr>().is_ok() => None,
+        host => host.split('.').next().map(str::to_owned),
+    };
+    match expected {
+        Some(expected) => assert!(
+            reported.eq_ignore_ascii_case(&expected),
+            "the server reports computer name `{reported}`, expected `{expected}` for endpoint host `{endpoint_host}`"
+        ),
+        None => assert!(!reported.is_empty(), "the server reports no computer name"),
     }
 }
 
@@ -235,24 +258,37 @@ pub async fn run_get_version(client: &mut UniClient) -> Option<String> {
     }
 }
 
+/// Directory holding the log file that [`LogMe`] writes.
+///
+/// Reused by every run.
+/// `LogMe` hands the log file to the process-global logger,
+/// which keeps that file open until the test process exits. Windows refuses to
+/// delete an open file, so a temporary directory created for one run cannot be removed by
+/// that same run.
+fn log_dir() -> PathBuf {
+    std::env::temp_dir().join("mk-sql-test-logs")
+}
+
 #[allow(dead_code)]
 pub struct LogMe {
-    temp_dir: TempDir,
+    dir: PathBuf,
     name: String,
 }
 
 #[allow(dead_code)]
 impl LogMe {
     pub fn new(name: &str) -> Self {
-        let dir = create_temp_process_dir();
+        let dir = log_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("failed to create log directory");
         Self {
-            temp_dir: dir,
+            dir,
             name: name.to_string(),
         }
     }
 
     pub fn dir(&self) -> &Path {
-        self.temp_dir.path()
+        &self.dir
     }
 
     pub fn start(self, level: log::Level) -> Self {
@@ -294,7 +330,7 @@ fn custom_format(
         now.format("%Y-%m-%d %H:%M:%S%.3f %:z"),
         record.level(),
         record.module_path().unwrap_or("<unnamed>"),
-        &record.args()
+        record.args()
     )
 }
 

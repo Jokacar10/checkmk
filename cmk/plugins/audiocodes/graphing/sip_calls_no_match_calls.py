@@ -9,19 +9,19 @@ UNIT_PER_SECOND = metrics.Unit(metrics.DecimalNotation("/s"))
 
 metric_audiocodes_tel2ip_no_match_calls = metrics.Metric(
     name="audiocodes_tel2ip_no_match_calls",
-    title=Title("Tel2IP Number of No capability match between peers on SIP/H323 calls"),
+    title=Title("Tel2IP number of No capability match between peers on SIP/H323 calls"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.GREEN,
 )
 metric_audiocodes_ip2tel_no_match_calls = metrics.Metric(
     name="audiocodes_ip2tel_no_match_calls",
-    title=Title("IP2Tel Number of No capability match between peers on SIP/H323 calls"),
+    title=Title("IP2Tel number of No capability match between peers on SIP/H323 calls"),
     unit=UNIT_PER_SECOND,
     color=metrics.Color.PURPLE,
 )
 graph_audiocodes_sip_calls_no_match_calls = graphs.Bidirectional(
     name="audiocodes_sip_calls_no_match_calls",
-    title=Title("Number of No capability match between peers on SIP/H323 calls"),
+    title=Title("Number of no capability match between peers on SIP/H323 calls"),
     lower=graphs.Graph(
         name="tel2ip_no_match_calls",
         title=Title("Tel2IP"),

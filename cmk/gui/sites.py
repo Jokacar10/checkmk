@@ -3,24 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="no-any-return"
+
 
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import cast, Literal, NamedTuple, NewType, TypedDict
-
-from livestatus import (
-    ConnectedSite,
-    lqencode,
-    MKLivestatusQueryError,
-    MultiSiteConnection,
-    NetworkSocketDetails,
-    NetworkSocketInfo,
-    sanitize_site_configuration,
-    SiteConfiguration,
-    SiteConfigurations,
-    UnixSocketInfo,
-)
 
 from cmk.ccc.site import omd_site, SiteId
 from cmk.ccc.user import UserId
@@ -29,7 +17,6 @@ from cmk.gui import site_config
 from cmk.gui.config import active_config, Config
 from cmk.gui.ctx_stack import g
 from cmk.gui.flask_app import current_app
-from cmk.gui.groups import GroupType
 from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
@@ -41,9 +28,20 @@ from cmk.gui.utils.compatibility import (
     LicensingCompatible,
     make_incompatible_info,
 )
+from cmk.licensing.handler import LicenseState
+from cmk.licensing.registry import get_license_state
+from cmk.livestatus_client import (
+    ConnectedSite,
+    lqencode,
+    MKLivestatusQueryError,
+    MultiSiteConnection,
+    OnlySites,
+    sanitize_site_configuration,
+    site_config_for_livestatus,
+    SiteConfigurations,
+)
+from cmk.livestatus_client.queries import site_restricted_connection
 from cmk.utils import paths
-from cmk.utils.licensing.handler import LicenseState
-from cmk.utils.licensing.registry import get_license_state
 from cmk.utils.paths import livestatus_unix_socket
 
 #   .--API-----------------------------------------------------------------.
@@ -64,7 +62,7 @@ def live(
     """Get Livestatus connection object matching the current site configuration
     and user settings. On the first call the actual connection is being made."""
     _ensure_connected(user, force_authuser)
-    return g.live  # type: ignore[no-any-return]
+    return g.live
 
 
 class SiteStatus(TypedDict, total=False):
@@ -73,6 +71,7 @@ class SiteStatus(TypedDict, total=False):
     Used to be: NewType("SiteStatus", Dict[str, Any]), feel free to add other
     attributes if you find them ;-)"""
 
+    core: Literal["cmc", "nagios"]
     core_pid: int
     exception: MKLivestatusQueryError
     livestatus_version: str
@@ -88,7 +87,7 @@ SiteStates = NewType("SiteStates", dict[SiteId, SiteStatus])
 def states(user: LoggedInUser | None = None, force_authuser: UserId | None = None) -> SiteStates:
     """Returns dictionary of all known site states."""
     _ensure_connected(user, force_authuser)
-    return g.site_status  # type: ignore[no-any-return]
+    return g.site_status
 
 
 @contextmanager
@@ -118,34 +117,17 @@ def disconnect() -> None:
     g.pop("site_status", None)
 
 
-# TODO: This should live somewhere else, it's just a random helper...
-def all_groups(group_type: GroupType) -> list[tuple[str, str]]:
-    """Returns a list of host/service/contact groups (pairs of name/alias)
-
-    Groups are collected via livestatus from all sites. In case no alias is defined
-    the name is used as second element. The list is sorted by lower case alias in the first place.
-    """
-    query = "GET %sgroups\nCache: reload\nColumns: name alias\n" % group_type
-    groups = cast(list[tuple[str, str]], live().query(query))
-    # The dict() removes duplicate group names. Aliases don't need be deduplicated.
-    return sorted(
-        [(name, alias or name) for name, alias in dict(groups).items()], key=lambda e: e[1].lower()
-    )
-
-
 # TODO: this too does not really belong here...
 def get_alias_of_host(site_id: SiteId | None, host_name: str) -> SiteId:
     query = "GET hosts\nCache: reload\nColumns: alias\nFilter: name = %s" % lqencode(host_name)
 
     with only_sites(site_id):
         try:
-            return live().query_value(query)  # type: ignore[no-any-return]
+            return live().query_value(query)
         except Exception as e:
             logger.warning(
-                "Could not determine alias of host %s on site %s: %s",
-                host_name,
-                site_id,
-                e,
+                "Could not determine alias of host %(host_name)s on site %(site_id)s: %(error)s",
+                {"host_name": host_name, "site_id": site_id, "error": e},
             )
             if active_config.debug:
                 raise
@@ -190,9 +172,8 @@ def _ensure_connected(user: LoggedInUser | None, force_authuser: UserId | None) 
         )
 
     logger.debug(
-        "Initializing livestatus connections as user %s (forced auth user: %s)",
-        user.id,
-        force_authuser,
+        "Initializing livestatus connections as user %(user_id)s (forced auth user: %(force_authuser)s)",
+        {"user_id": user.id, "force_authuser": force_authuser},
     )
 
     g.site_status = {}
@@ -200,8 +181,8 @@ def _ensure_connected(user: LoggedInUser | None, force_authuser: UserId | None) 
     _set_livestatus_auth(user, force_authuser)
 
     logger.debug(
-        "Site states: %r",
-        _redacted_site_states_for_logging(),
+        "Site states: %(site_states)r",
+        {"site_states": _redacted_site_states_for_logging()},
     )
 
 
@@ -214,11 +195,20 @@ def _redacted_site_states_for_logging() -> dict[SiteId, dict[str, object]]:
     }
 
 
-def _edition_from_livestatus(livestatus_edition: str | None) -> Edition | None:
-    for ed in Edition:
-        if ed.long == livestatus_edition:
-            return ed
-    return None
+def _edition_from_livestatus(edition_str: str | None) -> Edition | None:
+    match edition_str:
+        case Edition.COMMUNITY.long:
+            return Edition.COMMUNITY
+        case Edition.PRO.long:
+            return Edition.PRO
+        case Edition.ULTIMATE.long:
+            return Edition.ULTIMATE
+        case Edition.ULTIMATEMT.long:
+            return Edition.ULTIMATEMT
+        case Edition.CLOUD.long:
+            return Edition.CLOUD
+        case _:
+            return None
 
 
 def _get_distributed_monitoring_compatibility(
@@ -227,6 +217,7 @@ def _get_distributed_monitoring_compatibility(
     central_edition: Edition,
     central_license_state: LicenseState,
     remote_edition: Edition | None,
+    is_replication_enabled: bool,
 ) -> LicensingCompatibility | VersionsIncompatible:
     if site_id == omd_site():
         return LicensingCompatible()
@@ -245,13 +236,14 @@ def _get_distributed_monitoring_compatibility(
         central_edition=central_edition,
         central_license_state=central_license_state,
         remote_edition=remote_edition,
+        is_replication_enabled=is_replication_enabled,
     )
 
 
 def _get_distributed_monitoring_connection_from_site_id(site_id: str) -> ConnectedSite | None:
     for connected_site in g.live.connections:
         if connected_site.id == site_id:
-            return connected_site  # type: ignore[no-any-return]
+            return connected_site
     return None
 
 
@@ -306,9 +298,9 @@ def _connect_multiple_sites(user: LoggedInUser) -> None:
         try:
             (
                 site_id,
-                v1,
-                v2,
-                ps,
+                livestatus_version,
+                program_version,
+                program_start,
                 num_hosts,
                 num_services,
                 max_long_output_size,
@@ -331,10 +323,15 @@ def _connect_multiple_sites(user: LoggedInUser) -> None:
         central_edition = edition(paths.omd_root)
         central_version = __version__
         remote_edition = _edition_from_livestatus(remote_edition)
-        central_license_state = get_license_state()
+        central_license_state = get_license_state(paths.omd_root)
 
         compatibility = _get_distributed_monitoring_compatibility(
-            site_id, central_version, central_edition, central_license_state, remote_edition
+            site_id,
+            central_version,
+            central_edition,
+            central_license_state,
+            remote_edition,
+            site_config.is_replication_enabled(enabled_sites[site_id]),
         )
 
         if not isinstance(compatibility, LicensingCompatible):
@@ -343,7 +340,7 @@ def _connect_multiple_sites(user: LoggedInUser) -> None:
                 central_version,
                 central_edition,
                 central_license_state,
-                v2,
+                program_version,
                 remote_edition,
                 compatibility,
             )
@@ -351,13 +348,13 @@ def _connect_multiple_sites(user: LoggedInUser) -> None:
             g.site_status[site_id].update(
                 {
                     "state": "online",
-                    "livestatus_version": v1,
-                    "program_version": v2,
-                    "program_start": ps,
+                    "livestatus_version": livestatus_version,
+                    "program_version": program_version,
+                    "program_start": program_start,
                     "num_hosts": num_hosts,
                     "num_services": num_services,
                     "max_long_output_size": max_long_output_size,
-                    "core": v2.startswith("Check_MK") and "cmc" or "nagios",
+                    "core": program_version.startswith("Check_MK") and "cmc" or "nagios",
                     "core_pid": pid,
                 }
             )
@@ -377,7 +374,7 @@ def _get_enabled_and_disabled_sites(
     for site_id, site_spec in user.authorized_sites(
         unfiltered_sites=site_config.enabled_sites(active_config.sites)
     ).items():
-        site_spec = _site_config_for_livestatus(site_id, site_spec)
+        site_spec = site_config_for_livestatus(site_id, site_spec, livestatus_unix_socket)
 
         if user.is_site_disabled(site_id):
             disabled_sites[site_id] = site_spec
@@ -385,48 +382,6 @@ def _get_enabled_and_disabled_sites(
             enabled_sites[site_id] = site_spec
 
     return enabled_sites, disabled_sites
-
-
-def _site_config_for_livestatus(site_id: SiteId, site_spec: SiteConfiguration) -> SiteConfiguration:
-    """Prepares a site config specification for the livestatus module
-
-    In case the GUI connects to the local livestatus proxy there are several
-    special things to do:
-    a) Tell livestatus not to strip away the cache header
-    b) Connect in plain text to the sites local proxy unix socket
-    """
-    copied_site: SiteConfiguration = site_spec.copy()
-
-    if site_spec.get("proxy") is not None:
-        assert site_spec["proxy"] is not None
-        copied_site["cache"] = site_spec["proxy"].get("cache", True)
-    elif isinstance(site_spec["socket"], tuple) and site_spec["socket"][0] in ["tcp", "tcp6"]:
-        copied_site["tls"] = cast(NetworkSocketDetails, site_spec["socket"][1])["tls"]
-    copied_site["socket"] = encode_socket_for_livestatus(site_id, site_spec)
-
-    return copied_site
-
-
-def encode_socket_for_livestatus(site_id: SiteId, site_spec: SiteConfiguration) -> str:
-    socket_spec = site_spec["socket"]
-
-    if site_spec.get("proxy") is not None:
-        return f"unix:{livestatus_unix_socket}proxy/{site_id}"
-
-    if socket_spec[0] == "local":
-        return f"unix:{livestatus_unix_socket}"
-
-    if socket_spec[0] == "unix":
-        unix_family_spec, unix_address_spec = cast(UnixSocketInfo, socket_spec)
-        return f"{unix_family_spec}:{unix_address_spec['path']}"
-
-    if socket_spec[0] in ("tcp", "tcp6"):
-        tcp_family_spec, tcp_address_spec = cast(NetworkSocketInfo, socket_spec)
-        return (
-            f"{tcp_family_spec}:{tcp_address_spec['address'][0]}:{tcp_address_spec['address'][1]}"
-        )
-
-    raise NotImplementedError()
 
 
 def update_site_states_from_dead_sites() -> None:
@@ -524,12 +479,17 @@ def only_sites(sites: None | list[SiteId] | SiteId) -> Iterator[None]:
     elif not isinstance(sites, list):
         sites = [sites]
 
-    live().set_only_sites(sites)
-
-    try:
+    with site_restricted_connection(live(), sites):
         yield
-    finally:
-        live().set_only_sites(None)
+
+
+def unreachable_sites(only_sites: OnlySites) -> list[SiteId]:
+    """The dead sites among the queried ones. Call it after the query was consumed."""
+    return [
+        site_id
+        for site_id in sorted(live().dead_sites())
+        if not only_sites or site_id in only_sites
+    ]
 
 
 @contextmanager

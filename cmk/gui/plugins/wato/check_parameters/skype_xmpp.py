@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Tuple
 
 
-def _parameter_valuespec_skype_xmpp():
+def _parameter_valuespec_skype_xmpp() -> Dictionary:
     return Dictionary(
         elements=[
             (

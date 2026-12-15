@@ -1,0 +1,6 @@
+{
+  "homepage": "https://modwsgi.readthedocs.io/",
+  "maintainers": [],
+  "repository": ["github:GrahamDumpleton/mod_wsgi"],
+  "versions": ["6.1.0.cmk.1"]
+}

@@ -3,11 +3,13 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
+# mypy: disable-error-code="explicit-any"
+
 
 from collections import OrderedDict
 from typing import Any, override
 
+from cmk.bi.fields import ReqString
 from cmk.bi.lib import (
     ABCBICompiledNode,
     ABCBISearcher,
@@ -15,8 +17,8 @@ from cmk.bi.lib import (
     BIAggregationGroups,
     create_nested_schema,
     create_nested_schema_for_class,
-    ReqString,
 )
+from cmk.bi.log import LOGGER
 from cmk.bi.node_generator import BINodeGenerator
 from cmk.bi.node_vis import BIAggregationVisualizationSchema
 from cmk.bi.rule import BIRule
@@ -62,7 +64,7 @@ class BIAggregation:
     def schema(cls) -> type[BIAggregationSchema]:
         return BIAggregationSchema
 
-    def serialize(self):
+    def serialize(self) -> AggrConfigDict:
         return {
             "id": self.id,
             "comment": self.comment,
@@ -80,13 +82,14 @@ class BIAggregation:
     def compile(self, bi_searcher: ABCBISearcher) -> BICompiledAggregation:
         compiled_branches: list[BICompiledRule] = []
         if not self.computation_options.disabled:
+            LOGGER.debug(f"Searching {self.id} with {self.node.search.metadata}")
             branches = self.node.compile({}, bi_searcher)
 
             # Each sub-branch represents one BI Aggregation with an unique name
             # The postprocessing phase takes care of the "remaining services" action
             for branch in branches:
                 services_of_host: dict[HostName, set[ServiceName]] = {}
-                for _site, host_name, service_description in branch.required_elements():
+                for _site, host_name, service_description in branch.required_elements:
                     if service_description is None:
                         continue
                     services_of_host.setdefault(host_name, set()).add(service_description)
@@ -100,12 +103,15 @@ class BIAggregation:
             self.computation_options,
             self.aggregation_visualization,
             self.groups,
+            self.customer,
         )
 
     def _verify_all_branches_start_with_rule(
         self, branches: list[ABCBICompiledNode]
     ) -> list[BICompiledRule]:
-        new_branches: list[BICompiledRule] = [x for x in branches if isinstance(x, BICompiledRule)]
+        new_branches: list[BICompiledRule] = [
+            branch for branch in branches if isinstance(branch, BICompiledRule)
+        ]
         assert len(branches) == len(new_branches)
         return new_branches
 
@@ -117,7 +123,12 @@ class BIAggregation:
         aggregation_visualization = schema_config["aggregation_visualization"]
         groups = BIAggregationGroups(schema_config["groups"])
         return BICompiledAggregation(
-            aggregation_id, branches, computation_options, aggregation_visualization, groups
+            aggregation_id,
+            branches,
+            computation_options,
+            aggregation_visualization,
+            groups,
+            schema_config.get("customer"),
         )
 
 
@@ -138,7 +149,7 @@ class BIAggregationSchema(Schema):
         example="Rule comment",
     )
     customer = String(
-        description="CME Edition only: The customer id for this aggregation.",
+        description="[Only in editions: Ultimate with multi-tenancy] The customer id for this aggregation.",
         allow_none=True,
         example="customer1",
     )

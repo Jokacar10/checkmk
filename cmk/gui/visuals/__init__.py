@@ -3,16 +3,27 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from functools import partial
 
+import cmk.gui.plugins.visuals as api_module  # astrein: disable=module-layers
+import cmk.gui.plugins.visuals.utils as plugin_utils  # astrein: disable=module-layers
 from cmk.ccc import store
-from cmk.gui import hooks, utils
+from cmk.ccc.user import UserId
+from cmk.gui import hooks
+from cmk.gui.autocompleters import AutocompleterRegistry
 from cmk.gui.config import Config
+from cmk.gui.legacy_plugins import load_web_plugins
 from cmk.gui.openapi.framework import VersionedEndpointRegistry
 from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamilyRegistry
 from cmk.gui.pages import PageEndpoint, PageRegistry
 from cmk.gui.type_defs import FilterHTTPVariables
-from cmk.gui.valuespec import AutocompleterRegistry
+from cmk.gui.watolib.user_element_kinds import (
+    ElementKind,
+    is_published,
+    UserElementKindProvider,
+    UserElementKindProviderRegistry,
+)
 from cmk.utils import paths
 
 from . import _filters, _site_filters, info
@@ -25,10 +36,13 @@ from ._add_to_visual import get_visual_choices as get_visual_choices
 from ._add_to_visual import page_menu_dropdown_add_to_visual as page_menu_dropdown_add_to_visual
 from ._add_to_visual import page_menu_topic_add_to as page_menu_topic_add_to
 from ._add_to_visual import set_page_context as set_page_context
+from ._autocompleters import live_query_to_choices as live_query_to_choices
 from ._breadcrumb import visual_page_breadcrumb as visual_page_breadcrumb
 from ._filter_context import active_context_from_request as active_context_from_request
 from ._filter_context import collect_filters as collect_filters
+from ._filter_context import configured_context_filters as configured_context_filters
 from ._filter_context import context_to_uri_vars as context_to_uri_vars
+from ._filter_context import filled_context_filters as filled_context_filters
 from ._filter_context import filters_of_visual as filters_of_visual
 from ._filter_context import get_context_from_uri_vars as get_context_from_uri_vars
 from ._filter_context import get_filter as get_filter
@@ -66,20 +80,23 @@ from ._page_edit_visual import render_context_specs as render_context_specs
 from ._page_edit_visual import single_infos_spec as single_infos_spec
 from ._page_list import page_list as page_list
 from ._permissions import declare_visual_permissions as declare_visual_permissions
+from ._search import BuiltinVisualsSearch as BuiltinVisualsSearch
+from ._search import CustomVisualsSearch as CustomVisualsSearch
 from ._site_filters import default_site_filter_heading_info as default_site_filter_heading_info
 from ._site_filters import SiteFilter as SiteFilter
 from ._store import available as available
 from ._store import available_by_owner as available_by_owner
-from ._store import declare_custom_permissions as declare_custom_permissions
-from ._store import declare_packaged_visuals_permissions as declare_packaged_visuals_permissions
+from ._store import files_changed_externally
 from ._store import get_permissioned_visual as get_permissioned_visual
-from ._store import invalidate_all_caches
+from ._store import invalidate_all_caches as invalidate_all_caches
 from ._store import load as load
 from ._store import load_visuals_of_a_user as load_visuals_of_a_user
 from ._store import save as save
 from ._store import TVisual as TVisual
+from ._store import visual_permissions as visual_permissions
 from ._title import view_title as view_title
 from ._title import visual_title as visual_title
+from ._title import visual_title_without_context as visual_title_without_context
 from .filter import (
     api,
     Filter,
@@ -102,11 +119,9 @@ def register(
     site_filter_heading_info: Callable[[FilterHTTPVariables], str | None],
     endpoint_family_registry: EndpointFamilyRegistry,
     versioned_endpoint_registry: VersionedEndpointRegistry,
-    *,
-    ignore_duplicate_endpoints: bool = False,
 ) -> None:
     page_registry.register(
-        PageEndpoint("ajax_visual_filter_list_get_choice", PageAjaxVisualFilterListGetChoice)
+        PageEndpoint("ajax_visual_filter_list_get_choice", PageAjaxVisualFilterListGetChoice())
     )
     page_registry.register(PageEndpoint("ajax_popup_add_visual", ajax_popup_add))
     page_registry.register(PageEndpoint("ajax_add_visual", ajax_add_visual))
@@ -114,7 +129,6 @@ def register(
         _visual_info_registry,
         endpoint_family_registry,
         versioned_endpoint_registry,
-        ignore_duplicate_endpoints=ignore_duplicate_endpoints,
     )
     _filters.register(page_registry, filter_registry)
     _site_filters.register(
@@ -128,19 +142,41 @@ def register(
     hooks.register_builtin(
         "snapshot-pushed", lambda: store.clear_pickled_files_cache(paths.tmp_dir)
     )
-    hooks.register_builtin("users-saved", lambda x: invalidate_all_caches())
+    hooks.register_builtin("users-saved", lambda x: invalidate_all_caches())  # noqa: ARG005
 
     api.register(
         endpoint_family_registry,
         versioned_endpoint_registry,
-        ignore_duplicates=ignore_duplicate_endpoints,
     )
 
-
-def load_plugins() -> None:
-    """Plugin initialization hook (Called by cmk.gui.main_modules.load_plugins())"""
     _register_pre_21_plugin_api()
-    utils.load_web_plugins("visuals", globals())
+    load_web_plugins("visuals", globals())
+
+
+def register_user_element_kinds(registry: UserElementKindProviderRegistry) -> None:
+    registry.register(UserElementKindProvider(ident="visuals", kinds=_user_element_kinds))
+
+
+def _user_element_kinds() -> Iterator[ElementKind]:
+    for ident, visual_type in visual_type_registry.items():
+        title = visual_type().plural_title
+        yield ElementKind(
+            name=ident,
+            title=title[:1].upper() + title[1:],
+            category="visual",
+            type_name=ident,
+            permission_section=ident[:-1],
+            ids=partial(_published_visual_ids, visual_type()),
+            invalidate_caches=files_changed_externally,
+        )
+
+
+def _published_visual_ids(visual_type: VisualType) -> set[tuple[UserId, str]]:
+    return {
+        (owner, name)
+        for (owner, name), visual in visual_type.load_all_visuals().items()
+        if owner == UserId.builtin() or is_published(visual)
+    }
 
 
 def _register_pre_21_plugin_api() -> None:
@@ -156,10 +192,6 @@ def _register_pre_21_plugin_api() -> None:
 
     CMK-12228
     """
-    # Needs to be a local import to not influence the regular plug-in loading order
-    import cmk.gui.plugins.visuals as api_module  # pylint: disable=cmk-module-layer-violation
-    import cmk.gui.plugins.visuals.utils as plugin_utils  # pylint: disable=cmk-module-layer-violation
-
     for name, val in (
         ("Filter", Filter),
         ("filter_registry", filter_registry),

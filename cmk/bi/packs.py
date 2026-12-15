@@ -3,9 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Iterator
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, NamedTuple, NotRequired, TypedDict
+from typing import Any, NamedTuple
 
 from marshmallow import pre_dump
 
@@ -17,21 +20,19 @@ from cmk.bi.actions import (
     BIStateOfServiceAction,
 )
 from cmk.bi.aggregation import BIAggregation, BIAggregationSchema
-from cmk.bi.lib import ReqBoolean, ReqList, ReqNested, ReqString
+from cmk.bi.fields import ReqBoolean, ReqList, ReqNested, ReqString
 from cmk.bi.node_generator import BINodeGenerator
 from cmk.bi.rule import BIRule, BIRuleSchema
 from cmk.bi.rule_interface import bi_rule_id_registry
-from cmk.bi.sample_configs import bi_sample_config
+from cmk.bi.sample_configs import bi_sample_packs
 from cmk.bi.schema import Schema
 from cmk.bi.search import BIHostSearch, BIServiceSearch
-from cmk.bi.type_defs import AggrConfigDict
+from cmk.bi.type_defs import BIPackConfig
 from cmk.ccc import store
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.i18n import _
 from cmk.fields import String
 from cmk.utils.paths import var_dir
-
-_ContactgroupName = str
 
 
 class DeleteErrorUsedByAggregation(MKGeneralException):
@@ -70,16 +71,6 @@ class RuleReferencesResult(NamedTuple):
 #   +----------------------------------------------------------------------+
 
 
-class BIPackConfig(TypedDict):
-    id: str
-    title: str
-    comment: NotRequired[str]
-    contact_groups: list[_ContactgroupName]
-    public: bool
-    rules: NotRequired[list[dict[str, Any]]]
-    aggregations: NotRequired[list[AggrConfigDict]]
-
-
 class BIAggregationPack:
     def __init__(self, pack_config: BIPackConfig) -> None:
         super().__init__()
@@ -89,13 +80,14 @@ class BIAggregationPack:
         self.contact_groups = pack_config["contact_groups"]
         self.public = pack_config["public"]
 
-        self.rules = {x["id"]: BIRule(x, self.id) for x in pack_config.get("rules", [])}
+        self.rules = {rule["id"]: BIRule(rule, self.id) for rule in pack_config.get("rules", [])}
         self.aggregations = {
-            x["id"]: BIAggregation(x, self.id) for x in pack_config.get("aggregations", [])
+            aggregation["id"]: BIAggregation(aggregation, self.id)
+            for aggregation in pack_config.get("aggregations", [])
         }
 
     @classmethod
-    def schema(cls) -> type["BIAggregationPackSchema"]:
+    def schema(cls) -> type[BIAggregationPackSchema]:
         return BIAggregationPackSchema
 
     def serialize(self) -> BIPackConfig:
@@ -154,7 +146,7 @@ class BIAggregationPacks:
         self._bi_configuration_file = bi_configuration_file
 
     @classmethod
-    def schema(cls) -> type["BIAggregationPacksSchema"]:
+    def schema(cls) -> type[BIAggregationPacksSchema]:
         return BIAggregationPacksSchema
 
     def cleanup(self) -> None:
@@ -219,7 +211,7 @@ class BIAggregationPacks:
         for aggregation in self.get_all_aggregations():
             if aggregation.computation_options.disabled:
                 continue
-            all_groups.update(["/".join(x) for x in aggregation.groups.paths])
+            all_groups.update(["/".join(path) for path in aggregation.groups.paths])
         return sorted(all_groups)
 
     def get_aggregation_group_choices(self) -> list[tuple[str, str]]:
@@ -229,7 +221,7 @@ class BIAggregationPacks:
             if aggregation.computation_options.disabled:
                 continue
             all_groups.update(map(str, aggregation.groups.names))
-            all_groups.update(["/".join(x) for x in aggregation.groups.paths])
+            all_groups.update(["/".join(path) for path in aggregation.groups.paths])
         return [(gn, gn) for gn in sorted(all_groups, key=lambda x: x.lower())]
 
     def get_aggregation(self, aggregation_id: str) -> BIAggregation | None:
@@ -304,16 +296,17 @@ class BIAggregationPacks:
 
     def load_config(self) -> None:
         if not self._bi_configuration_file.exists():
-            self._load_config(bi_sample_config)
+            self._cleanup_and_load_packs(bi_sample_packs)
             return
-        self._load_config(store.load_object_from_file(self._bi_configuration_file, default=None))
+        self._cleanup_and_load_packs(
+            store.load_object_from_file(self._bi_configuration_file, default=None, debug=False)[
+                "packs"
+            ]
+        )
 
-    def _load_config(self, config: dict) -> None:
+    def _cleanup_and_load_packs(self, packs_data: Iterable[BIPackConfig]) -> None:
         self.cleanup()
-        self._instantiate_packs(config["packs"])
-
-    def _instantiate_packs(self, packs_data: list[BIPackConfig]) -> None:
-        self.packs = {x["id"]: BIAggregationPack(x) for x in packs_data}
+        self.packs = {pack["id"]: BIAggregationPack(pack) for pack in packs_data}
 
     def save_config(self) -> None:
         store.save_text_to_file(self._bi_configuration_file, repr(self.generate_config()))
@@ -342,14 +335,14 @@ class BIAggregationPacks:
     def get_num_enabled_aggregations(cls) -> int:
         try:
             return int(store.load_text_from_file(cls._num_enabled_aggregations_path()))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return 0
 
     def generate_config(self) -> dict[str, Any]:
         self._check_rule_cycles()
         return self.serialize()
 
-    def serialize(self):
+    def serialize(self) -> dict[str, Any]:
         return {"packs": [pack.serialize() for pack in self.packs.values()]}
 
     def _check_rule_cycles(self) -> None:
@@ -367,9 +360,9 @@ class BIAggregationPacks:
             raise MKGeneralException(
                 _(
                     "There is a cycle in your rules. This rule calls itself - "
-                    "either directly or indirectly: %s"
+                    "either directly or indirectly: %(rule_path)s"
                 )
-                % "->".join(parents)
+                % {"rule_path": "->".join(parents)}
             )
 
         parents.append(bi_rule.id)
@@ -438,7 +431,7 @@ class BIAggregationPackSchema(Schema):
     )
 
     @pre_dump
-    def pre_dumper(self, obj: BIAggregationPack, many: bool = False) -> dict:
+    def pre_dumper(self, obj: BIAggregationPack, many: bool = False) -> dict:  # type: ignore[misc]  # noqa: ARG002
         # Convert aggregations and rules to list
         return {
             "id": obj.id,
@@ -455,7 +448,7 @@ class BIAggregationPacksSchema(Schema):
     packs = ReqList(ReqNested(BIAggregationPackSchema), description="List of BI packs.")
 
     @pre_dump
-    def pre_dumper(self, obj: BIAggregationPacks, many: bool = False) -> dict:
+    def pre_dumper(self, obj: BIAggregationPacks, many: bool = False) -> dict:  # type: ignore[misc]  # noqa: ARG002
         # Convert packs to list
         return {"packs": obj.packs.values()}
 
@@ -480,7 +473,7 @@ class BIHostRenamer:
 
         for bi_pack in bi_packs.get_packs().values():
             for bi_rule in bi_pack.get_rules().values():
-                renamed += sum(self.rename_node(x, oldname, newname) for x in bi_rule.nodes)
+                renamed += sum(self.rename_node(node, oldname, newname) for node in bi_rule.nodes)
 
             for bi_aggregation in bi_pack.get_aggregations().values():
                 renamed += self.rename_node(bi_aggregation.node, oldname, newname)
@@ -509,7 +502,7 @@ class BIHostRenamer:
         elif isinstance(bi_node.action, BICallARuleAction):
             arguments = bi_node.action.params.arguments
             if oldname in arguments:
-                new_arguments = [newname if x == oldname else x for x in arguments]
+                new_arguments = [newname if arg == oldname else arg for arg in arguments]
                 bi_node.action.params.arguments = new_arguments
                 return 1
 

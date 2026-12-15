@@ -16,19 +16,16 @@ configure_make(
         "--with-loadavg",
         "--with-libwrap",
     ],
-    copts = [
-        "-Wl,--rpath,$ORIGIN_VAR/../lib",
-    ],
     env = {
         "PKG_CONFIG_PATH": ":".join([
             "/usr/lib/pkgconfig",
             "/usr/lib64/pkgconfig",
             "/usr/lib/x86_64-linux-gnu/pkgconfig",
         ]),
-        "ORIGIN_VAR": "\\\\$$\\$$ORIGIN",
     },
     install_prefix = "xinetd_dir",
     lib_source = ":all_srcs",
+    linkopts = ["-Wl,--strip-all"],
     out_binaries = [
         "xinetd",
     ],

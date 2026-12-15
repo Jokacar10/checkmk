@@ -37,7 +37,7 @@ def _migrate_to_float(v: object) -> float:
     >>> _migrate_to_float(1.0)
     1.0
     """
-    match v:
+    match v:  # type: ignore[exhaustive-match]
         case int() | float():
             return float(v)
     raise ValueError(f"Expected int or float, got {type(v)}")
@@ -62,8 +62,8 @@ def _make_parameter_form() -> Dictionary:
                     title=Title("Service name"),
                     custom_validate=(validators.LengthInRange(1, None),),
                     help_text=Help(
-                        "Here you can specify a service name. "
-                        "If this parameter is not set, the service is named <tt>TCP Port [PORT NUMBER]</tt>"
+                        "Here, you can specify a service name. "
+                        "If this parameter is not set, the service is named <tt>TCP Port [PORT NUMBER]</tt>."
                     ),
                 ),
             ),

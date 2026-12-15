@@ -2,6 +2,7 @@
 # Copyright (C) 2023 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
 from cmk import fields
 from cmk.gui.fields.base import BaseSchema
 from cmk.gui.fields.definitions import customer_field_response
@@ -18,22 +19,22 @@ class ContactGroupExtensions(BaseSchema):
 
 
 class ContactGroup(DomainObject):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "contact_group_config",
         description="The domain type of the object.",
     )
-    extensions = fields.Nested(
+    extensions = fields.Nested(  # type: ignore[mutable-override]
         ContactGroupExtensions,
         description="All the attributes of the domain object.",
     )
 
 
 class ContactGroupCollection(DomainObjectCollection):
-    domainType = fields.Constant(
+    domainType = fields.Constant(  # type: ignore[mutable-override]
         "contact_group_config",
         description="The domain type of the objects in the collection.",
     )
-    value = fields.List(
+    value = fields.List(  # type: ignore[mutable-override]
         fields.Nested(ContactGroup),
         description="A list of contact group objects.",
     )

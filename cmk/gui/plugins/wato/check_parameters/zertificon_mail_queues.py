@@ -19,8 +19,8 @@ def _parameter_valuespec() -> Dictionary:
             (
                 queue,
                 Tuple(
-                    title=_("Levels for %s mail queue") % queue,
-                    help=_("Upper levels for %s mail queue") % queue,
+                    title=_("Levels for %(queue)s mail queue") % {"queue": queue},
+                    help=_("Upper levels for %(queue)s mail queue") % {"queue": queue},
                     elements=[
                         Integer(
                             title=_("Warning at"),
@@ -55,6 +55,6 @@ rulespec_registry.register(
         check_group_name="zertificon_mail_queues",
         group=RulespecGroupEnforcedServicesApplications,
         parameter_valuespec=_parameter_valuespec,
-        title=lambda: _("Zertificon Mail Queues"),
+        title=lambda: _("Zertificon mail queues"),
     )
 )

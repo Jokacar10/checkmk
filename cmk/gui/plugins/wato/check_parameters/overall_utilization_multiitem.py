@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_overall_utilization_multiitem():
+def _parameter_valuespec_overall_utilization_multiitem() -> Dictionary:
     return Dictionary(
         help=_(
             # xgettext: no-python-format
-            "The overall utilization as aggregation of various utilizatons"
-            "(cpu, memory, etc.) of components of a device (e.g. rack units"
-            "as components of a rack server as device) in the last check interval."
-            "The possible range is from 0% to 100%"
+            "The overall utilization as aggregation of various utilizations"
+            " (CPU, memory, etc.) of components of a device (e.g. rack units"
+            " as components of a rack server as device) in the last check interval."
+            " The possible range is from 0% to 100%"
         ),
         elements=[
             (
@@ -43,6 +43,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Component"), allow_empty=False),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_overall_utilization_multiitem,
-        title=lambda: _("Device Component Overall Utilization"),
+        title=lambda: _("Device component overall utilization"),
     )
 )

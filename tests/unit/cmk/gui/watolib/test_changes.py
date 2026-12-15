@@ -12,16 +12,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import time_machine
-from pytest_mock import MockerFixture
 
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
-from cmk.gui.utils.html import HTML
 from cmk.gui.watolib.audit_log import AuditLogStore, log_audit
-from cmk.gui.watolib.changes import ActivateChangesWriter, add_change
 from cmk.gui.watolib.objref import ObjectRef, ObjectRefType
 from cmk.gui.watolib.site_changes import ChangeSpec, SiteChanges
 from cmk.utils.object_diff import make_diff_text
+from cmk.web.utils.html import HTML
 
 
 class TestObjectRef:
@@ -69,7 +67,7 @@ class TestAuditLogStore:
         try:
             yield store
         finally:
-            store._path.unlink(missing_ok=True)
+            store._path.unlink(missing_ok=True)  # noqa: SLF001
 
     def test_read_not_existing(self, store: AuditLogStore) -> None:
         assert not store.exists()
@@ -110,7 +108,7 @@ class TestAuditLogStore:
         store.clear()
         assert not list(store.read())
 
-        archive_path = store._path.with_name(store._path.name + time.strftime(".%Y-%m-%d"))
+        archive_path = store._path.with_name(store._path.name + time.strftime(".%Y-%m-%d"))  # noqa: SLF001
         assert archive_path.exists()
 
     def test_clear_produced_archive_file_per_clear(self, store: AuditLogStore) -> None:
@@ -124,7 +122,7 @@ class TestAuditLogStore:
             assert not list(store.read())
 
             for archive_num in range(n + 1):
-                archive_path = store._path.with_name(store._path.name + time.strftime(".%Y-%m-%d"))
+                archive_path = store._path.with_name(store._path.name + time.strftime(".%Y-%m-%d"))  # noqa: SLF001
                 if archive_num != 0:
                     archive_path = archive_path.with_name(
                         archive_path.name + "-%d" % (archive_num + 1)
@@ -140,21 +138,27 @@ class TestSiteChanges:
         try:
             yield store
         finally:
-            store._path.unlink(missing_ok=True)
+            store._path.unlink(missing_ok=True)  # noqa: SLF001
 
     @pytest.fixture(name="entry")
     def fixture_entry(self) -> ChangeSpec:
-        return {
-            "id": "d60ca3d4-7201-4a89-b66f-2f156192cad2",
-            "action_name": "create-host",
-            "text": "Created new host node1.",
-            "object": ObjectRef(ObjectRefType.Host, "node1"),
-            "user_id": "cmkadmin",
-            "domains": ["check_mk"],
-            "time": 1605461248.786142,
-            "need_sync": True,
-            "need_restart": True,
-        }
+        return ChangeSpec(
+            {
+                "id": "d60ca3d4-7201-4a89-b66f-2f156192cad2",
+                "action_name": "create-host",
+                "text": "Created new host node1.",
+                "object": ObjectRef(ObjectRefType.Host, "node1"),
+                "user_id": UserId("cmkadmin"),
+                "domains": ["check_mk"],
+                "time": 1605461248.786142,
+                "force_sync": True,
+                "force_restart": True,
+                "force_apache_reload": False,
+                "domain_settings": {},
+                "prevent_discard_changes": False,
+                "diff_text": None,
+            }
+        )
 
     def test_read_not_existing(self, store: SiteChanges) -> None:
         assert not store.exists()
@@ -168,7 +172,7 @@ class TestSiteChanges:
         store.append(entry)
         assert list(store.read()) == [entry]
 
-        entry2 = {**entry, "id": "1"}
+        entry2: ChangeSpec = {**entry, "id": "1"}
         with store.mutable_view() as mv:
             mv[:] = [entry2]
 
@@ -239,37 +243,3 @@ def test_log_audit_with_html_message() -> None:
             diff_text=None,
         ),
     ]
-
-
-def test_disable_activate_changes_writer(mocker: MockerFixture) -> None:
-    add_to_site_mock = mocker.patch.object(ActivateChangesWriter, "_add_change_to_site")
-
-    add_change(
-        action_name="ding",
-        text="dong",
-        user_id=UserId("calvin"),
-        sites=[SiteId("a")],
-        use_git=False,
-    )
-    add_to_site_mock.assert_called_once()
-    add_to_site_mock.reset_mock()
-
-    with ActivateChangesWriter.disable():
-        add_change(
-            action_name="ding",
-            text="dong",
-            user_id=UserId("calvin"),
-            sites=[SiteId("a")],
-            use_git=False,
-        )
-    add_to_site_mock.assert_not_called()
-    add_to_site_mock.reset_mock()
-
-    add_change(
-        action_name="ding",
-        text="dong",
-        user_id=UserId("calvin"),
-        sites=[SiteId("a")],
-        use_git=False,
-    )
-    add_to_site_mock.assert_called_once()

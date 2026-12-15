@@ -3,10 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="no-untyped-call"
+
 import abc
 import binascii
 import email
-import email.message
 import email.mime.text
 import email.utils
 import imaplib
@@ -20,7 +22,24 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import Message as POPIMAPMessage
-from typing import assert_never, final, Literal, Self
+from typing import assert_never, final, Literal, override, Self, TypedDict, TypeGuard
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from cmk.password_store.v1 import Obfuscator
+from cmk.plugins.emailchecks.lib.ac_args import (
+    BasicAuth,
+    HTTPProxyConfig,
+    MailboxAuth,
+    OAuth2,
+    OAuth2WithTokens,
+    TRXConfig,
+)
+from cmk.plugins.emailchecks.lib.graph_api_client import (
+    AuthorityURLs,
+    GraphApiClient,
+)
+from cmk.server_side_programs.v1 import ObfuscatedStorage, Storage
 
 # Isort messes with the type annotation and creates a unused-ignore for the
 # OAUTH2 and OAuth2Credentials imports.
@@ -40,14 +59,41 @@ from exchangelib import Message as EWSMessage
 from exchangelib import OAUTH2, OAuth2Credentials
 from exchangelib import protocol as ews_protocol
 
+LOGGER = logging.getLogger(__name__)
+
+
 # isort: on
 
 
-from cmk.plugins.emailchecks.lib.ac_args import BasicAuth, MailboxAuth, OAuth2, TRXConfig
+class EmailAddress(TypedDict):
+    address: str
+
+
+class Recipient(TypedDict):
+    emailAddress: EmailAddress
+
+
+class GraphApiMessage(BaseModel):
+    id: str
+    subject: str
+    from_: Recipient = Field(alias="from")
+    body: Mapping[str, str] = Field(default_factory=dict)
+    toRecipients: list[Recipient] = Field(default_factory=list)
+    receivedDateTime: str | None = None
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    @property
+    def received_at(self) -> float | None:
+        if self.receivedDateTime is None:
+            return None
+        return datetime.fromisoformat(self.receivedDateTime).timestamp()
+
 
 POPIMAPMailMessages = Mapping[int, POPIMAPMessage]
 EWSMailMessages = Mapping[int, EWSMessage]
-MailMessages = POPIMAPMailMessages | EWSMailMessages
+GraphApiMailMessages = Mapping[int, GraphApiMessage]
+MailMessages = POPIMAPMailMessages | EWSMailMessages | GraphApiMailMessages
 
 MailID = tuple[int, int]
 
@@ -81,11 +127,11 @@ class _Connection(abc.ABC):
 
     @abc.abstractmethod
     def _connect(self) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def _disconnect(self) -> None:
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class EWS(_Connection):
@@ -100,27 +146,39 @@ class EWS(_Connection):
         self._account = _make_account(primary_smtp_address, server, auth, no_cert_check, timeout)
         self._selected_folder = self._account.inbox
 
+    @override
     def _connect(self) -> None:
         pass
 
+    @override
     def _disconnect(self) -> None:
         self._account.protocol.close()
 
-    def folders(self) -> Iterable[str]:
-        logging.debug("Account::msg_folder_root.tree():\n%s", self._account.msg_folder_root.tree())
-        logging.debug(
-            "folder, [folder.children]:\n%s",
-            "\n".join(
-                f"{folder} {list(map(lambda x: str(x.name), folder.children))}"
-                for folder in self._account.msg_folder_root.children
-            ),
+    def folders(self) -> Mapping[str, str]:
+        LOGGER.debug(
+            "Account::msg_folder_root.tree():\n%(tree)s",
+            {"tree": self._account.msg_folder_root.tree()},
+        )
+        LOGGER.debug(
+            "folder, [folder.children]:\n%(children)s",
+            {
+                "children": "\n".join(
+                    f"{folder} {[str(x.name) for x in folder.children]}"
+                    for folder in self._account.msg_folder_root.children
+                )
+            },
         )
 
         # Return a folders 'absolute' path as it's shown in the UI.
         # Since `.absolute` returns a path with a useless and longish prefix
         # this has to be removed.
         root_folder = f"{self._account.msg_folder_root.absolute}/"
-        return [f.absolute[len(root_folder) :] for f in self._account.msg_folder_root.walk()]
+        return {
+            folder: folder
+            for folder in [
+                f.absolute[len(root_folder) :] for f in self._account.msg_folder_root.walk()
+            ]
+        }
 
     def select_folder(self, folder_name: str) -> int:
         selected_folder = self._account.msg_folder_root
@@ -146,14 +204,14 @@ class EWS(_Connection):
                     break
             if i > 0:  # break loop if at least the 1st lvl subfolder is found in the root folder
                 break
-        subfolder_names = subfolder_names[i:]
+        subfolder_names = subfolder_names[i:]  # type: ignore[possibly-undefined]
 
         # Create new subfolder(s)
         for fname in subfolder_names:
             new_folder = Folder(parent=parent_folder, name=fname)
             new_folder.save()
             parent_folder = new_folder
-        return new_folder
+        return new_folder  # type: ignore[possibly-undefined]
 
     def mails_by_date(
         self,
@@ -175,8 +233,14 @@ class EWS(_Connection):
             datetime.fromtimestamp(before) if before else datetime.now()
         ).astimezone(tz)
 
-        logging.debug("fetch mails from %s (from %s)", dt_start, after)
-        logging.debug("fetch mails to   %s (from %s)", dt_end, before)
+        LOGGER.debug(
+            "fetch mails from %(dt_start)s (from %(after)s)",
+            {"dt_start": dt_start, "after": after},
+        )
+        LOGGER.debug(
+            "fetch mails to   %(dt_end)s (from %(before)s)",
+            {"dt_end": dt_end, "before": before},
+        )
 
         return [
             item.datetime_sent.timestamp()
@@ -219,6 +283,168 @@ class EWS(_Connection):
         self._account.bulk_copy(mails.values(), folder_obj)
 
 
+def get_graph_authority_urls(authority: Literal["global", "china"]) -> AuthorityURLs:
+    if authority == "global":
+        return AuthorityURLs(
+            "https://login.microsoftonline.com",
+            "https://graph.microsoft.com",
+            "https://graph.microsoft.com/v1.0/",
+        )
+    if authority == "china":
+        return AuthorityURLs(
+            "https://login.partner.microsoftonline.cn",
+            "https://microsoftgraph.chinacloudapi.cn",
+            "https://microsoftgraph.chinacloudapi.cn/v1.0/",
+        )
+    raise ValueError("Unknown authority %r" % authority)
+
+
+class GraphApi(_Connection):
+    def __init__(
+        self,
+        authority_urls: AuthorityURLs,
+        auth: OAuth2WithTokens,
+        storage_id: str,
+        proxy: HTTPProxyConfig,
+    ) -> None:
+        self.authority_urls = authority_urls
+        self._resource_url = authority_urls.resource
+        self._login_url = authority_urls.login
+        self.auth = auth
+        self.storage_id = storage_id
+        self.proxy = proxy
+        self._base_folder_uri = "me/messages"
+        self._connect()
+
+    def _build_api_client(self) -> GraphApiClient:
+        storage = Storage(program_ident="graph_api_emailchecks", host=self.storage_id)
+        secrets = ObfuscatedStorage(
+            program_ident="graph_api_emailchecks", host=self.storage_id, obfuscator=Obfuscator()
+        )
+        return GraphApiClient(
+            tenant=self.auth.tenant_id,
+            client=self.auth.client_id,
+            secret=self.auth.client_secret,
+            authority_urls=self.authority_urls,
+            secrets=secrets,
+            storage=storage,
+            initial_access_token=self.auth.initial_access_token,
+            initial_refresh_token=self.auth.initial_refresh_token,
+            proxies=self.proxy,
+        )
+
+    @override
+    def _connect(self) -> None:
+        with self._build_api_client() as _client:
+            pass
+
+    @override
+    def _disconnect(self) -> None:
+        pass
+
+    def folders(self) -> Mapping[str, str]:
+        with self._build_api_client() as client:
+            response = client.get("me/mailFolders")
+        assert isinstance(response, dict)
+        return {folder["displayName"]: folder["id"] for folder in response.get("value", [])}
+
+    def select_folder(self, folder_name: str) -> int:
+        self._base_folder_uri = f"me/mailFolders/{folder_name}/messages"
+        with self._build_api_client() as client:
+            response = client.get(f"me/mailFolders/{folder_name}")
+        assert isinstance(response, dict)
+        return int(response.get("totalItemCount", 0))
+
+    def mails_by_date(
+        self,
+        *,
+        before: float | None = None,
+        after: float | None = None,
+    ) -> Iterable[float]:
+        with self._build_api_client() as client:
+            response = client.get(
+                f"{self._base_folder_uri}?$filter=receivedDateTime ge "
+                f"{datetime.fromtimestamp(after).isoformat() if after else datetime.fromtimestamp(0).isoformat()}Z"
+                " and receivedDateTime le "
+                f"{datetime.fromtimestamp(before).isoformat() if before else datetime.now().isoformat()}Z"
+            )
+        assert isinstance(response, dict)
+        return [
+            datetime.fromisoformat(msg["receivedDateTime"]).timestamp()
+            for msg in response.get("value", [])
+            if "receivedDateTime" in msg
+        ]
+
+    def send_mail(
+        self, subject: str, mail_from: str, mail_to: str, now: int, key: int
+    ) -> tuple[str, MailID]:
+        subject = f"{subject} {now} {key}"
+        message = GraphApiMessage(
+            id=str(key),
+            subject=subject,
+            body={"contentType": "Text", "content": subject},
+            from_={"emailAddress": {"address": mail_from}},
+            toRecipients=[{"emailAddress": {"address": mail_to}}],
+        )
+        try:
+            with self._build_api_client() as client:
+                client.request(
+                    "POST",
+                    "me/sendMail",
+                    json={"message": message.model_dump(by_alias=True)},
+                )
+        except Exception as exc:
+            raise SendMailError(f"Could not send email ({exc!r}).") from exc
+        return f"{now}-{key}", (now, key)
+
+    def fetch_mails(self, subject_filter: Callable[[str | None], bool]) -> GraphApiMailMessages:
+        with self._build_api_client() as client:
+            response = client.get("me/mailFolders/inbox/messages")
+        assert isinstance(response, dict)
+        return {
+            num: GraphApiMessage.model_validate(msg)
+            for num, msg in enumerate(response.get("value", []))
+            if subject_filter(msg.get("subject"))
+        }
+
+    def delete(self, mails: MailMessages) -> None:
+        try:
+            for mail in mails.values():
+                assert isinstance(mail, GraphApiMessage)
+                with self._build_api_client() as client:
+                    client.request(
+                        "POST",
+                        f"/me/messages/{mail.id}/move",
+                        json={"destinationId": "deleteditems"},
+                    )
+        except Exception as exc:
+            raise CleanupMailboxError("Failed to soft delete mail: %r" % exc) from exc
+
+    def copy(self, mails: MailMessages, folder: str) -> None:
+        try:
+            folders = self.folders()
+        except Exception as exc:
+            raise CleanupMailboxError(f"Failed to copy mail to {folder}: {exc!r}") from exc
+
+        if folder not in folders:
+            raise CleanupMailboxError(
+                f"Failed to copy mail: target folder {folder!r} does not exist."
+            )
+
+        folder_id = folders[folder]
+        try:
+            for mail in mails.values():
+                assert isinstance(mail, GraphApiMessage)
+                with self._build_api_client() as client:
+                    client.request(
+                        "POST",
+                        f"me/messages/{mail.id}/copy",
+                        json={"destinationId": folder_id},
+                    )
+        except Exception as exc:
+            raise CleanupMailboxError(f"Failed to copy mail to {folder}: {exc!r}") from exc
+
+
 def _make_account(
     primary_smtp_address: str,
     server: str,
@@ -228,7 +454,7 @@ def _make_account(
 ) -> Account:
     # https://ecederstrand.github.io/exchangelib/#oauth-on-office-365
     match auth:
-        case OAuth2(client_id, client_secret, tenant_id):
+        case OAuth2(client_id=client_id, client_secret=client_secret, tenant_id=tenant_id):
             account = Account(
                 primary_smtp_address=primary_smtp_address,
                 autodiscover=False,
@@ -245,7 +471,7 @@ def _make_account(
                 ),
                 default_timezone=EWSTimeZone("Europe/Berlin"),
             )
-        case BasicAuth(username, password):
+        case BasicAuth(username=username, password=password):
             account = Account(
                 primary_smtp_address=primary_smtp_address,
                 autodiscover=False,
@@ -278,9 +504,11 @@ class SMTP(_Connection):
     tls: bool
     auth: BasicAuth | None
 
+    @override
     def _connect(self) -> None:
         pass
 
+    @override
     def _disconnect(self) -> None:
         pass
 
@@ -316,12 +544,14 @@ class SMTP(_Connection):
         mail["Subject"] = subject
         mail["Date"] = email.utils.formatdate(localtime=True)
 
-        logging.debug(
-            "send roundtrip mail with subject %r to %r from %r using %r",
-            mail["Subject"],
-            mail_to,
-            mail_from,
-            self,
+        LOGGER.debug(
+            "send roundtrip mail with subject %(subject)r to %(mail_to)r from %(mail_from)r using %(connection)r",
+            {
+                "subject": mail["Subject"],
+                "mail_to": mail_to,
+                "mail_from": mail_from,
+                "connection": self,
+            },
         )
 
         with smtplib.SMTP(self.server, self.port, timeout=self.timeout) as connection:
@@ -343,10 +573,12 @@ class POP3(_Connection):
         )
         self._auth = auth
 
+    @override
     def _connect(self) -> None:
         verified_result(self._pop3.user(self._auth.username))
         verified_result(self._pop3.pass_(self._auth.password))
 
+    @override
     def _disconnect(self) -> None:
         verified_result(self._pop3.quit())
 
@@ -380,19 +612,24 @@ class IMAP(_Connection):
         )
         self._auth = auth
 
+    @override
     def _connect(self) -> None:
         verified_result(self._imap.login(self._auth.username, self._auth.password))
         verified_result(self._imap.select("INBOX", readonly=False))
 
+    @override
     def _disconnect(self) -> None:
         with suppress(imaplib.IMAP4_SSL.error, imaplib.IMAP4.error):
             verified_result(self._imap.close())
         verified_result(self._imap.logout())
 
-    def folders(self) -> Iterable[str]:
-        return self.extract_folder_names(
-            e for e in verified_result(self._imap.list()) if isinstance(e, bytes)
-        )
+    def folders(self) -> Mapping[str, str]:
+        return {
+            folder: folder
+            for folder in self.extract_folder_names(
+                e for e in verified_result(self._imap.list()) if isinstance(e, bytes)
+            )
+        }
 
     @staticmethod
     def extract_folder_names(folder_list: Iterable[bytes]) -> Iterable[str]:
@@ -401,7 +638,7 @@ class IMAP(_Connection):
         ['Gelöscht', 'INBOX', 'OUTBOX']
         """
         pattern = re.compile(r'\((.*?)\) "(.*)" (.*)')
-        mb_list = [_mutf_7_decode(e) for e in folder_list if isinstance(e, bytes)]
+        mb_list = [_mutf_7_decode(e) for e in folder_list]
         return [
             match.group(3).strip('"')
             for mb in mb_list
@@ -562,66 +799,90 @@ def _mutf_7_encode(string: str) -> bytes:
     return b"".join(res)
 
 
+def _is_list_of_str(data: Sequence[object]) -> TypeGuard[list[str]]:
+    return all(isinstance(e, str) for e in data)
+
+
+def _is_list_of_bytes_or_tuples(
+    data: Sequence[object],
+) -> TypeGuard[list[bytes | tuple[bytes, bytes]]]:
+    return all(isinstance(e, bytes | tuple) for e in data)
+
+
 def verified_result(data: object) -> Sequence[bytes | tuple[bytes, bytes]] | Sequence[str]:
     """Return the payload part of the (badly typed) result of IMAP/POP functions or eventually
     raise an exception if the result is not "OK"
     """
+    match data:
+        case (status, result):
+            pass
+        case (status, result, _octets):
+            # POP3 methods (list, retr, ...) return 3-element tuples:
+            # (response, ['line', ...], octets) — the third element is ignored.
+            pass
+        case tuple():
+            raise AssertionError(f"Expected tuple with two or three elements, got {data!r}")
+        case bytes() if not data.startswith(b"+OK"):
+            raise RuntimeError("Server responded %r" % data)
+        case bytes():
+            return []
+        case _:
+            raise TypeError(f"can not handle {data}")
 
-    if isinstance(data, tuple):
-        if len(data) != 2:
-            raise AssertionError(f"Expected tuple with two elements, got {data!r}")
-        status, result = data
-        if (isinstance(status, str) and status not in {"OK", "BYE"}) or (
-            isinstance(status, bytes) and not status.startswith(b"+OK")
-        ):
+    match status:
+        case str() if status not in {"OK", "BYE"}:
             raise RuntimeError(f"Server responded {data!r}")
-        assert isinstance(result, list)
-        if not result:
-            return result  # empty list
-        if not isinstance(result[0], str | bytes | tuple):
-            raise TypeError(f"Can not handle this datatype {result}")
-        type_first_element: tuple[type, type] | type = type(result[0])
-        if type_first_element in {tuple, bytes}:
+        case bytes() if not status.startswith(b"+OK"):
+            raise RuntimeError(f"Server responded {data!r}")
+        case str() | bytes():
+            pass
+        case _:
+            raise TypeError(f"Unexpected status type: {status!r}")
+
+    match result:
+        case []:
+            return result
+        case [str(), *_]:
+            if not _is_list_of_str(result):
+                raise TypeError(f"Detected mixed types in {result}")
+            return result
+        case [bytes() | tuple(), *_]:
             # > Each [element] is either a bytes, or a tuple. If a tuple,
             # > then the first part is the header of the response, and
             # > the second part contains the data
             # https://docs.python.org/3/library/imaplib.html#imap4-objects
-            type_first_element = (tuple, bytes)
-        if not all(isinstance(e, type_first_element) for e in result):
-            raise TypeError(f"Detected mixed types in {result}")
-        return result
-
-    if isinstance(data, bytes):
-        if not data.startswith(b"+OK"):
-            raise RuntimeError("Server responded %r" % data)
-        return []
-
-    raise TypeError(f"can not handle {data}")
+            if not _is_list_of_bytes_or_tuples(result):
+                raise TypeError(f"Detected mixed types in {result}")
+            return result
+        case _:
+            raise TypeError(f"Can not handle this datatype {result}")
 
 
-def make_send_connection(config: TRXConfig, timeout: int) -> SMTP | EWS:
+def make_send_connection(config: TRXConfig, timeout: int) -> SMTP | EWS | GraphApi:
     match _make_connection(config, timeout):
-        case SMTP() | EWS() as connection:
+        case SMTP() | EWS() | GraphApi() as connection:
             return connection
         case other:
             raise ConnectError(f"Can't use {other.__class__.__name__} for sending.")
 
 
-def make_fetch_connection(config: TRXConfig, timeout: int) -> EWS | POP3 | IMAP:
+def make_fetch_connection(config: TRXConfig, timeout: int) -> EWS | POP3 | IMAP | GraphApi:
     match _make_connection(config, timeout):
-        case EWS() | POP3() | IMAP() as connection:
+        case EWS() | POP3() | IMAP() | GraphApi() as connection:
             return connection
         case other:
             raise ConnectError(f"Can't use {other.__class__.__name__} for sending.")
 
 
-def _make_connection(config: TRXConfig, timeout: int) -> EWS | IMAP | POP3 | SMTP:
-    logging.debug(
-        "connecting to: %r %r %r %r",
-        config.protocol,
-        config.server,
-        config.port,
-        config.tls,
+def _make_connection(config: TRXConfig, timeout: int) -> POP3 | IMAP | EWS | GraphApi | SMTP:
+    LOGGER.debug(
+        "connecting to: %(protocol)r %(server)r %(port)r %(tls)r",
+        {
+            "protocol": config.protocol,
+            "server": config.server,
+            "port": config.port,
+            "tls": config.tls,
+        },
     )
     try:
         match config.protocol:
@@ -651,6 +912,14 @@ def _make_connection(config: TRXConfig, timeout: int) -> EWS | IMAP | POP3 | SMT
                     auth=config.auth,
                     no_cert_check=config.disable_cert_validation,
                     timeout=timeout,
+                )
+            case "GRAPHAPI":
+                assert isinstance(config.auth, OAuth2WithTokens)
+                return GraphApi(
+                    authority_urls=get_graph_authority_urls(config.authority),
+                    auth=config.auth,
+                    storage_id=config.auth.storage_id,
+                    proxy=config.proxy,
                 )
 
             case "SMTP":

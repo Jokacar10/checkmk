@@ -18,14 +18,53 @@ from cmk.agent_based.v2 import (
     StringTable,
     TableRow,
 )
-from cmk.checkengine.plugins import AgentBasedPlugins, CheckPluginName
 from cmk.plugins.oracle.agent_based.oracle_recovery_area import (
-    inventory_oracle_recovery_area,
+    check_plugin_oracle_recovery_area,
+    inventorize_oracle_recovery_area,
+    parse_oracle_recovery_area,
 )
 
 _AGENT_OUTPUT = [
     ["AIMDWHD1", "300", "51235", "49000", "300"],
 ]
+
+
+def test_discover_oracle_recovery_area_failure_row() -> None:
+    assert [Service(item="AIMDWHD1")] == list(
+        check_plugin_oracle_recovery_area.discovery_function(
+            parse_oracle_recovery_area(
+                [
+                    ["AIMDWHD1", "FAILURE", "ORA-00942: table or view does not exist"],
+                ]
+            )
+        )
+    )
+
+
+def test_check_oracle_recovery_area_surfaces_failure() -> None:
+    assert list(
+        check_plugin_oracle_recovery_area.check_function(
+            item="AIMDWHD1",
+            params={"levels": (70.0, 90.0)},
+            section=parse_oracle_recovery_area(
+                [
+                    ["AIMDWHD1", "FAILURE", "ORA-00942: table or view does not exist"],
+                ]
+            ),
+        )
+    ) == [Result(state=State.UNKNOWN, summary="ORA-00942: table or view does not exist")]
+
+
+def test_inventorize_oracle_recovery_area_skips_failure_row() -> None:
+    assert not list(
+        inventorize_oracle_recovery_area(
+            parse_oracle_recovery_area(
+                [
+                    ["AIMDWHD1", "FAILURE", "ORA-00942: table or view does not exist"],
+                ]
+            )
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -40,12 +79,17 @@ _AGENT_OUTPUT = [
     ],
 )
 def test_discover_oracle_recovery_area(
-    agent_based_plugins: AgentBasedPlugins,
     string_table: StringTable,
     expected_result: Sequence[Service],
 ) -> None:
-    check_plugin = agent_based_plugins.check_plugins[CheckPluginName("oracle_recovery_area")]
-    assert sorted(check_plugin.discovery_function(string_table)) == expected_result
+    assert (
+        sorted(
+            check_plugin_oracle_recovery_area.discovery_function(
+                parse_oracle_recovery_area(string_table)
+            )
+        )
+        == expected_result
+    )
 
 
 @pytest.mark.parametrize(
@@ -66,20 +110,18 @@ def test_discover_oracle_recovery_area(
     ],
 )
 def test_check_oracle_recovery_area(
-    agent_based_plugins: AgentBasedPlugins,
     string_table: StringTable,
     item: str,
     expected_result: CheckResult,
 ) -> None:
-    check_plugin = agent_based_plugins.check_plugins[CheckPluginName("oracle_recovery_area")]
     assert (
         list(
-            check_plugin.check_function(
+            check_plugin_oracle_recovery_area.check_function(
                 item=item,
                 params={
                     "levels": (70.0, 90.0),
                 },
-                section=string_table,
+                section=parse_oracle_recovery_area(string_table),
             )
         )
         == expected_result
@@ -107,7 +149,10 @@ def test_check_oracle_recovery_area(
         ),
     ],
 )
-def test_inventory_oracle_recovery_area(
+def test_inventorize_oracle_recovery_area(
     string_table: StringTable, expected_result: InventoryResult
 ) -> None:
-    assert list(inventory_oracle_recovery_area(string_table)) == expected_result
+    assert (
+        list(inventorize_oracle_recovery_area(parse_oracle_recovery_area(string_table)))
+        == expected_result
+    )

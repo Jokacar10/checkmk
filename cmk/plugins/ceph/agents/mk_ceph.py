@@ -3,51 +3,80 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import json
 import os
 import os.path
 import socket
 import sys
 
-__version__ = "2.5.0b1"
-
-
 try:
-    import rados  # type: ignore[import-not-found]
+    from collections.abc import Mapping
+    from typing import Any
+
+    _ = Mapping, Any  # only used in type comments; make ruff happy
 except ImportError:
+    # We need typing only for testing
+    pass
+
+MYPY = False  # mypy treats this like typing.TYPE_CHECKING, but it works without typing
+if MYPY:
+    from rados import Rados  # type: ignore[import-not-found]  # noqa: F401
+
+__version__ = "3.0.0-beta.1"
+
+
+def _bail_out_missing_dependency():
+    # type: () -> int
     pip = "pip3" if sys.version_info.major == 3 else "pip"
     error = (
         "Error: mk_ceph requires the library 'rados'."
         " Please install it on the monitored system (%s install rados)." % pip
     )
     sys.stdout.write("<<<cephstatus:sep(0)>>>\n%s\n" % json.dumps({"deployment_error": error}))
-    sys.exit(0)
+    # exit successfully s.t. the agent won't discard stdout
+    return 0
 
 
 def _output_json_section(name, data):
+    # type: (str, Any) -> None
     sys.stdout.write("<<<%s:sep(0)>>>\n%s\n" % (name, json.dumps(data)))
 
 
-class RadosCMD(rados.Rados):  # type: ignore[misc]
+class RadosCMD:
+    def __init__(self, client):
+        # type: (Rados) -> None
+        self.client = client
+
     def command_mon(self, cmd, params=None):
+        # type: (str, Mapping[str, Any] | None) -> Any
         data = {"prefix": cmd, "format": "json"}
         if params:
             data.update(params)
-        return self.mon_command(json.dumps(data), b"", timeout=5)
+        return self.client.mon_command(json.dumps(data), b"", timeout=5)
 
     def command_mgr(self, cmd):
-        return self.mgr_command(json.dumps({"prefix": cmd, "format": "json"}), b"", timeout=5)
+        # type: (str) -> Any
+        return self.client.mgr_command(
+            json.dumps({"prefix": cmd, "format": "json"}), b"", timeout=5
+        )
 
     def command_osd(self, osdid, cmd):
-        return self.osd_command(
+        # type: (int, str) -> Any
+        return self.client.osd_command(
             osdid, json.dumps({"prefix": cmd, "format": "json"}), b"", timeout=5
         )
 
     def command_pg(self, pgid, cmd):
-        return self.pg_command(pgid, json.dumps({"prefix": cmd, "format": "json"}), b"", timeout=5)
+        # type: (str, str) -> Any
+        return self.client.pg_command(
+            pgid, json.dumps({"prefix": cmd, "format": "json"}), b"", timeout=5
+        )
 
 
-def _load_plugin_config(mk_confdir: str) -> tuple[str, str]:
+def _load_plugin_config(mk_confdir):
+    # type: (str) -> tuple[str, str]
     ceph_config = "/etc/ceph/ceph.conf"
     ceph_client = "client.admin"
 
@@ -70,9 +99,9 @@ def _load_plugin_config(mk_confdir: str) -> tuple[str, str]:
 
 
 def _make_bluefs_section(raw, hostname, fqdn, fsid):
-    # type: (str, str, str, str) -> tuple[dict, list]
-    localosds = []
-    out = {"end": {}}  # type: dict
+    # type: (str, str, str, str) -> tuple[dict[str, Any], list[int]]
+    localosds = []  # type: list[int]
+    out = {"end": {}}  # type: dict[str, Any]
     for osd in json.loads(raw):
         if osd.get("hostname") in [hostname, fqdn]:
             localosds.append(osd["id"])
@@ -81,7 +110,7 @@ def _make_bluefs_section(raw, hostname, fqdn, fsid):
             else:
                 adminsocket = "/run/ceph/ceph-osd.%d.asok" % osd["id"]
             if os.path.exists(adminsocket):
-                chunks: list[bytes] = []
+                chunks = []  # type: list[bytes]
                 try:
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     sock.connect(adminsocket)
@@ -93,12 +122,13 @@ def _make_bluefs_section(raw, hostname, fqdn, fsid):
                     chunks[0] = chunks[0][4:]
                 except Exception:
                     chunks = [b'{"bluefs": {}}']
-                out[osd["id"]] = {"bluefs": json.loads(b"".join(chunks))["bluefs"]}
+                # decode explicitly: json.loads() only accepts bytes since Python 3.6
+                out[osd["id"]] = {"bluefs": json.loads(b"".join(chunks).decode("utf-8"))["bluefs"]}
     return out, localosds
 
 
 def _make_osd_section(raw_df, raw_perf, localosds):
-    # type: (str, str, list) -> dict
+    # type: (str, str, list[int]) -> dict[str, Any]
     osddf = json.loads(raw_df)
     osdperf = json.loads(raw_perf)
     osds = []
@@ -118,11 +148,21 @@ def _make_osd_section(raw_df, raw_perf, localosds):
     return {"df": {"nodes": osds}, "perf": {"osd_perf_infos": perfs}}
 
 
-def main() -> int:
-    ceph_config, ceph_client = _load_plugin_config(os.environ["MK_CONFDIR"])
+def main():
+    # type: () -> int
+    try:
+        # We must not exit (not even successfully) upon import in case
+        # we're importing this module for testing purposes.
+        # I guess the right thing to do would be to add 'rados' as a dev
+        # dependency and write *actual* tests.
+        from rados import Rados  # ruff: ignore[import-outside-top-level]
+    except ImportError:
+        return _bail_out_missing_dependency()
 
-    cluster = RadosCMD(conffile=ceph_config, name=ceph_client)
-    cluster.connect()
+    ceph_config, ceph_client = _load_plugin_config(os.getenv("MK_CONFDIR", "/etc/check_mk"))
+
+    cluster = RadosCMD(Rados(conffile=ceph_config, name=ceph_client))
+    cluster.client.connect()
 
     hostname = socket.gethostname().split(".", 1)[0]
     fqdn = socket.getfqdn()

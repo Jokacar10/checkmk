@@ -89,12 +89,13 @@ def parse_storcli_pdisks(string_table: StringTable) -> Section:
         if table.name != "Drive Information":
             continue
         if table.header[:6] == ["EID:Slt", "PID", "State", "Status", "DG", "Size"]:
+            # storecliv2
             for line in table.body:
                 # size is split into two elements:
-                eid_and_slot, device_id, state, _status, _driver_group, size, size_unit = line[:7]
+                eid_and_slot, device_id, _state, status, _driver_group, size, size_unit = line[:7]
                 item_name = "C%i.%s-%s" % (controller_num, eid_and_slot, device_id)
                 section[item_name] = StorcliPDisk(
-                    state=state,
+                    state=status,
                     size=(float(size), size_unit),
                 )
         else:
@@ -128,14 +129,18 @@ def check_storcli_pdisks(
     if item not in section:
         return
 
-    size = section[item].size
-    infotext = (
-        f"Size: {size[0]} {size[1]}, "
-        f"Disk State: {megaraid.expand_abbreviation(section[item].state)}"
-    )
-    status = params.get(section[item].state.lower(), State.UNKNOWN)
+    disk = section[item]
 
+    size_value, size_unit = disk.size
+    infotext = (
+        f"Size: {size_value} {size_unit}, Disk State: {megaraid.expand_abbreviation(disk.state)}"
+    )
+    status = params.get(disk.state.lower(), State.UNKNOWN)
     yield Result(state=State(status), summary=infotext)
+    if disk.state.lower() not in params:
+        yield Result(
+            state=State.UNKNOWN, summary=f"Disk State {disk.state!r} not known in Checkmk."
+        )
 
 
 check_plugin_storcli_pdisks = CheckPlugin(

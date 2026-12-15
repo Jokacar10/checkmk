@@ -12,13 +12,13 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, DropdownChoice, ListOf, TextInput, Tuple
 
 
-def _item_spec_inotify():
+def _item_spec_inotify() -> TextInput:
     return TextInput(
-        title=_("The filesystem path, prefixed with <i>File </i> or <i>Folder </i>"),
+        title=_("The file system path, prefixed with <i>File </i> or <i>Folder </i>"),
     )
 
 
-def _parameter_valuespec_inotify():
+def _parameter_valuespec_inotify() -> Dictionary:
     return Dictionary(
         help=_(
             "This rule allows you to set levels for specific Inotify changes. "
@@ -33,7 +33,7 @@ def _parameter_valuespec_inotify():
                     valuespec=Tuple(
                         elements=[
                             DropdownChoice(
-                                title=_("INotify Operation"),
+                                title=_("Inotify operation"),
                                 choices=[
                                     ("create", _("Create")),
                                     ("delete", _("Delete")),
@@ -65,6 +65,6 @@ rulespec_registry.register(
         item_spec=_item_spec_inotify,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_inotify,
-        title=lambda: _("INotify Levels"),
+        title=lambda: _("Inotify levels"),
     )
 )

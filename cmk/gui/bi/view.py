@@ -2,32 +2,22 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-import typing
-from collections.abc import Iterable, Sequence
-from pathlib import Path
-from typing import Any, Literal
 
-from livestatus import OnlySites
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
+import typing
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Final, Literal, override
 
 from cmk.bi import storage
 from cmk.bi.computer import BIAggregationFilter
-from cmk.bi.lib import FrozenMarker
+from cmk.bi.filesystem import get_default_site_filesystem
+from cmk.bi.lib import ABCBICompiledNode, FrozenMarker
 from cmk.bi.trees import BICompiledRule
-from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import SiteId
-from cmk.gui.bi.bi_manager import BIManager, load_compiled_branch
-from cmk.gui.bi.filesystem import bi_fs
-from cmk.gui.bi.foldable_tree_renderer import (
-    ABCFoldableTreeRenderer,
-    BIAggrTreeState,
-    BILeafTreeState,
-    FoldableTreeRendererBottomUp,
-    FoldableTreeRendererBoxes,
-    FoldableTreeRendererTopDown,
-    FoldableTreeRendererTree,
-    is_aggr,
-)
 from cmk.gui.data_source import ABCDataSource, RowTable
 from cmk.gui.hooks import request_memoize
 from cmk.gui.htmllib.generator import HTMLWriter
@@ -35,14 +25,11 @@ from cmk.gui.htmllib.html import html
 from cmk.gui.http import Request, request
 from cmk.gui.i18n import _, _l, ungettext
 from cmk.gui.logged_in import LoggedInSuperUser, LoggedInUser, user
-from cmk.gui.painter.v0 import Cell, Painter
+from cmk.gui.painter import Cell, InternalPainter, PainterContext
 from cmk.gui.painter_options import PainterOption, PainterOptions
 from cmk.gui.permissions import Permission, permission_registry
 from cmk.gui.type_defs import ColumnName, Row, Rows, SingleInfos, VisualContext
-from cmk.gui.utils.escaping import escape_attribute
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.output_funnel import output_funnel
-from cmk.gui.utils.urls import makeuri, urlencode_vars
 from cmk.gui.valuespec import DropdownChoice
 from cmk.gui.view_utils import CellSpec, CSVExportError
 from cmk.gui.views.command import (
@@ -52,44 +39,70 @@ from cmk.gui.views.command import (
     CommandSpec,
     PERMISSION_SECTION_ACTION,
 )
-from cmk.gui.views.command.base import CommandSpecWithoutSite
 from cmk.gui.visuals import get_livestatus_filter_headers
 from cmk.gui.visuals.filter import Filter
+from cmk.livestatus_client import Dummy, OnlySites
 from cmk.utils.servicename import ServiceName
 from cmk.utils.statename import short_service_state_name
+from cmk.web.utils.escaping import escape_attribute
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName, IconNames, StaticIcon
+from cmk.web.utils.urls import makeuri, urlencode_vars
+
+from .bi_manager import BIManager, load_compiled_branch
+from .foldable_tree_renderer import (
+    ABCFoldableTreeRenderer,
+    BIAggrTreeState,
+    BILeafTreeState,
+    FoldableTreeRendererBottomUp,
+    FoldableTreeRendererBoxes,
+    FoldableTreeRendererTopDown,
+    FoldableTreeRendererTree,
+    is_aggr,
+)
+
+_FREEZE_AGGREGATION_BUTTON_VARNAME: Final = "_freeze_aggregations"
 
 
 class DataSourceBIAggregations(ABCDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "bi_aggregations"
 
     @property
+    @override
     def title(self) -> str:
-        return _("BI Aggregations")
+        return _("BI aggregations")
 
     @property
+    @override
     def table(self) -> RowTable:
-        return RowTableBIAggregations()
+        return _RowTableBIAggregations()
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["aggr", "aggr_group"]
 
     @property
+    @override
     def unsupported_columns(self) -> list[ColumnName]:
         return ["site"]
 
     @property
+    @override
     def keys(self) -> list[ColumnName]:
         return []
 
     @property
+    @override
     def id_keys(self) -> list[ColumnName]:
         return ["aggr_name"]
 
 
-class RowTableBIAggregations(RowTable):
+class _RowTableBIAggregations(RowTable):
+    @override
     def query(
         self,
         datasource: ABCDataSource,
@@ -101,36 +114,46 @@ class RowTableBIAggregations(RowTable):
         limit: int | None,
         all_active_filters: list[Filter],
     ) -> Rows | tuple[Rows, int]:
-        return table(context, columns, headers, only_sites, limit, all_active_filters)
+        bi_aggregation_filter = _compute_bi_aggregation_filter(context, all_active_filters)
+        bi_manager = BIManager()
+        bi_manager.status_fetcher.set_assumed_states(user.bi_assumptions)
+        return bi_manager.computer.compute_legacy_result_for_filter(bi_aggregation_filter)
 
 
 class DataSourceBIHostAggregations(ABCDataSource):
     @property
+    @override
     def ident(self) -> str:
         return "bi_host_aggregations"
 
     @property
+    @override
     def title(self) -> str:
-        return _("BI Aggregations affected by one host")
+        return _("BI aggregations affected by one host")
 
     @property
+    @override
     def table(self) -> RowTable:
-        return RowTableBIHostAggregations()
+        return _RowTableBIHostAggregations()
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["aggr", "host", "aggr_group"]
 
     @property
+    @override
     def keys(self) -> list[ColumnName]:
         return []
 
     @property
+    @override
     def id_keys(self) -> list[ColumnName]:
         return ["aggr_name"]
 
 
-class RowTableBIHostAggregations(RowTable):
+class _RowTableBIHostAggregations(RowTable):
+    @override
     def query(
         self,
         datasource: ABCDataSource,
@@ -142,7 +165,9 @@ class RowTableBIHostAggregations(RowTable):
         limit: int | None,
         all_active_filters: list[Filter],
     ) -> Rows | tuple[Rows, int]:
-        return host_table(context, columns, headers, only_sites, limit, all_active_filters)
+        return _fetch_singlehost_table_rows(
+            context, columns, only_sites, limit, all_active_filters, bygroup=False
+        )
 
 
 class DataSourceBIHostnameAggregations(ABCDataSource):
@@ -150,31 +175,38 @@ class DataSourceBIHostnameAggregations(ABCDataSource):
     is used to join the host table rather then the affected host"""
 
     @property
+    @override
     def ident(self) -> str:
         return "bi_hostname_aggregations"
 
     @property
+    @override
     def title(self) -> str:
         return _("BI host name aggregations")
 
     @property
+    @override
     def table(self) -> RowTable:
-        return RowTableBIHostnameAggregations()
+        return _RowTableBIHostnameAggregations()
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["aggr", "host", "aggr_group"]
 
     @property
+    @override
     def keys(self) -> list[ColumnName]:
         return []
 
     @property
+    @override
     def id_keys(self) -> list[ColumnName]:
         return ["aggr_name"]
 
 
-class RowTableBIHostnameAggregations(RowTable):
+class _RowTableBIHostnameAggregations(RowTable):
+    @override
     def query(
         self,
         datasource: ABCDataSource,
@@ -186,38 +218,47 @@ class RowTableBIHostnameAggregations(RowTable):
         limit: int | None,
         all_active_filters: list[Filter],
     ) -> Rows | tuple[Rows, int]:
-        return hostname_table(context, columns, headers, only_sites, limit, all_active_filters)
+        return _fetch_singlehost_table_rows(
+            context, columns, only_sites, limit, all_active_filters, bygroup=False
+        )
 
 
 class DataSourceBIHostnameByGroupAggregations(ABCDataSource):
     """The same but with group information"""
 
     @property
+    @override
     def ident(self) -> str:
         return "bi_hostnamebygroup_aggregations"
 
     @property
+    @override
     def title(self) -> str:
         return _("BI aggregations for hosts by host groups")
 
     @property
+    @override
     def table(self) -> RowTable:
-        return RowTableBIHostnameByGroupAggregations()
+        return _RowTableBIHostnameByGroupAggregations()
 
     @property
+    @override
     def infos(self) -> SingleInfos:
         return ["aggr", "host", "hostgroup", "aggr_group"]
 
     @property
+    @override
     def keys(self) -> list[ColumnName]:
         return []
 
     @property
+    @override
     def id_keys(self) -> list[ColumnName]:
         return ["aggr_name"]
 
 
-class RowTableBIHostnameByGroupAggregations(RowTable):
+class _RowTableBIHostnameByGroupAggregations(RowTable):
+    @override
     def query(
         self,
         datasource: ABCDataSource,
@@ -229,94 +270,17 @@ class RowTableBIHostnameByGroupAggregations(RowTable):
         limit: int | None,
         all_active_filters: list[Filter],
     ) -> Rows | tuple[Rows, int]:
-        return hostname_by_group_table(
-            context, columns, headers, only_sites, limit, all_active_filters
+        return _fetch_singlehost_table_rows(
+            context, columns, only_sites, limit, all_active_filters, bygroup=True
         )
 
 
-def table(
+def _fetch_singlehost_table_rows(
     context: VisualContext,
     columns: list[ColumnName],
-    query: str,
     only_sites: OnlySites,
     limit: int | None,
     all_active_filters: Iterable[Filter],
-) -> list[dict]:
-    bi_aggregation_filter = compute_bi_aggregation_filter(context, all_active_filters)
-    bi_manager = BIManager()
-    bi_manager.status_fetcher.set_assumed_states(user.bi_assumptions)
-    return bi_manager.computer.compute_legacy_result_for_filter(bi_aggregation_filter)
-
-
-def hostname_table(
-    context: VisualContext,
-    columns: list[ColumnName],
-    query: str,
-    only_sites: OnlySites,
-    limit: int | None,
-    all_active_filters: Iterable[Filter],
-) -> Rows:
-    """Table of all host aggregations, i.e. aggregations using data from exactly one host"""
-    return singlehost_table(
-        context,
-        columns,
-        query,
-        only_sites,
-        limit,
-        all_active_filters,
-        joinbyname=True,
-        bygroup=False,
-    )
-
-
-def hostname_by_group_table(
-    context: VisualContext,
-    columns: list[ColumnName],
-    query: str,
-    only_sites: OnlySites,
-    limit: int | None,
-    all_active_filters: Iterable[Filter],
-) -> Rows:
-    return singlehost_table(
-        context,
-        columns,
-        query,
-        only_sites,
-        limit,
-        all_active_filters,
-        joinbyname=True,
-        bygroup=True,
-    )
-
-
-def host_table(
-    context: VisualContext,
-    columns: list[ColumnName],
-    query: str,
-    only_sites: OnlySites,
-    limit: int | None,
-    all_active_filters: Iterable[Filter],
-) -> Rows:
-    return singlehost_table(
-        context,
-        columns,
-        query,
-        only_sites,
-        limit,
-        all_active_filters,
-        joinbyname=False,
-        bygroup=False,
-    )
-
-
-def singlehost_table(
-    context: VisualContext,
-    columns: list[ColumnName],
-    query: str,
-    only_sites: OnlySites,
-    limit: int | None,
-    all_active_filters: Iterable[Filter],
-    joinbyname: bool,
     bygroup: bool,
 ) -> Rows:
     filterheaders = "".join(get_livestatus_filter_headers(context, all_active_filters))
@@ -325,7 +289,7 @@ def singlehost_table(
     rows = []
     bi_manager = BIManager()
     bi_manager.status_fetcher.set_assumed_states(user.bi_assumptions)
-    bi_aggregation_filter = compute_bi_aggregation_filter(context, all_active_filters)
+    bi_aggregation_filter = _compute_bi_aggregation_filter(context, all_active_filters)
     required_aggregations = bi_manager.computer.get_required_aggregations(bi_aggregation_filter)
     bi_manager.status_fetcher.update_states_filtered(
         filterheaders, only_sites, limit, host_columns, bygroup, required_aggregations
@@ -349,7 +313,7 @@ def singlehost_table(
     return rows
 
 
-def compute_bi_aggregation_filter(
+def _compute_bi_aggregation_filter(
     context: VisualContext, all_active_filters: Iterable[Filter]
 ) -> BIAggregationFilter:
     only_hosts: list[HostName] = []
@@ -376,9 +340,10 @@ def compute_bi_aggregation_filter(
         elif active_filter.ident == "aggr_name":
             if aggr_name := conf.get("aggr_name"):
                 only_aggr_name = [aggr_name]
-        elif active_filter.ident == "aggr_group_tree":
-            if group_name := conf.get("aggr_group_tree"):
-                group_prefix = [group_name]
+        elif active_filter.ident == "aggr_group_tree" and (
+            group_name := conf.get("aggr_group_tree")
+        ):
+            group_prefix = [group_name]
 
     # BIAggregationFilter
     # ("hosts", List[HostName]),
@@ -405,112 +370,132 @@ def compute_bi_aggregation_filter(
 #
 
 
-class PainterAggrIcons(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_icons"
+def _render_aggr_icons(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    single_url = "view.py?" + urlencode_vars(
+        [
+            ("view_name", "aggr_single"),
+            ("aggr_name", row["aggr_name"]),
+            ("aggr_group", row["aggr_group"]),
+        ]
+    )
+    avail_url = single_url + "&mode=availability"
 
-    def title(self, cell: Cell) -> str:
-        return _("Links")
+    bi_map_url = "bi_map.py?" + urlencode_vars(
+        [
+            ("aggr_name", row["aggr_name"]),
+        ]
+    )
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_group", "aggr_name", "aggr_effective_state", "aggr_compiled_aggregation"]
+    bi_frozen_diff_url = "view.py?" + urlencode_vars(
+        [("aggr_name", row["aggr_name"]), ("view_name", "aggr_frozen_diff")]
+    )
 
-    @property
-    def printable(self) -> bool:
-        return False
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        single_url = "view.py?" + urlencode_vars(
-            [("view_name", "aggr_single"), ("aggr_name", row["aggr_name"])]
-        )
-        avail_url = single_url + "&mode=availability"
-
-        bi_map_url = "bi_map.py?" + urlencode_vars(
-            [
-                ("aggr_name", row["aggr_name"]),
-            ]
-        )
-
-        bi_frozen_diff_url = "view.py?" + urlencode_vars(
-            [("aggr_name", row["aggr_name"]), ("view_name", "aggr_frozen_diff")]
-        )
-
-        frozen_info = row["aggr_compiled_aggregation"].frozen_info
-        with output_funnel.plugged():
-            if frozen_info is not None:
-                compiled_branch = load_compiled_branch(
-                    frozen_info.based_on_aggregation_id, frozen_info.based_on_branch_title
-                )
-                frozen_elements = row["aggr_compiled_aggregation"].branches[0].required_elements()
-                live_elements = compiled_branch.required_elements()
-                if frozen_elements.symmetric_difference(live_elements):
-                    html.icon_button(
-                        bi_frozen_diff_url,
-                        _("This aggregation is frozen. The live version has changes."),
-                        {"icon": "bi_freeze", "emblem": "warning"},
-                    )
-                else:
-                    html.icon_button(
-                        bi_frozen_diff_url, _("This aggregation is frozen"), "bi_freeze"
-                    )
-            html.icon_button(bi_map_url, _("Visualize this aggregation"), "aggr")
-            html.icon_button(single_url, _("Show only this aggregation"), "showbi")
-            html.icon_button(
-                avail_url, _("Analyse availability of this aggregation"), "availability"
+    frozen_info = row["aggr_compiled_aggregation"].frozen_info
+    with output_funnel.plugged():
+        if frozen_info is not None:
+            compiled_branch = load_compiled_branch(
+                frozen_info.based_on_aggregation_id, frozen_info.based_on_branch_title
             )
-            if row["aggr_effective_state"]["in_downtime"] != 0:
-                html.icon("downtime", _("A service or host in this aggregation is in downtime."))
-            if row["aggr_effective_state"]["acknowledged"]:
-                html.icon(
-                    "ack",
-                    _(
-                        "The critical problems that make this aggregation non-OK have been acknowledged."
+            frozen_branch = row["aggr_compiled_aggregation"].branches[0]
+            frozen_elements = frozen_branch.required_elements
+            live_elements = compiled_branch.required_elements
+            # required_elements only holds site/host/service, so a reconfigured rule
+            # is not being taken into account
+            if frozen_elements.symmetric_difference(live_elements) or branches_differ(
+                frozen_branch, compiled_branch
+            ):
+                html.icon_button(
+                    bi_frozen_diff_url,
+                    _("This aggregation is frozen. The live version has changes."),
+                    StaticIcon(
+                        IconNames.bi_freeze,
+                        emblem="warning",
                     ),
                 )
-            if not row["aggr_effective_state"]["in_service_period"]:
-                html.icon(
-                    "outof_serviceperiod",
-                    _("This aggregation is currently out of its service period."),
+            else:
+                html.icon_button(
+                    bi_frozen_diff_url,
+                    _("This aggregation is frozen"),
+                    StaticIcon(IconNames.bi_freeze),
                 )
-            code = HTML.without_escaping(output_funnel.drain())
-        return "buttons", code
+        html.icon_button(bi_map_url, _("Visualize this aggregation"), StaticIcon(IconNames.aggr))
+        html.icon_button(single_url, _("Show only this aggregation"), StaticIcon(IconNames.showbi))
+        html.icon_button(
+            avail_url,
+            _("Analyse availability of this aggregation"),
+            StaticIcon(IconNames.availability),
+        )
+        if row["aggr_effective_state"]["in_downtime"] != 0:
+            html.static_icon(
+                StaticIcon(IconNames.downtime),
+                title=_("A service or host in this aggregation is in downtime."),
+            )
+        if row["aggr_effective_state"]["acknowledged"]:
+            html.static_icon(
+                StaticIcon(IconNames.ack),
+                title=_(
+                    "The critical problems that make this aggregation non-OK have been acknowledged."
+                ),
+            )
+        if not row["aggr_effective_state"]["in_service_period"]:
+            html.static_icon(
+                StaticIcon(IconNames.outof_serviceperiod),
+                title=_("This aggregation is currently out of its service period."),
+            )
+        code = HTML.without_escaping(output_funnel.drain())
+    return "buttons", code
 
 
-class PainterAggrInDowntime(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_in_downtime"
-
-    def title(self, cell: Cell) -> str:
-        return _("In Downtime")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_effective_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", (row["aggr_effective_state"]["in_downtime"] and "1" or "0"))
-
-
-class PainterAggrAcknowledged(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_acknowledged"
-
-    def title(self, cell: Cell) -> str:
-        return _("Acknowledged")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_effective_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", (row["aggr_effective_state"]["acknowledged"] and "1" or "0"))
+def make_aggr_icons_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_icons",
+        title=_l("Links"),
+        columns=[
+            "aggr_group",
+            "aggr_name",
+            "aggr_effective_state",
+            "aggr_compiled_aggregation",
+        ],
+        printable=False,
+        render=_render_aggr_icons,
+    )
 
 
-def _paint_aggr_state_short(state, assumed=False):
+def _render_aggr_in_downtime(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", (row["aggr_effective_state"]["in_downtime"] and "1" or "0"))
+
+
+def make_aggr_in_downtime_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_in_downtime",
+        title=_l("In downtime"),
+        columns=["aggr_effective_state"],
+        render=_render_aggr_in_downtime,
+    )
+
+
+def _render_aggr_acknowledged(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", (row["aggr_effective_state"]["acknowledged"] and "1" or "0"))
+
+
+def make_aggr_acknowledged_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_acknowledged",
+        title=_l("Acknowledged"),
+        columns=["aggr_effective_state"],
+        render=_render_aggr_acknowledged,
+    )
+
+
+def _paint_aggr_state_short(
+    state: dict[str, Any] | None, assumed: bool = False
+) -> tuple[str, str | HTML]:
     if state is None:
         return "", ""
     name = short_service_state_name(state["state"], "")
@@ -520,142 +505,121 @@ def _paint_aggr_state_short(state, assumed=False):
     return classes, HTMLWriter.render_span(name, class_=["state_rounded_fill"])
 
 
-class PainterAggrState(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_state"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregated state")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("State")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_effective_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_aggr_state_short(
-            row["aggr_effective_state"], row["aggr_effective_state"] != row["aggr_state"]
-        )
+def _render_aggr_state(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_aggr_state_short(
+        row["aggr_effective_state"], row["aggr_effective_state"] != row["aggr_state"]
+    )
 
 
-class PainterAggrStateNum(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_state_num"
-
-    def title(self, cell):
-        return _("Aggregated state (number)")
-
-    def short_title(self, cell):
-        return _("State")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_effective_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", str(row["aggr_effective_state"]["state"]))
+def make_aggr_state_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_state",
+        title=_l("Aggregated state"),
+        short_title=_l("State"),
+        columns=["aggr_effective_state"],
+        render=_render_aggr_state,
+    )
 
 
-class PainterAggrRealState(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_real_state"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregated real state (never assumed)")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("R.State")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_aggr_state_short(row["aggr_state"])
+def _render_aggr_state_num(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", str(row["aggr_effective_state"]["state"]))
 
 
-class PainterAggrAssumedState(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_assumed_state"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregated assumed state")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Assumed")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_assumed_state"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_aggr_state_short(row["aggr_assumed_state"])
+def make_aggr_state_num_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_state_num",
+        title=_l("Aggregated state (number)"),
+        short_title=_l("State"),
+        columns=["aggr_effective_state"],
+        render=_render_aggr_state_num,
+    )
 
 
-class PainterAggrGroup(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_group"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation group")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Group")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_group"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return "", HTML.with_escaping(row["aggr_group"])
+def _render_aggr_real_state(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_aggr_state_short(row["aggr_state"])
 
 
-class PainterAggrName(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_name"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation name")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Aggregation")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_name"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return "", escape_attribute(row["aggr_name"])
+def make_aggr_real_state_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_real_state",
+        title=_l("Aggregated real state (never assumed)"),
+        short_title=_l("R.State"),
+        columns=["aggr_state"],
+        render=_render_aggr_real_state,
+    )
 
 
-class PainterAggrOutput(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_output"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation status output")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Output")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_output"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return ("", row["aggr_output"])
+def _render_aggr_assumed_state(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_aggr_state_short(row["aggr_assumed_state"])
 
 
-def paint_aggr_hosts(
+def make_aggr_assumed_state_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_assumed_state",
+        title=_l("Aggregated assumed state"),
+        short_title=_l("Assumed"),
+        columns=["aggr_assumed_state"],
+        render=_render_aggr_assumed_state,
+    )
+
+
+def _render_aggr_group(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return "", HTML.with_escaping(row["aggr_group"])
+
+
+def make_aggr_group_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_group",
+        title=_l("Aggregation group"),
+        short_title=_l("Group"),
+        columns=["aggr_group"],
+        render=_render_aggr_group,
+    )
+
+
+def _render_aggr_name(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return "", escape_attribute(row["aggr_name"])
+
+
+def make_aggr_name_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_name",
+        title=_l("Aggregation name"),
+        short_title=_l("Aggregation"),
+        columns=["aggr_name"],
+        render=_render_aggr_name,
+    )
+
+
+def _render_aggr_output(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return ("", row["aggr_output"])
+
+
+def make_aggr_output_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_output",
+        title=_l("Aggregation status output"),
+        short_title=_l("Output"),
+        columns=["aggr_output"],
+        render=_render_aggr_output,
+    )
+
+
+def _paint_aggr_hosts(
     row: Row,
     link_to_view: str,
     *,
@@ -668,42 +632,36 @@ def paint_aggr_hosts(
     return "", HTML.without_escaping(" ").join(h)
 
 
-class PainterAggrHosts(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_hosts"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation: affected hosts")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Hosts")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_hosts"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_aggr_hosts(row, "aggr_host", request=self.request)
+def _render_aggr_hosts(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return _paint_aggr_hosts(row, "aggr_host", request=context.request)
 
 
-class PainterAggrHostsServices(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_hosts_services"
+def make_aggr_hosts_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_hosts",
+        title=_l("Aggregation: affected hosts"),
+        short_title=_l("Hosts"),
+        columns=["aggr_hosts"],
+        render=_render_aggr_hosts,
+    )
 
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation: affected hosts (link to host page)")
 
-    def short_title(self, cell: Cell) -> str:
-        return _("Hosts")
+def _render_aggr_hosts_services(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return _paint_aggr_hosts(row, "host", request=context.request)
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_hosts"]
 
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_aggr_hosts(row, "host", request=self.request)
+def make_aggr_hosts_services_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_hosts_services",
+        title=_l("Aggregation: affected hosts (link to host page)"),
+        short_title=_l("Hosts"),
+        columns=["aggr_hosts"],
+        render=_render_aggr_hosts_services,
+    )
 
 
 class PainterOptionAggrExpand(PainterOption):
@@ -724,6 +682,21 @@ class PainterOptionAggrExpand(PainterOption):
         )
 
 
+class PainterOptionAggrOnlyDifferences(PainterOption):
+    def __init__(self) -> None:
+        super().__init__(
+            ident="aggr_onlydiff",
+            valuespec=DropdownChoice(
+                title=_("Show only aggregation differences"),
+                default_value="0",
+                choices=[
+                    ("0", _("off")),
+                    ("1", _("on")),
+                ],
+            ),
+        )
+
+
 class PainterOptionAggrOnlyProblems(PainterOption):
     def __init__(self) -> None:
         super().__init__(
@@ -732,8 +705,8 @@ class PainterOptionAggrOnlyProblems(PainterOption):
                 title=_("Show only problems"),
                 default_value="0",
                 choices=[
-                    ("0", _("show all")),
-                    ("1", _("show only problems")),
+                    ("0", _("off")),
+                    ("1", _("on")),
                 ],
             ),
         )
@@ -772,15 +745,17 @@ class PainterOptionAggrWrap(PainterOption):
         )
 
 
-def paint_aggregated_tree_state(
+def _paint_aggregated_tree_state(
     row: Row,
     *,
     painter_options: PainterOptions,
+    escape_plugin_output: bool,
     force_renderer_cls: type[ABCFoldableTreeRenderer] | None = None,
     show_frozen_difference: bool = False,
 ) -> CellSpec:
     treetype = painter_options.get("aggr_treetype")
     expansion_level = int(painter_options.get("aggr_expand"))
+    only_diff = painter_options.get("aggr_onlydiff") == "1"
     only_problems = painter_options.get("aggr_onlyproblems") == "1"
     wrap_texts = painter_options.get("aggr_wrap")
 
@@ -795,7 +770,7 @@ def paint_aggregated_tree_state(
     elif treetype == "top-down":
         cls = FoldableTreeRendererTopDown
     else:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     if show_frozen_difference and row["aggr_compiled_aggregation"].frozen_info:
         row, aggregations_are_equal = convert_tree_to_frozen_diff_tree(row)
@@ -806,82 +781,109 @@ def paint_aggregated_tree_state(
         row,
         omit_root=(treetype == "boxes-omit-root"),
         expansion_level=expansion_level,
+        only_diff=only_diff,
         only_problems=only_problems,
         lazy=True,
+        escape_plugin_output=escape_plugin_output,
         wrap_texts=wrap_texts,
         show_frozen_difference=show_frozen_difference,
     )
     return renderer.css_class(), renderer.render()
 
 
-class PainterAggrTreestate(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_treestate"
-
-    def title(self, cell: Cell) -> str:
-        return _("Complete tree")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Tree")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_treestate", "aggr_hosts"]
-
-    @property
-    def painter_options(self) -> list[str]:
-        return ["aggr_expand", "aggr_onlyproblems", "aggr_treetype", "aggr_wrap"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_aggregated_tree_state(row, painter_options=self._painter_options)
-
-    def export_for_python(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
-
-    def export_for_csv(self, row: Row, cell: Cell, user: LoggedInUser) -> str | HTML:
-        raise CSVExportError()
-
-    def export_for_json(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
+def _render_aggr_treestate(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return _paint_aggregated_tree_state(
+        row,
+        painter_options=context.painter_options,
+        escape_plugin_output=context.config.escape_plugin_output,
+    )
 
 
-class PainterAggrTreestateFrozenDiff(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_treestate_frozen_diff"
+def _export_for_python_aggr_treestate(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
 
-    def title(self, cell: Cell) -> str:
-        return _("Difference between frozen and live aggregation")
 
-    def short_title(self, cell: Cell) -> str:
-        return _("Difference between frozen and live aggregation")
+def _export_for_csv_aggr_treestate(
+    _row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> str | HTML:
+    raise CSVExportError
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_treestate", "aggr_hosts", "aggr_compiled_aggregation"]
 
-    @property
-    def painter_options(self) -> list[str]:
-        return ["aggr_expand", "aggr_onlyproblems", "aggr_treetype", "aggr_wrap"]
+def _export_for_json_aggr_treestate(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
 
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        frozen_info = row["aggr_compiled_aggregation"].frozen_info
-        if frozen_info is None:
-            return "", _("Aggregation not configured to be frozen")
 
-        return paint_aggregated_tree_state(
-            row, painter_options=self._painter_options, show_frozen_difference=True
-        )
+def make_aggr_treestate_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_treestate",
+        title=_l("Complete tree"),
+        short_title=_l("Tree"),
+        columns=["aggr_treestate", "aggr_hosts"],
+        painter_options=["aggr_expand", "aggr_onlyproblems", "aggr_treetype", "aggr_wrap"],
+        render=_render_aggr_treestate,
+        export_for_python=_export_for_python_aggr_treestate,
+        export_for_csv=_export_for_csv_aggr_treestate,
+        export_for_json=_export_for_json_aggr_treestate,
+    )
 
-    def export_for_python(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
 
-    def export_for_csv(self, row: Row, cell: Cell, user: LoggedInUser) -> str | HTML:
-        raise CSVExportError()
+def _render_aggr_treestate_frozen_diff(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    frozen_info = row["aggr_compiled_aggregation"].frozen_info
+    if frozen_info is None:
+        return "", _("Aggregation not configured to be frozen")
 
-    def export_for_json(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
+    return _paint_aggregated_tree_state(
+        row,
+        painter_options=context.painter_options,
+        escape_plugin_output=context.config.escape_plugin_output,
+        show_frozen_difference=True,
+    )
+
+
+def _export_for_python_aggr_treestate_frozen_diff(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
+
+
+def _export_for_csv_aggr_treestate_frozen_diff(
+    _row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> str | HTML:
+    raise CSVExportError
+
+
+def _export_for_json_aggr_treestate_frozen_diff(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
+
+
+def make_aggr_treestate_frozen_diff_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_treestate_frozen_diff",
+        title=_l("Difference between frozen and live aggregation"),
+        short_title=_l("Difference between frozen and live aggregation"),
+        columns=["aggr_treestate", "aggr_hosts", "aggr_compiled_aggregation"],
+        painter_options=[
+            "aggr_expand",
+            "aggr_onlydiff",
+            "aggr_onlyproblems",
+            "aggr_treetype",
+            "aggr_wrap",
+        ],
+        render=_render_aggr_treestate_frozen_diff,
+        export_for_python=_export_for_python_aggr_treestate_frozen_diff,
+        export_for_csv=_export_for_csv_aggr_treestate_frozen_diff,
+        export_for_json=_export_for_json_aggr_treestate_frozen_diff,
+    )
 
 
 @request_memoize()
@@ -890,55 +892,164 @@ def _get_cached_bi_manager() -> BIManager:
 
 
 def convert_tree_to_frozen_diff_tree(row: Row) -> tuple[Row, bool]:
-    reference_name = row["aggr_id"]
-    frozen_info = row["aggr_compiled_aggregation"].frozen_info
+    """The live aggregation, annotated with its differences to the frozen snapshot.
 
+    The states shown are the live ones: an aggregation function is a property of the
+    compiled rule, and the tree is built from whichever rules were computed, so the
+    live branch has to be the one that gets combined, computed and converted.
+    """
+    frozen_aggregation = row["aggr_compiled_aggregation"]
+    frozen_info = frozen_aggregation.frozen_info
     original_aggr_group = row["aggr_group"]
-    other_aggregation = frozen_info.based_on_aggregation_id
-    other_branch = frozen_info.based_on_branch_title
+
     bi_manager = _get_cached_bi_manager()
-    found_aggr = bi_manager.compiler.get_aggregation_by_name(reference_name)
-    if not found_aggr:
-        raise MKGeneralException("Unable to find source aggregation for diff tree")
-    bi_ref_aggregation, bi_ref_branch = found_aggr
+    _frozen_aggr, frozen_branch = bi_manager.get_aggregation_by_name(row["aggr_id"])
 
-    # Load other aggregation from disk
-    other_aggr = storage.AggregationStore(bi_fs.cache).get(other_aggregation)
+    # The compiler empties the live branches in memory once they are frozen, so the
+    # live aggregation has to come from the compilation cache on disk. A recompile
+    # between building this row and rendering it can take it away.
+    try:
+        live_aggr = storage.AggregationStore(get_default_site_filesystem().cache).get(
+            frozen_info.based_on_aggregation_id
+        )
+    except storage.AggregationNotFound:
+        # A recompile dropped the aggregation; there is no live tree to diff against.
+        return row, True
 
-    aggregations_are_equal = True
-    for bi_other_branch in other_aggr.branches:
-        if bi_other_branch.properties.title == other_branch:
-            aggregations_are_equal = combine_branches(bi_ref_branch, bi_other_branch)
+    live_branch = next(
+        (
+            branch
+            for branch in live_aggr.branches
+            if branch.properties.title == frozen_info.based_on_branch_title
+        ),
+        None,
+    )
+    if live_branch is None:
+        # The aggregation lost this branch since it was frozen.
+        return row, True
 
-    required_aggregations = [(bi_ref_aggregation, [bi_ref_branch])]
+    if _combine_branches(live_branch, frozen_branch):
+        # The caller discards the tree in this case, so do not pay for computing it.
+        return row, True
+
+    required_aggregations = [(live_aggr, [live_branch])]
     required_elements = bi_manager.computer.get_required_elements(required_aggregations)
     bi_manager.status_fetcher.update_states(required_elements)
     result = bi_manager.computer.compute_results(required_aggregations)
-    row = bi_ref_aggregation.convert_result_to_legacy_format(result[0][1][0])
+    row = live_aggr.convert_result_to_legacy_format(result[0][1][0])
     row["aggr_group"] = original_aggr_group
-    return row, aggregations_are_equal
+    # The lazy render URL carries this id back into a BIAggregationFilter, and the live
+    # aggregation has no branches in memory - only the frozen id resolves to a row.
+    row["aggr_tree"]["aggregation_id"] = frozen_aggregation.id
+    return row, False
 
 
-def combine_branches(reference_branch: BICompiledRule, other_branch: BICompiledRule) -> bool:
-    """Modifies the reference branch inline, returns true/false if the branches are equal"""
-    ref_idents = reference_branch.get_identifiers((), set())
-    other_idents = other_branch.get_identifiers((), set())
+NodeIdentifier = tuple[tuple[int | str, ...], ...]
 
-    ref_ids = {x.id: x.node_ref for x in ref_idents}
-    other_ids = {x.id: x.node_ref for x in other_idents}
+_DERIVED_NODE_KEYS: Final = frozenset({"nodes", "required_hosts"})
 
-    if set(ref_ids) == set(other_ids):
+
+def node_signature(node: ABCBICompiledNode) -> Mapping[str, object]:
+    """Everything a node is configured with, except its children."""
+    return {key: value for key, value in node.serialize().items() if key not in _DERIVED_NODE_KEYS}
+
+
+def changed_identifiers(
+    reference_ids: Mapping[NodeIdentifier, ABCBICompiledNode],
+    other_ids: Mapping[NodeIdentifier, ABCBICompiledNode],
+) -> set[NodeIdentifier]:
+    """Identifiers present in both trees whose node configuration differs."""
+    return {
+        ident
+        for ident in reference_ids.keys() & other_ids.keys()
+        if node_signature(reference_ids[ident]) != node_signature(other_ids[ident])
+    }
+
+
+# The hint is rendered next to a node title, so a single value must not be able to
+# push the whole tree off screen.
+_MAX_DETAIL_VALUE_LENGTH: Final = 40
+
+
+def _describe_value(value: object) -> str:
+    text = str(value)
+    return (
+        text if len(text) <= _MAX_DETAIL_VALUE_LENGTH else f"{text[:_MAX_DETAIL_VALUE_LENGTH]}..."
+    )
+
+
+def changed_node_details(live_node: ABCBICompiledNode, frozen_node: ABCBICompiledNode) -> str:
+    """What a reconfigured node was changed to, e.g. "aggregation function: best -> worst"."""
+
+    def entries(frozen_value: object, live_value: object, path: str) -> Iterator[str]:
+        if isinstance(frozen_value, dict) and isinstance(live_value, dict):
+            for key in sorted(frozen_value.keys() | live_value.keys()):
+                if frozen_value.get(key) != live_value.get(key):
+                    # "type" names the variant, it adds nothing to the path itself.
+                    yield from entries(
+                        frozen_value.get(key),
+                        live_value.get(key),
+                        path if key == "type" else f"{path} {key}".strip(),
+                    )
+            return
+        if frozen_value is None or live_value is None:
+            yield f"{path}: {'added' if frozen_value is None else 'removed'}"
+            return
+        if isinstance(frozen_value, dict) or isinstance(live_value, dict):
+            # A sub-configuration was replaced wholesale, spelling it out is unbounded.
+            yield f"{path}: replaced"
+            return
+        yield f"{path}: {_describe_value(frozen_value)} \u2192 {_describe_value(live_value)}"
+
+    def named_attributes(node: ABCBICompiledNode) -> dict[str, object]:
+        # Only the top level names a node attribute; below that the keys are verbatim
+        # configuration names and must not be reworded.
+        return {key.replace("_", " "): value for key, value in node_signature(node).items()}
+
+    return ", ".join(entries(named_attributes(frozen_node), named_attributes(live_node), ""))
+
+
+def branches_differ(reference_branch: BICompiledRule, other_branch: BICompiledRule) -> bool:
+    """Whether two branches differ in shape or configuration. Mutates neither."""
+    reference_ids = {x.id: x.node_ref for x in reference_branch.get_identifiers((), set())}
+    other_ids = {x.id: x.node_ref for x in other_branch.get_identifiers((), set())}
+    if set(reference_ids) != set(other_ids):
+        return True
+    return bool(changed_identifiers(reference_ids, other_ids))
+
+
+def _combine_branches(live_branch: BICompiledRule, frozen_branch: BICompiledRule) -> bool:
+    """Modifies the live branch inline, returns true/false if the branches are equal
+
+    Markers are set from the live branch's point of view, since that is the tree that
+    gets rendered: a node only the live side has is "new", one only the frozen side
+    has is "missing" and is grafted in so the deletion stays visible.
+    """
+    live_idents = live_branch.get_identifiers((), set())
+    frozen_idents = frozen_branch.get_identifiers((), set())
+
+    live_ids = {x.id: x.node_ref for x in live_idents}
+    frozen_ids = {x.id: x.node_ref for x in frozen_idents}
+
+    changed_ids = changed_identifiers(live_ids, frozen_ids)
+
+    if set(live_ids) == set(frozen_ids) and not changed_ids:
         return True
 
-    # Iterate over reference branch, mark missing elements
-    for missing_id in set(ref_ids) - set(other_ids):
-        # TODO: check if it wasn't shifted to another number
-        #    - detect sub-index where the missing part starts
-        #    - iterate available other_ident numbers for this sub-idx
-        #    - check for matches
-        #    will be implemented once the graphical representation is complete, easier to debug
-        #        html.debug("set missing", missing_id)
-        ref_ids[missing_id].set_frozen_marker(FrozenMarker("missing"))
+    affected_parent_ids: set[NodeIdentifier] = set()
+
+    def extract_and_update_affected_parents_ids(ident: NodeIdentifier) -> None:
+        # If a diff was detected in the following identifier:
+        #   - ((1, "Host heute"), (1, "Performance"), (1, "Memory"))
+        # Two parent ids would be extracted pointing to the grandparent and parent node:
+        #   - ((1, "Host heute"),)
+        #   - ((1, "Host heute"), (1, "Performance"))
+        affected_parent_ids.update(ident[: idx + 1] for idx in range(len(ident) - 1))
+
+    # Nodes the live aggregation gained since it was frozen; already in the tree.
+    for new_id in set(live_ids) - set(frozen_ids):
+        extract_and_update_affected_parents_ids(new_id)
+        live_ids[new_id].set_frozen_marker(FrozenMarker("new"))
 
     def common_prefix(
         check_tuple: tuple[int | str, ...], other_tuples: set[tuple[int | str, ...]]
@@ -949,81 +1060,115 @@ def combine_branches(reference_branch: BICompiledRule, other_branch: BICompiledR
             check_tuple = check_tuple[:-1]
         return None
 
-    mod_idents = reference_branch.get_identifiers((), set())
+    mod_idents = live_branch.get_identifiers((), set())
     mod_ids = {x.id: x.node_ref for x in mod_idents}
 
-    for new_id in set(other_ids) - set(ref_ids):
-        other_ids[new_id].set_frozen_marker(FrozenMarker("new"))
-        if new_id in mod_ids:
+    # Nodes the live aggregation lost; graft them in so the deletion stays visible.
+    for missing_id in set(frozen_ids) - set(live_ids):
+        # TODO: check if it wasn't shifted to another number
+        #    - detect sub-index where the missing part starts
+        #    - iterate available other_ident numbers for this sub-idx
+        #    - check for matches
+        #    will be implemented once the graphical representation is complete, easier to debug
+        #        html.debug("set missing", missing_id)
+        extract_and_update_affected_parents_ids(missing_id)
+        frozen_ids[missing_id].set_frozen_marker(FrozenMarker("missing"))
+        if missing_id in mod_ids:
             continue
-        prefix = common_prefix(new_id, set(ref_ids))
+        prefix = common_prefix(missing_id, set(live_ids))
 
-        insert_location = ref_ids[prefix]  # type: ignore[index]
-        nodes_to_insert = other_ids[new_id[: len(prefix) + 1]]  # type: ignore[arg-type]
+        insert_location = live_ids[prefix]  # type: ignore[index]
+        nodes_to_insert = frozen_ids[missing_id[: len(prefix) + 1]]  # type: ignore[arg-type]
         assert isinstance(insert_location, BICompiledRule)
         insert_location.nodes.append(nodes_to_insert)
-        mod_idents = reference_branch.get_identifiers((), set())
+        mod_idents = live_branch.get_identifiers((), set())
         mod_ids = {x.id: x.node_ref for x in mod_idents}
+
+    # Nodes present in both trees but reconfigured, e.g. a rule whose aggregation
+    # function was changed after the aggregation had been frozen.
+    for changed_id in changed_ids:
+        extract_and_update_affected_parents_ids(changed_id)
+        live_ids[changed_id].set_frozen_marker(
+            FrozenMarker(
+                "changed", changed_node_details(live_ids[changed_id], frozen_ids[changed_id])
+            )
+        )
+
+    # A node that was reconfigured keeps saying so - "look inside" is only useful for
+    # an ancestor that has nothing to report in its own right.
+    for pid in affected_parent_ids:
+        if ((ref := live_ids.get(pid)) or (ref := frozen_ids.get(pid))) and (
+            (marker := ref.frozen_marker) is None or marker.status != "changed"
+        ):
+            ref.set_frozen_marker(FrozenMarker("parent"))
 
     return False
 
 
-class PainterAggrTreestateBoxed(Painter):
-    @property
-    def ident(self) -> str:
-        return "aggr_treestate_boxed"
-
-    def title(self, cell: Cell) -> str:
-        return _("Aggregation: simplistic boxed layout")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Tree")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["aggr_treestate", "aggr_hosts"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_aggregated_tree_state(
-            row,
-            painter_options=self._painter_options,
-            force_renderer_cls=FoldableTreeRendererBoxes,
-        )
-
-    def export_for_python(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
-
-    def export_for_csv(self, row: Row, cell: Cell, user: LoggedInUser) -> str | HTML:
-        raise CSVExportError()
-
-    def export_for_json(self, row: Row, cell: Cell, user: LoggedInUser) -> dict:
-        return render_tree_json(row, user=user, request=self.request)
+def _render_aggr_treestate_boxed(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return _paint_aggregated_tree_state(
+        row,
+        painter_options=context.painter_options,
+        escape_plugin_output=context.config.escape_plugin_output,
+        force_renderer_cls=FoldableTreeRendererBoxes,
+    )
 
 
-def render_tree_json(
+def _export_for_python_aggr_treestate_boxed(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
+
+
+def _export_for_csv_aggr_treestate_boxed(
+    _row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> str | HTML:
+    raise CSVExportError
+
+
+def _export_for_json_aggr_treestate_boxed(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> dict:
+    return _render_tree_json(row, acting_user=acting_user, request=context.request)
+
+
+def make_aggr_treestate_boxed_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="aggr_treestate_boxed",
+        title=_l("Aggregation: simplistic boxed layout"),
+        short_title=_l("Tree"),
+        columns=["aggr_treestate", "aggr_hosts"],
+        render=_render_aggr_treestate_boxed,
+        export_for_python=_export_for_python_aggr_treestate_boxed,
+        export_for_csv=_export_for_csv_aggr_treestate_boxed,
+        export_for_json=_export_for_json_aggr_treestate_boxed,
+    )
+
+
+def _render_tree_json(
     row: typing.Mapping[str, typing.Any],
     *,
-    user: LoggedInUser,
+    acting_user: LoggedInUser,
     request: Request,
 ) -> dict[str, Any]:
     expansion_level = request.get_integer_input_mandatory("expansion_level", 999)
 
-    if expansion_level != user.bi_expansion_level:
+    if expansion_level != acting_user.bi_expansion_level:
         treestate: dict[str, Any] = {}
-        user.set_tree_states("bi", treestate)
-        if not isinstance(user, LoggedInSuperUser):
-            user.save_tree_states()
+        acting_user.set_tree_states("bi", treestate)
+        if not isinstance(acting_user, LoggedInSuperUser):
+            acting_user.save_tree_states()
 
     def render_node_json(
-        tree: BIAggrTreeState | BILeafTreeState, show_host: bool
+        tree: BIAggrTreeState | BILeafTreeState,
+        show_host: bool,  # noqa: ARG001
     ) -> dict[str, Any]:
         is_leaf = len(tree) == 3
         if is_leaf:
             service = tree[2].get("service")
-            if not service:
-                title = _("Host status")
-            else:
-                title = service
+            title = service if service else _("Host state")
         else:
             title = tree[2]["title"]
 
@@ -1050,7 +1195,7 @@ def render_tree_json(
             effective_state = tree[0]
 
         json_node["state"] = effective_state["state"]
-        json_node["output"] = compute_output_message(effective_state, tree[2])
+        json_node["output"] = _compute_output_message(effective_state, tree[2])
         return json_node
 
     def render_subtree_json(
@@ -1075,7 +1220,7 @@ def render_tree_json(
     return render_subtree_json(root_node, [root_node[2]["title"]], len(affected_hosts) > 1)
 
 
-def compute_output_message(effective_state, rule):
+def _compute_output_message(effective_state: dict[str, Any], rule: dict[str, Any]) -> str:
     output = []
     if effective_state["output"]:
         output.append(effective_state["output"])
@@ -1099,74 +1244,74 @@ PermissionFreezeAggregation = permission_registry.register(
 
 class CommandGroupAggregations(CommandGroup):
     @property
+    @override
     def ident(self) -> str:
         return "aggregations"
 
     @property
+    @override
     def title(self) -> str:
         return _("Aggregations")
 
     @property
+    @override
     def sort_index(self) -> int:
         return 10
 
 
-def command_freeze_aggregation_render(what: str) -> None:
+def _handle_command_freeze_aggregation_render(what: str) -> None:  # noqa: ARG001
     html.open_div(class_="group")
-    html.button(_button_name(), _("Freeze selected"), cssclass="hot")
+    html.button(_FREEZE_AGGREGATION_BUTTON_VARNAME, _("Freeze selected"), cssclass="hot")
     html.button("_cancel", _("Cancel"))
     html.close_div()
 
 
-def command_freeze_aggregation_affected(
-    len_action_rows: int, cmdtag: Literal["HOST", "SVC"]
+def _handle_command_freeze_aggregation_affected(
+    len_action_rows: int,
+    cmdtag: Literal["HOST", "SVC"],  # noqa: ARG001
 ) -> HTML:
     return HTML.without_escaping(
-        _("Affected %s: %s")
-        % (
-            ungettext(
+        _("Affected %(aggregations)s: %(count)s")
+        % {
+            "aggregations": ungettext(
                 "aggregation",
                 "aggregations",
                 len_action_rows,
             ),
-            len_action_rows,
-        )
+            "count": len_action_rows,
+        }
     )
 
 
-def _button_name() -> str:
-    return "_freeze_aggregations"
-
-
-def command_freeze_aggregation_action(
+def _handle_command_freeze_aggregation_action(
     command: Command,
     cmdtag: Literal["HOST", "SVC"],
-    spec: str,
+    spec: str,  # noqa: ARG001
     row: Row,
-    row_index: int,
+    row_index: int,  # noqa: ARG001
     action_rows: Rows,
 ) -> CommandActionResult:
-    if not request.has_var(_button_name()):
+    if not request.has_var(_FREEZE_AGGREGATION_BUTTON_VARNAME):
         return None
 
-    if (compiled_aggregation := row.get("aggr_compiled_aggregation")) is not None:
-        if frozen_info := compiled_aggregation.frozen_info:
-            frozen_path = storage.FrozenAggregationStore(bi_fs.var).get_branch_path(
-                aggregation_id=frozen_info.based_on_aggregation_id,
-                branch_title=compiled_aggregation.id,
-            )
-            return (
-                [str(frozen_path)],
-                command.confirm_dialog_options(cmdtag, row, action_rows),
-            )
+    if (compiled_aggregation := row.get("aggr_compiled_aggregation")) is not None and (
+        compiled_aggregation.frozen_info is not None
+    ):
+        frozen_path = storage.FrozenAggregationStore(
+            get_default_site_filesystem().var
+        ).get_branch_path_of(compiled_aggregation)
+        return (
+            Dummy(str(frozen_path)),
+            command.confirm_dialog_options(cmdtag, row, action_rows),
+        )
 
     return None
 
 
-def command_freeze_aggregation_executor(command: CommandSpec, site: SiteId | None) -> None:
+def _handle_command_freeze_aggregation_executor(command: CommandSpec, site: SiteId | None) -> None:  # noqa: ARG001
     """Function that is called to execute this action"""
-    assert isinstance(command, CommandSpecWithoutSite)
-    Path(command).unlink(missing_ok=True)
+    assert isinstance(command, Dummy)
+    Path(command.arg).unlink(missing_ok=True)
 
 
 CommandFreezeAggregation = Command(
@@ -1174,15 +1319,15 @@ CommandFreezeAggregation = Command(
     title=_l("Freeze aggregations"),
     confirm_title=_l("Freeze aggregation?"),
     confirm_button=_l("Freeze"),
-    icon_name="bi_freeze",
+    icon_name=DynamicIconName("bi_freeze"),
     is_shortcut=True,
     is_suggested=True,
     permission=PermissionFreezeAggregation,
     group=CommandGroupAggregations,
     tables=["aggr"],
     only_view="aggr_frozen_diff",
-    render=command_freeze_aggregation_render,
-    action=command_freeze_aggregation_action,
-    affected_output_cb=command_freeze_aggregation_affected,
-    executor=command_freeze_aggregation_executor,
+    render=_handle_command_freeze_aggregation_render,
+    action=_handle_command_freeze_aggregation_action,
+    affected_output_cb=_handle_command_freeze_aggregation_affected,
+    executor=_handle_command_freeze_aggregation_executor,
 )

@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, TextInput, Tuple
 
 
-def _parameter_valuespec_oracle_recovery_area():
+def _parameter_valuespec_oracle_recovery_area() -> Dictionary:
     return Dictionary(
         elements=[
             (

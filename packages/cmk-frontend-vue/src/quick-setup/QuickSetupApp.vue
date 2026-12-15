@@ -4,10 +4,9 @@ This file is part of Checkmk (https://checkmk.com). It is subject to the terms a
 conditions defined in the file COPYING, which is part of this source code package.
 -->
 <script setup lang="ts">
+import { useCmkErrorBoundary } from 'cmk-ui-library/components/CmkErrorBoundary'
+import CmkIcon from 'cmk-ui-library/components/CmkIcon'
 import { onBeforeMount, onUnmounted } from 'vue'
-
-import CmkIcon from '@/components/CmkIcon.vue'
-import { useErrorBoundary } from '@/components/useErrorBoundary'
 
 import QuickSetupAsync from './QuickSetupAsync.vue'
 import type { QuickSetupAppProps } from './types'
@@ -27,10 +26,10 @@ onUnmounted(() => {
   }
 })
 // eslint-disable-next-line @typescript-eslint/naming-convention
-const { ErrorBoundary } = useErrorBoundary()
+const { CmkErrorBoundary } = useCmkErrorBoundary()
 </script>
 <template>
-  <ErrorBoundary>
+  <CmkErrorBoundary>
     <!-- this seems okay, but it does not show a good error message !-->
     <Suspense>
       <QuickSetupAsync
@@ -38,14 +37,11 @@ const { ErrorBoundary } = useErrorBoundary()
         :toggle_enabled="toggle_enabled"
         :mode="mode"
         :object_id="object_id"
+        v-bind="search ? { search } : {}"
       />
       <template #fallback>
         <CmkIcon name="load-graph" size="xxlarge" />
       </template>
     </Suspense>
-  </ErrorBoundary>
+  </CmkErrorBoundary>
 </template>
-
-<style>
-@import url('./variables.css');
-</style>

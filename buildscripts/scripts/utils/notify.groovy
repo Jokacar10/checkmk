@@ -2,14 +2,14 @@
 
 /// file: notify.groovy
 
-def notify_maintainer_of_package(maintainers, package_name, build_url) {
+void notify_maintainer_of_package(maintainers, package_name, build_url) {
     try {
         mail(
             to: maintainers.join(","),  // TODO: Add the commmiter
             cc: maintainers.join(","),
             bcc: "",
-            from: "\"CI\" <${JENKINS_MAIL}>",
-            replyTo: "${TEAM_CI_MAIL}",
+            from: "\"CI\" <${env.JENKINS_MAIL}>",
+            replyTo: "${env.TEAM_CI_MAIL}",
             subject: "[${package_name} failed]",
             body: ("""
     |The following package has failed - check the console log here:
@@ -21,13 +21,14 @@ def notify_maintainer_of_package(maintainers, package_name, build_url) {
     }
 }
 
-def notify_error(error) {
+void notify_error(error) {
     // It seems the option "Allowed domains" is not working properly.
     // See: https://ci.lan.tribe29.com/configure
     // So ensure here we only notify internal addresses.
     def projectname = currentBuild.fullProjectName;
 
     def email_address_team_werks = ["benedikt.seidl@checkmk.com"];
+    def email_address_test_coverage = ["joerg.herbel@checkmk.com"];
 
     try {
         def isChangeValidation = projectname.contains("cv");
@@ -49,7 +50,7 @@ def notify_error(error) {
             /// include me for now to give me the chance to debug
             def List<String> notify_emails = [];
             // ugly workaround, split() only + unique() does not work
-            notify_emails.addAll(TEAM_CI_MAIL.replaceAll(',', ' ').split(' ').grep());
+            notify_emails.addAll(env.TEAM_CI_MAIL.replaceAll(',', ' ').split(' ').grep());
             currentBuild.changeSets.each { changeSet ->
                 def culprits_emails = changeSet.items.collect { e -> e.authorEmail };
                 print(
@@ -74,24 +75,28 @@ def notify_error(error) {
                 notify_emails += "aws-saas-checkmk-dev@checkmk.com";
             }
 
-            /// Inform nile devs if our extensions fail
-            if (projectname.contains("test-extension-compatibility")) {
-                notify_emails.addAll(TEAM_NILE_MAIL.split(","));
-            }
-
             /// Inform werk workers if something's wrong with the werk jobs
             if (projectname.startsWith("werks/")) {
                 notify_emails.addAll(email_address_team_werks);
             }
 
             /// Inform QA if something's wrong with those jobs
-            if (projectname.contains("test-plugins") || projectname.contains("test-update")) {
-                notify_emails.addAll(TEAM_QA_MAIL.replaceAll(',', ' ').split(' ').grep());
+            if (
+                projectname.contains("test-plugins")
+                || projectname.contains("test-system-plugins")
+                || projectname.contains("test-system-update")
+            ) {
+                notify_emails.addAll(env.TEAM_QA_MAIL.replaceAll(',', ' ').split(' ').grep());
+            }
+
+            /// Inform maintainers of the test coverage job
+            if (projectname.contains("create-coverage")) {
+                notify_emails.addAll(email_address_test_coverage);
             }
 
             /// fallback - for investigation
             /* groovylint-disable DuplicateListLiteral */
-            notify_emails = notify_emails ?: TEAM_CI_MAIL.split(",");
+            notify_emails = notify_emails ?: env.TEAM_CI_MAIL.split(",");
             /* groovylint-enable DuplicateListLiteral */
 
             print("|| error-reporting: notify_emails ${notify_emails}");
@@ -100,8 +105,8 @@ def notify_error(error) {
                 to: "${notify_emails.join(',')}",
                 cc: "", // the code owner maybe?
                 bcc: "",
-                from: "\"Greetings from CI\" <${JENKINS_MAIL}>",
-                replyTo: "${TEAM_CI_MAIL}",
+                from: "\"Greetings from CI\" <${env.JENKINS_MAIL}>",
+                replyTo: "${env.TEAM_CI_MAIL}",
                 subject: "Build failure in ${env.JOB_NAME}",
                 body: ("""
     |The following build failed:

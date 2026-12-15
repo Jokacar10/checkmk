@@ -4,12 +4,14 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 import json
+from typing import override
 
 from cmk.gui import sites
 from cmk.gui.config import Config
 from cmk.gui.htmllib.html import html
 from cmk.gui.http import request, response
 from cmk.gui.i18n import _
+from cmk.gui.pages import PageContext
 from cmk.gui.theme.current_theme import theme
 from cmk.gui.type_defs import RoleName
 
@@ -19,14 +21,17 @@ from ._helpers import snapin_width
 
 class Speedometer(SidebarSnapin):
     @staticmethod
+    @override
     def type_name() -> str:
         return "speedometer"
 
     @classmethod
+    @override
     def title(cls) -> str:
         return _("Service Speed-O-Meter")
 
     @classmethod
+    @override
     def description(cls) -> str:
         return _(
             "A gadget that shows your current service check rate in relation to "
@@ -35,24 +40,30 @@ class Speedometer(SidebarSnapin):
             "the rate that is desired."
         )
 
+    @override
     def show(self, config: Config) -> None:
         html.open_div(class_="speedometer")
-        html.img(theme.url("images/speedometer.svg"), id_="speedometerbg")
+        html.img(theme.detect_icon_path("speedometer", ""), id_="speedometerbg")
         html.canvas("", width=str(snapin_width), height="146", id_="speedometer")
         html.close_div()
 
-        html.javascript("cmk.sidebar.speedometer_show_speed(0, 0, 0);")
+        html.call_ts_function(
+            function_name="speedometer_show_speed",
+            arguments={"last_perc": 0, "program_start": 0, "scheduled_rate": 0},
+        )
 
     @classmethod
+    @override
     def allowed_roles(cls) -> list[RoleName]:
         return ["admin"]
 
+    @override
     def page_handlers(self) -> PageHandlers:
         return {
             "sidebar_ajax_speedometer": self._ajax_speedometer,
         }
 
-    def _ajax_speedometer(self, config: Config) -> None:
+    def _ajax_speedometer(self, ctx: PageContext) -> None:  # noqa: ARG002
         response.set_content_type("application/json")
         try:
             # Try to get values from last call in order to compute
@@ -92,16 +103,20 @@ class Speedometer(SidebarSnapin):
 
             percentage = 100.0 * current_rate / scheduled_rate
             title = _(
-                "Scheduled service check rate: %.1f/s, current rate: %.1f/s, that is "
-                "%.0f%% of the scheduled rate"
-            ) % (scheduled_rate, current_rate, percentage)
+                "Scheduled service check rate: %(scheduled_rate).1f/s, current rate: %(current_rate).1f/s, that is "
+                "%(percentage).0f%% of the scheduled rate"
+            ) % {
+                "scheduled_rate": scheduled_rate,
+                "current_rate": current_rate,
+                "percentage": percentage,
+            }
 
         except Exception as e:
             scheduled_rate = 0.0
             program_start = 0
             percentage = 0
             last_perc = 0.0
-            title = _("No performance data: %s") % e
+            title = _("No metrics: %(e)s") % {"e": e}
 
         response.set_data(
             json.dumps(

@@ -3,37 +3,32 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Callable, Mapping, Sequence
-from typing import TypedDict
 
-from cmk.ccc.hostaddress import HostName
+import time
+from collections.abc import Mapping, Sequence
+from functools import partial
+
 from cmk.ccc.site import SiteId
 from cmk.gui import sites
-from cmk.gui.hooks import request_memoize
-from cmk.gui.htmllib.html import html
-from cmk.gui.http import request
-from cmk.gui.i18n import _
+from cmk.gui.htmllib.generator import HTMLWriter
+from cmk.gui.i18n import _, _l
 from cmk.gui.logged_in import LoggedInUser
-from cmk.gui.painter.v0 import Cell, Painter
-from cmk.gui.painter_options import paint_age, PainterOption, PainterOptions
-from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import ColumnName, PainterParameters, Row
-from cmk.gui.utils.html import HTML
+from cmk.gui.painter import Cell, InternalPainter, PainterContext
+from cmk.gui.painter_options import paint_age, PainterOption
+from cmk.gui.theme import Theme
+from cmk.gui.type_defs import PainterParameters, Row
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.valuespec import Checkbox, Dictionary, FixedValue
 from cmk.gui.view_utils import CellSpec, CSVExportError
-from cmk.inventory.structured_data import (
-    ImmutableAttributes,
-    ImmutableDeltaTree,
-    ImmutableTree,
-    SDKey,
-    SDPath,
+from cmk.inventory.delta import ImmutableDeltaTree
+from cmk.inventory.serialization import (
     SDRawDeltaTree,
     SDRawTree,
-    SDValue,
     serialize_delta_tree,
     serialize_tree,
 )
+from cmk.inventory.trees import ImmutableAttributes, ImmutableTree, SDKey, SDPath, SDValue
+from cmk.web.utils.html import HTML
 
 from ._display_hints import (
     AttributeDisplayHint,
@@ -41,44 +36,100 @@ from ._display_hints import (
     inv_display_hints,
     NodeDisplayHint,
 )
-from ._tree_renderer import SDItem, TreeRenderer
+from ._tree_renderer import compute_cell_spec, SDItem, TreeRenderer
+
+SITES_OF_SAME_NAMED_HOSTS = "host_sites_of_same_named_hosts"
 
 
-@request_memoize()
-def _get_sites_with_same_named_hosts_cache() -> Mapping[HostName, Sequence[SiteId]]:
-    cache: dict[HostName, list[SiteId]] = {}
-    query_str = "GET hosts\nColumns: host_name\n"
+def _sites_of_host_names() -> Mapping[str, Sequence[SiteId]]:
+    sites_of_host_names: dict[str, list[SiteId]] = {}
     with sites.prepend_site():
-        for row in sites.live().query(query_str):
-            cache.setdefault(HostName(row[1]), []).append(SiteId(row[0]))
-    return cache
+        for site_id, host_name in sites.live().query("GET hosts\nColumns: host_name\n"):
+            sites_of_host_names.setdefault(host_name, []).append(SiteId(site_id))
+    return sites_of_host_names
 
 
-class MultipleInventoryTreesError(Exception):
-    pass
+def add_sites_of_same_named_hosts(rows: Sequence[Row]) -> Sequence[Row]:
+    sites_of_host_names = _sites_of_host_names()
+    return [
+        {**row, SITES_OF_SAME_NAMED_HOSTS: sites_of_host_names.get(row["host_name"], [])}
+        if "host_name" in row
+        else row
+        for row in rows
+    ]
 
 
-def _validate_inventory_tree_uniqueness(row: Row) -> None:
-    raw_hostname = row.get("host_name")
-    assert isinstance(raw_hostname, str)
+def _is_host_name_on_several_sites(row: Row) -> bool:
+    return len(row.get(SITES_OF_SAME_NAMED_HOSTS, [])) > 1
 
-    if (
-        len(
-            sites_with_same_named_hosts := _get_sites_with_same_named_hosts_cache().get(
-                HostName(raw_hostname), []
-            )
+
+def _multiple_trees_cell(row: Row) -> CellSpec | None:
+    if not _is_host_name_on_several_sites(row):
+        return None
+    return "", HTMLWriter.render_div(
+        _(
+            "Cannot display inventory tree of host '%(host_name)s': found this host on multiple sites: %(sites)s"
         )
-        > 1
-    ):
-        html.show_error(
-            _("Cannot display inventory tree of host '%s': Found this host on multiple sites: %s")
-            % (raw_hostname, ", ".join(sites_with_same_named_hosts))
-        )
-        raise MultipleInventoryTreesError()
+        % {"host_name": row["host_name"], "sites": ", ".join(row[SITES_OF_SAME_NAMED_HOSTS])},
+        class_="error",
+    )
+
+
+def _get_inventory_tree(row: Row) -> ImmutableTree:
+    return tree if isinstance(tree := row.get("host_inventory"), ImmutableTree) else ImmutableTree()
+
+
+def _get_delta_tree(row: Row) -> ImmutableDeltaTree:
+    return (
+        tree
+        if isinstance(tree := row.get("invhist_delta"), ImmutableDeltaTree)
+        else ImmutableDeltaTree()
+    )
+
+
+def _render_tree(
+    row: Row,
+    context: PainterContext,
+    tree: ImmutableTree | ImmutableDeltaTree,
+    tree_id: str = "",
+) -> CellSpec:
+    tree_renderer = TreeRenderer(
+        site_id=row["site"],
+        host_name=row["host_name"],
+        hints=inv_display_hints,
+        theme=context.theme,
+        request=context.request,
+        show_internal_tree_paths=context.painter_options.get("show_internal_tree_paths"),
+    )
+    with output_funnel.plugged():
+        tree_renderer.show(time.time(), tree, tree_id)
+        return "invtree", HTML.without_escaping(output_funnel.drain())
+
+
+def _refuse_csv_export(
+    _row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> str | HTML:
+    raise CSVExportError
+
+
+def _report_options() -> Dictionary:
+    return Dictionary(
+        title=_("Report options"),
+        elements=[
+            (
+                "use_short",
+                Checkbox(
+                    title=_("Use short title in reports header"),
+                    default_value=False,
+                ),
+            ),
+        ],
+        required_keys=["use_short"],
+    )
 
 
 class PainterOptionShowInternalTreePaths(PainterOption):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(
             ident="show_internal_tree_paths",
             valuespec=Checkbox(
@@ -88,143 +139,110 @@ class PainterOptionShowInternalTreePaths(PainterOption):
         )
 
 
-class PainterInventoryTree(Painter):
-    @property
-    def ident(self) -> str:
-        return "inventory_tree"
+def _compute_data_inventory_tree(
+    row: Row, _user: LoggedInUser, _context: PainterContext
+) -> ImmutableTree:
+    if _is_host_name_on_several_sites(row):
+        return ImmutableTree()
 
-    def title(self, cell):
-        return _("Inventory tree")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["host_inventory", "host_structured_status"]
-
-    @property
-    def painter_options(self):
-        return ["show_internal_tree_paths"]
-
-    @property
-    def load_inv(self):
-        return True
-
-    def _compute_data(self, row: Row, cell: Cell, user: LoggedInUser) -> ImmutableTree:
-        try:
-            _validate_inventory_tree_uniqueness(row)
-        except MultipleInventoryTreesError:
-            return ImmutableTree()
-
-        return row.get("host_inventory", ImmutableTree())
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        if not (tree := self._compute_data(row, cell, user)):
-            return "", ""
-
-        tree_renderer = TreeRenderer(
-            site_id=row["site"],
-            host_name=row["host_name"],
-            hints=inv_display_hints,
-            theme=theme,
-            request=self.request,
-            show_internal_tree_paths=self._painter_options.get("show_internal_tree_paths"),
-        )
-
-        with output_funnel.plugged():
-            tree_renderer.show(tree)
-            code = HTML.without_escaping(output_funnel.drain())
-
-        return "invtree", code
-
-    def export_for_python(self, row: Row, cell: Cell, user: LoggedInUser) -> SDRawTree:
-        return serialize_tree(self._compute_data(row, cell, user))
-
-    def export_for_csv(self, row: Row, cell: Cell, user: LoggedInUser) -> str | HTML:
-        raise CSVExportError()
-
-    def export_for_json(self, row: Row, cell: Cell, user: LoggedInUser) -> SDRawTree:
-        return serialize_tree(self._compute_data(row, cell, user))
+    return _get_inventory_tree(row)
 
 
-class PainterInvhistTime(Painter):
-    @property
-    def ident(self) -> str:
-        return "invhist_time"
+def _render_inventory_tree(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    if (error_cell := _multiple_trees_cell(row)) is not None:
+        return error_cell
+    if not (tree := _compute_data_inventory_tree(row, acting_user, context)):
+        return "", ""
 
-    def title(self, cell: Cell) -> str:
-        return _("Inventory date/time")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Date/time")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["invhist_time"]
-
-    @property
-    def painter_options(self) -> list[str]:
-        return ["ts_format", "ts_date"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return paint_age(
-            row["invhist_time"],
-            True,
-            60 * 10,
-            request=self.request,
-            painter_options=self._painter_options,
-        )
+    return _render_tree(row, context, tree)
 
 
-class PainterInvhistDelta(Painter):
-    @property
-    def ident(self) -> str:
-        return "invhist_delta"
+def _export_inventory_tree(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> SDRawTree:
+    return serialize_tree(_compute_data_inventory_tree(row, acting_user, context))
 
-    def title(self, cell: Cell) -> str:
-        return _("Inventory changes")
 
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["invhist_delta", "invhist_time"]
+def make_inventory_tree_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="inventory_tree",
+        title=_l("Inventory tree"),
+        columns=["host_inventory", "host_structured_status"],
+        painter_options=["show_internal_tree_paths"],
+        load_inv=True,
+        row_extender=add_sites_of_same_named_hosts,
+        render=_render_inventory_tree,
+        compute_data=_compute_data_inventory_tree,
+        export_for_python=_export_inventory_tree,
+        export_for_csv=_refuse_csv_export,
+        export_for_json=_export_inventory_tree,
+    )
 
-    @property
-    def painter_options(self):
-        return ["show_internal_tree_paths"]
 
-    def _compute_data(self, row: Row, cell: Cell, user: LoggedInUser) -> ImmutableDeltaTree:
-        try:
-            _validate_inventory_tree_uniqueness(row)
-        except MultipleInventoryTreesError:
-            return ImmutableDeltaTree()
+def _render_invhist_time(
+    row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    return paint_age(
+        row["invhist_time"],
+        True,
+        60 * 10,
+        request=context.request,
+        painter_options=context.painter_options,
+    )
 
-        return row.get("invhist_delta", ImmutableDeltaTree())
 
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        if not (tree := self._compute_data(row, cell, user)):
-            return "", ""
+def make_invhist_time_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="invhist_time",
+        title=_l("Inventory date/time"),
+        short_title=_l("Date/time"),
+        columns=["invhist_time"],
+        painter_options=["ts_format", "ts_date"],
+        render=_render_invhist_time,
+    )
 
-        tree_renderer = TreeRenderer(
-            site_id=row["site"],
-            host_name=row["host_name"],
-            hints=inv_display_hints,
-            theme=theme,
-            request=self.request,
-            show_internal_tree_paths=self._painter_options.get("show_internal_tree_paths"),
-        )
 
-        with output_funnel.plugged():
-            tree_renderer.show(tree, str(row["invhist_time"]))
-            code = HTML.without_escaping(output_funnel.drain())
+def _compute_data_invhist_delta(
+    row: Row, _user: LoggedInUser, _context: PainterContext
+) -> ImmutableDeltaTree:
+    if _is_host_name_on_several_sites(row):
+        return ImmutableDeltaTree()
 
-        return "invtree", code
+    return _get_delta_tree(row)
 
-    def export_for_python(self, row: Row, cell: Cell, user: LoggedInUser) -> SDRawDeltaTree:
-        return serialize_delta_tree(self._compute_data(row, cell, user))
 
-    def export_for_csv(self, row: Row, cell: Cell, user: LoggedInUser) -> str | HTML:
-        raise CSVExportError()
+def _render_invhist_delta(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    if (error_cell := _multiple_trees_cell(row)) is not None:
+        return error_cell
+    if not (tree := _compute_data_invhist_delta(row, acting_user, context)):
+        return "", ""
 
-    def export_for_json(self, row: Row, cell: Cell, user: LoggedInUser) -> SDRawDeltaTree:
-        return serialize_delta_tree(self._compute_data(row, cell, user))
+    return _render_tree(row, context, tree, str(row["invhist_time"]))
+
+
+def _export_invhist_delta(
+    row: Row, _cell: Cell, acting_user: LoggedInUser, context: PainterContext
+) -> SDRawDeltaTree:
+    return serialize_delta_tree(_compute_data_invhist_delta(row, acting_user, context))
+
+
+def make_invhist_delta_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="invhist_delta",
+        title=_l("Inventory changes"),
+        columns=["invhist_delta", "invhist_time"],
+        painter_options=["show_internal_tree_paths"],
+        row_extender=add_sites_of_same_named_hosts,
+        render=_render_invhist_delta,
+        compute_data=_compute_data_invhist_delta,
+        export_for_python=_export_invhist_delta,
+        export_for_csv=_refuse_csv_export,
+        export_for_json=_export_invhist_delta,
+    )
 
 
 def _paint_invhist_count(row: Row, what: str) -> CellSpec:
@@ -234,86 +252,58 @@ def _paint_invhist_count(row: Row, what: str) -> CellSpec:
     return "narrow number unused", "0"
 
 
-class PainterInvhistRemoved(Painter):
-    @property
-    def ident(self) -> str:
-        return "invhist_removed"
-
-    def title(self, cell: Cell) -> str:
-        return _("Removed entries")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Removed")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["invhist_removed"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_invhist_count(row, "removed")
+def _render_invhist_removed(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_invhist_count(row, "removed")
 
 
-class PainterInvhistNew(Painter):
-    @property
-    def ident(self) -> str:
-        return "invhist_new"
-
-    def title(self, cell: Cell) -> str:
-        return _("New entries")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("New")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["invhist_new"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_invhist_count(row, "new")
+def make_invhist_removed_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="invhist_removed",
+        title=_l("Removed entries"),
+        short_title=_l("Removed"),
+        columns=["invhist_removed"],
+        render=_render_invhist_removed,
+    )
 
 
-class PainterInvhistChanged(Painter):
-    @property
-    def ident(self) -> str:
-        return "invhist_changed"
-
-    def title(self, cell: Cell) -> str:
-        return _("Changed entries")
-
-    def short_title(self, cell: Cell) -> str:
-        return _("Changed")
-
-    @property
-    def columns(self) -> Sequence[ColumnName]:
-        return ["invhist_changed"]
-
-    def render(self, row: Row, cell: Cell, user: LoggedInUser) -> CellSpec:
-        return _paint_invhist_count(row, "changed")
+def _render_invhist_new(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_invhist_count(row, "new")
 
 
-class AttributePainterFromHint(TypedDict):
-    name: str
-    title: str
-    short: str
-    tooltip_title: str
-    columns: Sequence[str]
-    options: Sequence[str]
-    params: Dictionary
-    printable: bool
-    load_inv: bool
-    sorter: str
-    paint: Callable[[Row], CellSpec]
-    export_for_python: Callable[[Row, Cell], SDValue]
-    export_for_csv: Callable[[Row, Cell], str | HTML]
-    export_for_json: Callable[[Row, Cell], SDValue]
+def make_invhist_new_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="invhist_new",
+        title=_l("New entries"),
+        short_title=_l("New"),
+        columns=["invhist_new"],
+        render=_render_invhist_new,
+    )
+
+
+def _render_invhist_changed(
+    row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> CellSpec:
+    return _paint_invhist_count(row, "changed")
+
+
+def make_invhist_changed_painter() -> InternalPainter:
+    return InternalPainter(
+        ident="invhist_changed",
+        title=_l("Changed entries"),
+        short_title=_l("Changed"),
+        columns=["invhist_changed"],
+        render=_render_invhist_changed,
+    )
 
 
 def _get_attributes(row: Row, path: SDPath) -> ImmutableAttributes | None:
-    try:
-        _validate_inventory_tree_uniqueness(row)
-    except MultipleInventoryTreesError:
+    if _is_host_name_on_several_sites(row):
         return None
-    return row.get("host_inventory", ImmutableTree()).get_tree(path).attributes
+    return _get_inventory_tree(row).get_tree(path).attributes
 
 
 def _compute_attribute_painter_data(row: Row, path: SDPath, key: SDKey) -> SDValue:
@@ -323,198 +313,202 @@ def _compute_attribute_painter_data(row: Row, path: SDPath, key: SDKey) -> SDVal
 
 
 def _paint_host_inventory_attribute(
-    row: Row, path: SDPath, key: SDKey, hint: AttributeDisplayHint
+    row: Row, path: SDPath, key: SDKey, hint: AttributeDisplayHint, theme: Theme
 ) -> CellSpec:
     if (attributes := _get_attributes(row, path)) is None:
         return "", ""
-    alignment_class, _coloring_class, rendered_value = SDItem(
-        key=key,
-        title=hint.title,
-        value=attributes.pairs.get(key),
-        retention_interval=attributes.retentions.get(key),
-        paint_function=hint.paint_function,
-        icon_path_svc_problems=theme.detect_icon_path("svc_problems", "icon_"),
-    ).compute_cell_spec()
-    return alignment_class, rendered_value
+    return compute_cell_spec(
+        SDItem(
+            key=key,
+            title=hint.title,
+            value=attributes.pairs.get(key),
+            retention_interval=attributes.retentions.get(key),
+            paint_function=hint.paint_function,
+            icon_path_svc_problems=theme.detect_icon_path("svc_problems", "icon_"),
+        ).compute_td_spec(time.time()),
+        text_align="",
+    )
 
 
-def attribute_painter_from_hint(
+def _render_inventory_attribute(
+    path: SDPath,
+    key: SDKey,
+    hint: AttributeDisplayHint,
+    row: Row,
+    _cell: Cell,
+    _user: LoggedInUser,
+    context: PainterContext,
+) -> CellSpec:
+    if (error_cell := _multiple_trees_cell(row)) is not None:
+        return error_cell
+    return _paint_host_inventory_attribute(row, path, key, hint, context.theme)
+
+
+def _export_inventory_attribute(
+    path: SDPath, key: SDKey, row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> SDValue:
+    return _compute_attribute_painter_data(row, path, key)
+
+
+def _export_inventory_attribute_for_csv(
+    path: SDPath, key: SDKey, row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> str:
+    return "" if (data := _compute_attribute_painter_data(row, path, key)) is None else str(data)
+
+
+def _group_by_inventory_attribute(
+    path: SDPath,
+    key: SDKey,
+    hint: AttributeDisplayHint,
+    row: Row,
+    _cell: Cell,
+    context: PainterContext,
+) -> str | None:
+    painted = _paint_host_inventory_attribute(row, path, key, hint, context.theme)[1]
+    return str(painted) if isinstance(painted, str | HTML) else None
+
+
+def make_inventory_attribute_painter(
     path: SDPath, key: SDKey, hint: AttributeDisplayHint
-) -> AttributePainterFromHint:
-    return AttributePainterFromHint(
-        name=hint.name,
+) -> InternalPainter:
+    return InternalPainter(
+        ident=hint.name,
         title=hint.long_inventory_title,
         # The short titles (used in column headers) may overlap for different painters, e.g.:
         # - BIOS > Version
         # - Firmware > Version
         # We want to keep column titles short, yet, to make up for overlapping we show the
         # long_title in the column title tooltips
-        short=hint.short_title,
+        short_title=hint.short_title,
         tooltip_title=hint.long_title,
         columns=["host_inventory", "host_structured_status"],
-        options=["show_internal_tree_paths"],
-        params=Dictionary(
-            title=_("Report options"),
-            elements=[
-                (
-                    "use_short",
-                    Checkbox(
-                        title=_("Use short title in reports header"),
-                        default_value=False,
-                    ),
-                ),
-            ],
-            required_keys=["use_short"],
-        ),
-        printable=True,
-        load_inv=True,
         sorter=hint.name,
-        paint=lambda row: _paint_host_inventory_attribute(row, path, key, hint),
-        export_for_python=lambda row, cell: _compute_attribute_painter_data(row, path, key),
-        export_for_csv=lambda row, cell: (
-            "" if (data := _compute_attribute_painter_data(row, path, key)) is None else str(data)
-        ),
-        export_for_json=lambda row, cell: _compute_attribute_painter_data(row, path, key),
+        printable=True,
+        painter_options=["show_internal_tree_paths"],
+        load_inv=True,
+        row_extender=add_sites_of_same_named_hosts,
+        parameters=_report_options(),
+        group_by=partial(_group_by_inventory_attribute, path, key, hint),
+        render=partial(_render_inventory_attribute, path, key, hint),
+        export_for_python=partial(_export_inventory_attribute, path, key),
+        export_for_csv=partial(_export_inventory_attribute_for_csv, path, key),
+        export_for_json=partial(_export_inventory_attribute, path, key),
     )
 
 
-class ColumnPainterFromHint(TypedDict):
-    name: str
-    title: str
-    short: str
-    tooltip_title: str
-    columns: Sequence[str]
-    params: FixedValue
-    sorter: str
-    paint: Callable[[Row], CellSpec]
-    export_for_python: Callable[[Row, Cell], SDValue]
-    export_for_csv: Callable[[Row, Cell], str | HTML]
-    export_for_json: Callable[[Row, Cell], SDValue]
-
-
-def _paint_host_inventory_column(row: Row, hint: ColumnDisplayHintOfView) -> CellSpec:
+def _paint_host_inventory_column(row: Row, hint: ColumnDisplayHintOfView, theme: Theme) -> CellSpec:
     if hint.name not in row:
         return "", ""
-    alignment_class, _coloring_class, rendered_value = SDItem(
-        key=SDKey(hint.name),
-        title=hint.title,
-        value=row[hint.name],
-        retention_interval=row.get("_".join([hint.name, "retention_interval"])),
-        paint_function=hint.paint_function,
-        icon_path_svc_problems=theme.detect_icon_path("svc_problems", "icon_"),
-    ).compute_cell_spec()
-    return alignment_class, rendered_value
+    return compute_cell_spec(
+        SDItem(
+            key=SDKey(hint.name),
+            title=hint.title,
+            value=row[hint.name],
+            retention_interval=row.get(f"{hint.name}_retention_interval"),
+            paint_function=hint.paint_function,
+            icon_path_svc_problems=theme.detect_icon_path("svc_problems", "icon_"),
+        ).compute_td_spec(time.time()),
+        text_align="",
+    )
 
 
-def column_painter_from_hint(hint: ColumnDisplayHintOfView) -> ColumnPainterFromHint:
-    return ColumnPainterFromHint(
-        name=hint.name,
+def _render_inventory_column(
+    hint: ColumnDisplayHintOfView,
+    row: Row,
+    _cell: Cell,
+    _user: LoggedInUser,
+    context: PainterContext,
+) -> CellSpec:
+    return _paint_host_inventory_column(row, hint, context.theme)
+
+
+def _export_inventory_column(
+    hint: ColumnDisplayHintOfView,
+    row: Row,
+    _cell: Cell,
+    _user: LoggedInUser,
+    _context: PainterContext,
+) -> object:
+    return row.get(hint.name)
+
+
+def _export_inventory_column_for_csv(
+    hint: ColumnDisplayHintOfView,
+    row: Row,
+    _cell: Cell,
+    _user: LoggedInUser,
+    _context: PainterContext,
+) -> str:
+    return "" if (data := row.get(hint.name)) is None else str(data)
+
+
+def make_inventory_column_painter(hint: ColumnDisplayHintOfView) -> InternalPainter:
+    return InternalPainter(
+        ident=hint.name,
         title=hint.long_inventory_title,
         # The short titles (used in column headers) may overlap for different painters, e.g.:
         # - BIOS > Version
         # - Firmware > Version
         # We want to keep column titles short, yet, to make up for overlapping we show the
         # long_title in the column title tooltips
-        short=hint.short_title,
+        short_title=hint.short_title,
         tooltip_title=hint.long_title,
         columns=[hint.name],
-        # See views/painter/v0/base.py::Cell.painter_parameters
+        sorter=hint.name,
+        printable=True,
+        load_inv=False,
+        # See painter/base.py::Cell.painter_parameters
         # We have to add a dummy value here such that the painter_parameters are not None and
         # the "real" parameters, ie. _painter_params, are used.
-        params=FixedValue(PainterParameters(), totext=""),
-        sorter=hint.name,
-        paint=lambda row: _paint_host_inventory_column(row, hint),
-        export_for_python=lambda row, cell: row.get(hint.name),
-        export_for_csv=lambda row, cell: (
-            "" if (data := row.get(hint.name)) is None else str(data)
-        ),
-        export_for_json=lambda row, cell: row.get(hint.name),
+        parameters=FixedValue(PainterParameters(), totext=""),
+        render=partial(_render_inventory_column, hint),
+        export_for_python=partial(_export_inventory_column, hint),
+        export_for_csv=partial(_export_inventory_column_for_csv, hint),
+        export_for_json=partial(_export_inventory_column, hint),
     )
-
-
-class NodePainterFromHint(TypedDict):
-    name: str
-    title: str
-    short: str
-    columns: Sequence[str]
-    options: Sequence[str]
-    params: Dictionary
-    printable: bool
-    load_inv: bool
-    sorter: str
-    paint: Callable[[Row], CellSpec]
-    export_for_python: Callable[[Row, Cell], SDRawTree]
-    export_for_csv: Callable[[Row, Cell], str | HTML]
-    export_for_json: Callable[[Row, Cell], SDRawTree]
 
 
 def _compute_node_painter_data(row: Row, path: SDPath) -> ImmutableTree:
-    try:
-        _validate_inventory_tree_uniqueness(row)
-    except MultipleInventoryTreesError:
+    if _is_host_name_on_several_sites(row):
         return ImmutableTree()
 
-    return row.get("host_inventory", ImmutableTree()).get_tree(path)
+    return _get_inventory_tree(row).get_tree(path)
 
 
-def _paint_host_inventory_tree(row: Row, path: SDPath, painter_options: PainterOptions) -> CellSpec:
+def _render_inventory_node(
+    path: SDPath, row: Row, _cell: Cell, _user: LoggedInUser, context: PainterContext
+) -> CellSpec:
+    if (error_cell := _multiple_trees_cell(row)) is not None:
+        return error_cell
     if not (tree := _compute_node_painter_data(row, path)):
         return "", ""
 
-    tree_renderer = TreeRenderer(
-        site_id=row["site"],
-        host_name=row["host_name"],
-        hints=inv_display_hints,
-        theme=theme,
-        request=request,
-        show_internal_tree_paths=painter_options.get("show_internal_tree_paths"),
-    )
-
-    with output_funnel.plugged():
-        tree_renderer.show(tree)
-        code = HTML.without_escaping(output_funnel.drain())
-
-    return "invtree", code
+    return _render_tree(row, context, tree)
 
 
-def _export_node_for_csv() -> str | HTML:
-    raise CSVExportError()
+def _export_inventory_node(
+    path: SDPath, row: Row, _cell: Cell, _user: LoggedInUser, _context: PainterContext
+) -> object:
+    return serialize_tree(_compute_node_painter_data(row, path))
 
 
-def node_painter_from_hint(
-    hint: NodeDisplayHint, painter_options: PainterOptions
-) -> NodePainterFromHint:
-    return NodePainterFromHint(
-        name=hint.name,
+def make_inventory_node_painter(hint: NodeDisplayHint) -> InternalPainter:
+    return InternalPainter(
+        ident=hint.name,
         title=hint.long_inventory_title,
-        short=hint.short_title,
+        short_title=hint.short_title,
+        tooltip_title=hint.long_inventory_title,
         columns=["host_inventory", "host_structured_status"],
-        options=["show_internal_tree_paths"],
-        params=Dictionary(
-            title=_("Report options"),
-            elements=[
-                (
-                    "use_short",
-                    Checkbox(
-                        title=_("Use short title in reports header"),
-                        default_value=False,
-                    ),
-                ),
-            ],
-            required_keys=["use_short"],
-        ),
         # Only attributes can be shown in reports. There is currently no way to render trees.
         # The HTML code would simply be stripped by the default rendering mechanism which does
         # not look good for the HW/SW Inventory tree
         printable=False,
+        painter_options=["show_internal_tree_paths"],
         load_inv=True,
-        sorter=hint.name,
-        paint=lambda row: _paint_host_inventory_tree(row, hint.path, painter_options),
-        export_for_python=lambda row, cell: (
-            serialize_tree(_compute_node_painter_data(row, hint.path))
-        ),
-        export_for_csv=lambda row, cell: _export_node_for_csv(),
-        export_for_json=lambda row, cell: serialize_tree(
-            _compute_node_painter_data(row, hint.path)
-        ),
+        row_extender=add_sites_of_same_named_hosts,
+        parameters=_report_options(),
+        render=partial(_render_inventory_node, hint.path),
+        export_for_python=partial(_export_inventory_node, hint.path),
+        export_for_csv=_refuse_csv_export,
+        export_for_json=partial(_export_inventory_node, hint.path),
     )

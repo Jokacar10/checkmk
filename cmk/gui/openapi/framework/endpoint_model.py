@@ -2,24 +2,44 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import dataclasses
 import inspect
+import types
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
-from typing import Annotated, cast, get_args, get_origin, Literal, Self, TypeAliasType, TypedDict
+from http import HTTPStatus
+from typing import (
+    Annotated,
+    cast,
+    get_args,
+    get_origin,
+    Literal,
+    Self,
+    TypeAliasType,
+    TypedDict,
+    TypeForm,
+)
 
 from pydantic import BaseModel, ConfigDict, ValidationError, with_config
 
 from cmk import trace
 from cmk.gui.openapi.restful_objects.validators import RequestDataValidator
+from cmk.gui.openapi.utils import RestAPIRequestDataValidationException
+from cmk.gui.utils.dataclasses import DataclassInstance
 
 from .._type_adapter import get_cached_type_adapter
 from ._context import ApiContext
-from ._types import DataclassInstance, HeaderParam, PathParam, QueryParam, RawRequestData
-from ._utils import iter_dataclass_fields
+from ._types import HeaderParam, PathParam, QueryParam, RawRequestData
+from ._utils import get_resolved_origin, iter_dataclass_fields, resolve_type
 from .content_types import convert_request_body
 from .model import api_field
+from .model.omitted import drop_omitted_union_errors
 from .model.response import ApiResponse, TypedResponse
+from .model.validation_context import RequestValidationContext
 
 type ApiInputModel[T: type[DataclassInstance]] = T
 """Dataclass with optional fields: body, path, query, headers
@@ -50,13 +70,13 @@ class Parameters:
     headers: dict[str, Parameter] = dataclasses.field(default_factory=dict)
 
 
-def _request_body_type(signature: inspect.Signature) -> type | None:
-    if "body" not in signature.parameters:
+def _request_body_type(signature: inspect.Signature) -> TypeForm[object] | None:
+    if (body := signature.parameters.get("body")) is None:
         return None
-    return signature.parameters["body"].annotation
+    return body.annotation
 
 
-def _return_type(signature: inspect.Signature) -> type | None:
+def _return_type(signature: inspect.Signature) -> TypeForm[object] | None:
     if signature.return_annotation is inspect.Signature.empty:
         raise ValueError("Missing return type annotation")
     annotation = signature.return_annotation
@@ -89,8 +109,8 @@ class ParameterInfo:
 
 
 def _collect_sources(type_: type) -> Sequence[SourceAnnotation]:
-    if isinstance(type_, TypeAliasType):
-        if type_.__type_params__:
+    if isinstance(type_, TypeAliasType):  # type: ignore[unreachable]
+        if type_.__type_params__:  # type: ignore[unreachable]
             # TypeAliasType with type parameters, we cannot handle this case
             raise ValueError(f"Unsupported TypeAliasType with type parameters: {type_}")
         return _collect_sources(type_.__value__)
@@ -190,10 +210,9 @@ def _make_parameter_model(
         )
         for name, parameter in parameters.items()
     ]
-    cls = dataclasses.make_dataclass(
+    return dataclasses.make_dataclass(
         class_name, fields=fields, bases=bases, frozen=True, slots=True
     )
-    return cls
 
 
 @with_config(ConfigDict(extra="forbid"))
@@ -208,7 +227,30 @@ class _IgnoreExtra:
     """Empty dataclass that includes `extra="ignore"` in the pydantic config."""
 
 
-def _build_input_model(parameters: Parameters, request_body_type: type | None) -> ApiInputModel:
+def _configure_extra_forbid(tp: TypeForm[object]) -> None:
+    """Set extra="forbid" on a BaseModel/dataclass type, and on every member of a union.
+
+    Unwraps Annotated and TypeAliasType. A parameterized generic model is configured on its
+    origin class, so the setting applies to every parameterization of that model.
+    """
+    stripped = resolve_type(tp)
+    if isinstance(stripped, types.UnionType):
+        for member in get_args(stripped):
+            _configure_extra_forbid(member)
+        return
+
+    origin = get_resolved_origin(stripped)
+    if issubclass(origin, BaseModel):
+        origin.model_config.setdefault("extra", "forbid")
+    elif dataclasses.is_dataclass(origin):
+        config = getattr(origin, "__pydantic_config__", ConfigDict())
+        config.setdefault("extra", "forbid")
+        origin.__pydantic_config__ = config  # type: ignore[attr-defined]
+
+
+def _build_input_model(
+    parameters: Parameters, request_body_type: TypeForm[object] | None
+) -> ApiInputModel:
     """Build the input model for the endpoint.
 
     This model will be used to validate the request data and extract the parameters for the handler.
@@ -218,12 +260,7 @@ def _build_input_model(parameters: Parameters, request_body_type: type | None) -
     Other fields will also be ignored.
     """
     if request_body_type is not None:
-        if isinstance(request_body_type, BaseModel):
-            request_body_type.model_config.setdefault("extra", "forbid")
-        else:
-            config = getattr(request_body_type, "__pydantic_config__", ConfigDict())
-            config.setdefault("extra", "forbid")
-            request_body_type.__pydantic_config__ = config  # type: ignore[attr-defined]
+        _configure_extra_forbid(request_body_type)
         body_type = request_body_type
     else:
         body_type = None
@@ -283,8 +320,8 @@ class EndpointModel[**P, T]:
         signature: inspect.Signature,
         parameters: Parameters,
         input_model: ApiInputModel,
-        request_body_type: type | None,
-        response_body_type: type[T] | None,
+        request_body_type: TypeForm[object] | None,
+        response_body_type: TypeForm[object] | None,
         uses_api_context: bool,
     ) -> None:
         self._signature = signature
@@ -297,7 +334,7 @@ class EndpointModel[**P, T]:
     @classmethod
     @lru_cache(maxsize=64)  # keep in sync with get_cached_type_adapter
     @tracer.instrument("build_endpoint_model")
-    def build(cls, handler: Callable[P, T]) -> Self:
+    def build(cls, handler: Callable[P, T]) -> Self:  # type: ignore[misc]
         """Build the endpoint model from the handler function."""
         signature = inspect.signature(handler, eval_str=True)
         annotated_parameters = SignatureParametersProcessor.extract_annotated_parameters(signature)
@@ -371,7 +408,14 @@ class EndpointModel[**P, T]:
         a pydantic ValidationError exception will be raised.
         """
         if self.request_body_type is not None and content_type and request_data["body"]:
-            body = convert_request_body(self.request_body_type, content_type, request_data["body"])
+            try:
+                body = convert_request_body(
+                    self.request_body_type, content_type, request_data["body"]
+                )
+            except ValueError as exc:
+                raise RestAPIRequestDataValidationException(
+                    title="Failed to decode request body", detail=str(exc)
+                ) from exc
         else:
             # we don't set it to None, so that we get the pydantic validation error
             body = request_data["body"] or None
@@ -386,7 +430,9 @@ class EndpointModel[**P, T]:
         # validate the input model
         # TypeAdapter performance: once per request
         input_type_adapter = get_cached_type_adapter(self._input_model)
-        input_data = input_type_adapter.validate_python(prepared_data, strict=False)
+        input_data = input_type_adapter.validate_python(
+            prepared_data, strict=False, context=RequestValidationContext(api_context)
+        )
 
         # unwrap the parameters
         # we CANNOT use dataclasses.asdict or similar here, as we might accidentally change the
@@ -422,13 +468,25 @@ class EndpointModel[**P, T]:
         try:
             return self._validate_request_parameters(request_data, content_type, api_context)
         except ValidationError as e:
-            status_code: Literal[400, 404] = 404 if self._contains_path_parameter_errors(e) else 400
-            RequestDataValidator.raise_formatted_pydantic_error(e, status_code=status_code)
+            status_code: Literal[HTTPStatus.BAD_REQUEST, HTTPStatus.NOT_FOUND] = (
+                HTTPStatus.NOT_FOUND
+                if self._contains_path_parameter_errors(e)
+                else HTTPStatus.BAD_REQUEST
+            )
+            # the context may contain the actual exception, which is usually not serializable
+            # the msg contains the exception details, which is hopefully enough to understand
+            # the issue
+            raise RequestDataValidator.format_error_details(
+                drop_omitted_union_errors(e.errors(include_context=False)),
+                status_code=status_code,
+            ) from e
 
-    def get_annotation(self, field: Literal["body", "path", "query", "headers"], /) -> type | None:
+    def get_annotation(
+        self, field: Literal["body", "path", "query", "headers"], /
+    ) -> TypeForm[object] | None:
         for field_instance in dataclasses.fields(self._input_model):
             if field_instance.name == field:
-                # this will be `Annotated`, but there is no way to type that
-                return cast(type, field_instance.type)
+                # cast: _build_input_model passes type forms, not strings, to make_dataclass.
+                return cast("TypeForm[object]", field_instance.type)
 
         return None

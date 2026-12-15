@@ -3,6 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="no-untyped-def"
+
+import contextlib
 import os
 import platform
 import re
@@ -15,8 +19,8 @@ from .local import local_test, run_subprocess, test_dir, user_dir
 
 # ugly hacks to get to know the make_ini_config param and utf encoding in use:
 class Globals:
-    config_param_in_use = None
-    utf_encoding = None
+    config_param_in_use: str | None = None
+    utf_encoding: str | None = None
     section = "logfiles"
     alone = True
     testlog1 = os.path.join(test_dir, "test1.log")
@@ -154,11 +158,9 @@ def fixture_expected_output_with_statefile():
 @pytest.fixture
 def no_statefile():
     if platform.system() == "Windows":
-        try:
+        # logstate.txt may not exist if this is the first test to be run
+        with contextlib.suppress(OSError):
             os.unlink(os.path.join(user_dir, "state", "logstate.txt"))
-        except OSError:
-            # logstate.txt may not exist if this is the first test to be run
-            pass
     yield
 
 
@@ -176,7 +178,7 @@ def with_statefile():
     yield
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def verify_logstate():
     yield
     if platform.system() == "Windows":
@@ -215,7 +217,7 @@ def verify_logstate():
             )
 
 
-@pytest.fixture(params=["utf-8", "utf-16"], autouse=True)
+@pytest.fixture(params=["utf-8", "utf-16"])
 def manage_logfiles(request):
     Globals.utf_encoding = request.param
     if platform.system() == "Windows":
@@ -229,17 +231,23 @@ def manage_logfiles(request):
             os.unlink(log)
 
 
-@pytest.mark.usefixtures("no_statefile")
-def test_section_logfiles__new_file(
-    request, testconfig_glob, expected_output_no_statefile, actual_output, testfile
+@pytest.mark.usefixtures("manage_logfiles", "verify_logstate", "no_statefile", "testconfig_glob")
+def test_section_logfiles__new_file(  # type: ignore[misc]
+    request,
+    expected_output_no_statefile,
+    actual_output,
+    testfile,
 ):
     # request.node.name gives test name
     local_test(expected_output_no_statefile, actual_output, testfile, request.node.name)
 
 
-@pytest.mark.usefixtures("with_statefile")
-def test_section_logfiles__new_entries_in_log(
-    request, testconfig_glob, expected_output_with_statefile, actual_output, testfile
+@pytest.mark.usefixtures("manage_logfiles", "verify_logstate", "with_statefile", "testconfig_glob")
+def test_section_logfiles__new_entries_in_log(  # type: ignore[misc]
+    request,
+    expected_output_with_statefile,
+    actual_output,
+    testfile,
 ):
     # request.node.name gives test name
     local_test(expected_output_with_statefile, actual_output, testfile, request.node.name)

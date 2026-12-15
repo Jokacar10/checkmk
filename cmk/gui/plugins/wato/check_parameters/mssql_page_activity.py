@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Tuple
 
 
-def _parameter_valuespec_mssql_page_activity():
+def _parameter_valuespec_mssql_page_activity() -> Dictionary:
     return Dictionary(
         title=_("Page Activity Levels"),
         elements=[
@@ -58,6 +58,6 @@ rulespec_registry.register(
         item_spec=mssql_item_spec_instance_tablespace,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_page_activity,
-        title=lambda: _("MSSQL Page Activity"),
+        title=lambda: _("MSSQL page activity"),
     )
 )

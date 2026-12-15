@@ -13,14 +13,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Age, Dictionary, Tuple
 
 
-def _parameter_valuespec_mssql_counters_ple():
+def _parameter_valuespec_mssql_counters_ple() -> Dictionary:
     return Dictionary(
         help=_("This check monitors MSSQL page life expectancies."),
         elements=[
             (
                 "mssql_min_page_life_expectancy",
                 Tuple(
-                    title=_("Minimum Page Life Expectancy"),
+                    title=_("Minimum page life expectancy"),
                     elements=[
                         Age(title=_("Warning below")),
                         Age(title=_("Critical below")),
@@ -38,6 +38,6 @@ rulespec_registry.register(
         item_spec=mssql_item_spec_instance_tablespace,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_mssql_counters_ple,
-        title=lambda: _("MSSQL Page Life Expectancy"),
+        title=lambda: _("MSSQL page life expectancy"),
     )
 )

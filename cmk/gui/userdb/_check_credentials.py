@@ -6,63 +6,110 @@
 import traceback
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Literal
+from pathlib import Path
 
 import cmk.ccc.version as cmk_version
 import cmk.utils.paths
 from cmk.ccc.user import UserId
 from cmk.crypto.password import Password
-from cmk.gui.config import active_config
 from cmk.gui.customer import customer_api
-from cmk.gui.exceptions import MKInternalError, MKUserError
+from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.html import html
+from cmk.gui.http import request
 from cmk.gui.i18n import _
 from cmk.gui.log import logger as gui_logger
 from cmk.gui.type_defs import UserSpec
+from cmk.gui.user_connection_config_types import UserConnectionConfig
+from cmk.gui.utils import roles
 from cmk.gui.utils.htpasswd import Htpasswd
 from cmk.gui.utils.security_log_events import UserManagementEvent
-from cmk.utils.log.security_event import log_security_event
+from cmk.utils.security_event import log_security_event
 
 from ._connections import active_connections, get_connection
+from ._connector import CredentialFailure
+from ._login_timeout import LoginTimeoutStore
 from ._user_attribute import UserAttribute
 from ._user_spec import new_user_template
-from .store import load_user, load_users, save_users
+from .store import load_cached_profile, load_user, load_users, save_users
 
 auth_logger = gui_logger.getChild("auth")
+
+
+def _connection_id_of_user(user_id: UserId) -> str | None:
+    if not Path.exists(cmk.utils.paths.profile_dir / user_id):
+        return None
+
+    user = load_cached_profile(user_id)
+    if user is None:
+        return None
+    return user.get("connector")
 
 
 def check_credentials(
     username: UserId,
     password: Password,
     user_attributes: Sequence[tuple[str, UserAttribute]],
+    user_connections: Sequence[UserConnectionConfig],
     now: datetime,
     default_user_profile: UserSpec,
-) -> UserId | Literal[False]:
+    *,
+    time_based_lock_out_enabled: bool,
+    pprint_value: bool,
+    debug: bool,
+) -> UserId | CredentialFailure:
     """Verify the credentials given by a user using all auth connections"""
-    for connection_id, connection in active_connections(active_config.user_connections):
-        # None        -> User unknown, means continue with other connectors
-        # '<user_id>' -> success
-        # False       -> failed
-        result = connection.check_credentials(
+    if (
+        # Timeout is checked before lockout to prevent username enum as we timeout both real and fake users.
+        time_based_lock_out_enabled
+        and not roles.is_automation_user(username)
+        and (timeout := LoginTimeoutStore().timeout_status(username, request.remote_ip, now))
+    ):
+        timeout_triggered = (
+            CredentialFailure.USER_TIMED_OUT
+            if timeout.user_timed_out
+            else CredentialFailure.IP_TIMED_OUT
+        )
+        auth_logger.debug(
+            "User '%(user_id)s' is not allowed to login: %(reason)s",
+            {"user_id": username, "reason": timeout_triggered.value},
+        )
+        return timeout_triggered
+
+    user_attribute_connector = _connection_id_of_user(username)
+
+    connections = sorted(
+        active_connections(user_connections),
+        key=lambda x: x[0] != user_attribute_connector,
+    )
+    for connection_id, connection in connections:
+        #     UserId                -> Login succeeded
+        #     CredentialFailure     -> Reason for login failure.
+        #     None                  -> Move onto next connector
+        result: object = connection.check_credentials(
             username,
             password,
             user_attributes,
-            active_config.user_connections,
+            user_connections,
             default_user_profile,
         )
-
-        if result is False:
-            return False
 
         if result is None:
             continue
 
-        user_id: UserId = result
-        if not isinstance(user_id, str):
-            raise MKInternalError(
-                _("The username returned by the %s connector is not of type string (%r).")
-                % (connection_id, user_id)
+        if isinstance(result, CredentialFailure):
+            return result
+
+        if result is False:
+            return CredentialFailure.INVALID_CREDENTIALS
+
+        try:
+            user_id = UserId.parse(result)
+        except ValueError:
+            auth_logger.warning(
+                "The %(connection_id)s connector returned %(result)r instead of a user ID",
+                {"connection_id": connection_id, "result": result},
             )
+            return CredentialFailure.INVALID_CREDENTIALS
 
         # Check whether or not the user exists (and maybe create it)
         #
@@ -72,33 +119,49 @@ def check_credentials(
         #
         # In this situation a user account with the "default profile" should be created
         _create_non_existing_user(
-            connection_id, user_id, user_attributes, now, default_user_profile
+            connection_id,
+            user_id,
+            user_attributes,
+            user_connections,
+            now,
+            default_user_profile,
+            pprint_value=pprint_value,
+            debug=debug,
         )
 
         user_spec = load_user(user_id)
         if not is_customer_user_allowed_to_login(user_id, user_spec):
-            # A CME not assigned with the current sites customer
-            # is not allowed to login
-            auth_logger.debug("User '%s' is not allowed to login: Invalid customer" % user_id)
-            return False
+            # A user not assigned with the current sites customer is not allowed to login
+            auth_logger.debug(
+                "User '%(user_id)s' is not allowed to login: Invalid customer",
+                {"user_id": user_id},
+            )
+            return CredentialFailure.INVALID_CUSTOMER
 
-        # Now, after successfull login (and optional user account creation), check whether or
+        # Now, after successful login (and optional user account creation), check whether or
         # not the user is locked.
         if user_locked(user_id, user_spec):
-            auth_logger.debug("User '%s' is not allowed to login: Account locked" % user_id)
-            return False  # The account is locked
+            auth_logger.debug(
+                "User '%(user_id)s' is not allowed to login: Account locked",
+                {"user_id": user_id},
+            )
+            return CredentialFailure.USER_LOCKED
 
         return user_id
 
-    return False
+    return CredentialFailure.UNKNOWN_USER
 
 
 def _create_non_existing_user(
     connection_id: str,
     username: UserId,
     user_attributes: Sequence[tuple[str, UserAttribute]],
+    user_connections: Sequence[UserConnectionConfig],
     now: datetime,
     default_user_profile: UserSpec,
+    *,
+    pprint_value: bool,
+    debug: bool,
 ) -> None:
     # Since user_exists also looks into the htpasswd and treats all users that can be found there as
     # "existing users", we don't care about partially known users here and don't create them ad-hoc.
@@ -114,17 +177,21 @@ def _create_non_existing_user(
     save_users(
         users,
         user_attributes,
-        active_config.user_connections,
+        user_connections,
         now=now,
-        pprint_value=active_config.wato_pprint_config,
+        pprint_value=pprint_value,
         call_users_saved_hook=True,
+        changed_users=[username],
     )
 
     # Call the sync function for this new user
     connection = get_connection(connection_id)
     try:
         if connection is None:
-            raise MKUserError(None, _("Invalid user connection: %s") % connection_id)
+            raise MKUserError(
+                None,
+                _("Invalid user connection: %(connection_id)s") % {"connection_id": connection_id},
+            )
 
         log_security_event(
             UserManagementEvent(
@@ -145,7 +212,7 @@ def _create_non_existing_user(
             default_user_profile=default_user_profile,
         )
     except Exception as e:
-        _show_exception(connection_id, _("Error during sync"), e, debug=active_config.debug)
+        _show_exception(connection_id, _("Error during sync"), e, debug=debug)
 
 
 # This function is called very often during regular page loads so it has to be efficient
@@ -166,8 +233,8 @@ def user_exists_according_to_profile(username: UserId) -> bool:
     return base_path.joinpath("transids.mk").exists() or base_path.joinpath("serial.mk").exists()
 
 
-def is_customer_user_allowed_to_login(user_id: UserId, user_spec: UserSpec) -> bool:
-    if cmk_version.edition(cmk.utils.paths.omd_root) is not cmk_version.Edition.CME:
+def is_customer_user_allowed_to_login(user_id: UserId, user_spec: UserSpec) -> bool:  # noqa: ARG001
+    if cmk_version.edition(cmk.utils.paths.omd_root) is not cmk_version.Edition.ULTIMATEMT:
         return True
 
     if customer_api().is_global(user_spec.get("customer")):
@@ -183,5 +250,5 @@ def _show_exception(connection_id: str, title: str, e: Exception, debug: bool = 
     )
 
 
-def user_locked(user_id: UserId, user_spec: UserSpec) -> bool:
-    return user_spec["locked"]
+def user_locked(user_id: UserId, user_spec: UserSpec) -> bool:  # noqa: ARG001
+    return user_spec.get("locked", False)

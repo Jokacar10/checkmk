@@ -3,17 +3,27 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Protocol
 
 import pytest
 
 import cmk.ccc.resulttype as result
 from cmk.agent_based.v1 import Attributes, TableRow
-from cmk.base.modes.check_mk import _get_save_tree_actions, _SaveTreeActions
+from cmk.base.inventory import (
+    execute_active_check_inventory,
+    execute_active_check_inventory_of_cluster,
+)
 from cmk.ccc.cpu_tracking import Snapshot
-from cmk.ccc.hostaddress import HostAddress, HostName
-from cmk.checkengine.checkresults import ActiveCheckResult
+from cmk.ccc.exceptions import MKTimeout
+from cmk.ccc.hostaddress import Cluster, HostName
+from cmk.checkengine.auto_queue import AutoQueue
+from cmk.checkengine.discovery import DiscoverySettings
+from cmk.checkengine.fetcher_abc import FetchResult
+from cmk.checkengine.helper_interface import AgentRawData, FetcherType, SourceInfo, SourceType
 from cmk.checkengine.inventory import (
     _check_fetched_data_or_trees,
     _create_trees_from_inventory_plugin_items,
@@ -24,13 +34,30 @@ from cmk.checkengine.inventory import (
     ItemsOfInventoryPlugin,
 )
 from cmk.checkengine.parser import HostSections
-from cmk.checkengine.plugins import ParsedSectionName, SectionName
+from cmk.checkengine.plugins import (
+    InventoryPlugin,
+    InventoryPluginName,
+    ParsedSectionName,
+    SectionName,
+)
 from cmk.checkengine.sectionparser import SectionPlugin
-from cmk.helper_interface import AgentRawData, FetcherType, SourceInfo, SourceType
-from cmk.inventory.structured_data import (
-    _MutableAttributes,
-    _serialize_retention_interval,
+from cmk.checkengine.snmplib import SNMPRawData
+from cmk.checkengine.specs.checkresults import ActiveCheckResult
+from cmk.discover_plugins import PluginLocation
+from cmk.inventory.config import (
+    InvHostLabelsConfig,
+    InvHostLabelsConfigAttribute,
+    InvHostLabelsConfigCaseConversion,
+    InvHostLabelsLabeling,
+    InvHostLabelsSource,
+)
+from cmk.inventory.host_labels import InventorizedHostLabelsStore
+from cmk.inventory.paths import InventoryPaths
+from cmk.inventory.serialization import (
     deserialize_tree,
+    serialize_tree,
+)
+from cmk.inventory.trees import (
     ImmutableAttributes,
     ImmutableTable,
     ImmutableTree,
@@ -39,10 +66,20 @@ from cmk.inventory.structured_data import (
     SDKey,
     SDNodeName,
     SDRowIdent,
-    serialize_tree,
 )
-from cmk.snmplib import SNMPRawData
+from cmk.ruleset_matcher.labels import DiscoveredHostLabelsStore, HostLabel
 from cmk.utils.everythingtype import EVERYTHING
+
+
+def _raw_retention_interval(
+    interval: RetentionInterval,
+) -> tuple[int, int, int, Literal["previous", "current"]]:
+    return (
+        interval.cached_at,
+        interval.cache_interval,
+        interval.retention_interval,
+        interval.source,
+    )
 
 
 def _make_immutable_tree(tree: MutableTree) -> ImmutableTree:
@@ -348,7 +385,7 @@ def test__inventorize_real_host_only_intervals(
                 "foo2": "bar2",
             },
             "Retentions": {
-                k: _serialize_retention_interval(v) for k, v in attrs_expected_retentions.items()
+                k: _raw_retention_interval(v) for k, v in attrs_expected_retentions.items()
             },
         }
     else:
@@ -362,10 +399,10 @@ def test__inventorize_real_host_only_intervals(
 
     if table_expected_retentions:
         table_retentions = {
-            "Retentions": {
-                i: {k: _serialize_retention_interval(v) for k, v in ri.items()}
+            "Retentions": [
+                (list(i), {k: _raw_retention_interval(v) for k, v in ri.items()})
                 for i, ri in table_expected_retentions.items()
-            }
+            ]
         }
     else:
         table_retentions = {}
@@ -559,7 +596,7 @@ def test__inventorize_real_host_raw_cache_info_and_only_intervals(
                 "foo2": "bar2",
             },
             "Retentions": {
-                k: _serialize_retention_interval(v) for k, v in attrs_expected_retentions.items()
+                k: _raw_retention_interval(v) for k, v in attrs_expected_retentions.items()
             },
         }
     else:
@@ -573,10 +610,10 @@ def test__inventorize_real_host_raw_cache_info_and_only_intervals(
 
     if table_expected_retentions:
         table_retentions = {
-            "Retentions": {
-                i: {k: _serialize_retention_interval(v) for k, v in ri.items()}
+            "Retentions": [
+                (list(i), {k: _raw_retention_interval(v) for k, v in ri.items()})
                 for i, ri in table_expected_retentions.items()
-            }
+            ]
         }
     else:
         table_retentions = {}
@@ -667,7 +704,7 @@ def _make_tree_or_items(
                             "Attributes": {
                                 "Pairs": {"old": "Key", "keys": "Previous Keys"},
                                 "Retentions": {
-                                    k: _serialize_retention_interval(v)
+                                    k: _raw_retention_interval(v)
                                     for k, v in previous_attributes_retentions.items()
                                 },
                             },
@@ -692,7 +729,7 @@ def _make_tree_or_items(
                                     },
                                 ],
                                 "Retentions": {
-                                    i: {k: _serialize_retention_interval(v) for k, v in ri.items()}
+                                    i: {k: _raw_retention_interval(v) for k, v in ri.items()}
                                     for i, ri in previous_table_retentions.items()
                                 },
                             },
@@ -776,7 +813,7 @@ def _make_tree_or_items(
         )[0],
     ],
 )
-def test__inventorize_real_host_no_items(
+def test__inventorize_real_host_no_items(  # type: ignore[misc]
     raw_intervals: list,
     previous_node: ImmutableTree,
 ) -> None:
@@ -1223,29 +1260,8 @@ def test_updater_merge_tables_outdated(
     ],
 )
 def test_inventorize_host(failed_state: int | None, expected: int) -> None:
-    def fetcher(
-        host_name: HostName, *, ip_address: HostAddress | None
-    ) -> Sequence[tuple[SourceInfo, result.Result[AgentRawData, Exception], Snapshot]]:
-        return [
-            (
-                SourceInfo(hostname, None, "ident", FetcherType.TCP, SourceType.HOST),
-                result.Error(Exception()),
-                Snapshot.null(),
-            ),
-            (
-                SourceInfo(hostname, None, "ident", FetcherType.TCP, SourceType.HOST),
-                result.OK(AgentRawData(b"<<<data>>>")),
-                Snapshot.null(),
-            ),
-        ]
-
     def parser(
-        fetched: Iterable[
-            tuple[
-                SourceInfo,
-                result.Result[AgentRawData | SNMPRawData, Exception],
-            ]
-        ],
+        fetched: Iterable[FetchResult],
     ) -> Sequence[tuple[SourceInfo, result.Result[HostSections, Exception]]]:
         def parse(
             header: AgentRawData | SNMPRawData,
@@ -1256,39 +1272,54 @@ def test_inventorize_host(failed_state: int | None, expected: int) -> None:
 
         return [
             (
-                source_info,
+                f.source,
                 (
-                    result.Error(res.error)
-                    if res.is_error()
-                    else res.map(lambda ok: HostSections(parse(ok)))
+                    result.Error(f.raw_data.error)
+                    if f.raw_data.is_error()
+                    else f.raw_data.map(lambda ok: HostSections(parse(ok)))
                 ),
             )
-            for source_info, res in fetched
+            for f in fetched
         ]
 
     hostname = HostName("my-host")
 
     check_results = inventorize_host(
         hostname,
-        fetcher=fetcher,
+        omd_root=Path(""),
+        fetched=[
+            FetchResult(
+                SourceInfo(hostname, None, "ident", FetcherType.TCP, SourceType.HOST),
+                result.Error(Exception()),
+                Snapshot.null(),
+                None,
+            ),
+            FetchResult(
+                SourceInfo(hostname, None, "ident", FetcherType.TCP, SourceType.HOST),
+                result.OK(AgentRawData(b"<<<data>>>")),
+                Snapshot.null(),
+                None,
+            ),
+        ],
         parser=parser,
-        summarizer=lambda *args, **kwargs: [],
-        inventory_parameters=lambda *args, **kw: {},
+        summarizer=lambda *args, **kwargs: [],  # noqa: ARG005
+        inventory_parameters=lambda *args, **kw: {},  # noqa: ARG005
         section_plugins={
             SectionName("data"): SectionPlugin(
                 supersedes=set(),
-                parse_function=lambda *args, **kw: object,
+                parse_function=lambda *args, **kw: object,  # noqa: ARG005
                 parsed_section_name=ParsedSectionName("data"),
             )
         },
-        section_error_handling=lambda *args, **kw: "error",
+        section_error_handling=lambda *args, **kw: "error",  # noqa: ARG005
         inventory_plugins={},
         run_plugin_names=EVERYTHING,
         parameters=HWSWInventoryParameters.from_raw(
-            {} if failed_state is None else {"inv-fail-status": failed_state}
+            {} if failed_state is None else {"fail_status": failed_state}
         ),
         raw_intervals_from_config=(),
         previous_tree=ImmutableTree(),
+        debug=True,
     ).check_results
 
     check_result = ActiveCheckResult.from_subresults(*check_results)
@@ -1300,18 +1331,19 @@ def test_inventorize_host_with_no_data_nor_files() -> None:
     hostname = HostName("my-host")
     check_results = inventorize_host(
         hostname,
-        # no data!
-        fetcher=lambda *args, **kwargs: [],
-        parser=lambda *args, **kwargs: [],
-        summarizer=lambda *args, **kwargs: [],
-        inventory_parameters=lambda *args, **kw: {},
+        omd_root=Path(""),
+        fetched=[],
+        parser=lambda *args, **kwargs: [],  # noqa: ARG005
+        summarizer=lambda *args, **kwargs: [],  # noqa: ARG005
+        inventory_parameters=lambda *args, **kw: {},  # noqa: ARG005
         section_plugins={},
-        section_error_handling=lambda *args, **kw: "error",
+        section_error_handling=lambda *args, **kw: "error",  # noqa: ARG005
         inventory_plugins={},
         run_plugin_names=EVERYTHING,
         parameters=HWSWInventoryParameters.from_raw({}),
         raw_intervals_from_config=(),
         previous_tree=ImmutableTree(),
+        debug=True,
     ).check_results
 
     check_result = ActiveCheckResult.from_subresults(*check_results)
@@ -1407,81 +1439,6 @@ def test__check_fetched_data_or_trees_only_cluster_property(
     )
 
 
-@pytest.mark.parametrize(
-    "previous_tree, inventory_tree, expected_save_tree_actions",
-    [
-        (
-            deserialize_tree(
-                {
-                    "Attributes": {"Pairs": {"key": "old value"}},
-                    "Table": {},
-                    "Nodes": {},
-                }
-            ),
-            # No further impact, may not be realistic here
-            MutableTree(),
-            _SaveTreeActions(do_archive=True, do_save=False),
-        ),
-        (
-            ImmutableTree(),
-            MutableTree(attributes=_MutableAttributes(pairs={SDKey("key"): "value"})),
-            _SaveTreeActions(do_archive=False, do_save=True),
-        ),
-        (
-            deserialize_tree(
-                {
-                    "Attributes": {"Pairs": {"key": "old value"}},
-                    "Table": {},
-                    "Nodes": {},
-                }
-            ),
-            MutableTree(attributes=_MutableAttributes(pairs={SDKey("key"): "new value"})),
-            _SaveTreeActions(do_archive=True, do_save=True),
-        ),
-        (
-            deserialize_tree(
-                {
-                    "Attributes": {"Pairs": {"key": "old value"}},
-                    "Table": {},
-                    "Nodes": {},
-                }
-            ),
-            MutableTree(
-                attributes=_MutableAttributes(
-                    pairs={SDKey("key"): "new value"},
-                    update_results=["Update result"],
-                ),
-            ),
-            _SaveTreeActions(do_archive=True, do_save=True),
-        ),
-        (
-            deserialize_tree({"Attributes": {"Pairs": {"key": "value"}}, "Table": {}, "Nodes": {}}),
-            MutableTree(attributes=_MutableAttributes(pairs={SDKey("key"): "value"})),
-            _SaveTreeActions(do_archive=False, do_save=False),
-        ),
-        (
-            deserialize_tree({"Attributes": {"Pairs": {"key": "value"}}, "Table": {}, "Nodes": {}}),
-            MutableTree(
-                attributes=_MutableAttributes(
-                    pairs={SDKey("key"): "value"},
-                    update_results=["Update result"],
-                ),
-            ),
-            _SaveTreeActions(do_archive=False, do_save=True),
-        ),
-    ],
-)
-def test_save_tree_actions(
-    previous_tree: ImmutableTree,
-    inventory_tree: MutableTree,
-    expected_save_tree_actions: _SaveTreeActions,
-) -> None:
-    assert (
-        _get_save_tree_actions(previous_tree=previous_tree, inventory_tree=inventory_tree)
-        == expected_save_tree_actions
-    )
-
-
 def test_add_rows_with_different_key_columns() -> None:
     trees = _create_trees_from_inventory_plugin_items(
         [
@@ -1539,3 +1496,220 @@ def test_add_rows_with_different_key_columns() -> None:
         {"another-ident": "Another ident 3", "ident": "Ident 3", "key": "Key 3"},
     ]:
         assert row in rows
+
+
+def _parse_product(
+    fetched: Iterable[FetchResult],
+) -> Sequence[tuple[SourceInfo, result.Result[HostSections, Exception]]]:
+    return [
+        (f.source, f.raw_data.map(lambda ok: HostSections({SectionName("data"): ok})))
+        for f in fetched
+    ]
+
+
+_PRODUCT_INV_HOST_LABELS_CONFIG = InvHostLabelsConfig(
+    source=InvHostLabelsSource(
+        path="hardware.system",
+        attributes=[
+            InvHostLabelsConfigAttribute(
+                label_name="product",
+                key_match="product",
+                value_match=("use_value", None),
+            )
+        ],
+        columns=[],
+    ),
+    labeling=InvHostLabelsLabeling(
+        label_prefix="cmk/inventory",
+        case_conversion=InvHostLabelsConfigCaseConversion(
+            label="no_conversion", value="no_conversion"
+        ),
+    ),
+)
+
+
+def _rediscovery(*, update_host_labels: bool) -> DiscoverySettings:
+    return DiscoverySettings(
+        update_host_labels=update_host_labels,
+        add_new_services=False,
+        remove_vanished_services=False,
+        update_changed_service_labels=False,
+        update_changed_service_parameters=False,
+    )
+
+
+class _InventoryFunction(Protocol):
+    def __call__(self, **kwargs: object) -> Iterable[Attributes | TableRow]: ...
+
+
+def _execute_active_check_inventory(
+    host_name: HostName,
+    tmp_path: Path,
+    *,
+    raw_data: result.Result[AgentRawData, Exception] = result.OK(AgentRawData(b"<<<data>>>")),
+    inv_host_labels_configs: Sequence[InvHostLabelsConfig] = (_PRODUCT_INV_HOST_LABELS_CONFIG,),
+    rediscovery: DiscoverySettings = _rediscovery(update_host_labels=False),
+    inventorize: _InventoryFunction = lambda **_kw: [
+        Attributes(path=["hardware", "system"], inventory_attributes={"product": "foo"})
+    ],
+    debug: bool = True,
+) -> Sequence[ActiveCheckResult]:
+    return execute_active_check_inventory(
+        host_name,
+        omd_root=tmp_path,
+        fetched=[
+            FetchResult(
+                SourceInfo(host_name, None, "ident", FetcherType.TCP, SourceType.HOST),
+                raw_data,
+                Snapshot.null(),
+                None,
+            )
+        ],
+        parser=_parse_product,
+        summarizer=lambda *args, **kwargs: [],  # noqa: ARG005
+        section_plugins={
+            SectionName("data"): SectionPlugin(
+                supersedes=set(),
+                parse_function=lambda *args, **kw: object,  # noqa: ARG005
+                parsed_section_name=ParsedSectionName("data"),
+            )
+        },
+        inventory_plugins={
+            InventoryPluginName("test_inv"): InventoryPlugin(
+                name=InventoryPluginName("test_inv"),
+                sections=[ParsedSectionName("data")],
+                function=inventorize,
+                ruleset_name=None,
+                defaults={},
+                location=PluginLocation("test", "test_inv"),
+            )
+        },
+        inventory_parameters=lambda *args, **kw: {},  # noqa: ARG005
+        parameters=HWSWInventoryParameters.from_raw({}),
+        raw_intervals_from_config=(),
+        inv_host_labels_configs=inv_host_labels_configs,
+        rediscovery=rediscovery,
+        inventorized_host_labels_dir=tmp_path / "inventorized_host_labels",
+        discovered_host_labels_dir=tmp_path / "discovered_host_labels",
+        autodiscovery_dir=tmp_path / "autodiscovery",
+        debug=debug,
+    )
+
+
+def _label_results(results: Sequence[ActiveCheckResult]) -> Sequence[tuple[int, str]]:
+    return [(r.state, r.summary) for r in results if "host label" in r.summary]
+
+
+def test_execute_active_check_inventory_stores_inventorized_host_labels(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+
+    _execute_active_check_inventory(host_name, tmp_path)
+
+    assert InventorizedHostLabelsStore(host_name, tmp_path / "inventorized_host_labels").load() == {
+        "cmk/inventory/product": "foo"
+    }
+
+
+def test_execute_active_check_inventory_keeps_labels_when_processing_fails(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+    store = InventorizedHostLabelsStore(host_name, tmp_path / "inventorized_host_labels")
+    store.save({"cmk/inventory/product": "bar"})
+
+    _execute_active_check_inventory(host_name, tmp_path, raw_data=result.Error(Exception()))
+
+    assert store.load() == {"cmk/inventory/product": "bar"}
+
+
+def test_execute_active_check_inventory_keeps_the_mark_when_its_time_is_up(
+    tmp_path: Path,
+) -> None:
+    """The host stays marked for the next run of cmk --inventorize-marked-hosts"""
+    host_name = HostName("my-host")
+    marked_hosts = AutoQueue(InventoryPaths(tmp_path).auto_dir)
+    marked_hosts.add(host_name)
+
+    def run_out_of_time(**_kw: object) -> Iterable[Attributes]:
+        raise MKTimeout("the time of the job is up")
+
+    with pytest.raises(MKTimeout):
+        _execute_active_check_inventory(
+            host_name, tmp_path, inventorize=run_out_of_time, debug=False
+        )
+
+    assert list(marked_hosts) == [host_name]
+
+
+def test_execute_active_check_inventory_reports_labels_not_accepted_yet(tmp_path: Path) -> None:
+    assert _label_results(_execute_active_check_inventory(HostName("my-host"), tmp_path)) == [
+        (1, "New host labels: 1")
+    ]
+
+
+def test_execute_active_check_inventory_reports_changed_labels(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+    DiscoveredHostLabelsStore(host_name, tmp_path / "discovered_host_labels").save(
+        [HostLabel("cmk/inventory/product", "bar", None)]
+    )
+
+    assert _label_results(_execute_active_check_inventory(host_name, tmp_path)) == [
+        (1, "Changed host labels: 1")
+    ]
+
+
+def test_execute_active_check_inventory_accepted_labels_are_up_to_date(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+    DiscoveredHostLabelsStore(host_name, tmp_path / "discovered_host_labels").save(
+        [HostLabel("cmk/inventory/product", "foo", None)]
+    )
+
+    assert not _label_results(_execute_active_check_inventory(host_name, tmp_path))
+
+
+def test_execute_active_check_inventory_ignores_labels_of_discovery_plugins(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+    DiscoveredHostLabelsStore(host_name, tmp_path / "discovered_host_labels").save(
+        [
+            HostLabel("cmk/inventory/product", "foo", None),
+            HostLabel("cmk/os_family", "linux", "check_mk"),
+        ]
+    )
+
+    assert not _label_results(_execute_active_check_inventory(host_name, tmp_path))
+
+
+def test_execute_active_check_inventory_keeps_reporting_vanished_labels(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+    DiscoveredHostLabelsStore(host_name, tmp_path / "discovered_host_labels").save(
+        [HostLabel("cmk/inventory/product", "foo", None)]
+    )
+    _execute_active_check_inventory(host_name, tmp_path, inv_host_labels_configs=())
+
+    assert _label_results(
+        _execute_active_check_inventory(host_name, tmp_path, inv_host_labels_configs=())
+    ) == [(0, "Vanished host labels: 1")]
+
+
+def test_execute_active_check_inventory_schedules_rediscovery(tmp_path: Path) -> None:
+    host_name = HostName("my-host")
+
+    _execute_active_check_inventory(
+        host_name, tmp_path, rediscovery=_rediscovery(update_host_labels=True)
+    )
+
+    assert list(AutoQueue(tmp_path / "autodiscovery")) == [host_name]
+
+
+def test_execute_active_check_inventory_of_cluster_reports_changed_nodes(tmp_path: Path) -> None:
+    cluster_name = HostName("my-cluster")
+    parameters = HWSWInventoryParameters.from_raw({"sw_changes": 2})
+    execute_active_check_inventory_of_cluster(
+        Cluster(cluster_name, (HostName("node-a"),)), omd_root=tmp_path, parameters=parameters
+    )
+
+    results = execute_active_check_inventory_of_cluster(
+        Cluster(cluster_name, (HostName("node-a"), HostName("node-b"))),
+        omd_root=tmp_path,
+        parameters=parameters,
+    )
+
+    assert ActiveCheckResult(state=2, summary="software changes") in results

@@ -6,6 +6,9 @@
 Common parts of buildscripts scripts
 """
 
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="type-arg"
+
 import argparse
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -18,7 +21,7 @@ import yaml
 def flatten(list_to_flatten: Iterable[Iterable[str] | str]) -> Iterable[str]:
     # This is a workaround the fact that yaml cannot "extend" a predefined node which is a list:
     # https://stackoverflow.com/questions/19502522/extend-an-array-in-yaml
-    return [h for elem in list_to_flatten for h in ([elem] if isinstance(elem, str) else elem)]
+    return [*([elem] if isinstance(elem, str) else elem) for elem in list_to_flatten]
 
 
 def strtobool(val: str | bool) -> bool:

@@ -8,7 +8,7 @@ from collections.abc import Sequence
 import pytest
 
 from cmk.agent_based.v2 import CheckResult, DiscoveryResult, Result, Service, State, StringTable
-from cmk.plugins.collection.agent_based.infoblox_services import (
+from cmk.plugins.infoblox.agent_based.infoblox_services import (
     check_infoblox_services,
     discovery_infoblox_services,
     parse_infoblox_services,
@@ -79,10 +79,10 @@ example_snmp_string_table_v9 = [
         ["10", "5", ""],
         ["11", "5", ""],
         ["12", "1", "11.112.133.204"],
-        ["13", "5", ""],
-        ["14", "1", "14% - System memory usage is OK."],
-        ["15", "1", "Online"],
-        ["16", "1", "16% - Database capacity usage is OK."],
+        ["13", "1", "14% - System memory usage is OK."],
+        ["14", "1", "Online"],
+        ["15", "1", "16% - Database capacity usage is OK."],
+        ["16", "5", ""],
         ["17", "5", ""],
         ["18", "5", ""],
         ["19", "5", ""],
@@ -91,37 +91,49 @@ example_snmp_string_table_v9 = [
         ["22", "5", ""],
         ["23", "5", ""],
         ["24", "5", ""],
-        ["25", "5", ""],
-        ["26", "1", "FAN 1: 8725 RPM"],
-        ["27", "1", "FAN 2: 8725 RPM"],
-        ["28", "1", "FAN 3: 8725 RPM"],
+        ["25", "1", "FAN 1: 8725 RPM"],
+        ["26", "1", "FAN 2: 8725 RPM"],
+        ["27", "1", "FAN 3: 8725 RPM"],
+        ["28", "5", "Fan does not exist"],
         ["29", "5", "Fan does not exist"],
         ["30", "5", "Fan does not exist"],
         ["31", "5", "Fan does not exist"],
         ["32", "5", "Fan does not exist"],
-        ["33", "5", "Fan does not exist"],
-        ["34", "1", "Power1 OK"],
-        ["35", "5", "No power information available."],
-        ["36", "1", "The NTP service resumed synchronization."],
-        ["37", "1", "CPU_TEMP: +36.00 C"],
-        ["38", "5", "No temperature information available."],
-        ["39", "1", "SYS_TEMP: +34.00 C"],
-        ["40", "5", ""],
-        ["41", "1", "CPU Usage: 5%"],
+        ["33", "1", "Power1 OK"],
+        ["34", "5", "No power information available."],
+        ["35", "1", "The NTP service resumed synchronization."],
+        ["36", "1", "CPU_TEMP: +36.00 C"],
+        ["37", "5", "No temperature information available."],
+        ["38", "1", "SYS_TEMP: +34.00 C"],
+        ["39", "5", ""],
+        ["40", "1", "CPU Usage: 5%"],
+        ["41", "4", ""],
         ["42", "4", ""],
         ["43", "4", ""],
         ["44", "5", ""],
         ["45", "5", ""],
-        ["46", "5", ""],
-        ["47", "5", "Reporting Service is inactive"],
-        ["48", "5", ""],
-        ["49", "4", ""],
-        ["50", "1", "0% - System swap space usage is OK."],
-        ["51", "5", "Discovery Consolidator Service is inactive"],
-        ["52", "5", "Discovery Collector Service is inactive"],
-        ["53", "1", "0% - Discovery capacity usage is OK."],
-        ["54", "5", "Threat Protection Service is inactive"],
-        ["55", "5", "Cloud API service is inactive."],
+        ["46", "5", "Reporting Service is inactive"],
+        ["47", "5", ""],
+        ["48", "4", ""],
+        ["49", "1", "0% - System swap space usage is OK."],
+        ["50", "5", "Discovery Consolidator Service is inactive"],
+        ["51", "5", "Discovery Collector Service is inactive"],
+        ["52", "1", "0% - Discovery capacity usage is OK."],
+        ["53", "5", "Threat Protection Service is inactive"],
+        ["54", "5", "Cloud API service is inactive."],
+    ],
+]
+
+example_snmp_string_table_v9_1 = [
+    [["9.1.0-54969"]],
+    [
+        ["7", "1", "Running"],
+        ["13", "1", "59% - System memory usage is OK."],
+        ["40", "1", "CPU Usage: 20%"],
+        ["58", "4", ""],
+        ["59", "4", ""],
+        ["60", "1", ""],
+        ["61", "4", "NIOS/DFP Service is not running. Cloud/DFP is not running."],
     ],
 ]
 
@@ -165,12 +177,19 @@ example_parsed_data_v9 = {
     "discovery-capacity": ("working", "0% - Discovery capacity usage is OK."),
 }
 
+example_parsed_data_v9_1 = {
+    "node-status": ("working", "Running"),
+    "memory": ("working", "59% - System memory usage is OK."),
+    "cpu-usage": ("working", "CPU Usage: 20%"),
+}
+
 
 @pytest.mark.parametrize(
     "string_table,expected_parsed_data",
     [
         (example_snmp_string_table_lower_v9, example_parsed_data_lower_v9),
         (example_snmp_string_table_v9, example_parsed_data_v9),
+        (example_snmp_string_table_v9_1, example_parsed_data_v9_1),
     ],
 )
 def test_parse_infoblox_services(

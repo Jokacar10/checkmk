@@ -12,14 +12,14 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Alternative, Dictionary, Float, Integer, Percentage, TextInput, Tuple
 
 
-def _item_spec_fc_port():
+def _item_spec_fc_port() -> TextInput:
     return TextInput(
         title=_("port name"),
         help=_("The name of the FC port"),
     )
 
 
-def _parameter_valuespec_fc_port():
+def _parameter_valuespec_fc_port() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -177,6 +177,6 @@ rulespec_registry.register(
         item_spec=_item_spec_fc_port,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_fc_port,
-        title=lambda: _("FibreChannel Ports (FCMGMT MIB)"),
+        title=lambda: _("Fibre Channel ports (FCMGMT MIB)"),
     )
 )

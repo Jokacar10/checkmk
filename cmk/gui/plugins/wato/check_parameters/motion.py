@@ -13,14 +13,14 @@ from cmk.gui.valuespec import Dictionary, ListOfTimeRanges, TextInput
 from cmk.utils import dateutils
 
 
-def _item_spec_motion():
+def _item_spec_motion() -> TextInput:
     return TextInput(
         title=_("Sensor name"),
         help=_("The identifier of the sensor."),
     )
 
 
-def _parameter_valuespec_motion():
+def _parameter_valuespec_motion() -> Dictionary:
     return Dictionary(
         elements=[
             (

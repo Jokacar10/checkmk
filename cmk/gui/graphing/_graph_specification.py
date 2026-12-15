@@ -3,13 +3,14 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from typing import Annotated, final, Literal
+from dataclasses import dataclass
+from typing import Annotated, final, Literal, override
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     computed_field,
     Field,
@@ -17,78 +18,47 @@ from pydantic import (
     PlainValidator,
     SerializeAsAny,
 )
+from tzlocal import get_localzone_name
 
+from cmk.ccc.hostaddress import HostName
 from cmk.ccc.plugin_registry import Registry
-from cmk.graphing.v1 import graphs as graphs_api
-from cmk.gui.color import scalar_colors
-from cmk.gui.i18n import _
 from cmk.gui.utils.roles import UserPermissions
 
-from ._from_api import RegisteredMetric
-from ._graph_render_config import GraphRenderOptions
-from ._metric_operation import (
-    GraphConsolidationFunction,
-    LineType,
-    MetricOperation,
-    parse_metric_operation,
-)
-from ._translated_metrics import TranslatedMetric
-from ._unit import ConvertibleUnitSpecification, NonConvertibleUnitSpecification, UserSpecificUnit
+GraphConsolidationFunction = Literal["max", "min", "average"]
+
+AnnotatedHostName = Annotated[HostName, PlainValidator(HostName.parse)]
 
 
-class HorizontalRule(BaseModel, frozen=True):
-    value: float
-    rendered_value: str
-    color: str
-    title: str
+def validate_time_zone(name: str) -> str:
+    """Accept an IANA timezone name, e.g. "Europe/Berlin", as a browser reports it."""
+    try:
+        ZoneInfo(name)
+    except ValueError, ZoneInfoNotFoundError:
+        raise ValueError(f"Unknown time zone: {name!r}")
+    return name
 
 
-def compute_warn_crit_rules_from_translated_metric(
-    user_specific_unit: UserSpecificUnit,
-    translated_metric: TranslatedMetric,
-) -> Sequence[HorizontalRule]:
-    horizontal_rules = []
-    if (warn_value := translated_metric.scalar.get("warn")) is not None:
-        horizontal_rules.append(
-            HorizontalRule(
-                value=warn_value,
-                rendered_value=user_specific_unit.formatter.render(warn_value),
-                color=scalar_colors["warn"],
-                title=_("Warning"),
-            )
-        )
-    if (crit_value := translated_metric.scalar.get("crit")) is not None:
-        horizontal_rules.append(
-            HorizontalRule(
-                value=crit_value,
-                rendered_value=user_specific_unit.formatter.render(crit_value),
-                color=scalar_colors["crit"],
-                title=_("Critical"),
-            )
-        )
-    return horizontal_rules
+TimeZoneName = Annotated[str, AfterValidator(validate_time_zone)]
 
 
-class GraphMetric(BaseModel, frozen=True):
-    title: str
-    line_type: LineType
-    operation: Annotated[SerializeAsAny[MetricOperation], PlainValidator(parse_metric_operation)]
-    unit: ConvertibleUnitSpecification
-    color: str
+def site_time_zone() -> str:
+    """The IANA name of the site's time zone, e.g. "Europe/Berlin"."""
+    # tzlocal finds no name when the system has no time zone configured, which is UTC then.
+    return get_localzone_name() or "UTC"
+
+
+@dataclass(frozen=True)
+class GraphEnvironment:
+    user_permissions: UserPermissions
+    debug: bool = False
 
 
 class GraphSpecification(BaseModel, ABC, frozen=True):
+    id: str | None = None
+
     @staticmethod
     @abstractmethod
     def graph_type_name() -> str: ...
-
-    @abstractmethod
-    def recipes(
-        self,
-        registered_metrics: Mapping[str, RegisteredMetric],
-        registered_graphs: Mapping[str, graphs_api.Graph | graphs_api.Bidirectional],
-        user_permissions: UserPermissions,
-    ) -> Sequence[GraphRecipe]: ...
 
     # mypy does not support other decorators on top of @property:
     # https://github.com/python/mypy/issues/14461
@@ -99,8 +69,33 @@ class GraphSpecification(BaseModel, ABC, frozen=True):
     def graph_type(self) -> str:
         return self.graph_type_name()
 
+    def for_storage(self) -> StoredGraphSpecification | None:
+        return None
+
+
+class StoredGraphSpecification(BaseModel, ABC, frozen=True):
+    id: str | None
+
+    @staticmethod
+    @abstractmethod
+    def graph_type_name() -> str: ...
+
+    # mypy does not support other decorators on top of @property:
+    # https://github.com/python/mypy/issues/14461
+    # https://docs.pydantic.dev/2.0/usage/computed_fields (mypy warning)
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    @final
+    def graph_type(self) -> str:
+        return self.graph_type_name()
+
+    @classmethod
+    @abstractmethod
+    def element_type(cls) -> str: ...
+
 
 class GraphSpecificationRegistry(Registry[type[GraphSpecification]]):
+    @override
     def plugin_name(self, instance: type[GraphSpecification]) -> str:
         return instance.graph_type_name()
 
@@ -108,61 +103,32 @@ class GraphSpecificationRegistry(Registry[type[GraphSpecification]]):
 graph_specification_registry = GraphSpecificationRegistry()
 
 
-def parse_raw_graph_specification(raw: object) -> GraphSpecification:
-    match raw:
+def parse_graph_specification(graph_specification: object) -> GraphSpecification:
+    match graph_specification:
         case GraphSpecification():
-            return raw
+            return graph_specification
         case {"graph_type": str(graph_type), **rest}:
             return graph_specification_registry[graph_type].model_validate(rest)
         case dict():
             raise ValueError("Missing 'graph_type' key in graph specification")
-    raise TypeError(raw)
+        case _:
+            raise TypeError(graph_specification)
 
 
-class FixedVerticalRange(BaseModel, frozen=True):
-    type: Literal["fixed"] = "fixed"
-    min: float | None
-    max: float | None
-
-
-class MinimalVerticalRange(BaseModel, frozen=True):
-    type: Literal["minimal"] = "minimal"
-    min: float | None
-    max: float | None
-
-
-class GraphDataRange(BaseModel, frozen=True):
-    time_range: tuple[int, int]
-    # Forecast graphs represent step as str (see forecasts.py and fetch_rrd_data)
-    # colon separated [step length]:[rrd point count]
-    step: int | str
-    vertical_range: tuple[float, float] | None = None
-
-
-class AdditionalGraphHTML(BaseModel, frozen=True):
-    title: str
-    html: str
-
-
-class GraphRecipe(BaseModel, frozen=True):
-    title: str
-    unit_spec: ConvertibleUnitSpecification | NonConvertibleUnitSpecification = Field(
-        discriminator="type"
-    )
-    explicit_vertical_range: FixedVerticalRange | MinimalVerticalRange | None
-    horizontal_rules: Sequence[HorizontalRule]
-    omit_zero_metrics: bool
-    consolidation_function: GraphConsolidationFunction | None
-    metrics: Sequence[GraphMetric]
-    additional_html: AdditionalGraphHTML | None = None
-    render_options: GraphRenderOptions = GraphRenderOptions()
-    data_range: GraphDataRange | None = None
-    mark_requested_end_time: bool = False
-    # https://docs.pydantic.dev/2.4/concepts/serialization/#subclass-instances-for-fields-of-basemodel-dataclasses-typeddict
-    # https://docs.pydantic.dev/2.4/concepts/serialization/#serializing-with-duck-typing
+class GraphExportRequest(BaseModel, frozen=True):
     specification: SerializeAsAny[GraphSpecification]
+    consolidation_function: GraphConsolidationFunction = "max"
+    time_start: int | None = None
+    time_end: int | None = None
+    y_range_min: float | None = None
+    y_range_max: float | None = None
+    # The browser's timezone, which the Vue graph labels its time axis in. The site's one when
+    # omitted.
+    time_zone: TimeZoneName = Field(default_factory=site_time_zone)
 
     @field_validator("specification", mode="before")
     @classmethod
-    def parse_specification(cls, value: Mapping[str, object]) -> GraphSpecification:
-        return parse_raw_graph_specification(value)
+    def _parse_specification(cls, value: object) -> GraphSpecification:
+        if isinstance(value, GraphSpecification):
+            return value
+        return parse_graph_specification(value)

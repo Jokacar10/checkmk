@@ -16,11 +16,13 @@ from cmk.server_side_calls.v1 import (
     Secret,
 )
 
-from .common import fetching_options_to_args, timeout_to_args
+from .common import fetching_options_to_args, proxy_to_args, timeout_to_args
 from .options_models import (
     BasicAuthParameters,
     CommonParameters,
     FetchingParameters,
+    GraphApiConnectionParameters,
+    Oauth2Parameters,
     SendingParameters,
     SMTPParameters,
 )
@@ -52,55 +54,80 @@ def check_mail_loop_arguments(
     send_protocol, send_params = params.send
 
     args.append(f"--send-protocol={send_protocol}")
-    send_server = (
-        host_config.primary_ip_config.address
-        if send_params.server is None
-        else replace_macros(send_params.server, host_config.macros)
-    )
+
+    if send_params.server:
+        send_server = replace_macros(send_params.server, host_config.macros)
+    else:
+        send_server = host_config.primary_ip_config.address
+
     args.append(f"--send-server={send_server}")
 
     if (port := send_params.connection.port) is not None:
         args.append(f"--send-port={port}")
 
-    if send_protocol == "SMTP":
-        assert isinstance(send_params, SMTPParameters)
-        if send_params.connection.tls:
-            args.append("--send-tls")
+    match params.send:
+        case ("SMTP", SMTPParameters() as smtp_params):  # type: ignore[unreachable]
+            if smtp_params.connection.tls:
+                args.append("--send-tls")
 
-        if auth := send_params.auth:
-            args.extend(
-                ["--send-username", auth.username, "--send-password-reference", auth.password]
-            )
+            if auth := smtp_params.auth:
+                args.extend(
+                    [
+                        "--send-username",
+                        auth.username,
+                        "--send-password-reference",
+                        auth.password,
+                    ]
+                )
+        case ("EWS", CommonParameters() as common_params):  # type: ignore[unreachable]
+            if not common_params.connection.disable_tls:
+                args.append("--send-tls")
 
-    elif send_protocol == "EWS":
-        assert isinstance(send_params, CommonParameters)
-        if not send_params.connection.disable_tls:
-            args.append("--send-tls")
+            if common_params.connection.disable_cert_validation:
+                args.append("--send-disable-cert-validation")
 
-        if send_params.connection.disable_cert_validation:
-            args.append("--send-disable-cert-validation")
+            match common_params.auth:
+                case ("basic", BasicAuthParameters() as ews_auth):  # type: ignore[unreachable]
+                    args += [
+                        "--send-username",
+                        ews_auth.username,
+                        "--send-password-reference",
+                        ews_auth.password,
+                    ]
+                case ("oauth2", Oauth2Parameters() as ews_auth):  # type: ignore[unreachable]
+                    args += [
+                        "--send-client-id",
+                        ews_auth.client_id,
+                        "--send-client-secret-reference",
+                        ews_auth.client_secret,
+                        "--send-tenant-id",
+                        ews_auth.tenant_id,
+                    ]
+                case _:
+                    pass  # type: ignore[unreachable]
 
-        _auth_type, ews_auth = send_params.auth
-        if isinstance(ews_auth, BasicAuthParameters):
+            args.append(f"--send-email-address={common_params.email_address}")
+        case ("GRAPHAPI", GraphApiConnectionParameters() as graph_params):  # type: ignore[unreachable]
+            oauth2 = graph_params.auth
             args += [
-                "--send-username",
-                ews_auth.username,
-                "--send-password-reference",
-                ews_auth.password,
-            ]
-        else:
-            args += [
-                "--send-client-id",
-                ews_auth.client_id,
+                "--send-initial-access-token-reference",
+                oauth2.access_token,
+                "--send-initial-refresh-token-reference",
+                oauth2.refresh_token,
+                "--send-authority",
+                oauth2.authority,
                 "--send-client-secret-reference",
-                ews_auth.client_secret,
+                oauth2.client_secret,
+                "--send-client-id",
+                oauth2.client_id,
                 "--send-tenant-id",
-                ews_auth.tenant_id,
+                oauth2.tenant_id,
             ]
-
-        args.append(f"--send-email-address={send_params.email_address}")
-    else:
-        raise NotImplementedError(f"Sending mails is not implemented for {send_protocol}")
+            args += proxy_to_args(oauth2.proxy, "send")
+        case (protocol, _):
+            raise NotImplementedError(f"Sending mails is not implemented for {protocol}")
+        case _:
+            pass  # type: ignore[unreachable]
 
     args.append(f"--mail-from={params.mail_from}")
     args.append(f"--mail-to={params.mail_to}")

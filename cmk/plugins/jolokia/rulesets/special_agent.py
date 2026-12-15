@@ -11,6 +11,7 @@ from cmk.rulesets.v1.form_specs import (
     DefaultValue,
     DictElement,
     Dictionary,
+    FieldSize,
     Integer,
     migrate_to_password,
     Password,
@@ -19,7 +20,6 @@ from cmk.rulesets.v1.form_specs import (
     String,
     validators,
 )
-from cmk.rulesets.v1.form_specs._basic import FieldSize
 from cmk.rulesets.v1.rule_specs import SpecialAgent, Topic
 
 
@@ -61,8 +61,11 @@ def parameter_form() -> Dictionary:
                                 title=Title("Login mode"),
                                 elements=[
                                     SingleChoiceElement(
-                                        name="basic", title=Title("HTTP Basic Authentication")
+                                        name="basic",
+                                        # weblate-flags: read-only, vendor-name
+                                        title=Title("HTTP Basic authentication"),
                                     ),
+                                    # weblate-flags: read-only, vendor-name
                                     SingleChoiceElement(name="digest", title=Title("HTTP Digest")),
                                 ],
                             ),
@@ -104,7 +107,7 @@ def parameter_form() -> Dictionary:
 
 
 def _migrate_tuple_to_dict(param: object) -> Mapping[str, object]:
-    match param:
+    match param:  # type: ignore[exhaustive-match]
         case (user_id, password, login_mode):
             return {
                 "user": user_id,

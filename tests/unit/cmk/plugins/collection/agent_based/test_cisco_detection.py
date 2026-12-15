@@ -7,8 +7,16 @@ from collections.abc import Mapping
 
 import pytest
 
-from cmk.checkengine.plugins import AgentBasedPlugins, SectionName
-from cmk.fetchers._snmpscan import _evaluate_snmp_detection as evaluate_snmp_detection
+from cmk.agent_based.internal import evaluate_snmp_detection
+from cmk.agent_based.v2 import SimpleSNMPSection, SNMPSection, StringTable
+from cmk.plugins.cisco.agent_based.cisco_cpu import Section as CiscoCpuSection
+from cmk.plugins.cisco.agent_based.cisco_cpu import snmp_section_cisco_cpu
+from cmk.plugins.cisco.agent_based.cisco_cpu_multiitem import (
+    Section,
+    snmp_section_cisco_cpu_multiitem,
+)
+from cmk.plugins.cisco.agent_based.cisco_nexus_cpu import Section as CiscoNexusCpuSection
+from cmk.plugins.cisco.agent_based.cisco_nexus_cpu import snmp_section_cisco_nexus_cpu
 
 
 @pytest.mark.parametrize(
@@ -71,16 +79,26 @@ from cmk.fetchers._snmpscan import _evaluate_snmp_detection as evaluate_snmp_det
     ],
 )
 def test_cisco_related_snmp_detection(
-    agent_based_plugins: AgentBasedPlugins,
     oid_data: Mapping[str, str],
     detected: set[str],
     not_detected: set[str],
 ) -> None:
+    sections: Mapping[
+        str,
+        SNMPSection[StringTable, Section]
+        | SimpleSNMPSection[StringTable, CiscoCpuSection]
+        | SimpleSNMPSection[StringTable, CiscoNexusCpuSection],
+    ] = {
+        "cisco_cpu_multiitem": snmp_section_cisco_cpu_multiitem,
+        "cisco_cpu": snmp_section_cisco_cpu,
+        "cisco_nexus_cpu": snmp_section_cisco_nexus_cpu,
+    }
+
     for name in detected | not_detected:
-        section = agent_based_plugins.snmp_sections[SectionName(name)]
+        detect_spec = sections[name].detect
 
         assert evaluate_snmp_detection(
-            detect_spec=section.detect_spec,
+            detect_spec=detect_spec,
             oid_value_getter=oid_data.get,
         ) == (name in detected), (
             f"make sure that {name} is{'' if name in detected else ' not'} detected"

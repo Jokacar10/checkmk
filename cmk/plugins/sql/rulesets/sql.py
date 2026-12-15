@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from collections.abc import Mapping
 from typing import Literal
 
@@ -19,7 +20,7 @@ def _migrate_port_spec(x: object) -> tuple[Literal["explicit"], int] | tuple[Lit
     >>> _migrate_port_spec(("macro", "$MYSQL_PORT$"))
     ('macro', '$MYSQL_PORT$')
     """
-    match x:
+    match x:  # type: ignore[exhaustive-match]
         case "explicit", int(value):
             return "explicit", value
         case "macro", str(value):
@@ -63,12 +64,12 @@ def _form_active_checks_sql() -> form_specs.Dictionary:
         help_text=Help(
             "This check connects to the specified database, sends a custom SQL-statement "
             "or starts a procedure, and checks that the result."
-            " Please refer to the man page of the active check <tt>check_sql</tt> for details."
+            " Please refer to the manual page of the active check <tt>check_sql</tt> for details."
         ),
         elements={
             "description": form_specs.DictElement[str](
                 parameter_form=form_specs.String(
-                    title=Title("Service description"),
+                    title=Title("Service name"),
                     help_text=Help("The name of this active service to be displayed."),
                     custom_validate=(validators.LengthInRange(min_value=1),),
                     macro_support=True,
@@ -130,7 +131,7 @@ def _form_active_checks_sql() -> form_specs.Dictionary:
                         "Alternatively the first column can be interpreted as number value and you can "
                         "define levels for this number. The "
                         "second column is used as check output. The third column is optional and can "
-                        "contain performance data."
+                        "contain metrics."
                     ),
                     custom_validate=(validators.LengthInRange(min_value=1),),
                     monospaced=True,
@@ -192,7 +193,7 @@ def _form_active_checks_sql() -> form_specs.Dictionary:
             ),
             "perfdata": form_specs.DictElement[str](
                 parameter_form=form_specs.String(
-                    title=Title("Performance data"),
+                    title=Title("Metrics"),
                     help_text=Help(
                         "Store output value into RRD database in a metric with this name."
                     ),

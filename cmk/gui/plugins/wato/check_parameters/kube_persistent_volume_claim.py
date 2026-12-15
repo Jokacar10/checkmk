@@ -14,7 +14,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState, TextInput
 
 
-def _parameter_valuespec_persistent_volume_claims():
+def _parameter_valuespec_persistent_volume_claims() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -42,9 +42,9 @@ rulespec_registry.register(
     CheckParameterRulespecWithItem(
         check_group_name="kube_pvc",
         group=RulespecGroupCheckParametersApplications,
-        item_spec=lambda: TextInput(title=_("Persistent Volume Claim name")),
+        item_spec=lambda: TextInput(title=_("Persistent volume claim name")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_persistent_volume_claims,
-        title=lambda: _("Persistent Volume Claims"),
+        title=lambda: _("Persistent volume claims"),
     )
 )

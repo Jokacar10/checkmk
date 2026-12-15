@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Checkmk GmbH - License: GNU General Public License v2
+# This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
+# conditions defined in the file COPYING, which is part of this source code package.
+
+import enum
+
+from cmk.graphing_engine._data._naming import MetricName
+
+
+def rrd_metric_name(text: str) -> MetricName:
+    return MetricName(
+        text.replace(" ", "_")
+        .replace(":", "_")
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("\x00", "_")
+    )
+
+
+class PredictPrefix(enum.StrEnum):
+    LOWER = "predict_lower_"
+    UPPER = "predict_"
+
+
+def split_predict_prefix(metric_name: str) -> tuple[str, str]:
+    for prefix in PredictPrefix:
+        if metric_name.startswith(prefix):
+            return prefix, metric_name[len(prefix) :]
+    return "", metric_name

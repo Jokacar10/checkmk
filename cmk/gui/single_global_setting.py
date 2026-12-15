@@ -2,6 +2,7 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+# mypy: disable-error-code="explicit-any"
 # mypy: disable-error-code="no-any-return"
 
 from typing import Any, Literal
@@ -20,11 +21,12 @@ def load_gui_log_levels() -> dict[str, int]:
             "cmk.web.saml2": 30,
             "cmk.web.auth": 30,
             "cmk.web.bi.compilation": 30,
-            "cmk.web.automations": 30,
+            "cmk.automations": 30,
             "cmk.web.background-job": 30,
             "cmk.web.ui-job-scheduler": 20,
             "cmk.web.slow-views": 30,
             "cmk.web.agent_registration": 30,
+            "cmk.web.host_relations": 30,
         },
     )
 

@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, IPv4Address, ListOf, MonitoringState, TextInput, Tuple
 
 
-def _parameter_valuespec_vpn_tunnel():
+def _parameter_valuespec_vpn_tunnel() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -43,13 +44,13 @@ def _parameter_valuespec_vpn_tunnel():
                     ),
                     add_label=_("Add tunnel"),
                     movable=False,
-                    title=_("VPN tunnel specific configuration"),
+                    title=_("VPN tunnel-specific configuration"),
                 ),
             ),
             (
                 "state",
                 MonitoringState(
-                    title=_("Default state to report when tunnel can not be found anymore"),
+                    title=_("Default state to report when tunnel cannot be found anymore"),
                     help=_(
                         "Default state if a tunnel, which is not listed above in this rule, "
                         "can no longer be found."

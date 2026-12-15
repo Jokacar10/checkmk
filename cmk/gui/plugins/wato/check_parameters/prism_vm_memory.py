@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Percentage, Tuple
 
 
-def _parameter_valuespec_prism_vm_memory():
+def _parameter_valuespec_prism_vm_memory() -> Dictionary:
     return Dictionary(
         elements=[
             (

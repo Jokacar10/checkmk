@@ -40,7 +40,7 @@ def get_local_port() -> int:
 
 
 #
-# Non-CME setup central site
+# Non-multi-tenancy setup central site
 #
 # /etc/rabbitmq/ssl
 #                ├── multisite_certs
@@ -51,7 +51,7 @@ def get_local_port() -> int:
 #                ├── cert.pem             (site_cert_file)
 #                └── key.pem              (site_key_file)
 #
-# CME setup central site
+# multi-tenancy setup central site
 #
 # /etc/rabbitmq/ssl
 #                ├── multisite_cas
@@ -65,7 +65,7 @@ def get_local_port() -> int:
 #                ├── cert.pem             (site_cert_file)
 #                └── key.pem                      (site_key_file)
 #
-# remote sites (both CME and Non-CME)
+# remote sites (both multi-tenancy and Non-multi-tenancy)
 #
 # /etc/rabbitmq/ssl
 #                ├── trusted_cas.pem      (cacert_file)
@@ -140,10 +140,11 @@ def multisite_cert_file(omd_root: Path, site: str) -> Path:
 
 
 def make_connection_params(
-    omd_root: Path, server: str, port: int, omd_site: str, connection_name: str
+    omd_root: Path, server: str, port: int, omd_site: str, connection_name: str, vhost: str = "/"
 ) -> pika.ConnectionParameters:
     client_props: dict[str, str] = {"connection_name": connection_name}
     return pika.ConnectionParameters(
+        virtual_host=vhost,
         host=server,
         port=port,
         ssl_options=pika.SSLOptions(_make_ssl_context(omd_root), omd_site),
@@ -159,6 +160,13 @@ def _make_ssl_context(omd_root: Path) -> ssl.SSLContext:
     context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
     context.load_cert_chain(site_cert_file(omd_root), site_key_file(omd_root))
+
+    # TEMPORARY: AKI missing from 2.4-generated certificates.
+    # Disable strict X.509 verification to allow connections between 2.4/2.5 brokers
+    # until all certificates are rotated to include the AKI (expected in 2.5,
+    # when updating central site).
+    # !!! REMOVE IN VERSION 2.6 !!!
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
     return context
 
 

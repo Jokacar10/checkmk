@@ -8,18 +8,18 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from cmk.gui.htmllib.html import html
-from cmk.gui.logged_in import user
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.utils.html import HTML
+from cmk.web.utils.html import HTML
 
+from .generator import ClickAction
+from .html import html
 from .tag_rendering import HTMLContent
 
 __all__ = [
     "foldable_container",
+    "foldable_container_click_action",
     "foldable_container_id",
     "foldable_container_img_id",
-    "foldable_container_onclick",
 ]
 
 
@@ -38,19 +38,18 @@ def foldable_container(
     padding: int = 15,
     save_state: bool = True,
 ) -> Iterator[bool]:
-    isopen = user.get_tree_state(treename, id_, isopen)
-    onclick = foldable_container_onclick(treename, id_, fetch_url, save_state)
+    toggle = foldable_container_click_action(treename, id_, fetch_url, save_state).data_attributes()
     img_id = foldable_container_img_id(treename, id_)
     container_id = foldable_container_id(treename, id_)
 
     html.open_div(class_=["foldable", "open" if isopen else "closed"])
-    html.open_div(class_="foldable_header", onclick=None if title_url else onclick)
+    html.open_div(class_="foldable_header", **({} if title_url else toggle))
 
     html.img(
         id_=img_id,
         class_=["treeangle", "open" if isopen else "closed"] + (["title", "icon"] if icon else []),
-        src=theme.detect_icon_path(icon, "icon_") if icon else theme.url("images/tree_closed.svg"),
-        onclick=onclick if title_url else None,
+        src=theme.detect_icon_path(icon if icon else "tree_closed", "icon_"),
+        **(toggle if title_url else {}),
     )
 
     if isinstance(title, HTML):  # custom HTML code
@@ -83,17 +82,20 @@ def foldable_container(
         html.close_div()
 
 
-def foldable_container_onclick(
+def foldable_container_click_action(
     treename: str,
     id_: str,
     fetch_url: str | None,
     save_state: bool = True,
-) -> str:
-    return "cmk.foldable_container.toggle({}, {}, {}, {})".format(
-        json.dumps(treename),
-        json.dumps(id_),
-        json.dumps(fetch_url if fetch_url else ""),
-        json.dumps(save_state),
+) -> ClickAction:
+    return ClickAction(
+        action="foldable_container_toggle",
+        arguments={
+            "treename": treename,
+            "id": id_,
+            "fetch_url": fetch_url if fetch_url else "",
+            "save_state": json.dumps(save_state),
+        },
     )
 
 

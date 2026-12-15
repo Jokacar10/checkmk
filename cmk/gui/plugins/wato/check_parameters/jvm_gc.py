@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -12,7 +13,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Float, Percentage, TextInput, Tuple
 
 
-def _item_spec_jvm_gc():
+def _item_spec_jvm_gc() -> TextInput:
     return TextInput(
         title=_("Name of the virtual machine and/or<br>garbage collection type"),
         help=_("The name of the application server"),
@@ -22,7 +23,7 @@ def _item_spec_jvm_gc():
 
 def _parameter_valuespec_jvm_gc() -> Dictionary:
     return Dictionary(
-        help=_("This ruleset also covers Tomcat, Jolokia and JMX. "),
+        help=_("This rule set also covers Tomcat, Jolokia and JMX. "),
         elements=[
             (
                 "collection_time",

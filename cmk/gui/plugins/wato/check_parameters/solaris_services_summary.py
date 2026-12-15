@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, MonitoringState
 
 
-def _parameter_valuespec_solaris_services_summary():
+def _parameter_valuespec_solaris_services_summary() -> Dictionary:
     return Dictionary(
         elements=[
             (

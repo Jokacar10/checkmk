@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from collections.abc import Iterable
 
 from cmk.gui.i18n import _
@@ -27,11 +29,12 @@ def _get_memory_level_elements(mem_type: str) -> Iterable[tuple[str, Tuple]]:
         (
             "perc_%s" % mem_type,
             Tuple(
-                title=_("Percentual levels for %s memory") % mem_type,
+                title=_("Percentual levels for %(mem_type)s memory") % {"mem_type": mem_type},
                 elements=[
                     Percentage(
                         title=_("Warning at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         label=_("% usage"),
                         default_value=80.0,
                         maxvalue=None,
@@ -39,6 +42,7 @@ def _get_memory_level_elements(mem_type: str) -> Iterable[tuple[str, Tuple]]:
                     Percentage(
                         title=_("Critical at"),
                         # xgettext: no-python-format
+                        # astrein: disable=localization-named-placeholder
                         label=_("% usage"),
                         default_value=90.0,
                         maxvalue=None,
@@ -49,7 +53,7 @@ def _get_memory_level_elements(mem_type: str) -> Iterable[tuple[str, Tuple]]:
         (
             "abs_%s" % mem_type,
             Tuple(
-                title=_("Absolute levels for %s memory") % mem_type,
+                title=_("Absolute levels for %(mem_type)s memory") % {"mem_type": mem_type},
                 elements=[
                     Filesize(title=_("Warning at")),
                     Filesize(title=_("Critical at")),
@@ -67,12 +71,10 @@ def _parameter_valuespec_jvm_memory() -> Dictionary:
                 "non-heap and total memory area usage on web application servers."
             )
             + " "
-            + _("Other keywords for this rule: %s") % "Tomcat, Jolokia, JMX"
+            + _("Other keywords for this rule: %(keywords)s") % {"keywords": "Tomcat, Jolokia, JMX"}
         ),
         elements=[
-            element
-            for mem_type in ("heap", "nonheap", "total")
-            for element in _get_memory_level_elements(mem_type)
+            *_get_memory_level_elements(mem_type) for mem_type in ("heap", "nonheap", "total")
         ],
     )
 
@@ -105,7 +107,7 @@ def _parameter_valuespec_jvm_memory_pools() -> Dictionary:
                 " pools on web application servers."
             )
             + " "
-            + _("Other keywords for this rule: %s") % "Tomcat, Jolokia, JMX"
+            + _("Other keywords for this rule: %(keywords)s") % {"keywords": "Tomcat, Jolokia, JMX"}
         ),
         elements=_get_memory_level_elements("used"),
     )

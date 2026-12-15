@@ -1,0 +1,27 @@
+per-file openapi_session.py=file:/component_owners/rest_api_framework/OWNERS_DEFINITION
+per-file openapi_session.py=set noparent
+per-file event_console.py=file:/component_owners/event_console/OWNERS_DEFINITION
+per-file event_console.py=set noparent
+per-file dcd.py=file:/component_owners/dynamic_host_management/OWNERS_DEFINITION
+per-file dcd.py=set noparent
+per-file emails.py=file:/component_owners/system_testing/OWNERS_DEFINITION
+per-file emails.py=set noparent
+per-file helper_seed_legacy_user_sync.py=file:/component_owners/user_management_and_authentication/OWNERS_DEFINITION
+per-file helper_seed_legacy_user_sync.py=set noparent
+per-file message_broker.py=file:/component_owners/messaging/OWNERS_DEFINITION
+per-file message_broker.py=set noparent
+per-file notifications.py=file:/component_owners/notifications/OWNERS_DEFINITION
+per-file notifications.py=set noparent
+per-file open_ldap.py=file:/component_owners/user_management_and_authentication/OWNERS_DEFINITION
+per-file open_ldap.py=set noparent
+per-file relay_component.py=file:/component_owners/relay/OWNERS_DEFINITION
+per-file relay_component.py=set noparent
+per-file relay_docker.py=file:/component_owners/relay/OWNERS_DEFINITION
+per-file relay_docker.py=set noparent
+per-file user_sync_migration.py=file:/component_owners/user_management_and_authentication/OWNERS_DEFINITION
+per-file user_sync_migration.py=set noparent
+per-file graphing.py=file:/component_owners/graphing_and_metrics/OWNERS_DEFINITION
+per-file graphing.py=set noparent
+
+per-file edition_setup.py=file:/component_owners/system_testing/OWNERS_DEFINITION
+per-file edition_setup.py=set noparent

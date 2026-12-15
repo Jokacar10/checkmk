@@ -10,16 +10,16 @@ from cmk.gui.plugins.wato.utils import (
     rulespec_registry,
     RulespecGroupCheckParametersStorage,
 )
-from cmk.gui.valuespec import DropdownChoice, TextInput
+from cmk.gui.valuespec import Dictionary, DropdownChoice, TextInput
 
 
-def _item_spec_network_fs():
+def _item_spec_network_fs() -> TextInput:
     return TextInput(
         title=_("Name of the mount point"), help=_("For NFS enter the name of the mount point.")
     )
 
 
-def _parameter_valuespec_network_fs():
+def _parameter_valuespec_network_fs() -> Dictionary:
     return vs_filesystem(
         elements=[
             FilesystemElements.levels,
@@ -31,10 +31,10 @@ def _parameter_valuespec_network_fs():
             (
                 "has_perfdata",
                 DropdownChoice(
-                    title=_("Performance data settings"),
+                    title=_("Metrics settings"),
                     choices=[
-                        (True, _("Enable performance data")),
-                        (False, _("Disable performance data")),
+                        (True, _("Enable metrics")),
+                        (False, _("Disable metrics")),
                     ],
                     default_value=False,
                 ),
@@ -50,6 +50,6 @@ rulespec_registry.register(
         item_spec=_item_spec_network_fs,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_network_fs,
-        title=lambda: _("Network filesystem - overall status and usage (e.g. NFS)"),
+        title=lambda: _("Network file system - overall status and usage (e.g. NFS)"),
     )
 )

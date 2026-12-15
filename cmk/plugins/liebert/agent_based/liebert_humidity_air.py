@@ -3,6 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 # example output
 # .1.3.6.1.4.1.476.1.42.3.9.20.1.10.1.2.1.5027 Supply Humidity
 # .1.3.6.1.4.1.476.1.42.3.9.20.1.20.1.2.1.5027 Unavailable
@@ -59,7 +62,7 @@ def parse_liebert_humidity_air(string_table: Sequence[StringTable]) -> Section[s
 
 def discover_liebert_humidity_air(
     section_liebert_humidity_air: Section[str] | None,
-    section_liebert_system: SystemSection | None,
+    section_liebert_system: SystemSection | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     if section_liebert_humidity_air is None:
         return

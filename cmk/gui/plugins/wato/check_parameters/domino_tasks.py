@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 from cmk.gui.i18n import _
 from cmk.gui.plugins.wato.utils import (
     CheckParameterRulespecWithItem,
@@ -23,9 +25,10 @@ from cmk.gui.valuespec import (
     Transform,
     Tuple,
 )
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
-def _vs_levels(help_txt):
+def _vs_levels(help_txt: str) -> Tuple:
     return Tuple(
         title=_("Levels on task count"),
         help=help_txt,
@@ -65,19 +68,20 @@ def _valuespec_inv_domino_tasks_rules() -> Dictionary:
             (
                 "descr",
                 TextInput(
-                    title=_("Service description"),
+                    title=_("Service name"),
                     allow_empty=False,
+                    # astrein: disable=localization-named-placeholder
                     help=_(
-                        "<p>The service name may contain one or more occurances of <tt>%s</tt>. In this "
+                        "<p>The service name may contain one or more occurrences of <tt>%s</tt>. In this "
                         "case, the pattern must be a regular expression prefixed with ~. For each "
                         '<tt>%s</tt> in the description, the expression has to contain one "group". A group '
-                        "is a subexpression enclosed in brackets, for example <tt>(.*)</tt> or "
+                        "is a sub-expression enclosed in brackets, for example <tt>(.*)</tt> or "
                         "<tt>([a-zA-Z]+)</tt> or <tt>(...)</tt>. When the inventory finds a task "
                         "matching the pattern, it will substitute all such groups with the actual values when "
                         "creating the check. In this way one rule can create several checks on a host.</p>"
                         "<p>If the pattern contains more groups than occurrences of <tt>%s</tt> in the service "
-                        "description, only the first matching subexpressions are used for the service "
-                        "descriptions. The matched substrings corresponding to the remaining groups "
+                        "name, only the first matching sub-expressions are used for the service "
+                        "name. The matched sub-strings corresponding to the remaining groups "
                         "are nevertheless copied into the regular expression.</p>"
                         "<p>As an alternative to <tt>%s</tt> you may also use <tt>%1</tt>, <tt>%2</tt>, etc. "
                         "These expressions will be replaced by the first, second, ... matching group, allowing "
@@ -143,13 +147,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="all",
-        name="inv_domino_tasks_rules",
+        name=RuleGroup.DiscoveryParameters("inv_domino_tasks_rules"),
         valuespec=_valuespec_inv_domino_tasks_rules,
     )
 )
 
 
-def _item_spec_domino_tasks():
+def _item_spec_domino_tasks() -> TextInput:
     return TextInput(
         title=_("Name of service"),
         help=_("This name will be used in the description of the service"),

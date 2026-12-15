@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 import collections
 import re
 import time
@@ -28,6 +30,7 @@ from cmk.plugins.checkmk.agent_based.lib import (
     CachedPluginsSection,
     CheckmkSection,
     CMKAgentUpdateSection,
+    Connection,
     ControllerSection,
     Plugin,
     PluginSection,
@@ -71,11 +74,11 @@ def _is_daily_build_version(v: str) -> bool:
 
 
 def discover_checkmk_agent(
-    section_check_mk: CheckmkSection | None,
-    section_checkmk_agent_plugins: PluginSection | None,
-    section_cmk_agent_ctl_status: ControllerSection | None,
-    section_cmk_update_agent_status: CMKAgentUpdateSection | None,
-    section_checkmk_cached_plugins: CachedPluginsSection | None,
+    section_check_mk: CheckmkSection | None,  # noqa: ARG001
+    section_checkmk_agent_plugins: PluginSection | None,  # noqa: ARG001
+    section_cmk_agent_ctl_status: ControllerSection | None,  # noqa: ARG001
+    section_cmk_update_agent_status: CMKAgentUpdateSection | None,  # noqa: ARG001
+    section_checkmk_cached_plugins: CachedPluginsSection | None,  # noqa: ARG001
 ) -> DiscoveryResult:
     # If we're called, at least one section is not None, so just disocver.
     yield Service()
@@ -94,6 +97,11 @@ def _check_cmk_agent_installation(
     )
     if agent_info["agentos"] is not None:
         yield Result(state=State.OK, summary="OS: %s" % agent_info["agentos"])
+    yield from _check_installation_layout(
+        agent_info["agentos"],
+        agent_info.get("installationdirectory"),
+        State(params["classic_layout"]),
+    )
 
     yield from _check_transport(
         bool(agent_info.get("sshclient")),
@@ -146,9 +154,13 @@ def _render_agent_version_mismatch(
         return "" if literal == agent_version else f" (expected {literal})"
 
     # spec_type == "at_least"
-    if _is_daily_build_version(agent_version) and (at_least := spec.get("daily_build")) is not None:
-        if int(agent_version.split("-")[-1].replace(".", "")) < int(at_least.replace(".", "")):
-            return f" (expected at least {at_least})"
+    if (
+        _is_daily_build_version(agent_version)
+        and (at_least := spec.get("daily_build")) is not None
+        and int(agent_version.rsplit("-", maxsplit=1)[-1].replace(".", ""))
+        < int(at_least.rsplit("-", maxsplit=1)[-1].replace(".", ""))
+    ):
+        return f" (expected at least {at_least})"
 
     if (at_least := spec.get("release")) is None:
         return ""
@@ -213,6 +225,15 @@ def _check_encryption_panic(
             state=State.CRIT,
             summary="Failed to apply symmetric encryption, aborting communication.",
         )
+
+
+def _check_installation_layout(
+    agent_os: str | None,
+    installation_directory: str | None,
+    classic_layout_state: State,
+) -> CheckResult:
+    if agent_os == "linux" and not installation_directory:
+        yield Result(state=classic_layout_state, summary="Classic directory layout")
 
 
 def _check_agent_update(
@@ -293,7 +314,7 @@ def _get_error_result(error: str, params: Mapping[str, Any]) -> CheckResult:
     yield Result(
         state=default_state,
         summary=f"Update error: {summary}",
-        details=details,
+        details=None if details is None else f"Update error: {details}",
     )
 
 
@@ -362,16 +383,88 @@ def _check_cmk_agent_update_certificates(parsed: CMKAgentUpdateSection) -> Check
 def _check_cmk_agent_update(
     params: Mapping[str, Any],
     section_check_mk: CheckmkSection | None,
+    section_cmk_agent_ctl_status: ControllerSection | None,
     section_cmk_update_agent_status: CMKAgentUpdateSection | None,
 ) -> CheckResult:
+    legacy = section_cmk_update_agent_status or CMKAgentUpdateSection.parse_checkmk_section(
+        section_check_mk
+    )
     if (
-        section := (
-            section_cmk_update_agent_status
-            or CMKAgentUpdateSection.parse_checkmk_section(section_check_mk)
-        )
-    ) is None:
+        section_cmk_agent_ctl_status is None
+        or (integrated := section_cmk_agent_ctl_status.agent_updates) is None
+    ):
+        if legacy is not None:
+            yield from _check_updater(params, legacy)
+        return
+    if legacy is None:
+        yield from _check_updater(params, integrated)
+        if integrated.last_check is None:
+            yield from _integrated_updater_stage(section_cmk_agent_ctl_status, integrated)
         return
 
+    yield Result(
+        state=State.OK, notice="Agent updates: Agent Controller and legacy updater run in parallel"
+    )
+    if integrated.last_check is None:
+        yield from _check_updater(params, legacy)
+        yield from _integrated_updater_stage(section_cmk_agent_ctl_status, integrated)
+        if integrated.error is not None:
+            yield from _as_notices(
+                "Agent Controller: ", _get_error_result(integrated.error, params)
+            )
+        return
+    yield from _check_updater(params, integrated)
+    yield Result(
+        state=State.OK,
+        notice=(
+            "Agent Controller: the setup of agent updates is complete."
+            ' Setting "Activation" to "Enable agent updates with the Agent Controller"'
+            ' in the ruleset "Agent updater (Linux, Windows, Solaris)"'
+            " removes the legacy updater."
+        ),
+    )
+    yield from _as_notices("Legacy updater: ", _check_updater_state(params, legacy))
+    # A Python updater that is registered under another host name installs the package of that
+    # host, so the mismatch keeps its state.
+    yield from _check_updater_host_name(params, legacy)
+
+
+def _integrated_updater_stage(
+    controller: ControllerSection, section: CMKAgentUpdateSection
+) -> CheckResult:
+    if not controller.connections:
+        yield Result(state=State.OK, notice="Agent Controller: not registered with any site")
+    elif (update_url := section.update_url) is None:
+        yield Result(
+            state=State.OK,
+            notice=(
+                "Agent Controller: no update source yet."
+                " cmk-agent-ctl register --automatic-updates sets one, and so does the migration"
+                " of the legacy registration. A registration with the permission for agent"
+                ' updates sets one, depending on "Registration" in the ruleset'
+                ' "Agent updater (Linux, Windows, Solaris)".'
+            ),
+        )
+    else:
+        yield Result(
+            state=State.OK,
+            notice=f"Agent Controller: update source {update_url}, no successful update check yet",
+        )
+
+
+def _as_notices(prefix: str, results: CheckResult) -> CheckResult:
+    for result in results:
+        if isinstance(result, Result):
+            yield Result(state=State.OK, notice=f"{prefix}{result.details}")
+
+
+def _check_updater(params: Mapping[str, Any], section: CMKAgentUpdateSection) -> CheckResult:
+    yield from _check_updater_state(params, section)
+    yield from _check_updater_host_name(params, section)
+    yield from _check_cmk_agent_update_certificates(section)
+
+
+def _check_updater_state(params: Mapping[str, Any], section: CMKAgentUpdateSection) -> CheckResult:
     if section.error is not None:
         yield from _get_error_result(section.error, params)
 
@@ -381,7 +474,7 @@ def _check_cmk_agent_update(
         if (age := time.time() - last_check) >= 0:
             yield from check_levels_v1(
                 age,
-                levels_upper=(2 * 3600 * 24, None),  # type: ignore[arg-type]
+                levels_upper=params["max_time_since_last_update_check"],
                 render_func=render.timespan,
                 label="Time since last update check",
                 notice_only=True,
@@ -410,23 +503,26 @@ def _check_cmk_agent_update(
         # is disabled explicitly in cmk.gui.view_utils:format_plugin_output
         yield Result(state=State.OK, notice=f"Update URL: {update_url}")
 
-    if update_agent_host_name := section.host_name:
-        yield Result(
-            state=State.OK, notice=f"Hostname used by cmk-update-agent: {update_agent_host_name}"
-        )
-        if (checkmk_host_name := params["host_name"]) != update_agent_host_name:
-            yield Result(
-                state=State.CRIT,
-                summary=f"Hostname defined in Checkmk ({checkmk_host_name}) and cmk-update-agent configuration ({update_agent_host_name}) do not match",
-            )
-
     if aghash := section.aghash:
         yield Result(state=State.OK, notice=f"Agent configuration: {aghash}")
 
     if pending := section.pending_hash:
         yield Result(state=State.OK, notice=f"Pending installation: {pending}")
 
-    yield from _check_cmk_agent_update_certificates(section)
+
+def _check_updater_host_name(
+    params: Mapping[str, Any], section: CMKAgentUpdateSection
+) -> CheckResult:
+    if not (update_agent_host_name := section.host_name):
+        return
+    yield Result(
+        state=State.OK, notice=f"Hostname used by cmk-update-agent: {update_agent_host_name}"
+    )
+    if (checkmk_host_name := params["host_name"]) != update_agent_host_name:
+        yield Result(
+            state=State(params["updater_host_name_mismatch"]),
+            notice=f"Hostname defined in Checkmk ({checkmk_host_name}) and cmk-update-agent configuration ({update_agent_host_name}) do not match",
+        )
 
 
 def _check_plugins(
@@ -550,6 +646,81 @@ def _check_controller_cert_validity(section: ControllerSection, now: float) -> C
         )
 
 
+def _connection_label(connection: Connection) -> str:
+    return f"`{site_id}`" if (site_id := connection.get_site_id()) else "imported connection"
+
+
+def _normalize_fingerprint(fingerprint: str) -> str:
+    return fingerprint.replace(":", "").strip().upper()
+
+
+def _trusts(connection: Connection, fingerprint: str) -> bool:
+    return any(
+        _normalize_fingerprint(ca.fingerprint) == _normalize_fingerprint(fingerprint)
+        for ca in connection.local.trusted_cas
+    )
+
+
+def _match_connection(connection: Connection, site: str, hostname: str | None) -> bool:
+    if hostname and (site_id := connection.get_site_id()):
+        return site_id == f"{hostname}/{site}"
+    if site_name := connection.get_site_name():
+        return site_name == str(site)
+    return False
+
+
+def _check_trusted_cas(
+    expected_cas: Sequence[Mapping[str, Any]],
+    section: ControllerSection,
+    fail_state: State,
+    now: float,
+) -> CheckResult:
+    missing = []
+
+    for expected_ca in expected_cas:
+        if (trusted_from := expected_ca.get("trusted_from")) is not None and now < trusted_from:
+            continue
+
+        connections = [
+            connection
+            for connection in section.connections
+            if _match_connection(
+                connection,
+                expected_ca["site"],
+                expected_ca.get("hostname", None),
+            )
+        ]
+
+        fingerprint = expected_ca["fingerprint"]
+        for connection in connections:
+            if not _trusts(connection, fingerprint):
+                missing.append(
+                    f"{fingerprint} (not trusted for connection '{connection.get_site_id()}')"
+                )
+
+    details = (
+        "\n".join(
+            f"Trusted CA for {_connection_label(connection)}: {ca.common_name} ({ca.fingerprint})"
+            for connection in section.connections
+            for ca in connection.local.trusted_cas
+        )
+        or "The agent controller does not trust any CA"
+    )
+
+    if missing:
+        yield Result(
+            state=fail_state,
+            summary=f"CAs not trusted by the agent controller: {', '.join(missing)}",
+            details=details,
+        )
+    else:
+        yield Result(
+            state=State.OK,
+            notice="All required CAs are trusted by the agent controller",
+            details=details,
+        )
+
+
 def _format_cached_plugin(plugin: CachedPlugin) -> str:
     plugin_info = f"Timeout: {plugin.timeout}s, PID: {plugin.pid}"
 
@@ -603,13 +774,22 @@ def check_checkmk_agent(
         yield from _check_cmk_agent_installation(
             params, section_check_mk, section_cmk_agent_ctl_status
         )
-    yield from _check_cmk_agent_update(params, section_check_mk, section_cmk_update_agent_status)
+    yield from _check_cmk_agent_update(
+        params, section_check_mk, section_cmk_agent_ctl_status, section_cmk_update_agent_status
+    )
 
     if section_checkmk_agent_plugins is not None:
         yield from _check_plugins(params, section_checkmk_agent_plugins)
 
     if section_cmk_agent_ctl_status:
         yield from _check_controller_cert_validity(section_cmk_agent_ctl_status, time.time())
+        if expected_cas := params.get("trusted_cas"):
+            yield from _check_trusted_cas(
+                expected_cas,
+                section_cmk_agent_ctl_status,
+                State(params["trusted_cas_mismatch"]),
+                time.time(),
+            )
 
     if section_checkmk_cached_plugins:
         yield from _check_cached_plugins(section_checkmk_cached_plugins)
@@ -634,6 +814,9 @@ check_plugin_checkmk_agent = CheckPlugin(
         "agent_version_missmatch": 1,
         "restricted_address_mismatch": 1,
         "legacy_pull_mode": 1,
+        "classic_layout": 0,
+        "trusted_cas_mismatch": 2,
+        "updater_host_name_mismatch": 1,
         # This next entry will be postprocessed by the backend.
         # The "only_from" configuration is not a check parameter but it is configured as an Agent Bakery rule,
         # and controls the *deployment* of the only_from setting.
@@ -642,5 +825,6 @@ check_plugin_checkmk_agent = CheckPlugin(
         "only_from": ("cmk_postprocessed", "only_from", None),
         # This next entry will be postprocessed by the backend.
         "host_name": ("cmk_postprocessed", "host_name", None),
+        "max_time_since_last_update_check": (2 * 3600 * 24, 30 * 3600 * 24),
     },
 )

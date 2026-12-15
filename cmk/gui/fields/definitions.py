@@ -3,34 +3,34 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 """A few upgraded Fields which handle some OpenAPI validation internally."""
 
 import ast
 import json
-import logging
 import re
-import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from datetime import datetime, UTC
-from typing import Any, Literal, override
+from typing import Any, Literal, NoReturn, override
 
 import marshmallow
-from cryptography.x509 import CertificateSigningRequest, load_pem_x509_csr
-from cryptography.x509.oid import NameOID
 from marshmallow import fields as _fields
 from marshmallow import ValidationError
 from marshmallow.types import StrSequenceOrSet
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk.ccc import version
 from cmk.ccc.exceptions import MKException, MKGeneralException
-from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.ccc.hostaddress import HostAddress
+from cmk.ccc.regex import regex, REGEX_ID
 from cmk.ccc.user import UserId
-from cmk.fields import base, Boolean, DateTime, validators
+from cmk.fields import base, Boolean, DateTime
 from cmk.gui import sites
 from cmk.gui.config import active_config, builtin_role_ids
 from cmk.gui.customer import customer_api, SCOPE_GLOBAL
-from cmk.gui.exceptions import MKUserError
+from cmk.gui.exceptions import MKAuthException, MKUserError
 from cmk.gui.fields.base import BaseSchema, MultiNested, ValueTypedDictSchema
 from cmk.gui.fields.utils import edition_field_description, tree_to_expr
 from cmk.gui.groups import GroupName, GroupType
@@ -39,19 +39,24 @@ from cmk.gui.userdb import load_users
 from cmk.gui.watolib import userroles
 from cmk.gui.watolib.groups_io import load_group_information
 from cmk.gui.watolib.host_attributes import ABCHostAttribute, all_host_attributes
-from cmk.gui.watolib.hosts_and_folders import Folder, folder_tree, Host
-from cmk.gui.watolib.passwords import contact_group_choices, password_exists
+from cmk.gui.watolib.hosts_and_folders import (
+    Folder,
+    Host,
+    strip_hostname_whitespace_chars,
+)
+from cmk.gui.watolib.openapi_fields import folder_tree_of
+from cmk.gui.watolib.passwords import load_passwords, password_id_in_use
 from cmk.gui.watolib.sites import site_management_registry
 from cmk.gui.watolib.tags import load_tag_config_read_only
+from cmk.licensing.basics.options import OptionName
+from cmk.licensing.registry import is_option_enabled
+from cmk.livestatus_client.expressions import NothingExpression, QueryExpression
+from cmk.livestatus_client.queries import Query
+from cmk.livestatus_client.tables import Hostgroups, Hosts, Servicegroups
+from cmk.livestatus_client.types import Column, Table
+from cmk.ruleset_matcher.tags import TagConfig, TagGroup, TagGroupID
 from cmk.utils import paths
-from cmk.utils.livestatus_helpers.expressions import NothingExpression, QueryExpression
-from cmk.utils.livestatus_helpers.queries import Query
-from cmk.utils.livestatus_helpers.tables import Hostgroups, Hosts, Servicegroups
-from cmk.utils.livestatus_helpers.types import Column, Table
-from cmk.utils.regex import regex, REGEX_ID
-from cmk.utils.tags import TagConfig, TagGroup, TagGroupID
 
-_logger = logging.getLogger(__name__)
 _CONNECTION_ID_PATTERN = "^[-a-z0-9A-Z_]+$"
 
 
@@ -191,8 +196,7 @@ class FolderField(base.String):
             folder_id = folder_id[:-1]
         return folder_id
 
-    @classmethod
-    def load_folder(cls, folder_id: str) -> Folder:
+    def _load_folder(self, folder_id: str) -> Folder:
         def _ishexdigit(hex_string: str) -> bool:
             try:
                 int(hex_string, 16)
@@ -200,13 +204,13 @@ class FolderField(base.String):
             except ValueError:
                 return False
 
-        tree = folder_tree()
+        tree = folder_tree_of(self)
         if folder_id == "/":
             folder = tree.root_folder()
         elif _ishexdigit(folder_id):
-            folder = tree._by_id(folder_id)
+            folder = tree._by_id(folder_id)  # noqa: SLF001
         else:
-            folder_id = cls._normalize_folder(folder_id)
+            folder_id = self._normalize_folder(folder_id)
             folder = tree.folder(folder_id[1:])
 
         return folder
@@ -218,9 +222,9 @@ class FolderField(base.String):
         x = super()._deserialize(value, attr, data)
         assert isinstance(x, str), f"Expected a string value, got {value!r}"
         try:
-            return self.load_folder(x)
+            return self._load_folder(x)
         # I added MKGeneralException during a refactoring, but I did not check if it is needed.
-        except (MKException, MKGeneralException):
+        except MKException, MKGeneralException:
             if x:
                 raise self.make_error("not_found", folder_id=x)
         return None
@@ -247,7 +251,7 @@ class BinaryExprSchema(BaseSchema):
 
     """
 
-    op = base.String(description="The operator.")
+    op = base.String(required=True, description="The operator.")
     left = base.String(
         description="The LiveStatus column name.", pattern=r"^([a-z]+\.)?[_a-z]+$", example="name"
     )
@@ -257,21 +261,11 @@ class BinaryExprSchema(BaseSchema):
 
 
 class NotExprSchema(BaseSchema):
-    """Expression negating another query expression.
+    """Expression negating another query expression."""
 
-    Examples:
-
-        >>> from cmk.utils.livestatus_helpers.tables import Hosts
-        >>> input_expr = {'op': '=', 'left': 'hosts.name', 'right': 'foo'}
-        >>> q = {'op': 'not', 'expr': input_expr}
-        >>> result = NotExprSchema(context={'table': Hosts}).load(q)
-        >>> assert result == q
-
-    """
-
-    op = base.String(description="The operator. In this case `not`.")
+    op = base.String(required=True, description="The operator. In this case `not`.")
     expr = base.Nested(
-        lambda: ExprSchema(),
+        lambda: ExprSchema(),  # noqa: PLW0108 # forward ref
         description="The query expression to negate.",
     )
 
@@ -279,11 +273,11 @@ class NotExprSchema(BaseSchema):
 class LogicalExprSchema(BaseSchema):
     """Expression combining multiple other query expressions."""
 
-    op = base.String(description="The operator.")
+    op = base.String(required=True, description="The operator.")
     # many=True does not work here for some reason.
     expr = base.List(
         base.Nested(
-            lambda *a, **kw: ExprSchema(*a, **kw),
+            lambda *a, **kw: ExprSchema(*a, **kw),  # noqa: PLW0108 # forward ref
             description="A list of query expressions to combine.",
         )
     )
@@ -320,33 +314,11 @@ class ExprSchema(CmkOneOfSchema):
     """Top level class for query expression schema
 
     Operators can be one of: AND, OR
-
-    Examples:
-
-        >>> q = {'op': 'and', 'expr': [
-        ...         {'op': 'not', 'expr':
-        ...             {'op': 'or', 'expr': [
-        ...                 {'op': '=', 'left': 'name', 'right': 'foo'},
-        ...                 {'op': '=', 'left': 'name', 'right': 'bar'},
-        ...             ]},
-        ...         },
-        ...     ]}
-
-        >>> from cmk.utils.livestatus_helpers.tables import Hosts
-        >>> schema = ExprSchema(context={'table': Hosts})
-        >>> assert schema.load(q) == schema.load(json.dumps(q))
-
-        >>> q = {'op': '=', 'left': 'foo', 'right': 'bar'}
-        >>> schema.load(q)
-        Traceback (most recent call last):
-        ...
-        marshmallow.exceptions.ValidationError: Table 'hosts' has no column 'foo'.
-
     """
 
     type_field = "op"
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "and": LogicalExprSchema,
         "or": LogicalExprSchema,
         "not": NotExprSchema,
@@ -378,8 +350,8 @@ class ExprSchema(CmkOneOfSchema):
     ) -> object:  # this could be anything, but probably either a QueryExpression, a dict, or a list
         # When being passed in via the query string, we may get the raw JSON string instead of
         # the deserialized dictionary. We need to unpack it ourselves.
-        if isinstance(data, str):
-            try:
+        if isinstance(data, str):  # type: ignore[unreachable]
+            try:  # type: ignore[unreachable]
                 data = json.loads(data)
             except json.decoder.JSONDecodeError as exc:
                 raise ValidationError(
@@ -407,9 +379,7 @@ class ExprSchema(CmkOneOfSchema):
                     tree_to_expr(item, self.context["table"])
         except ValueError as e:
             raise ValidationError(str(e)) from e
-        return super().load(  # type: ignore[no-untyped-call]
-            data, many=many, partial=partial, unknown=unknown, **kwargs
-        )
+        return super().load(data, many=many, partial=partial, unknown=unknown, **kwargs)
 
 
 class _ExprNested(base.Nested):
@@ -472,7 +442,7 @@ def column_field(
     required: bool = False,
     mandatory: list[ColumnTypes] | None = None,
     default: list[Column] | None = None,
-) -> "_ListOfColumns":
+) -> _ListOfColumns:
     column_names: list[str] = []
     if mandatory is not None:
         for col in mandatory:
@@ -496,36 +466,7 @@ def column_field(
 
 
 class _ListOfColumns(base.List):
-    """Manages a list of Livestatus columns and returns Column instances
-
-    Examples:
-
-        >>> from cmk.utils.livestatus_helpers.tables import Hosts
-        >>> cols = _ListOfColumns(
-        ...     _LiveStatusColumn(table=Hosts),
-        ...     table=Hosts,
-        ... )
-        >>> cols.deserialize(['name', 'alias'])
-        [Column(hosts.name: string), Column(hosts.alias: string)]
-
-        >>> cols = _ListOfColumns(
-        ...     _LiveStatusColumn(table=Hosts),
-        ...     table=Hosts,
-        ...     mandatory=[Hosts.name],
-        ... )
-        >>> cols.deserialize(['alias'])
-        [Column(hosts.name: string), Column(hosts.alias: string)]
-
-        >>> class FooSchema(BaseSchema):
-        ...      columns = _ListOfColumns(
-        ...          _LiveStatusColumn(table=Hosts),
-        ...          table=Hosts,
-        ...          mandatory=[Hosts.name])
-        >>> schema = FooSchema()
-        >>> schema.load({'columns': ['alias']})
-        {'columns': [Column(hosts.name: string), Column(hosts.alias: string)]}
-
-    """
+    """Manages a list of Livestatus columns and returns Column instances."""
 
     default_error_messages = {
         "unknown_column": "Unknown default column: {table_name}.{column_name}",
@@ -555,8 +496,8 @@ class _ListOfColumns(base.List):
         columns: list[str] = super()._deserialize(value, attr, data)
         assert isinstance(columns, list), f"Expected a list of column names, got {value!r}"
         for column in reversed(self.mandatory):
-            if isinstance(column, Column):
-                column_name = column.name
+            if isinstance(column, Column):  # type: ignore[unreachable]  # noqa: SIM108
+                column_name = column.name  # type: ignore[unreachable]
             else:
                 column_name = column
             if column_name not in columns:
@@ -565,19 +506,7 @@ class _ListOfColumns(base.List):
 
 
 class _LiveStatusColumn(base.String):
-    """Represents a LiveStatus column.
-
-    Examples:
-
-        >>> from cmk.utils.livestatus_helpers.tables import Hosts
-        >>> _LiveStatusColumn(table=Hosts).deserialize('name')
-        'name'
-
-        >>> _LiveStatusColumn(table=Hosts).deserialize('bar')
-        Traceback (most recent call last):
-        ...
-        marshmallow.exceptions.ValidationError: Unknown column: hosts.bar
-    """
+    """Represents a LiveStatus column."""
 
     default_error_messages = {
         "unknown_column": "Unknown column: {table_name}.{column_name}",
@@ -604,6 +533,7 @@ class HostField(base.String):
 
     default_error_messages = {
         "should_exist": "Host not found: {host_name!r}",
+        "not_found_or_no_permission": "Host not found or access denied: {host_name!r}",
         "should_not_exist": "Host {host_name!r} already exists.",
         "should_be_monitored": "Host {host_name!r} should be monitored but it's not. "
         "Activate the configuration?",
@@ -649,11 +579,13 @@ class HostField(base.String):
             return
 
         if host:
-            host._user_needs_permission("read")
-            if self._permission_type == "setup_write":
-                host._user_needs_permission("write")
+            try:
+                host._user_needs_permission("read", user)  # noqa: SLF001
+            except MKAuthException:
+                raise self.make_error("not_found_or_no_permission", host_name=host.name())
 
-        return
+            if self._permission_type == "setup_write":
+                host._user_needs_permission("write", user)  # noqa: SLF001
 
     @override
     def _deserialize(
@@ -665,14 +597,22 @@ class HostField(base.String):
     ) -> HostAddress:
         value = super()._deserialize(value, attr, data, **kwargs)
         try:
-            return HostAddress(value)
+            return HostAddress(strip_hostname_whitespace_chars(value))
         except ValueError as e:
             raise ValidationError(str(e)) from e
+
+    def _raise_not_found(self, host_name: HostAddress) -> NoReturn:
+        # Prevent host enumeration: Return the same error whether the host
+        # doesn't exist or the user simply lacks read permissions for it.
+        error_key = (
+            "should_exist" if self._permission_type == "monitor" else "not_found_or_no_permission"
+        )
+        raise self.make_error(error_key, host_name=host_name)
 
     @override
     def _validate(self, value: HostAddress) -> None:
         super()._validate(value)
-        host = Host.host(value)
+        host = folder_tree_of(self).host(value)
         self._confirm_user_has_permission(host)
 
         if (
@@ -686,14 +626,14 @@ class HostField(base.String):
 
         if self._should_exist is not None:
             if self._should_exist and host is None:
-                raise self.make_error("should_exist", host_name=value)
+                self._raise_not_found(value)
 
             if not self._should_exist and host is not None:
                 raise self.make_error("should_not_exist", host_name=value)
 
         if self._should_be_cluster is not None:
             if host is None:
-                raise self.make_error("should_exist", host_name=value)
+                self._raise_not_found(value)
 
             if self._should_be_cluster and not host.is_cluster():
                 raise self.make_error("should_be_cluster", host_name=value)
@@ -749,7 +689,7 @@ class CustomHostAttributesAndTagGroups(ValueTypedDictSchema):
     _raise_error_if_attribute_is_readonly = False
 
     @marshmallow.post_load(pass_original=True)
-    def _validate_extra_attributes(
+    def _validate_extra_attributes(  # type: ignore[misc]
         self,
         result_data: dict[str, Any],
         original_data: MutableMapping[str, Any],
@@ -780,7 +720,7 @@ class CustomHostAttributesAndTagGroups(ValueTypedDictSchema):
         return result_data
 
     @marshmallow.post_dump(pass_original=True)
-    def _add_tags_and_custom_attributes_back(
+    def _add_tags_and_custom_attributes_back(  # type: ignore[misc]
         self, dump_data: dict[str, Any], original_data: dict[str, Any], **_kwargs: Any
     ) -> dict[str, Any]:
         # Custom attributes and tags are thrown away during validation as they have no field in the schema.
@@ -814,7 +754,7 @@ class CustomHostAttributesAndTagGroups(ValueTypedDictSchema):
             self._raise_error(f"Attribute {host_attribute.name()!r} must be a string.")
 
         try:
-            host_attribute.validate_input(value, "")
+            host_attribute.validate_input(value, "", active_config)
 
         except MKUserError as exc:
             self._raise_error(f"{host_attribute.name()}: {str(exc)}")
@@ -830,136 +770,6 @@ class CustomHostAttributesAndTagGroups(ValueTypedDictSchema):
 def ensure_string(value: object) -> None:
     if not isinstance(value, str):
         raise ValidationError(f"Not a string, but a {type(value).__name__}")
-
-
-class HostnameOrIP(base.String):
-    default_error_messages = {
-        "too_short": "The length of {value!r} is less than the minimum {min!r}.",
-        "too_long": "The length of {value!r} is more than the maximum {max!r}.",
-        "should_exist": "Host not found: {host_name!r}",
-        "should_not_exist": "Host {host_name!r} already exists.",
-        "should_be_cluster": "Host {host_name!r} is not a cluster host, but needs to be.",
-        "should_not_be_cluster": "Host {host_name!r} may not be a cluster host, but is.",
-        "should_be_monitored": "Host {host_name!r} exists, but is not monitored.",
-        "should_not_be_monitored": "Host {host_name!r} exists, but should not be monitored.",
-    }
-
-    def __init__(
-        self,
-        description: str = "A host name or IP address",
-        example: str = "example.com",
-        required: bool = True,
-        strip: bool = True,
-        minlen: int = 1,
-        maxlen: int | None = None,
-        host_type_allowed: Literal[
-            "hostname_and_ipv4", "hostname_and_ipv6", "hostname_only", "ipv4", "ipv6"
-        ] = "hostname_and_ipv4",
-        presence: Literal["should_exist", "should_not_exist", "ignore"] = "ignore",
-        should_be_monitored: bool = False,
-        should_be_cluster: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(description=description, example=example, required=required, **kwargs)
-
-        self.strip = strip
-        self.minlen = minlen
-        self.maxlen = maxlen
-        self.host_type_allowed = host_type_allowed
-        self.presence = presence
-        self.should_be_monitored = should_be_monitored
-        self.should_be_cluster = should_be_cluster
-
-    @override
-    def _validate(self, value: str) -> None:
-        if self.strip:
-            value = value.strip()
-
-        super()._validate(value)
-
-        validate_results: dict[str, ValidationError | Literal["pass"]] = {
-            "hostname": self._validate_hostname(value),
-            "ipv4": self._validate_ip4(value),
-            "ipv6": self._validate_ip6(value),
-        }
-
-        validated_host_type_names = {k for k, v in validate_results.items() if v == "pass"}
-
-        match self.host_type_allowed:
-            case "hostname_and_ipv4":
-                if validated_host_type_names.difference({"ipv4", "hostname"}):
-                    self._raise_an_error(validate_results)
-
-            case "hostname_and_ipv6":
-                if validated_host_type_names.difference({"ipv6", "hostname"}):
-                    self._raise_an_error(validate_results)
-
-            case "hostname_only":
-                if validated_host_type_names.difference({"hostname"}):
-                    self._raise_an_error(validate_results)
-
-            case "ipv4":
-                if "ipv4" not in validated_host_type_names:
-                    self._raise_an_error(validate_results)
-
-            case "ipv6":
-                if "ipv6" not in validated_host_type_names:
-                    self._raise_an_error(validate_results)
-
-        if len(value) < self.minlen:
-            self.make_error("too_short", value=value, min=self.minlen)
-
-        if self.maxlen:
-            if len(value) > self.maxlen:
-                self.make_error("too_long", value=value, min=self.minlen)
-
-    def _raise_an_error(
-        self, validate_results: Mapping[str, ValidationError | Literal["pass"]]
-    ) -> None:
-        for val_error in {v for _, v in validate_results.items() if v != "pass"}:
-            raise val_error
-
-    def _validate_hostname(self, value: str) -> ValidationError | Literal["pass"]:
-        try:
-            if self.presence != "ignore" or self.should_be_cluster or self.should_be_monitored:
-                if host := Host.host(HostName(value)):
-                    if self.presence == "should_not_exist":
-                        raise self.make_error("should_not_exist", host_name=value)
-
-                    if self.should_be_cluster and not host.is_cluster():
-                        raise self.make_error("should_be_cluster", host_name=value)
-
-                    if not self.should_be_cluster and host.is_cluster():
-                        raise self.make_error("should_not_be_cluster", host_name=value)
-
-                    if self.should_be_monitored and not host_is_monitored(value):
-                        raise self.make_error("should_be_monitored", host_name=value)
-
-                    if not self.should_be_monitored and host_is_monitored(value):
-                        raise self.make_error("should_not_be_monitored", host_name=value)
-                else:
-                    raise self.make_error("should_exist", host_name=value)
-
-            if not re.match("^(:?" + HOST_NAME_REGEXP + ")$", value):
-                raise self.make_error("pattern", value=value, pattern=HOST_NAME_REGEXP)
-
-        except ValidationError as ve:
-            return ve
-        return "pass"
-
-    def _validate_ip4(self, value: str) -> ValidationError | Literal["pass"]:
-        try:
-            validators.ValidateIPv4()(value)
-        except ValidationError as ve:
-            return ve
-        return "pass"
-
-    def _validate_ip6(self, value: str) -> ValidationError | Literal["pass"]:
-        try:
-            validators.ValidateIPv6()(value)
-        except ValidationError as ve:
-            return ve
-        return "pass"
 
 
 class SiteField(base.String):
@@ -994,13 +804,14 @@ class SiteField(base.String):
         ):
             return
 
-        if self.presence in ["should_exist", "might_not_exist_on_view"]:
-            if value not in active_config.sites:
-                raise self.make_error("should_exist", site=value)
+        if (
+            self.presence in ["should_exist", "might_not_exist_on_view"]
+            and value not in active_config.sites
+        ):
+            raise self.make_error("should_exist", site=value)
 
-        if self.presence == "should_not_exist":
-            if value in active_config.sites:
-                raise self.make_error("should_not_exist", site=value)
+        if self.presence == "should_not_exist" and value in active_config.sites:
+            raise self.make_error("should_not_exist", site=value)
 
     @override
     def _serialize(self, value: str, attr: str | None, obj: object, **kwargs: object) -> str | None:
@@ -1017,7 +828,7 @@ class _CustomerField(base.String):
         "should_exist": "Customer missing: {customer!r}",
         "should_not_exist": "Customer {customer!r} already exists.",
         "edition_not_supported": "Customer field not supported in this edition.",
-        "required": "This field is required for the Managed edition.",
+        "required": "This field is required for the Checkmk Ultimate with multi-tenancy edition.",
     }
 
     def __init__(
@@ -1035,7 +846,7 @@ class _CustomerField(base.String):
         self._allow_global = allow_global
         self._required = required
         description = edition_field_description(
-            description, supported_editions={version.Edition.CME}, field_required=required
+            description, supported_editions={version.Edition.ULTIMATEMT}, field_required=required
         )
         super().__init__(
             example=example,
@@ -1046,8 +857,18 @@ class _CustomerField(base.String):
         )
 
     @override
+    def _validate_missing(self, value: object) -> None:
+        if (
+            value is marshmallow.missing
+            and self._required
+            and version.edition(paths.omd_root) is version.Edition.ULTIMATEMT
+        ):
+            raise self.make_error("required")
+        super()._validate_missing(value)
+
+    @override
     def _validate(self, value: str | None) -> None:
-        if version.edition(paths.omd_root) is not version.Edition.CME:
+        if version.edition(paths.omd_root) is not version.Edition.ULTIMATEMT:
             raise self.make_error("edition_not_supported")
 
         if self._required and not self._allow_global and not value:
@@ -1088,7 +909,7 @@ class _BakeAgentField(Boolean):
     """A field representing the bake agent option."""
 
     default_error_messages = {
-        "edition_not_supported": "Bake agent field not supported in this edition.",
+        "feature_not_supported": "Bake agent field not supported by this license.",
     }
 
     def __init__(
@@ -1096,16 +917,13 @@ class _BakeAgentField(Boolean):
         description: str = "Bake agent packages for this folder even if it is empty.",
         **kwargs: Any,
     ) -> None:
-        description = edition_field_description(
-            description=description,
-            excluded_editions={version.Edition.CRE},
-        )
+        description = f"{description} Requires the agent bakery feature to be licensed."
         super().__init__(description=description, **kwargs)
 
     @override
     def _validate(self, value: bool) -> None:
-        if version.edition(paths.omd_root) is version.Edition.CRE:
-            raise self.make_error("edition_not_supported")
+        if not is_option_enabled(paths.omd_root, OptionName.BAKERY):
+            raise self.make_error("feature_not_supported")
 
         super()._validate(value)
 
@@ -1215,79 +1033,11 @@ class PasswordIdent(base.String):
         if pattern.match(value) is None:
             raise self.make_error("pattern", name=value)
 
-        exists = password_exists(value)
-        if self._should_exist and not exists:
+        if self._should_exist and value not in load_passwords(user):
             raise self.make_error("should_exist", name=value)
 
-        if not self._should_exist and exists:
+        if not self._should_exist and password_id_in_use(value):
             raise self.make_error("should_not_exist", name=value)
-
-
-class PasswordEditableBy(base.String):
-    """A field representing which group can edit a password"""
-
-    default_error_messages = {
-        "invalid": "Specified contact group does not exist or you do not have the necessary permissions: {name!r}",
-    }
-
-    def __init__(
-        self,
-        example: str,
-        required: bool = True,
-        validate: Callable[[str], str] | list[Callable[[str], str]] | None = None,
-        **kwargs: object,
-    ) -> None:
-        super().__init__(
-            example=example,
-            required=required,
-            validate=validate,
-            **kwargs,
-        )
-
-    @override
-    def _validate(self, value: str) -> None:
-        """Verify if the specified editor is valid for the logged-in user
-
-        Non-admin users cannot specify admin as the editor
-        """
-        super()._validate(value)
-        if user.may("wato.edit_all_passwords"):
-            permitted_group_ids = [group[0] for group in contact_group_choices(only_own=False)]
-            permitted_group_ids.append("admin")
-        else:
-            permitted_group_ids = [group[0] for group in contact_group_choices(only_own=True)]
-
-        if value not in permitted_group_ids:
-            raise self.make_error("invalid", name=value)
-
-
-class PasswordShare(base.String):
-    """A field representing a password share group"""
-
-    default_error_messages = {
-        "invalid": "The password cannot be shared with specified group: {name!r}",
-    }
-
-    def __init__(
-        self,
-        example: str,
-        required: bool = True,
-        validate: Callable[[str], str] | list[Callable[[str], str]] | None = None,
-        **kwargs: object,
-    ) -> None:
-        super().__init__(
-            example=example,
-            required=required,
-            validate=validate,
-            **kwargs,
-        )
-
-    @override
-    def _validate(self, value: str) -> None:
-        super()._validate(value)
-        shareable_groups = [group[0] for group in contact_group_choices()]
-        if value not in ["all", *shareable_groups]:
-            raise self.make_error("invalid", name=value)
 
 
 def from_timestamp(value: float) -> datetime:
@@ -1299,39 +1049,7 @@ def to_timestamp(value: datetime) -> float:
 
 
 class Timestamp(DateTime):
-    """A timestamp field for Checkmk timestamp
-
-    Examples:
-
-        >>> from marshmallow import Schema
-        >>> class TestSchema(Schema):
-        ...      ts_field = Timestamp()
-
-        >>> value = {'ts_field': 0.0}
-
-        >>> schema = TestSchema()
-        >>> schema.dump({'ts_field': '0.0'})
-        {'ts_field': '1970-01-01T00:00:00+00:00'}
-
-        >>> schema.dump({'ts_field': 1622620683.60371})
-        {'ts_field': '2021-06-02T07:58:03.603710+00:00'}
-
-        >>> dumped = schema.dump(value)
-        >>> dumped
-        {'ts_field': '1970-01-01T00:00:00+00:00'}
-
-        >>> loaded = schema.load(dumped)
-        >>> loaded
-        {'ts_field': 0.0}
-
-        >>> assert loaded == value, f"{loaded!r} != {value!r}"
-
-        >>> schema.load({'ts_field': 'foo'})  # doctest: +ELLIPSIS
-        Traceback (most recent call last):
-        ...
-        marshmallow.exceptions.ValidationError: ...
-
-    """
+    """A timestamp field for Checkmk timestamp."""
 
     OBJ_TYPE = "timestamp"
 
@@ -1352,49 +1070,6 @@ class Timestamp(DateTime):
     ) -> float:
         val = super()._deserialize(value, attr, data, **kwargs)
         return datetime.timestamp(val)
-
-
-class X509ReqPEMFieldUUID(base.String):
-    default_error_messages = {
-        "malformed": "Malformed CSR",
-        "invalid": "Invalid CSR (signature and public key do not match)",
-        "no_cn": "CN is missing",
-        "cn_no_uuid": "CN {cn} is no valid version-4 UUID",
-    }
-
-    @override
-    def _validate(self, value: CertificateSigningRequest) -> None:
-        if not value.is_signature_valid:
-            raise self.make_error("invalid")
-        try:
-            cn = value.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-            if isinstance(cn, bytes):
-                cn = cn.decode()
-        except IndexError:
-            raise self.make_error("no_cn")
-        try:
-            uuid.UUID(
-                cn,
-                version=4,
-            )
-        except ValueError:
-            raise self.make_error("cn_no_uuid", cn=cn)
-
-    @override
-    def _deserialize(
-        self, value: object, attr: str | None, data: Mapping[str, object] | None, **kwargs: Any
-    ) -> CertificateSigningRequest:
-        x = super()._deserialize(
-            value,
-            attr,
-            data,
-            **kwargs,
-        )
-        assert isinstance(x, str), f"Expected a string value, got {x!r}"
-        try:
-            return load_pem_x509_csr(x.encode())
-        except ValueError:
-            raise self.make_error("malformed")
 
 
 class UserRoleID(base.String):
@@ -1424,17 +1099,15 @@ class UserRoleID(base.String):
             if userroles.role_exists(userroles.RoleID(value)):
                 raise self.make_error("should_not_exist", role=value)
 
-        elif self.presence == "should_exist":
-            if not userroles.role_exists(userroles.RoleID(value)):
-                raise self.make_error("should_exist", role=value)
+        elif self.presence == "should_exist" and not userroles.role_exists(userroles.RoleID(value)):
+            raise self.make_error("should_exist", role=value)
 
         if self.userrole_type == "should_be_builtin":
             if value not in builtin_role_ids:
                 raise self.make_error("should_be_builtin", role=value)
 
-        elif self.userrole_type == "should_be_custom":
-            if value in builtin_role_ids:
-                raise self.make_error("should_be_custom", role=value)
+        elif self.userrole_type == "should_be_custom" and value in builtin_role_ids:
+            raise self.make_error("should_be_custom", role=value)
 
 
 class Username(base.String):
@@ -1589,16 +1262,12 @@ __all__ = [
     "FOLDER_PATTERN",
     "GroupField",
     "HostField",
-    "HostnameOrIP",
     "MultiNested",
-    "PasswordEditableBy",
     "PasswordIdent",
-    "PasswordShare",
     "PythonString",
     "query_field",
     "SiteField",
     "Timestamp",
     "Username",
     "UserRoleID",
-    "X509ReqPEMFieldUUID",
 ]

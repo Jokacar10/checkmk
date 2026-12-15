@@ -28,9 +28,11 @@ class EventContext(TypedDict, total=False):
     DATE: str
     EC_COMMENT: str
     EC_FACILITY: str
+    EC_ID: str
     EC_PRIORITY: str
     EC_RULE_ID: str
     HOSTATTEMPT: str
+    HOSTCHILDREN: str
     HOSTCONTACTGROUPNAMES: str
     HOSTGROUPNAMES: str
     HOSTNAME: HostName
@@ -86,9 +88,11 @@ class EnrichedEventContext(EventContext, total=False):
     HOSTURL: str
     HOSTSHORTSTATE: str
     LASTHOSTSHORTSTATE: str
+    LASTHOSTSTATECHANGE_LOCAL: str
     LASTHOSTSTATECHANGE_REL: str
     LASTHOSTUP_REL: str
     LASTSERVICESHORTSTATE: str
+    LASTSERVICESTATECHANGE_LOCAL: str
     LASTSERVICESTATECHANGE_REL: str
     LASTSERVICEOK_REL: str
     PREVIOUSHOSTHARDSHORTSTATE: str

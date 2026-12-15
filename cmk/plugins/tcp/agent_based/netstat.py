@@ -2,6 +2,8 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+
 from typing import cast
 
 from cmk.agent_based.v2 import AgentSection, CheckPlugin, StringTable
@@ -47,60 +49,66 @@ from cmk.plugins.tcp.lib.netstat import (
 
 # Example Output for AIX:
 # tcp4  0   0   127.0.0.1.1234  127.0.0.1.5678  ESTABLISHED
-STATE_TRANSLATIONS: dict[str, str] = {
-    "LISTEN": "LISTENING",  # for Ubuntu
-    "ESTAB": "ESTABLISHED",  # for Ubuntu
+
+STATE_TRANSLATIONS: dict[str, ConnectionState] = {
+    "LISTEN": ConnectionState.LISTENING,
+    "ESTAB": ConnectionState.ESTABLISHED,
+    "FIN_WAIT_1": ConnectionState.FIN_WAIT1,
+    "FIN_WAIT_2": ConnectionState.FIN_WAIT2,
+    "UNCONN": ConnectionState.CLOSED,  # iproute2 [SS_CLOSE] = "UNCONN",
 }
 
 
-def parse_netstat(string_table: StringTable) -> Section:
-    try:
-        is_netstat_format = string_table[1][1].isdecimal()
-    except IndexError:
-        # Assuming that "old" netstat format should precedence
-        is_netstat_format = True
+def parse_connection_state(raw_state: str) -> ConnectionState:
+    raw_state = raw_state.replace("-", "_")
+    if (state := ConnectionState.__members__.get(raw_state)) is not None:
+        return state
+    if (state := STATE_TRANSLATIONS.get(raw_state)) is not None:
+        return state
+    raise ValueError(f"Unknown connection state {raw_state!r}")
 
+
+def _has_port_separator(address: str) -> bool:
+    return ":" in address or "." in address
+
+
+def parse_netstat(string_table: StringTable) -> Section:
     connections = []
     for line in string_table:
         if len(line) == 6:
-            if is_netstat_format:
-                proto, _recv_q, _send_q, local, remote, connstate = line
+            if line[1].isdecimal():
+                proto, _recv_q, _send_q, local, remote, connection_state = line
             else:
-                proto, connstate, _recv_q, _send_q, local, remote = line
+                proto, connection_state, _recv_q, _send_q, local, remote = line
             if proto.startswith("tcp"):  # also tcp4 and tcp6
                 proto = "TCP"
             elif proto.startswith("udp"):
                 proto = "UDP"
-                connstate = "LISTENING"
-            # Ubuntu recently deviced to use "LISTEN" instead of "LISTENING"
-            if connstate == "LISTEN":
-                connstate = "LISTENING"
-            if connstate == "ESTAB":
-                connstate = "ESTABLISHED"
-
-        if len(line) == 5:
+                connection_state = "LISTENING"
+            else:
+                continue
+        elif len(line) == 5:
             proto, _recv_q, _send_q, local, remote = line
             proto = "UDP"
-            connstate = "LISTENING"
-
-        if len(line) == 3:
+            connection_state = "LISTENING"
+        elif len(line) == 3:
             # Solaris systems output a different format for udp (3 elements instead 5)
             proto, local, remote = line
             _recv_q, _send_q = "0", "0"
             proto = "UDP"
-            connstate = "LISTENING"
+            connection_state = "LISTENING"
+        else:
+            continue
 
-        # Translate special representations of state strings (e.g. abbreviations into full length)
-        connstate = STATE_TRANSLATIONS.get(connstate, connstate)
-        # The output of `ss` contains a "-" instead of "_" in state strings.
-        connstate = connstate.replace("-", "_")
+        if not (_has_port_separator(local) and _has_port_separator(remote)):
+            continue
 
         connections.append(
             Connection(
                 proto=cast(Protocol, proto),
                 local_address=split_ip_address(local),
                 remote_address=split_ip_address(remote),
-                state=ConnectionState[connstate],
+                state=parse_connection_state(connection_state),
             )
         )
     return connections

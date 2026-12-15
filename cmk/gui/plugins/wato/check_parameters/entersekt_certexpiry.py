@@ -12,7 +12,7 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary, Integer, Tuple
 
 
-def _parameter_valuespec_entersekt_certexpiry():
+def _parameter_valuespec_entersekt_certexpiry() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -35,6 +35,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_entersekt_certexpiry,
-        title=lambda: _("Entersekt Certificate Expiration"),
+        title=lambda: _("Entersekt certificate expiration"),
     )
 )

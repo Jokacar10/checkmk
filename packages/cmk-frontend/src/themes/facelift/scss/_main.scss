@@ -3,7 +3,7 @@
 // This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 // conditions defined in the file COPYING, which is part of this source code package.
 
-@use "_mixins" as *;
+@use '_mixins' as *;
 
 /* Global style used by all HTML pages, even by sidebar and
    mobile interface */
@@ -50,6 +50,7 @@ textarea {
   padding: 3px;
   margin-top: 0;
   font-family: $font-family-default;
+  font-feature-settings: $font-feature-settings-default;
   vertical-align: middle;
   background-color: $white;
   border: none;
@@ -60,7 +61,7 @@ textarea {
 /* consistent dropdown field styling for all browsers */
 select:not([multiple]) {
   padding-right: 2.5em;
-  background-image: url("images/select_arrow.png");
+  background-image: url('../facelift/images/select_arrow.png');
   background-position: right 50%;
   background-repeat: no-repeat;
   background-size: 20px 11px;
@@ -69,28 +70,28 @@ select:not([multiple]) {
 }
 
 div.popup_menu select:not([multiple]) {
-  background: $popup-menu-select-bg-color url("images/select_arrow.png") right 10% / 20px 11px
-    no-repeat;
+  background: $popup-menu-select-bg-color url('../facelift/images/select_arrow.png') right 10% /
+    20px 11px no-repeat;
 }
 
 select::-ms-expand {
   display: none;
 }
 
-input[type="file"] {
+input[type='file'] {
   color: $font-color-black;
 }
 
 form {
   margin: 0;
 
-  label + input:not([type="checkbox"]) {
+  label + input:not([type='checkbox']) {
     margin-left: $spacing;
   }
 
   label.required::after {
     color: $font-color-green;
-    content: " (required)";
+    content: ' (required)';
   }
 
   div.submit_button_container {
@@ -101,7 +102,7 @@ form {
       pointer-events: none;
     }
 
-    input[type="submit"] {
+    input[type='submit'] {
       margin-right: 0;
       pointer-events: auto;
 
@@ -113,38 +114,35 @@ form {
   }
 }
 
-input[type="checkbox"]:hover + label::before {
+input[type='checkbox']:hover + label::before {
   background-color: $input-hover-bg-color;
 }
 
-td.checkbox input[type="checkbox"] + label::before {
+td.checkbox input[type='checkbox'] + label::before {
   margin: 0;
 }
 
 /* checkbox styling */
-input[type="checkbox"] {
+input[type='checkbox'] {
   display: none;
-
-  &.vue_checkbox {
-    display: unset;
-  }
 
   + label::before {
     display: inline-block;
-    width: 12.5px;
-    height: 12.5px;
+    width: 13px;
+    height: 13px;
     padding: 0;
     margin: -2px 4px 0 0;
     vertical-align: middle;
     background-color: $input-background-color;
     border: 1px $input-background-color solid;
-    content: "\00a0";
+    content: '\00a0';
+    line-height: 13px;
   }
 
   &:checked {
     + label::before {
       text-align: center;
-      content: "\2716";
+      content: '\2716';
     }
   }
 }
@@ -188,11 +186,11 @@ table.vs_duallist a.control,
   }
 }
 
-button,
+button:not(.cmk-button),
 input.button,
-input.button:not([type="text"]),
-input.button:not([type="password"]) {
-  &[disabled="disabled"],
+input.button:not([type='text']),
+input.button:not([type='password']) {
+  &[disabled='disabled'],
   &:disabled {
     &,
     &:hover,
@@ -221,6 +219,30 @@ input.button.hot,
   }
 }
 
+.shimmer-input-button {
+  position: relative;
+  animation: cmk-shimmer-load 3s infinite;
+
+  // Create a gradient overlay on top of the existing background since our buttons are input elements for which ::after
+  // does not work
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.5) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  background-size: 200% 100%;
+}
+
+@keyframes cmk-shimmer-load {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
 /* toggle switch icon button */
 a.toggle_switch {
   &:hover {
@@ -243,12 +265,12 @@ a.toggle_switch {
 
   &.required::before {
     color: $font-color-green;
-    content: "(required) ";
+    content: '(required) ';
   }
 }
 
 /*for IE8 */
-input[type="submit"]:focus {
+input[type='submit']:focus {
   outline: none;
 }
 
@@ -355,10 +377,10 @@ div.foldable_wrapper {
   div.foldable_header {
     position: sticky;
     top: 0;
-    z-index: 15;
+    z-index: $sticky-table-header-z-index;
     background-color: $headline-color;
 
-    &[onclick] {
+    &[data-cmk_on_click] {
       cursor: pointer;
     }
 
@@ -422,7 +444,9 @@ div.really,
 div.success,
 div.error,
 div.message,
-div.warning {
+div.warning,
+div.waiting,
+div.info_msg {
   padding: 16px;
   margin: $spacing 0;
   border-radius: $theme-border-radius;
@@ -440,6 +464,20 @@ div.warning {
     padding: 8px 16px;
     margin-top: 0;
     margin-bottom: 0;
+  }
+
+  input.button.primary {
+    color: $font-color-black;
+    background-color: $new-success;
+    border: 1px solid $new-success-dimmed;
+    display: block;
+    height: 32px;
+    margin: $spacing-half 0;
+    padding: 0 8px;
+    align-items: center;
+    justify-content: center;
+    letter-spacing: unset;
+    border-radius: $theme-border-radius;
   }
 }
 
@@ -474,7 +512,9 @@ div.really {
   }
 }
 
-div.success {
+div.success,
+div.waiting,
+div.info_msg {
   background-color: $headline-color;
 }
 
@@ -496,12 +536,24 @@ div.error {
   }
 }
 
+.info_msg.flashed {
+  @include flashed-mixin($help-icon-bg-color, url('../facelift/images/icon_info.svg'));
+}
+
 .success.flashed {
-  @include flashed-mixin($success, url("images/icon_checkmark.svg"));
+  @include flashed-mixin($success, url('../facelift/images/icon_checkmark.svg'));
 }
 
 .warning.flashed {
-  @include flashed-mixin($yellow, url("images/icon_problem.svg"));
+  @include flashed-mixin($yellow, url('../facelift/images/icon_problem.svg'));
+}
+
+.waiting.flashed {
+  @include flashed-mixin(
+    $color-corporate-green-100,
+    url('../facelift/images/load_graph.png'),
+    20px
+  );
 }
 
 // TODO: what is using this? can we remove it?
@@ -610,7 +662,7 @@ table.dictionary {
 }
 
 td.dictleft {
-  &.horizontal div.dictelement[id*="DictGroup"] {
+  &.horizontal div.dictelement[id*='DictGroup'] {
     margin-bottom: 0;
   }
   div.dictelement {
@@ -624,7 +676,7 @@ td.dictleft {
     }
 
     &.indent {
-      &:not(div[id*="DictGroup"]) {
+      &:not(div[id*='DictGroup']) {
         padding-left: 10px;
         margin-left: 6px;
         border-left: 2px solid $line-color;
@@ -836,7 +888,7 @@ table.listchoice {
       height: $input-field-height;
     }
 
-    input[type="checkbox"] {
+    input[type='checkbox'] {
       height: 12px;
       margin: 0;
     }
@@ -853,6 +905,13 @@ table.alternative {
 
 div.popup_container {
   position: relative;
+}
+
+.cmk-hover-popup-portal {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: $z-index-popup-offset + 1;
 }
 
 div#hover_menu {
@@ -872,24 +931,6 @@ div#hover_menu {
   div.message {
     color: $font-color;
     background-color: $bg-color;
-  }
-
-  .graph_container {
-    display: block;
-    float: left;
-    margin: 0 2px 2px 0;
-    color: $font-color;
-    background-color: $graph-hover-popup-bg-color;
-    border: $graph-hover-popup-border;
-    box-shadow: $graph-hover-popup-box-shadow;
-
-    div.title {
-      display: block;
-    }
-
-    div.time {
-      letter-spacing: 0;
-    }
   }
 }
 
@@ -1116,7 +1157,7 @@ table.modifydowntimes > tbody > tr {
   }
 
   .select2-selection--single {
-    border-radius: 4px;
+    border-radius: $theme-border-radius;
 
     .select2-selection__rendered {
       line-height: $input-field-height;
@@ -1125,6 +1166,7 @@ table.modifydowntimes > tbody > tr {
 
     .select2-selection__arrow b {
       margin-top: -4px;
+      border-color: $dropdown-arrow-color transparent transparent transparent;
     }
   }
 
@@ -1139,7 +1181,7 @@ table.modifydowntimes > tbody > tr {
     @include ellipsis-text-overflow;
   }
 
-  .select2-results__option[aria-selected="true"] {
+  .select2-results__option[aria-selected='true'] {
     background-color: $input-background-color;
   }
 
@@ -1182,40 +1224,6 @@ html {
   transition: color 0.15s ease-in-out;
 }
 
-div.graph {
-  &.preview {
-    padding: 4px !important;
-  }
-
-  table.legend th {
-    border-bottom: $graph-legend-th-border-bottom;
-  }
-
-  &.brokengraph {
-    box-shadow: none;
-
-    div.title {
-      padding: 8px;
-    }
-
-    pre {
-      padding: 0 8px 8px;
-      margin: 0;
-    }
-  }
-}
-
-div.graph_hover_popup {
-  color: $font-color;
-  background-color: $graph-hover-popup-bg-color;
-  border: $graph-hover-popup-border;
-  box-shadow: $graph-hover-popup-box-shadow;
-}
-
-.graph {
-  background-color: null;
-}
-
 div.content {
   top: 64px;
   width: 100%;
@@ -1238,14 +1246,6 @@ div.content {
 
 table td {
   vertical-align: middle;
-}
-
-div.metricchoice select,
-div.metricchoice input,
-div.metricchoice select,
-div.metricchoice textarea,
-div.metricchoice #mk_side_search_field {
-  margin: 4px 0;
 }
 
 td.title {
@@ -1303,50 +1303,54 @@ tr.hidden {
   display: none;
 }
 
-// In the case of both scrollbars being visible, the padding of #main_page_content doesn't work
-// in views, so we need additional padding on the within #data_container.
-// We need this "> .simplebar-*" chain to make sure to only select the direct child div of
-// #main_page_content
-#main_page_content.simplebar-scrollable-x.simplebar-scrollable-y
-  > .simplebar-wrapper
-  > .simplebar-mask
-  > .simplebar-offset
-  > .simplebar-content-wrapper
-  > .simplebar-content
-  > div#data_container {
-  padding-right: $simplebar-track-width;
+// The global scrollbar design, shared by legacy pages and Vue apps alike
+::-webkit-scrollbar {
+  width: $scrollbar-width;
+  height: $scrollbar-width;
 }
 
-.simplebar-scrollbar::before {
-  background: $simplebar-scrollbar-color;
-  border-radius: 2px;
+::-webkit-scrollbar-track {
+  background: transparent;
+  border-top-right-radius: $theme-border-radius;
+  border-bottom-right-radius: $theme-border-radius;
 }
 
-.simplebar-track {
-  &.simplebar-vertical {
-    width: $simplebar-track-width;
+::-webkit-scrollbar-thumb {
+  background-color: $scrollbar-color;
+  border-radius: $theme-border-radius;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
 
-    div.simplebar-scrollbar::before {
-      left: 3px;
-      width: $simplebar-scrollbar-width;
-    }
+::-webkit-scrollbar-thumb:hover {
+  background-color: $scrollbar-color-hover;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: $scrollbar-color-active;
+}
+
+::-webkit-scrollbar-corner {
+  background-color: transparent;
+}
+
+// Firefox ignores the ::-webkit-scrollbar rules and derives the hover and active
+// thumb colors from scrollbar-color. This must stay Firefox-only (@supports
+// -moz-appearance): in Chromium a non-auto scrollbar-color disables the styling above.
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-color: $scrollbar-color-firefox transparent;
   }
-
-  &.simplebar-horizontal {
-    height: $spacing-double;
-
-    div.simplebar-scrollbar:before {
-      top: $spacing-half;
-      height: $simplebar-scrollbar-width;
-    }
-  }
-}
-
-.simplebar-scrollbar.simplebar-visible::before {
-  opacity: 1;
 }
 
 div#row_info {
+  // #data_container is min-width: min-content, so a full width block would push the
+  // right aligned count out of view as soon as the table overflows horizontally.
+  // Shrink to the text and keep it stuck to the edge of the scroll port instead.
+  position: sticky;
+  right: $spacing;
+  width: fit-content;
+  margin-left: auto;
   padding-bottom: $spacing-half;
   font-weight: $font-weight-default;
   text-align: right;
@@ -1389,6 +1393,11 @@ div.swal2-popup {
     white-space: pre-line;
   }
 
+  div.swal2-html-container,
+  div.swal2-actions {
+    z-index: 0;
+  }
+
   button.swal2-confirm {
     background-color: $success-dimmed;
   }
@@ -1404,6 +1413,12 @@ body.main div#main_page_content.vue-scrolling {
   height: 100%;
   padding-right: 0;
   padding-bottom: 0;
+
+  /* Room for the focus outline of the controls at the left edge of the Vue app, which the
+     hidden overflow would clip otherwise. Apps that clip their own overflow keep the same
+     room on their root. */
+  margin-left: calc(-1 * var(--dimension-3));
+  padding-left: var(--dimension-3);
 
   > * {
     height: 100%;

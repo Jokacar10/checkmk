@@ -9,6 +9,7 @@ from cmk.gui.logged_in import user
 from cmk.gui.openapi.framework import ApiContext, PathParam
 from cmk.gui.openapi.framework.api_config import APIVersion
 from cmk.gui.openapi.framework.model.converter import (
+    folder_tree_of_request,
     SiteIdConverter,
     TypedPlainValidator,
 )
@@ -37,8 +38,12 @@ def site_connection_logout_v1(
     """Logout from a remote site"""
     user.need_permission("wato.sites")
     SitesApiMgr().logout_of_site(
+        folder_tree_of_request(api_context),
         site_id=site_id,
         pprint_value=api_context.config.wato_pprint_config,
+        liveproxyd_enabled=api_context.config.liveproxyd_enabled,
+        use_git=api_context.config.wato_use_git,
+        acting_user_id=api_context.user.id,
     )
 
 

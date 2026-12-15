@@ -2,9 +2,14 @@
 # Copyright (C) 2025 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="no-any-return"
+
 import hashlib
 import http.client
 from collections.abc import Iterator, Mapping, Sequence
+from http import HTTPStatus
 from types import ModuleType
 
 from apispec import APISpec
@@ -14,6 +19,8 @@ from marshmallow.fields import Field
 from marshmallow.schema import SchemaMeta
 from werkzeug.utils import import_string
 
+from cmk.ccc.version import Edition
+from cmk.gui.openapi.framework import APIVersion
 from cmk.gui.openapi.framework.model.headers import (
     CONTENT_TYPE,
     ETAG_HEADER,
@@ -38,8 +45,10 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     OperationSpecType,
     PathItem,
     RawParameter,
+    RedirectStatusCodeInt,
     ResponseType,
     StatusCodeInt,
+    SuccessStatusCodeInt,
 )
 from cmk.gui.openapi.spec.spec_generator._code_examples import code_samples
 from cmk.gui.openapi.spec.spec_generator._doc_utils import (
@@ -48,9 +57,9 @@ from cmk.gui.openapi.spec.spec_generator._doc_utils import (
     add_tag,
     build_spec_description,
     build_tag_obj_from_family,
-    DefaultStatusCodeDescription,
     endpoint_title_and_description_from_docstring,
-    format_endpoint_supported_editions,
+    ERROR_DESCRIPTIONS,
+    SUCCESS_DESCRIPTIONS,
 )
 from cmk.gui.openapi.spec.spec_generator._type_defs import (
     DocEndpoint,
@@ -79,54 +88,8 @@ def marshmallow_doc_endpoints(
 
 
 DEFAULT_STATUS_CODE_SCHEMAS = {
-    (406, DefaultStatusCodeDescription.Code406): api_default_error_schema(
-        406,
-        DefaultStatusCodeDescription.Code406.value,
-    ),
-    (401, DefaultStatusCodeDescription.Code401): api_default_error_schema(
-        401,
-        DefaultStatusCodeDescription.Code401.value,
-    ),
-    (403, DefaultStatusCodeDescription.Code403): api_default_error_schema(
-        403,
-        DefaultStatusCodeDescription.Code403.value,
-    ),
-    (404, DefaultStatusCodeDescription.Code404): api_default_error_schema(
-        404,
-        DefaultStatusCodeDescription.Code404.value,
-    ),
-    (422, DefaultStatusCodeDescription.Code422): api_default_error_schema(
-        422,
-        DefaultStatusCodeDescription.Code422.value,
-    ),
-    (423, DefaultStatusCodeDescription.Code423): api_default_error_schema(
-        423,
-        DefaultStatusCodeDescription.Code423.value,
-    ),
-    (405, DefaultStatusCodeDescription.Code405): api_default_error_schema(
-        405,
-        DefaultStatusCodeDescription.Code405.value,
-    ),
-    (409, DefaultStatusCodeDescription.Code409): api_default_error_schema(
-        409,
-        DefaultStatusCodeDescription.Code409.value,
-    ),
-    (415, DefaultStatusCodeDescription.Code415): api_default_error_schema(
-        415,
-        DefaultStatusCodeDescription.Code415.value,
-    ),
-    (400, DefaultStatusCodeDescription.Code400): api_default_error_schema(
-        400,
-        DefaultStatusCodeDescription.Code400.value,
-    ),
-    (412, DefaultStatusCodeDescription.Code412): api_default_error_schema(
-        412,
-        DefaultStatusCodeDescription.Code412.value,
-    ),
-    (428, DefaultStatusCodeDescription.Code428): api_default_error_schema(
-        428,
-        DefaultStatusCodeDescription.Code428.value,
-    ),
+    status_code: api_default_error_schema(status_code, description)
+    for status_code, description in ERROR_DESCRIPTIONS.items()
 }
 
 
@@ -176,7 +139,8 @@ def _marshmallow_endpoint_to_doc_endpoint(
         permissions_description=endpoint.permissions_description,
         status_descriptions=endpoint.status_descriptions,
         does_redirects=endpoint.does_redirects,
-        supported_editions=endpoint.supported_editions,
+        supported_editions=endpoint.supported_editions or set(Edition.__members__.values()),
+        features_required=endpoint.features_required,
     )
     try:
         return DocEndpoint(
@@ -237,15 +201,13 @@ def _to_operation_dict(
         "description": build_spec_description(
             endpoint_description=spec_endpoint.description,
             werk_id=werk_id,
+            editions=spec_endpoint.supported_editions,
             permissions_required=spec_endpoint.permissions_required,
             permissions_description=spec_endpoint.permissions_description,
+            features_required=spec_endpoint.features_required,
         ),
         "summary": spec_endpoint.title,
     }
-    if spec_endpoint.supported_editions:
-        operation_spec["x-badges"] = format_endpoint_supported_editions(
-            spec_endpoint.supported_editions
-        )
 
     if werk_id:
         operation_spec["deprecated"] = True
@@ -294,10 +256,7 @@ def _to_operation_dict(
         }
 
     schema = _get_schema(schema_definitions.request_schema)
-    if schema is not None:
-        includes_redirect = "redirect" in schema.declared_fields
-    else:
-        includes_redirect = False
+    includes_redirect = "redirect" in schema.declared_fields if schema is not None else False
     operation_spec["x-codeSamples"] = code_samples(
         spec,
         spec_endpoint,
@@ -308,6 +267,7 @@ def _to_operation_dict(
         path_params=marshmallow_to_openapi(path_params, "path"),
         query_params=marshmallow_to_openapi(query_params, "query"),
         site_name=site_name,
+        api_version=APIVersion.V1,
     )
 
     # If we don't have any parameters we remove the empty list, so the spec will not have it.
@@ -339,79 +299,29 @@ class MarshmallowResponses:
         error_schemas: Mapping[ErrorStatusCodeInt, type[ApiError]],
     ) -> ResponseType:
         """Generate the error responses dictionary for an operation"""
-        responses: ResponseType = dict()
+        responses: ResponseType = {}
 
         # Always include 406
-        responses["406"] = MarshmallowResponses._error_response_path_item(
-            status_descriptions, error_schemas, 406, DefaultStatusCodeDescription.Code406
+        responses[HTTPStatus.NOT_ACCEPTABLE] = MarshmallowResponses._error_response_path_item(
+            status_descriptions, error_schemas, HTTPStatus.NOT_ACCEPTABLE
         )
 
         # 3xx responses
-        if 302 in expected_status_codes:
-            responses["302"] = MarshmallowResponses._path_item(
-                status_descriptions, 302, DefaultStatusCodeDescription.Code302.value
+        if HTTPStatus.FOUND in expected_status_codes:
+            responses[HTTPStatus.FOUND] = MarshmallowResponses._path_item(
+                status_descriptions, HTTPStatus.FOUND
             )
 
-        if 303 in expected_status_codes:
-            responses["303"] = MarshmallowResponses._path_item(
-                status_descriptions, 303, DefaultStatusCodeDescription.Code302.value
+        if HTTPStatus.SEE_OTHER in expected_status_codes:
+            responses[HTTPStatus.SEE_OTHER] = MarshmallowResponses._path_item(
+                status_descriptions, HTTPStatus.SEE_OTHER
             )
 
-        # 4xx responses
-        if 401 in expected_status_codes:
-            responses["401"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 401, DefaultStatusCodeDescription.Code401
-            )
-
-        if 403 in expected_status_codes:
-            responses["403"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 403, DefaultStatusCodeDescription.Code403
-            )
-
-        if 404 in expected_status_codes:
-            responses["404"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 404, DefaultStatusCodeDescription.Code404
-            )
-
-        if 405 in expected_status_codes:
-            responses["405"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 405, DefaultStatusCodeDescription.Code405
-            )
-
-        if 409 in expected_status_codes:
-            responses["409"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 409, DefaultStatusCodeDescription.Code409
-            )
-
-        if 400 in expected_status_codes:
-            responses["400"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 400, DefaultStatusCodeDescription.Code400
-            )
-
-        if 412 in expected_status_codes:
-            responses["412"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 412, DefaultStatusCodeDescription.Code412
-            )
-
-        if 415 in expected_status_codes:
-            responses["415"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 415, DefaultStatusCodeDescription.Code415
-            )
-
-        if 422 in expected_status_codes:
-            responses["422"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 422, DefaultStatusCodeDescription.Code422
-            )
-
-        if 423 in expected_status_codes:
-            responses["423"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 423, DefaultStatusCodeDescription.Code423
-            )
-
-        if 428 in expected_status_codes:
-            responses["428"] = MarshmallowResponses._error_response_path_item(
-                status_descriptions, error_schemas, 428, DefaultStatusCodeDescription.Code428
-            )
+        for status_code in ERROR_DESCRIPTIONS:
+            if status_code in expected_status_codes:
+                responses[status_code] = MarshmallowResponses._error_response_path_item(
+                    status_descriptions, error_schemas, status_code
+                )
 
         return responses
 
@@ -427,12 +337,12 @@ class MarshmallowResponses:
         responses: ResponseType = {}
 
         # 2xx responses
-        if 200 in expected_status_codes:
+        if HTTPStatus.OK in expected_status_codes:
             if content_type is None:
                 raise ValueError("Content-Type must be set for 200 responses.")
             if response_schema:
                 content: ContentObject = {content_type: {"schema": response_schema}}
-            elif content_type.startswith("application/") or content_type.startswith("image/"):
+            elif content_type.startswith(("application/", "image/")):
                 content = {
                     content_type: {
                         "schema": {
@@ -444,17 +354,16 @@ class MarshmallowResponses:
             else:
                 raise ValueError(f"Unknown content-type: {content_type} Please add condition.")
 
-            responses["200"] = MarshmallowResponses._path_item(
+            responses[HTTPStatus.OK] = MarshmallowResponses._path_item(
                 status_descriptions,
-                200,
-                DefaultStatusCodeDescription.Code200.value,
+                HTTPStatus.OK,
                 content=content,
                 headers=response_headers,
             )
 
-        if 204 in expected_status_codes:
-            responses["204"] = MarshmallowResponses._path_item(
-                status_descriptions, 204, DefaultStatusCodeDescription.Code204.value
+        if HTTPStatus.NO_CONTENT in expected_status_codes:
+            responses[HTTPStatus.NO_CONTENT] = MarshmallowResponses._path_item(
+                status_descriptions, HTTPStatus.NO_CONTENT
             )
 
         return responses
@@ -462,11 +371,11 @@ class MarshmallowResponses:
     @staticmethod
     def _path_item(
         status_descriptions: Mapping[StatusCodeInt, str] | None,
-        status_code: StatusCodeInt,
-        description: str,
+        status_code: SuccessStatusCodeInt | RedirectStatusCodeInt,
         content: dict[str, dict[str, object]] | None = None,
         headers: dict[str, OpenAPIParameter] | None = None,
     ) -> PathItem:
+        description = SUCCESS_DESCRIPTIONS[status_code]
         if status_descriptions and status_code in status_descriptions:
             description = status_descriptions[status_code]
 
@@ -483,10 +392,9 @@ class MarshmallowResponses:
         status_descriptions: Mapping[StatusCodeInt, str],
         error_schemas: Mapping[ErrorStatusCodeInt, type[ApiError]],
         status_code: ErrorStatusCodeInt,
-        default_description: DefaultStatusCodeDescription,
     ) -> PathItem:
-        description = default_description.value
-        schema = DEFAULT_STATUS_CODE_SCHEMAS.get((status_code, default_description))
+        description = ERROR_DESCRIPTIONS[status_code]
+        schema = DEFAULT_STATUS_CODE_SCHEMAS[status_code]
         if status_code in status_descriptions:
             description = status_descriptions[status_code]
             schema = api_custom_error_schema(status_code, description)
@@ -543,23 +451,6 @@ def _schema_is_multiple(schema: str | type[Schema] | None) -> bool:
 def to_dict(schema: Schema) -> dict[str, str]:
     """Convert a Schema-class to a dict-representation.
 
-    Examples:
-
-        >>> from cmk.gui.fields.utils import BaseSchema
-        >>> from cmk import fields
-        >>> class SayHello(BaseSchema):
-        ...      message = fields.String(example="Hello world!")
-        ...      message2 = fields.String(example="Hello Bob!")
-        >>> to_dict(SayHello())
-        {'message': 'Hello world!', 'message2': 'Hello Bob!'}
-
-        >>> class Nobody(BaseSchema):
-        ...      expects = fields.String()
-        >>> to_dict(Nobody())
-        Traceback (most recent call last):
-        ...
-        KeyError: "Field 'Nobody.expects' has no 'example'"
-
     Args:
         schema:
             A Schema instance with all it's fields having an `example` key.
@@ -610,7 +501,7 @@ def _to_named_schema(fields_: dict[str, Field]) -> type[Schema]:
     )
     _hash = hashlib.sha256()
 
-    def _update(d_):
+    def _update(d_: Mapping[str, Field]) -> None:
         for key, value in sorted(d_.items()):
             _hash.update(str(key).encode("utf-8"))
             if hasattr(value, "metadata"):

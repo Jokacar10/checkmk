@@ -25,7 +25,7 @@ from cmk.rulesets.v1.rule_specs import ActiveCheck, Topic
 
 
 def _migrate_from_tuple(params: object) -> Mapping[str, object]:
-    match params:
+    match params:  # type: ignore[exhaustive-match]
         case (str(host), str(user), (str(secret_type), str(secret)), {**rest}):
             return {
                 "host": host,
@@ -39,7 +39,7 @@ def _migrate_from_tuple(params: object) -> Mapping[str, object]:
 
 
 def _migrate_put_params(params: object) -> Mapping[str, object]:
-    match params:
+    match params:  # type: ignore[exhaustive-match]
         case (str(local), str(remote)):
             return {"local": local, "remote": remote}
         case dict():
@@ -48,7 +48,7 @@ def _migrate_put_params(params: object) -> Mapping[str, object]:
 
 
 def _migrate_get_params(params: object) -> Mapping[str, object]:
-    match params:
+    match params:  # type: ignore[exhaustive-match]
         case (str(remote), str(local)):
             return {"local": local, "remote": remote}
         case dict():
@@ -59,7 +59,7 @@ def _migrate_get_params(params: object) -> Mapping[str, object]:
 def _make_form_spec_check_sftp() -> Dictionary:
     return Dictionary(
         migrate=_migrate_from_tuple,
-        title=Title("Check SFTP Service"),
+        title=Title("Check SFTP service"),
         help_text=Help(
             "Check functionality of a SFTP server. You can use the default values for putting or getting "
             "a file. This file will then be created for the test and deleted afterwards. It will of course not "
@@ -69,7 +69,7 @@ def _make_form_spec_check_sftp() -> Dictionary:
             "host": DictElement(
                 required=True,
                 parameter_form=String(
-                    title=Title("Hostname"),
+                    title=Title("Host name"),
                     custom_validate=(validators.LengthInRange(min_value=1),),
                 ),
             ),
@@ -90,7 +90,7 @@ def _make_form_spec_check_sftp() -> Dictionary:
             ),
             "description": DictElement(
                 parameter_form=String(
-                    title=Title("Service description"),
+                    title=Title("Service name"),
                     prefill=DefaultValue("SFTP"),
                 ),
             ),
@@ -121,7 +121,7 @@ def _make_form_spec_check_sftp() -> Dictionary:
                     title=Title("Timestamp of a remote file"),
                     help_text=Help(
                         "Show timestamp of a given file. You only need to specify the "
-                        "relative path of the remote file. Examples: 'myDirectory/testfile' "
+                        "relative path of the remote file. Examples: 'myDirectory/testfile'"
                         " or 'testfile'"
                     ),
                 ),
@@ -204,7 +204,7 @@ def _make_form_spec_check_sftp() -> Dictionary:
 
 rule_spec_active_check_sftp = ActiveCheck(
     name="sftp",
-    title=Title("Check SFTP Service"),
+    title=Title("Check SFTP service"),
     topic=Topic.APPLICATIONS,
     parameter_form=_make_form_spec_check_sftp,
 )

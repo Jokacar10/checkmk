@@ -3,9 +3,10 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
 
 import re
-from typing import Any
+from typing import Any, override
 
 from cmk.ccc.plugin_registry import Registry
 from cmk.gui.permissions import permission_registry
@@ -15,6 +16,7 @@ from .group import command_group_registry
 
 
 class CommandRegistry(Registry[Command]):
+    @override
     def plugin_name(self, instance: Command) -> str:
         return instance.ident
 
@@ -32,7 +34,7 @@ def register_legacy_command(spec: dict[str, Any]) -> None:
             permission=permission_registry[spec["permission"]],
             tables=spec["tables"],
             render=spec["render"],
-            action=lambda command, cmdtag, cmd_spec, row, row_index, action_rows: spec["action"](
+            action=lambda command, cmdtag, cmd_spec, row, row_index, action_rows: spec["action"](  # noqa: ARG005
                 cmdtag, cmd_spec, row
             ),
             group=command_group_registry[spec.get("group", "various")],

@@ -4,27 +4,29 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 
+from pathlib import Path
+
 import pytest
 
 import cmk.utils.paths
-from cmk.gui.session import SuperUserContext
-from cmk.gui.utils.script_helpers import application_and_request_context
+from cmk.config.paths import BaseConfigurationMKFiles
+from cmk.gui.session_context import SuperUserContext
 from cmk.gui.watolib import groups_io
-from cmk.gui.watolib.groups import contact_group_usage_finder_registry
+from cmk.gui.wsgi.app import application_and_request_context
 
 
-@pytest.fixture(autouse=True)
-def patch_config_paths(monkeypatch, tmp_path):
-    cmk_confd = tmp_path / "check_mk" / "conf.d"
-    monkeypatch.setattr(cmk.utils.paths, "check_mk_config_dir", cmk_confd)
+@pytest.fixture
+def patch_config_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cmk.utils.paths, "omd_root", tmp_path)
+    cmk_confd = BaseConfigurationMKFiles.from_omd_root(tmp_path).conf_d
     (cmk_confd / "wato").mkdir(parents=True)
 
-    gui_confd = tmp_path / "check_mk" / "multisite.d"
+    gui_confd = cmk_confd.parent / "multisite.d"
     monkeypatch.setattr(cmk.utils.paths, "default_config_dir", gui_confd.parent)
     (gui_confd / "wato").mkdir(parents=True)
 
 
-@pytest.mark.usefixtures("tmp_path")
+@pytest.mark.usefixtures("patch_config_paths")
 def test_load_group_information_empty() -> None:
     with application_and_request_context(), SuperUserContext():
         assert groups_io.load_contact_group_information() == {}
@@ -32,9 +34,12 @@ def test_load_group_information_empty() -> None:
         assert groups_io.load_service_group_information() == {}
 
 
-@pytest.mark.usefixtures("tmp_path")
+@pytest.mark.usefixtures("patch_config_paths")
 def test_load_group_information() -> None:
-    with open(cmk.utils.paths.check_mk_config_dir / "wato/groups.mk", "w") as f:
+    with open(
+        BaseConfigurationMKFiles.from_omd_root(cmk.utils.paths.omd_root).conf_d / "wato/groups.mk",
+        "w",
+    ) as f:
         f.write(
             """# encoding: utf-8
 
@@ -110,18 +115,3 @@ multisite_contactgroups = {
                 "inventory_paths": "allow_all",
             }
         }
-
-
-def test_group_usage_finder_registry_entries() -> None:
-    expected = [
-        "find_usages_of_contact_group_in_dashboards",
-        "find_usages_of_contact_group_in_default_user_profile",
-        "find_usages_of_contact_group_in_ec_rules",
-        "find_usages_of_contact_group_in_hosts_and_folders",
-        "find_usages_of_contact_group_in_mkeventd_notify_contactgroup",
-        "find_usages_of_contact_group_in_notification_rules",
-        "find_usages_of_contact_group_in_users",
-    ]
-
-    registered = [f.__name__ for f in contact_group_usage_finder_registry.values()]
-    assert sorted(registered) == sorted(expected)

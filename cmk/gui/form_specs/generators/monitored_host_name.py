@@ -5,16 +5,14 @@
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
-from cmk.gui.form_specs.private import (
+from cmk.rulesets.internal.form_specs import (
+    Autocompleter,
+    AutocompleterData,
+    AutocompleterParams,
     StringAutocompleter,
 )
 from cmk.rulesets.v1 import Help, Title
 from cmk.rulesets.v1.form_specs import DefaultValue, InputHint
-from cmk.shared_typing.vue_formspec_components import (
-    Autocompleter,
-    AutocompleterData,
-    AutocompleterParams,
-)
 
 T = TypeVar("T")
 

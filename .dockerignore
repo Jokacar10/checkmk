@@ -48,6 +48,8 @@
 artefacts/
 agents/linux/*
 agents/windows/*
+agents/.buildroot*
+agents/.rpm*
 bazel_execution_log*.json
 /bazel-*
 /bazel_log*
@@ -62,11 +64,10 @@ check-mk-*.tar.gz
 check-mk-*_amd64.deb
 clang-analyzer/
 cmc-*.tar.gz
-cme-*.tar.gz
 /container_shadow_workspace*/
 download/
-doc/plugin-api/build/
-doc/plugin-api/source/apidoc/
+packages/cmk-plugin-apis/doc/build/
+packages/cmk-plugin-apis/doc/apidoc/
 doc/documentation/*.png
 doc/documentation/*.cmapx
 docker-build.log

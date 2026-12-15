@@ -14,7 +14,7 @@ from cmk.gui.openapi.framework.versioned_endpoint import (
 )
 from cmk.gui.openapi.restful_objects.constructors import collection_href
 from cmk.gui.openapi.restful_objects.endpoint_family import EndpointFamily, EndpointFamilyRegistry
-from cmk.gui.utils import permission_verification as permissions
+from cmk.web.utils import permission_verification as permissions
 
 from ._get_inventory_trees import get_inventory_trees
 
@@ -52,10 +52,6 @@ ENDPOINT_INVENTORY_TREES = VersionedEndpoint(
 def register(
     endpoint_family_registry: EndpointFamilyRegistry,
     versioned_endpoint_registry: VersionedEndpointRegistry,
-    *,
-    ignore_duplicates: bool,
 ) -> None:
-    endpoint_family_registry.register(INVENTORY_FAMILY, ignore_duplicates=ignore_duplicates)
-    versioned_endpoint_registry.register(
-        ENDPOINT_INVENTORY_TREES, ignore_duplicates=ignore_duplicates
-    )
+    endpoint_family_registry.register(INVENTORY_FAMILY)
+    versioned_endpoint_registry.register(ENDPOINT_INVENTORY_TREES)

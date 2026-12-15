@@ -111,10 +111,9 @@ class HostConfig:
     Example:
 
         >>> from collections.abc import Iterable, Mapping
-
         >>> from cmk.server_side_calls.v1 import HostConfig, SpecialAgentCommand
-
-
+        ...
+        ...
         >>> def generate_example_commands(
         ...     params: Mapping[str, object],
         ...     host_config: HostConfig,
@@ -241,13 +240,16 @@ class Secret(NamedTuple):
      * whether to pass the secret itself, or preferable, only the
        name of the secret in the password store
 
-    If you pass the name of the secret to the special agents / active check,
-    it needs to look up the corresponding secret from the password store using
-    :func:`cmk.utils.password_store.lookup`.
-    There is no API for the password store (yet) that provides the desirable
-    stability, so the above might change location and name in the future.
+    If you pass the name of the secret to the special agent / active check,
+    it needs to look up the corresponding secret from the password store.
+    Use the :mod:`cmk.password_store.v1` API for this:
+    :func:`cmk.password_store.v1.parser_add_secret_option` and
+    :func:`cmk.password_store.v1.resolve_secret_option` handle both the
+    password store reference and an explicitly passed secret, while
+    :func:`cmk.password_store.v1.dereference_secret` resolves a reference
+    directly.
 
-    Neither the passord itself nor the name of the password is contained
+    Neither the password itself nor the name of the password is contained
     in this object.
 
     Example:
@@ -267,6 +269,10 @@ class Secret(NamedTuple):
     def unsafe(self, /, template: str = "%s") -> Self:
         """
         Returns a new :class:`Secret` that will be passed along as plain text.
+
+        The secret will be visible in the process list and in the configuration
+        of the fetcher. Prefer passing the :class:`Secret` itself, see the section
+        "Passing secrets" in :mod:`cmk.server_side_calls`.
 
         Args:
             template: The new formatting template
@@ -305,22 +311,22 @@ def noop_parser(params: Mapping[str, object]) -> Mapping[str, object]:
     Example:
 
         >>> from collections.abc import Iterable
-
+        ...
         >>> from cmk.server_side_calls.v1 import (
         ...     noop_parser,
         ...     SpecialAgentCommand,
         ...     SpecialAgentConfig
         ... )
-
-
+        ...
+        ...
         >>> def generate_example_commands(
         ...     params: Mapping[str, object],
         ...     host_config: HostConfig,
         ... ) -> Iterable[SpecialAgentCommand]:
         ...     args = ["--service", str(params["service"])]
         ...     yield SpecialAgentCommand(command_arguments=args)
-
-
+        ...
+        ...
         >>> special_agent_example = SpecialAgentConfig(
         ...     name="example",
         ...     parameter_parser=noop_parser,

@@ -12,7 +12,6 @@ from collections.abc import Iterator
 from typing import TypedDict
 
 from cmk.gui.http import HTTPMethod
-from cmk.gui.openapi.restful_objects.decorators import Endpoint, WrappedEndpoint
 from cmk.gui.openapi.restful_objects.params import fill_out_path_template, path_parameters
 from cmk.gui.openapi.restful_objects.type_defs import (
     EndpointKey,
@@ -20,6 +19,9 @@ from cmk.gui.openapi.restful_objects.type_defs import (
     OpenAPIParameter,
     ParameterKey,
 )
+
+# Importing at runtime would be circular: decorators -> framework -> constructors -> registry.
+lazy from cmk.gui.openapi.restful_objects.decorators import Endpoint, WrappedEndpoint
 
 
 class EndpointEntry(TypedDict, total=True):
@@ -48,7 +50,7 @@ class EndpointRegistry:
         ...
 
         >>> reg = EndpointRegistry()
-        >>> reg.register(WrappedEndpoint, ignore_duplicates=False)
+        >>> reg.register(WrappedEndpoint)
         >>> endpoint = reg.lookup(__name__, ".../update", {'hostname': 'example.com'})
         >>> assert endpoint['href'] == '/foo/d41d8cd98f/example.com', endpoint
         >>> assert endpoint['method'] == 'get'
@@ -64,7 +66,6 @@ class EndpointRegistry:
     def __init__(self) -> None:
         self._endpoints: dict[EndpointKey, dict[ParameterKey, EndpointEntry]] = {}
         self._endpoint_list: list[Endpoint] = []
-        self.ignore_duplicates: bool = False
 
     def __iter__(self) -> Iterator[Endpoint]:
         return iter(self._endpoint_list)
@@ -115,7 +116,7 @@ class EndpointRegistry:
         entry["href"] = fill_out_path_template(entry["href"], examples)
         return entry
 
-    def register(self, wrapped_endpoint: WrappedEndpoint, *, ignore_duplicates: bool) -> None:
+    def register(self, wrapped_endpoint: WrappedEndpoint) -> None:
         endpoint = wrapped_endpoint.endpoint
         self._endpoint_list.append(endpoint)
         func = endpoint.func
@@ -125,9 +126,6 @@ class EndpointRegistry:
         parameter_key = tuple(sorted(path_parameters(endpoint.path)))
         endpoint_entry = self._endpoints.setdefault(endpoint_key, {})
         if parameter_key in endpoint_entry:
-            if ignore_duplicates:
-                return
-
             raise RuntimeError(
                 f"The endpoint {endpoint_key!r} has already been set to {endpoint_entry[parameter_key]!r}"
             )

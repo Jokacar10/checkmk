@@ -18,7 +18,7 @@ use crate::config::{
 };
 use crate::emit;
 #[cfg(windows)]
-use crate::ms_sql::client::update_edition;
+use crate::ms_sql::client::apply_edition;
 use crate::ms_sql::client::ManageEdition;
 use crate::ms_sql::query::{
     obtain_computer_name, obtain_instance_name, obtain_system_user, run_custom_query,
@@ -29,23 +29,130 @@ use crate::ms_sql::sqls;
 use crate::platform::odbc;
 use crate::setup::Env;
 use crate::types::{
-    ComputerName, Edition, HostName, InstanceAlias, InstanceCluster, InstanceEdition, InstanceId,
+    ClusterName, ComputerName, Edition, HostName, InstanceAlias, InstanceEdition, InstanceId,
     InstanceName, InstanceVersion, PiggybackHostName, Port,
 };
 use crate::utils::{self, prepare_error};
 use core::fmt;
 use std::thread;
 
+use crate::platform::{get_row_value_by_idx, Block};
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-
-use crate::platform::{get_row_value_by_idx, Block};
 use tiberius::Row;
 
 pub const SQL_LOGIN_ERROR_TAG: &str = "[SQL LOGIN ERROR]";
 pub const SQL_TCP_ERROR_TAG: &str = "[SQL TCP ERROR]";
+
+/// A database of an instance together with whether the monitoring login can
+/// actually open it (`HAS_DBACCESS(name) = 1`, see [`sqls::query::DATABASE_NAMES_ACTIVE`]).
+///
+/// An inaccessible database - offline, restoring, or simply not granted to the
+/// login - must never be connected to: the failed per-database login is exactly
+/// what floods the SQL Server error log (18456 / 4060). Such a database is instead
+/// reported with a simulated error line, mirroring the legacy `mssql.vbs` plugin,
+/// which stayed on the master connection (`USE [db]`) and never triggered a
+/// per-database login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseEntry {
+    pub name: String,
+    pub accessible: bool,
+}
+
+/// Parses the `has_access` column of [`sqls::query::DATABASE_NAMES_ACTIVE`].
+/// Only an explicit `1` grants access; `0` and NULL (rendered as an empty string)
+/// both mean the login cannot open the database.
+fn parse_has_access(raw: &str) -> bool {
+    raw.trim() == "1"
+}
+
+/// The synthetic error reported for a database the monitoring login cannot open,
+/// in place of the driver error a real (spam-causing) login attempt would raise.
+fn inaccessible_database_error() -> anyhow::Error {
+    anyhow::anyhow!("database is not accessible")
+}
+
+/// The sections served from a per-database connection.
+///
+/// Naming them keeps every place that has to know them - the query, the error
+/// rendering - exhaustive, so a section added here cannot be forgotten in one
+/// of them and silently produce nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DbSection {
+    TableSpaces,
+    TransactionLog,
+    Datafiles,
+}
+
+impl DbSection {
+    /// `None` for a section that is not served per database, CLUSTERS being one.
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            names::TABLE_SPACES => Some(Self::TableSpaces),
+            names::TRANSACTION_LOG => Some(Self::TransactionLog),
+            names::DATAFILES => Some(Self::Datafiles),
+            _ => None,
+        }
+    }
+}
+
+/// One per-database section, resolved for the instance at hand.
+///
+/// Carries everything a per-database connection needs to serve that section, so
+/// that several of them can be served from the same connection.
+#[derive(Debug)]
+struct DbSectionRequest {
+    section: DbSection,
+    query: String,
+    sep: char,
+}
+
+/// Splits the databases so that each chunk is handled by its own thread.
+///
+/// The thresholds cap the thread count: one chunk below 8 databases, two up to
+/// 64, four above that.
+fn chunk_databases(databases: &[DatabaseEntry]) -> std::slice::Chunks<'_, DatabaseEntry> {
+    if databases.len() >= 64 {
+        let max_chunk = databases.len().div_ceil(4usize);
+        let min_chunk = 16usize;
+        databases.chunks(std::cmp::max(min_chunk, max_chunk))
+    } else if databases.len() >= 8 {
+        let max_chunk = databases.len().div_ceil(2usize);
+        let min_chunk = 4usize;
+        databases.chunks(std::cmp::max(min_chunk, max_chunk))
+    } else {
+        // `chunks(0)` panics, so an empty list has to ask for a non-zero size;
+        // it yields no chunk either way.
+        databases.chunks(std::cmp::max(1usize, databases.len()))
+    }
+}
+
+/// Splits database entries into `(accessible, inaccessible)` names, dropping any
+/// excluded database. Accessible databases are connected to for real data;
+/// inaccessible ones only get a simulated error line and are never connected to -
+/// a per-database login to an offline / forbidden database is what floods the SQL
+/// Server error log (18456 / 4060). Input order is preserved within each bucket.
+fn partition_by_access(
+    entries: &[DatabaseEntry],
+    exclude: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut accessible: Vec<String> = Vec::new();
+    let mut inaccessible: Vec<String> = Vec::new();
+    for entry in entries {
+        if exclude.contains(&entry.name) {
+            log::debug!("Database {} excluded", entry.name);
+            continue;
+        }
+        if entry.accessible {
+            accessible.push(entry.name.clone());
+        } else {
+            inaccessible.push(entry.name.clone());
+        }
+    }
+    (accessible, inaccessible)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct SqlInstanceBuilder {
@@ -54,7 +161,7 @@ pub struct SqlInstanceBuilder {
     id: Option<InstanceId>,
     edition: Option<InstanceEdition>,
     version: Option<InstanceVersion>,
-    cluster: Option<InstanceCluster>,
+    cluster_name: Option<ClusterName>,
     port: Option<Port>,
     dynamic_port: Option<Port>,
     endpoint: Option<Endpoint>,
@@ -89,8 +196,8 @@ impl SqlInstanceBuilder {
         self.version = Some(version.clone());
         self
     }
-    pub fn cluster(mut self, cluster: Option<InstanceCluster>) -> Self {
-        self.cluster = cluster;
+    pub fn cluster(mut self, cluster_name: Option<ClusterName>) -> Self {
+        self.cluster_name = cluster_name;
         self
     }
     pub fn port(mut self, port: Option<Port>) -> Self {
@@ -159,17 +266,13 @@ impl SqlInstanceBuilder {
         self.endpoint.as_ref()
     }
 
-    pub fn get_port(&self) -> Port {
-        self.get_port_ref().cloned().unwrap_or(Port(0))
+    fn get_port(&self) -> Option<Port> {
+        self.port.clone().or(self.dynamic_port.clone())
     }
 
-    fn get_port_ref(&self) -> Option<&Port> {
-        self.port.as_ref().or(self.dynamic_port.as_ref())
-    }
-
-    pub fn build(self) -> SqlInstance {
+    pub fn build(self, ep: &Endpoint) -> SqlInstance {
         let version_table = parse_version(&self.version);
-        let endpoint = self.endpoint.unwrap_or_default();
+        let endpoint = self.endpoint.unwrap_or(ep.clone());
         let name = self.name.unwrap_or_default();
         let tcp = is_use_tcp(&name, endpoint.auth(), endpoint.conn());
         SqlInstance {
@@ -178,9 +281,8 @@ impl SqlInstanceBuilder {
             id: self.id.unwrap_or_default(),
             edition: self.edition.unwrap_or_default(),
             version: self.version.unwrap_or_default(),
-            cluster: self.cluster,
-            port: self.port,
-            dynamic_port: self.dynamic_port,
+            cluster_name: self.cluster_name,
+            port: self.dynamic_port.or(self.port),
             available: None,
             endpoint,
             computer_name: self.computer_name,
@@ -213,9 +315,8 @@ pub struct SqlInstance {
     pub id: InstanceId,
     pub version: InstanceVersion,
     pub edition: InstanceEdition,
-    pub cluster: Option<InstanceCluster>,
+    pub cluster_name: Option<ClusterName>,
     port: Option<Port>,
-    dynamic_port: Option<Port>,
     pub available: Option<bool>,
     endpoint: Endpoint,
     computer_name: Option<ComputerName>,
@@ -236,7 +337,7 @@ impl fmt::Display for SqlInstance {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "{} `{}` `{}` [{}:{}]",
+            "{} `{}` `{}` [{}]",
             self.full_name(),
             self.version,
             self.edition,
@@ -244,10 +345,6 @@ impl fmt::Display for SqlInstance {
                 .clone()
                 .map(|p| u16::from(p).to_string())
                 .unwrap_or("None".to_string()),
-            self.dynamic_port
-                .clone()
-                .map(|p| u16::from(p).to_string())
-                .unwrap_or("None".to_string())
         )
     }
 }
@@ -255,31 +352,52 @@ impl fmt::Display for SqlInstance {
 impl SqlInstance {
     pub fn dump(&self) -> String {
         format!(
-            "{:30}{:14}{:32}[{:5}:{:5}] `{}` id:{:32} '{}' {:3} '{:?}' u: {} <{:?}> @ {}:{}",
+            "{:30}{:14}{:32} {:5} {:10} {:24} {:4} {:9} {:16} {:10} {:10?} {:10} {}",
             self.full_name(),
             self.version,
             self.edition,
             self.port
                 .clone()
-                .map(|p| u16::from(p).to_string())
+                .map(|p| p.value().to_string())
                 .unwrap_or("None".to_string()),
-            self.dynamic_port
-                .clone()
-                .map(|p| u16::from(p).to_string())
-                .unwrap_or("None".to_string()),
-            self.alias.clone().unwrap_or_default(),
-            &self.id,
-            if self.tcp { "TCP" } else { "---" },
+            self.alias.clone().unwrap_or("N/A".to_string().into()),
+            self.id,
+            if self.tcp { "TCP" } else { "N/A" },
             self.version_table
                 .iter()
                 .map(|v| v.to_string())
                 .collect::<Vec<String>>()
                 .join("."),
-            self.cluster,
+            self.cluster_name
+                .clone()
+                .unwrap_or(ClusterName::from("N/A")),
             self.endpoint.auth().username(),
             self.endpoint.auth().auth_type(),
             self.endpoint.conn().hostname(),
-            self.endpoint.conn().port(),
+            self.endpoint
+                .conn()
+                .port()
+                .map(|p| p.value().to_string())
+                .unwrap_or("None".to_string(),)
+        )
+    }
+
+    pub fn dump_header() -> String {
+        format!(
+            "{:30}{:14}{:32} {:5} {:10} {:24} {:4} {:9} {:16} {:10} {:10} {:10} {}",
+            "Full Name",
+            "Version",
+            "Edition",
+            "Port",
+            "Alias",
+            "Id",
+            "Conn",
+            "Version",
+            "Cluster",
+            "Username",
+            "Auth Type",
+            "hostname",
+            "port",
         )
     }
 
@@ -289,7 +407,7 @@ impl SqlInstance {
             self.mssql_name(),
             self.version,
             self.edition,
-            self.cluster.clone().unwrap_or_default()
+            self.cluster_name.clone().unwrap_or_default()
         )
     }
 
@@ -323,21 +441,21 @@ impl SqlInstance {
             return format!("{}/{}", self.legacy_name_prefix(), self.name);
         }
 
-        if let Some(cluster) = &self.cluster {
+        if let Some(cluster) = &self.cluster_name {
             cluster.clone().into()
         } else {
             "(local)".to_string()
         }
     }
 
-    fn legacy_name_prefix(&self) -> &str {
-        if let Some(cluster) = &self.cluster {
-            return cluster.into();
+    fn legacy_name_prefix(&self) -> String {
+        if let Some(cluster) = &self.cluster_name {
+            return cluster.to_string();
         }
         if let Some(computer_name) = &self.computer_name {
-            computer_name.into()
+            computer_name.to_string()
         } else {
-            ""
+            String::new()
         }
     }
 
@@ -375,7 +493,9 @@ impl SqlInstance {
         // if yes - call generate_section with database parameter
         // else - call generate_section without database parameter
         log::trace!("{:?} @ {:?}", self, self.endpoint);
-        let body = match self.create_client(&self.endpoint, None).await {
+        // First connection to the instance: the edition is not known yet and
+        // has to be probed. Every later connection reuses what it found.
+        let body = match self.create_client(&self.endpoint, None, None).await {
             Ok(mut client) => {
                 let real_name = obtain_instance_name(&mut client)
                     .await
@@ -417,7 +537,11 @@ impl SqlInstance {
     }
 
     /// Gather databases based on sections content: only if any of sections is database based
-    async fn gather_databases(&self, client: &mut UniClient, sections: &[Section]) -> Vec<String> {
+    async fn gather_active_databases(
+        &self,
+        client: &mut UniClient,
+        sections: &[Section],
+    ) -> Vec<DatabaseEntry> {
         let database_based_sections = section::get_per_database_sections();
         let need = database_based_sections.iter().any(|s| {
             sections
@@ -427,9 +551,53 @@ impl SqlInstance {
                 .contains(s)
         });
         if need {
-            self.generate_databases(client).await
+            self.generate_active_databases(client).await
         } else {
             Vec::new()
+        }
+    }
+
+    /// Enumerates the active databases together with their `HAS_DBACCESS` flag
+    /// (see [`sqls::query::DATABASE_NAMES_ACTIVE`]). Like [`Self::generate_databases`]
+    /// it never returns an error - a failure yields an empty list, matching the
+    /// legacy plugin.
+    pub async fn generate_active_databases(&self, client: &mut UniClient) -> Vec<DatabaseEntry> {
+        let result = run_known_query(client, sqls::Id::DatabaseNamesActive)
+            .await
+            .and_then(validate_rows)
+            .map(|rows| self.process_active_databases_rows(&rows));
+        match result {
+            Ok(result) => result,
+            Err(err) => {
+                log::error!("Failed to get active databases: {}", err);
+                vec![]
+            }
+        }
+    }
+
+    fn process_active_databases_rows(&self, answers: &[UniAnswer]) -> Vec<DatabaseEntry> {
+        match answers.first() {
+            Some(UniAnswer::Rows(rows)) => rows
+                .iter()
+                .map(|row| DatabaseEntry {
+                    name: row.get_value_by_idx(0),
+                    accessible: parse_has_access(&row.get_value_by_idx(1)),
+                })
+                .collect::<Vec<DatabaseEntry>>(),
+            Some(UniAnswer::Block(block)) => block
+                .rows
+                .iter()
+                .map(|row| DatabaseEntry {
+                    name: row.first().cloned().unwrap_or_default(),
+                    accessible: parse_has_access(
+                        row.get(1).map(String::as_str).unwrap_or_default(),
+                    ),
+                })
+                .collect::<Vec<DatabaseEntry>>(),
+            None => {
+                log::error!("Active databases answer is empty");
+                vec![]
+            }
         }
     }
 
@@ -440,7 +608,7 @@ impl SqlInstance {
         sections: &[Section],
     ) -> String {
         let mut data: Vec<String> = Vec::new();
-        let databases = self.gather_databases(client, sections).await;
+        let databases = self.gather_active_databases(client, sections).await;
         for section in sections.iter() {
             data.push(
                 self.generate_section(client, endpoint, section, &databases)
@@ -451,10 +619,15 @@ impl SqlInstance {
     }
 
     /// Create a client for an Instance based on Config
+    ///
+    /// `known_edition` is the edition of an already established connection to
+    /// the same instance, if there is one: passing it saves a
+    /// `SERVERPROPERTY('Edition')` round trip per connection.
     pub async fn create_client(
         &self,
         endpoint: &Endpoint,
         database: Option<String>,
+        known_edition: Option<&Edition>,
     ) -> Result<UniClient> {
         log::info!(
             "Create client {} TCP:{} user:{} host:{}",
@@ -464,9 +637,16 @@ impl SqlInstance {
             endpoint.conn().hostname()
         );
         if self.tcp {
-            create_tcp_client(endpoint, database, self.port()).await
+            create_tcp_client(endpoint, database, self.port(), known_edition).await
         } else {
-            create_odbc_client(&endpoint.conn().hostname(), &self.name, database).await
+            create_odbc_client(
+                endpoint,
+                self.cluster_name.as_ref(),
+                &self.name,
+                database,
+                known_edition,
+            )
+            .await
         }
     }
 
@@ -494,7 +674,7 @@ impl SqlInstance {
         client: &mut UniClient,
         endpoint: &Endpoint,
         section: &Section,
-        databases: &[String],
+        databases: &[DatabaseEntry],
     ) -> String {
         let body = match self.read_data_from_cache(section.name(), section.cache_age() as u64) {
             Some(from_cache) => from_cache,
@@ -516,7 +696,7 @@ impl SqlInstance {
         client: &mut UniClient,
         endpoint: &Endpoint,
         section: &Section,
-        databases: &[String],
+        databases: &[DatabaseEntry],
     ) -> String {
         let edition = client.get_edition();
         if let Some(query) = section.select_query(get_sql_dir(), self.version_major(), &edition) {
@@ -538,16 +718,34 @@ impl SqlInstance {
                     self.generate_sessions_section(client, &query, sep).await
                 }
                 names::DATABASES => {
-                    self.generate_databases_section(client, databases, &query, sep)
+                    // The status section lists every database (including offline /
+                    // inaccessible ones) via its own query over sysdatabases; the
+                    // name list is only the fallback when that query fails.
+                    let names: Vec<String> = databases.iter().map(|d| d.name.clone()).collect();
+                    self.generate_databases_section(client, &names, &query, sep)
                         .await
                 }
                 names::CONNECTIONS => self.generate_connections_section(client, &query, sep).await,
-                names::TRANSACTION_LOG
-                | names::TABLE_SPACES
-                | names::DATAFILES
-                | names::CLUSTERS => self.generate_database_indexed_section_threading(
-                    databases, endpoint, section, &query, sep,
-                ),
+                names::TRANSACTION_LOG | names::TABLE_SPACES | names::DATAFILES => self
+                    .generate_per_database_section_threading(
+                        databases, endpoint, section, &query, sep, &edition,
+                    ),
+                // CLUSTERS is not chunked: it needs no per-database connection, only
+                // one instance-wide discovery connection. Running it through the
+                // per-chunk threading would open that connection once per chunk.
+                names::CLUSTERS => {
+                    let (accessible, inaccessible) =
+                        partition_by_access(databases, endpoint.conn().exclude_databases());
+                    self.generate_clusters_section(
+                        endpoint,
+                        &accessible,
+                        &inaccessible,
+                        &query,
+                        sep,
+                        &edition,
+                    )
+                    .await
+                }
                 names::MIRRORING | names::JOBS | names::AVAILABILITY_GROUPS => {
                     if client.get_edition() == Edition::Azure && section.name() == names::JOBS {
                         String::default()
@@ -557,7 +755,7 @@ impl SqlInstance {
                     }
                 }
                 _ => self
-                    .generate_custom_section(endpoint, section)
+                    .generate_custom_section(endpoint, section, &edition)
                     .await
                     .unwrap_or_else(|| {
                         format!(
@@ -587,7 +785,7 @@ impl SqlInstance {
                     log::info!("Cache file {path:?} is new enough for {cache_age} cache_age",);
                     std::fs::read_to_string(&path)
                         .map_err(|e| {
-                            log::error!("{e} reading cache file {:?}", &path);
+                            log::error!("{e} reading cache file {:?}", path);
                             e
                         })
                         .ok()
@@ -697,14 +895,56 @@ impl SqlInstance {
         databases: &[String],
         query: &str,
         sep: char,
+        edition: &Edition,
     ) -> String {
-        let tasks = databases.iter().filter_map(move |database| {
-            if endpoint.conn().exclude_databases().contains(database) {
-                log::debug!("Database {} excluded from table spaces", database);
-                None
-            } else {
-                Some(self.generate_table_spaces_section_database(endpoint, database, query, sep))
-            }
+        self.generate_single_per_database_section(
+            endpoint,
+            databases,
+            DbSection::TableSpaces,
+            query,
+            sep,
+            edition,
+        )
+        .await
+    }
+
+    /// Serves one per-database section on its own.
+    ///
+    /// Thin wrapper over [`Self::generate_per_database_sections`], which is built
+    /// to serve several sections from the same per-database connection.
+    async fn generate_single_per_database_section(
+        &self,
+        endpoint: &Endpoint,
+        databases: &[String],
+        section: DbSection,
+        query: &str,
+        sep: char,
+        edition: &Edition,
+    ) -> String {
+        let requests = [DbSectionRequest {
+            section,
+            query: query.to_owned(),
+            sep,
+        }];
+        self.generate_per_database_sections(endpoint, databases, &requests, edition)
+            .await
+            .remove(&section)
+            .unwrap_or_default()
+    }
+
+    /// Runs every request against each database, one connection per database.
+    ///
+    /// The per-database login is what costs, not the queries on top of it: a
+    /// connection is opened once and then serves all of `requests`.
+    async fn generate_per_database_sections(
+        &self,
+        endpoint: &Endpoint,
+        databases: &[String],
+        requests: &[DbSectionRequest],
+        edition: &Edition,
+    ) -> HashMap<DbSection, String> {
+        let tasks = databases.iter().map(move |database| {
+            self.generate_sections_for_database(endpoint, database, requests, edition)
         });
 
         let results = stream::iter(tasks)
@@ -712,42 +952,102 @@ impl SqlInstance {
             .collect::<Vec<_>>()
             .await;
 
-        results.join("")
+        let mut bodies: HashMap<DbSection, String> = HashMap::new();
+        for per_database in results {
+            for (section, body) in per_database {
+                bodies.entry(section).or_default().push_str(&body);
+            }
+        }
+        bodies
     }
 
-    pub async fn generate_table_spaces_section_database(
+    /// One connection, every request.
+    async fn generate_sections_for_database(
         &self,
         endpoint: &Endpoint,
         database: &str,
-        query: &str,
-        sep: char,
-    ) -> String {
-        let format_error = |d: &str, e: &anyhow::Error| {
-            format!(
-                "{} {} - - - - - - - - - - - - {}\n",
-                self.mssql_name(),
-                d.replace(' ', "_"),
-                prepare_error(e)
-            )
-            .to_string()
-        };
+        requests: &[DbSectionRequest],
+        edition: &Edition,
+    ) -> Vec<(DbSection, String)> {
         match self
-            .create_client(endpoint, Some(database.to_owned()))
+            .create_client(endpoint, Some(database.to_owned()), Some(edition))
             .await
         {
-            Ok(mut c) => match run_custom_query(&mut c, query).await {
+            Ok(mut client) => {
+                let mut entries = Vec::with_capacity(requests.len());
+                for request in requests {
+                    entries.push((
+                        request.section,
+                        self.run_section_query(&mut client, database, request).await,
+                    ));
+                }
+                entries
+            }
+            Err(err) => requests
+                .iter()
+                .map(|request| {
+                    (
+                        request.section,
+                        self.format_per_database_connect_error(request, database, &err),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Runs one section's query on an already open per-database connection.
+    async fn run_section_query(
+        &self,
+        client: &mut UniClient,
+        database: &str,
+        request: &DbSectionRequest,
+    ) -> String {
+        let sep = request.sep;
+        match request.section {
+            DbSection::TableSpaces => match run_custom_query(client, &request.query).await {
                 Ok(rows) => to_table_spaces_entry(&self.mssql_name(), database, &rows, sep),
                 Err(err) => {
                     // fallback on simple query sp_spaceused for very old SQL Servers
                     log::info!("Failed to get table spaces: {}", err);
-                    run_custom_query(&mut c, sqls::query::SPACE_USED_SIMPLE)
+                    run_custom_query(client, sqls::query::SPACE_USED_SIMPLE)
                         .await
                         .map(|rows| to_table_spaces_entry(&self.mssql_name(), database, &rows, sep))
-                        .unwrap_or_else(|e| format_error(database, &e))
+                        .unwrap_or_else(|e| self.format_table_spaces_error(database, &e))
                 }
             },
-            Err(err) => format_error(database, &err),
+            DbSection::TransactionLog => run_custom_query(client, &request.query)
+                .await
+                .map(|rows| to_transaction_logs_entries(&self.name, database, &rows, sep))
+                .unwrap_or_else(|e| self.format_some_file_error(database, &e, sep)),
+            DbSection::Datafiles => run_custom_query(client, &request.query)
+                .await
+                .map(|rows| to_datafiles_entries(&self.name, database, &rows, sep))
+                .unwrap_or_else(|e| self.format_some_file_error(database, &e, sep)),
         }
+    }
+
+    /// The per-section rendering of a failed connection to `database`.
+    fn format_per_database_connect_error(
+        &self,
+        request: &DbSectionRequest,
+        database: &str,
+        err: &anyhow::Error,
+    ) -> String {
+        match request.section {
+            DbSection::TableSpaces => self.format_table_spaces_error(database, err),
+            DbSection::TransactionLog | DbSection::Datafiles => {
+                self.format_some_file_error(database, err, request.sep)
+            }
+        }
+    }
+
+    fn format_table_spaces_error(&self, d: &str, e: &anyhow::Error) -> String {
+        format!(
+            "{} {} - - - - - - - - - - - - {}\n",
+            self.mssql_name(),
+            d.replace(' ', "_"),
+            prepare_error(e)
+        )
     }
 
     pub async fn generate_backup_section(
@@ -756,7 +1056,9 @@ impl SqlInstance {
         query: &str,
         sep: char,
     ) -> String {
-        let databases = self.generate_databases(client).await;
+        let databases = self
+            .generate_databases(client, sqls::Id::DatabaseNamesAll)
+            .await;
 
         let result = run_custom_query(client, query)
             .await
@@ -781,57 +1083,96 @@ impl SqlInstance {
         }
     }
 
-    pub fn generate_database_indexed_section_threading(
+    /// Renders the simulated per-database error lines for `inaccessible` databases,
+    /// in the wire format of `section_name`. These stand in for real rows so an
+    /// inaccessible database is reported without a per-database login - which is
+    /// what floods the SQL Server error log (18456 / 4060). A section with no
+    /// per-database error representation yields an empty string.
+    ///
+    /// `CLUSTERS` is deliberately not handled here: unlike these three sections,
+    /// it only produces a simulated entry when the instance is clustered, so that
+    /// gating lives with the rest of the `CLUSTERS` generation logic instead.
+    fn format_inaccessible_databases(
         &self,
-        databases: &[String],
+        section_name: &str,
+        inaccessible: &[String],
+        sep: char,
+    ) -> String {
+        let err = inaccessible_database_error();
+        match section_name {
+            names::TABLE_SPACES => inaccessible
+                .iter()
+                .map(|d| self.format_table_spaces_error(d, &err))
+                .collect(),
+            names::TRANSACTION_LOG | names::DATAFILES => inaccessible
+                .iter()
+                .map(|d| self.format_some_file_error(d, &err, sep))
+                .collect(),
+            _ => String::new(),
+        }
+    }
+
+    /// Renders the simulated `CLUSTERS` error lines for `inaccessible` databases,
+    /// but only when the instance is actually clustered - `IsClustered` is a
+    /// `SERVERPROPERTY`, not a per-database fact, so an inaccessible database says
+    /// nothing about it on its own.
+    fn format_inaccessible_clusters(
+        &self,
+        inaccessible: &[String],
+        sep: char,
+        is_clustered: bool,
+    ) -> String {
+        if !is_clustered {
+            return String::new();
+        }
+        let err = inaccessible_database_error();
+        inaccessible
+            .iter()
+            .map(|d| self.format_clusters_error(d, &err, sep))
+            .collect()
+    }
+
+    pub fn generate_per_database_section_threading(
+        &self,
+        databases: &[DatabaseEntry],
         endpoint: &Endpoint,
         section: &Section,
         query: &str,
         sep: char,
+        edition: &Edition,
     ) -> String {
-        let chunks = if databases.len() >= 64 {
-            let max_chunk = databases.len().div_ceil(4usize);
-            let min_chunk = 16usize;
-            databases.chunks(std::cmp::max(min_chunk, max_chunk))
-        } else if databases.len() >= 8 {
-            let max_chunk = databases.len().div_ceil(2usize);
-            let min_chunk = 4usize;
-            databases.chunks(std::cmp::max(min_chunk, max_chunk))
-        } else {
-            databases.chunks(databases.len())
-        };
+        if databases.is_empty() {
+            log::warn!("No active databases, skip section {}", section.name());
+            return String::new();
+        }
         thread::scope(|s| {
-            let s: Vec<_> = chunks
-                .into_iter()
+            let s: Vec<_> = chunk_databases(databases)
                 .map(|chunk| {
                     s.spawn(|| {
-                        let dbs = chunk
-                            .iter()
-                            .filter_map(|database| {
-                                if endpoint.conn().exclude_databases().contains(database) {
-                                    log::debug!("Database {} excluded", database);
-                                    None
-                                } else {
-                                    Some(database.clone())
-                                }
-                            })
-                            .collect::<Vec<String>>();
+                        // Accessible databases are connected to for real data;
+                        // inaccessible ones are reported with a simulated error
+                        // line and never connected to - a per-database login to
+                        // an offline / forbidden database is what floods the SQL
+                        // Server error log (18456 / 4060).
+                        let (accessible, inaccessible) =
+                            partition_by_access(chunk, endpoint.conn().exclude_databases());
+                        let simulated =
+                            self.format_inaccessible_databases(section.name(), &inaccessible, sep);
                         let rt = tokio::runtime::Runtime::new().unwrap();
-                        match section.name() {
-                            names::TRANSACTION_LOG => rt.block_on(
-                                self.generate_transaction_logs_section(endpoint, &dbs, query, sep),
-                            ),
-                            names::TABLE_SPACES => rt.block_on(
-                                self.generate_table_spaces_section(endpoint, &dbs, query, sep),
-                            ),
-                            names::DATAFILES => rt.block_on(
-                                self.generate_datafiles_section(endpoint, &dbs, query, sep),
-                            ),
-                            names::CLUSTERS => rt.block_on(
-                                self.generate_clusters_section(endpoint, &dbs, query, sep),
-                            ),
-                            _ => format!("{} not implemented\n", section.name()).to_string(),
-                        }
+                        let real = match DbSection::from_name(section.name()) {
+                            Some(db_section) => {
+                                rt.block_on(self.generate_single_per_database_section(
+                                    endpoint,
+                                    &accessible,
+                                    db_section,
+                                    query,
+                                    sep,
+                                    edition,
+                                ))
+                            }
+                            None => format!("{} not implemented\n", section.name()),
+                        };
+                        real + &simulated
                     })
                 })
                 .collect();
@@ -848,40 +1189,22 @@ impl SqlInstance {
         databases: &[String],
         query: &str,
         sep: char,
+        edition: &Edition,
     ) -> String {
-        let tasks = databases.iter().map(move |database| {
-            self.generate_transaction_logs_section_database(endpoint, database, query, sep)
-        });
-
-        let results = stream::iter(tasks)
-            .buffer_unordered(MAX_CONNECTIONS as usize)
-            .collect::<Vec<_>>()
-            .await;
-
-        results.join("")
-    }
-    pub async fn generate_transaction_logs_section_database(
-        &self,
-        endpoint: &Endpoint,
-        database: &str,
-        query: &str,
-        sep: char,
-    ) -> String {
-        match self
-            .create_client(endpoint, Some(database.to_owned()))
-            .await
-        {
-            Ok(mut c) => run_custom_query(&mut c, query)
-                .await
-                .map(|rows| to_transaction_logs_entries(&self.name, database, &rows, sep))
-                .unwrap_or_else(|e| self.format_some_file_error(database, &e, sep)),
-            Err(err) => self.format_some_file_error(database, &err, sep),
-        }
+        self.generate_single_per_database_section(
+            endpoint,
+            databases,
+            DbSection::TransactionLog,
+            query,
+            sep,
+            edition,
+        )
+        .await
     }
 
     fn format_some_file_error(&self, d: &str, e: &anyhow::Error, sep: char) -> String {
         format!(
-            "{}{sep}{}|-|-|-|-|-|-|{:?}\n",
+            "{}{sep}{}|-|-|-|-|-|-|{}\n",
             self.name,
             d.replace(' ', "_"),
             prepare_error(e)
@@ -895,36 +1218,17 @@ impl SqlInstance {
         databases: &[String],
         query: &str,
         sep: char,
+        edition: &Edition,
     ) -> String {
-        let tasks = databases.iter().map(move |database| {
-            self.generate_datafiles_section_database(endpoint, database, query, sep)
-        });
-
-        let results = stream::iter(tasks)
-            .buffer_unordered(MAX_CONNECTIONS as usize)
-            .collect::<Vec<_>>()
-            .await;
-
-        results.join("")
-    }
-
-    pub async fn generate_datafiles_section_database(
-        &self,
-        endpoint: &Endpoint,
-        database: &str,
-        query: &str,
-        sep: char,
-    ) -> String {
-        match self
-            .create_client(endpoint, Some(database.to_owned()))
-            .await
-        {
-            Ok(mut c) => run_custom_query(&mut c, query)
-                .await
-                .map(|rows| to_datafiles_entries(&self.name, database, &rows, sep))
-                .unwrap_or_else(|e| self.format_some_file_error(database, &e, sep)),
-            Err(err) => self.format_some_file_error(database, &err, sep),
-        }
+        self.generate_single_per_database_section(
+            endpoint,
+            databases,
+            DbSection::Datafiles,
+            query,
+            sep,
+            edition,
+        )
+        .await
     }
 
     pub async fn generate_databases_section(
@@ -957,8 +1261,8 @@ impl SqlInstance {
     }
 
     /// doesn't return error - the same behavior as plugin
-    pub async fn generate_databases(&self, client: &mut UniClient) -> Vec<String> {
-        let result = run_known_query(client, sqls::Id::DatabaseNames)
+    pub async fn generate_databases(&self, client: &mut UniClient, which: sqls::Id) -> Vec<String> {
+        let result = run_known_query(client, which)
             .await
             .and_then(validate_rows)
             .map(|rows| self.process_databases_rows(&rows));
@@ -971,75 +1275,81 @@ impl SqlInstance {
         }
     }
 
+    /// Generates the full `CLUSTERS` output: real entries for `accessible`
+    /// databases and, when the instance is clustered, simulated error entries for
+    /// `inaccessible` ones (see [`Self::format_inaccessible_clusters`]).
+    ///
+    /// `IsClustered` (and, when true, the cluster node list) is a
+    /// `SERVERPROPERTY` - identical for every database on this instance - so it
+    /// is discovered once via a single connection, never once per database. This
+    /// intentionally does not select any specific database: the fact holds
+    /// instance-wide regardless of which database (if any) is even accessible.
     pub async fn generate_clusters_section(
         &self,
         endpoint: &Endpoint,
-        databases: &[String],
+        accessible: &[String],
+        inaccessible: &[String],
         query: &str,
         sep: char,
+        edition: &Edition,
     ) -> String {
-        let tasks = databases.iter().map(move |database| {
-            self.generate_clusters_section_database(endpoint, database, query, sep)
-        });
-
-        let results = stream::iter(tasks)
-            .buffer_unordered(MAX_CONNECTIONS as usize)
-            .collect::<Vec<_>>()
-            .await;
-
-        results.join("")
+        if accessible.is_empty() && inaccessible.is_empty() {
+            return String::new();
+        }
+        match self.discover_cluster_status(endpoint, query, edition).await {
+            Ok((is_clustered, node_info)) => {
+                let real: String = match &node_info {
+                    Some((active_node, nodes)) => accessible
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{}{sep}{}{sep}{}{sep}{}\n",
+                                self.name,
+                                d.replace(' ', "_"),
+                                active_node,
+                                nodes
+                            )
+                        })
+                        .collect(),
+                    None => String::new(),
+                };
+                real + &self.format_inaccessible_clusters(inaccessible, sep, is_clustered)
+            }
+            // Could not determine clustering at all: report the same connection
+            // error for every database instead of silently producing nothing.
+            Err(err) => accessible
+                .iter()
+                .chain(inaccessible.iter())
+                .map(|d| self.format_clusters_error(d, &err, sep))
+                .collect(),
+        }
     }
 
     /// Todo(sk): write a test
-    pub async fn generate_clusters_section_database(
-        &self,
-        endpoint: &Endpoint,
-        database: &str,
-        query: &str,
-        sep: char,
-    ) -> String {
-        let format_error = |d: &str, e: &anyhow::Error| {
-            format!(
-                "{}{sep}{}{sep}{sep}{sep}{:?}\n",
-                self.name,
-                d.replace(' ', "_"),
-                e
-            )
-        };
-        match self
-            .create_client(endpoint, Some(database.to_owned()))
-            .await
-        {
-            Ok(mut c) => match self
-                .generate_clusters_entry(&mut c, database, query, sep)
-                .await
-            {
-                Ok(None) => String::default(),
-                Ok(Some(entry)) => entry,
-                Err(err) => format_error(database, &err),
-            },
-            Err(err) => format_error(database, &err),
-        }
+    fn format_clusters_error(&self, d: &str, e: &anyhow::Error, sep: char) -> String {
+        format!(
+            "{}{sep}{}{sep}{sep}{sep}{}\n",
+            self.name,
+            d.replace(' ', "_"),
+            prepare_error(e)
+        )
     }
 
-    async fn generate_clusters_entry(
+    /// Discovers instance-wide cluster status via a single connection: whether
+    /// the instance is clustered, and - only when it is - the `(active_node,
+    /// node_names)` pair shared by every database on it.
+    async fn discover_cluster_status(
         &self,
-        client: &mut UniClient,
-        database: &str,
+        endpoint: &Endpoint,
         query: &str,
-        sep: char,
-    ) -> Result<Option<String>> {
-        if !self.is_database_clustered(client).await? {
-            return Ok(None);
+        edition: &Edition,
+    ) -> Result<(bool, Option<(String, String)>)> {
+        let mut client = self.create_client(endpoint, None, Some(edition)).await?;
+        if !self.is_database_clustered(&mut client).await? {
+            return Ok((false, None));
         }
-        let (nodes, active_node) = self.get_cluster_nodes(client, query).await?;
-        Ok(Some(format!(
-            "{}{sep}{}{sep}{}{sep}{}\n",
-            self.name,
-            database.replace(' ', "_"),
-            active_node,
-            nodes
-        )))
+        let (nodes, active_node) = self.get_cluster_nodes(&mut client, query).await?;
+        Ok((true, Some((active_node, nodes))))
     }
 
     async fn is_database_clustered(&self, client: &mut UniClient) -> Result<bool> {
@@ -1115,7 +1425,10 @@ impl SqlInstance {
         query: Option<&str>,
         edition: &Edition,
     ) -> String {
-        match self.create_client(endpoint, section.main_db(edition)).await {
+        match self
+            .create_client(endpoint, section.main_db(edition), Some(edition))
+            .await
+        {
             Ok(mut c) => {
                 let q = query.map(|q| q.to_owned()).unwrap_or_else(|| {
                     section
@@ -1142,8 +1455,9 @@ impl SqlInstance {
         &self,
         endpoint: &Endpoint,
         section: &Section,
+        edition: &Edition,
     ) -> Option<String> {
-        match self.create_client(endpoint, None).await {
+        match self.create_client(endpoint, None, Some(edition)).await {
             Ok(mut c) => {
                 if let Some(query) =
                     section.find_provided_query(get_sql_dir(), self.version_major())
@@ -1330,7 +1644,7 @@ impl SqlInstance {
     }
 
     pub fn port(&self) -> Option<Port> {
-        self.dynamic_port.clone().or(self.port.clone())
+        self.port.clone()
     }
 
     pub fn computer_name(&self) -> &Option<ComputerName> {
@@ -1342,6 +1656,7 @@ pub async fn create_tcp_client(
     endpoint: &Endpoint,
     database: Option<String>,
     port: Option<Port>,
+    known_edition: Option<&Edition>,
 ) -> Result<UniClient> {
     let (auth, conn) = endpoint.split();
     let client = match auth.auth_type() {
@@ -1362,27 +1677,40 @@ pub async fn create_tcp_client(
 
         _ => anyhow::bail!("Not supported authorization type"),
     };
-    client.build().await
+    client.edition(known_edition.cloned()).build().await
 }
 
 pub async fn create_odbc_client(
-    hostname: &HostName,
+    endpoint: &Endpoint,
+    cluster_name: Option<&ClusterName>,
     instance_name: &InstanceName,
     database: Option<String>,
+    known_edition: Option<&Edition>,
 ) -> Result<UniClient> {
+    let hostname = endpoint.conn().hostname();
     #[cfg(unix)]
-    anyhow::bail!(
-        "ODBC Not supported `{}` `{}` db:`{:?}`",
-        hostname,
-        instance_name,
-        database
-    );
+    {
+        let _ = known_edition; // ODBC is Windows-only, nothing to apply here
+        anyhow::bail!(
+            "ODBC Not supported `{}` `{}` cluster:`{:?}` db:`{:?}`",
+            hostname,
+            instance_name,
+            cluster_name,
+            database
+        );
+    }
     #[cfg(windows)]
     {
-        let connection_string =
-            odbc::make_connection_string(Some(hostname), instance_name, database.as_deref(), None);
+        let connection_string = odbc::make_connection_string(
+            Some(&hostname),
+            cluster_name,
+            instance_name,
+            database.as_deref(),
+            None,
+            endpoint,
+        );
         let mut client = UniClient::Odbc(OdbcClient::new(connection_string));
-        update_edition(&mut client).await;
+        apply_edition(&mut client, known_edition).await;
         Ok(client)
     }
 }
@@ -1991,14 +2319,14 @@ async fn generate_data(ms_sql: &config::ms_sql::Config, environment: &Env) -> Re
             .join(", ")
     );
     if environment.detect_only() {
+        let val = SqlInstance::dump_header();
         let rows = instances
             .iter()
             .map(|i| i.dump())
-            .collect::<Vec<String>>()
+            .collect::<Vec<_>>()
             .join("\n");
         return Ok(format!(
-            "{}\nTotal instances found: {}\n",
-            rows,
+            "{val}\n{rows}\nTotal instances found: {}\n",
             instances.len()
         ));
     }
@@ -2049,7 +2377,7 @@ async fn find_working_instances(
     ms_sql: &config::ms_sql::Config,
     environment: &Env,
 ) -> Result<Vec<SqlInstance>> {
-    let builders = find_all_instance_builders(ms_sql).await?;
+    let builders = find_all_instance_builders(ms_sql, get_active_local_instances(ms_sql)).await?;
     if builders.is_empty() {
         log::warn!("Found NO allowed SQL server instances");
         return Ok(Vec::new());
@@ -2061,13 +2389,14 @@ async fn find_working_instances(
         .map(|b: SqlInstanceBuilder| {
             b.environment(environment)
                 .cache_dir(&ms_sql.config_cache_dir())
-                .build()
+                .build(&ms_sql.endpoint())
         })
         .collect::<Vec<SqlInstance>>())
 }
 
 pub async fn find_all_instance_builders(
     ms_sql: &config::ms_sql::Config,
+    active: Option<std::collections::HashSet<String>>,
 ) -> Result<Vec<SqlInstanceBuilder>> {
     let detected = if ms_sql.discovery().detect() {
         let builders = detect_instance_builders(ms_sql).await;
@@ -2084,11 +2413,14 @@ pub async fn find_all_instance_builders(
     .into_iter()
     .map(|b| b.piggyback(ms_sql.piggyback_host().map(|h| h.to_string().into())))
     .collect();
+
+    let detected = filter_by_active(detected, &active);
+
     let customizations: HashMap<&InstanceName, &CustomInstance> = ms_sql
         .instances()
         .iter()
         .filter_map(|i| {
-            if ms_sql.is_instance_allowed(i.name()) {
+            if ms_sql.is_instance_allowed(i.name()) && is_instance_active(i.name(), &active) {
                 Some((i.name(), i))
             } else {
                 None
@@ -2148,6 +2480,58 @@ async fn add_custom_instance_builders(
     Ok(builders)
 }
 
+#[cfg(windows)]
+pub fn get_active_local_instances(
+    ms_sql: &config::ms_sql::Config,
+) -> Option<std::collections::HashSet<String>> {
+    use crate::config::ms_sql::is_local_hostname;
+    if !ms_sql.options().ignore_inactive_local_instances() || !is_local_hostname(ms_sql.conn()) {
+        return None;
+    }
+    use std::collections::HashSet;
+    let active: HashSet<String> = crate::platform::processes::find_running_instances()
+        .into_iter()
+        .collect();
+    log::info!("Active local instances: {:?}", active);
+    Some(active)
+}
+
+#[cfg(not(windows))]
+pub fn get_active_local_instances(
+    _ms_sql: &config::ms_sql::Config,
+) -> Option<std::collections::HashSet<String>> {
+    None
+}
+
+fn filter_by_active(
+    builders: Vec<SqlInstanceBuilder>,
+    active: &Option<std::collections::HashSet<String>>,
+) -> Vec<SqlInstanceBuilder> {
+    let Some(active) = active else {
+        return builders;
+    };
+    builders
+        .into_iter()
+        .filter(|b| {
+            let name = b.get_name().to_string().to_uppercase();
+            let allowed = active.contains(&name);
+            if !allowed {
+                log::info!("Filtering out inactive local instance '{name}'");
+            }
+            allowed
+        })
+        .collect()
+}
+
+fn is_instance_active(
+    name: &InstanceName,
+    active: &Option<std::collections::HashSet<String>>,
+) -> bool {
+    active
+        .as_ref()
+        .is_none_or(|a| a.contains(&name.to_string().to_uppercase()))
+}
+
 fn print_builders(title: &str, builders: &[SqlInstanceBuilder]) {
     log::info!(
         "{}: found {} instances: [ {} ]",
@@ -2175,11 +2559,21 @@ async fn get_custom_instance_builder(
     let auth = endpoint.auth();
     let conn = endpoint.conn();
     if is_local_endpoint(auth, conn) && !is_use_tcp(instance_name, auth, conn) {
-        if let Ok(mut client) = create_odbc_client(&conn.hostname(), instance_name, None).await {
-            log::debug!("Trying to connect to `{instance_name}` using ODBC");
+        log::debug!("Trying to connect to `{instance_name}` using ODBC");
+        // Discovery: no earlier connection to this instance, edition unknown.
+        if let Ok(mut client) = create_odbc_client(
+            endpoint,
+            builder.cluster_name.as_ref(),
+            instance_name,
+            None,
+            None,
+        )
+        .await
+        {
+            log::debug!("Connected to `{instance_name}` using ODBC");
             let b = obtain_properties(&mut client, instance_name)
                 .await
-                .map(|p| to_instance_builder(endpoint, &p));
+                .map(|p| to_instance_builder(builder.to_owned(), endpoint, &p));
             return b;
         } else {
             log::error!("Can't use ODBC for `{instance_name}`");
@@ -2187,12 +2581,12 @@ async fn get_custom_instance_builder(
         }
     }
     let port = get_reasonable_port(builder, endpoint);
-    log::debug!("Trying to connect to `{instance_name}` using config port {port}");
+    log::debug!("Trying to connect to `{instance_name}` using config port {port:?}");
     let result = match client::connect_custom_endpoint(endpoint, port.clone()).await {
         Ok(mut client) => {
             let b = obtain_properties(&mut client, instance_name)
                 .await
-                .map(|p| to_instance_builder(endpoint, &p));
+                .map(|p| to_instance_builder(builder.to_owned(), endpoint, &p));
             if b.is_none() {
                 log::info!("Instance `{instance_name}` not found. Try to find it");
                 find_custom_instance(endpoint, instance_name).await
@@ -2211,14 +2605,14 @@ async fn get_custom_instance_builder(
     #[cfg(windows)]
     if result.is_none() {
         log::info!(
-            "Instance `{instance_name}` at port {} not found. Try to use named connection.",
+            "Instance `{instance_name}` at port {:?} not found. Try to use named connection.",
             port.clone()
         );
         match client::connect_custom_instance(endpoint, instance_name).await {
             Ok(mut client) => {
                 let b = obtain_properties(&mut client, instance_name)
                     .await
-                    .map(|p| to_instance_builder(endpoint, &p));
+                    .map(|p| to_instance_builder(builder.to_owned(), endpoint, &p));
                 if b.is_none() {
                     log::error!("Instance `{instance_name}` not found. Impossible.");
                 }
@@ -2244,28 +2638,36 @@ async fn find_custom_instance(
             log::error!("Error creating client for instance `{instance_name}`: {e}",);
             Vec::<SqlInstanceBuilder>::new()
         });
-    match detect_instance_port(instance_name, &builders) {
-        Some(port) => {
-            log::info!("Instance `{instance_name}` found at port {port}");
-            if let Ok(mut client) = client::connect_custom_endpoint(endpoint, port.clone()).await {
-                obtain_properties(&mut client, instance_name)
-                    .await
-                    .map(|p| to_instance_builder(endpoint, &p).port(Some(port)))
-            } else {
-                None
-            }
-        }
-        _ => {
-            log::error!(
-                "Impossible to detect port for `{instance_name}` known: `{}`",
-                builders
-                    .iter()
-                    .map(|i| i.get_name().into())
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            );
+    let detected_port = detect_instance_port(instance_name, &builders);
+    if detected_port.is_some() {
+        log::info!(
+            "Instance `{instance_name}` found at port {:?}",
+            detected_port.clone()
+        );
+        if let Ok(mut client) =
+            client::connect_custom_endpoint(endpoint, detected_port.clone()).await
+        {
+            obtain_properties(&mut client, instance_name)
+                .await
+                .map(|p| {
+                    // Fresh builder: this function has no access to the original customized
+                    // builder, so customizations (cluster, alias, piggyback) are not carried
+                    // through here. Accepted limitation for this port-scan fallback path.
+                    to_instance_builder(SqlInstanceBuilder::new(), endpoint, &p).port(detected_port)
+                })
+        } else {
             None
         }
+    } else {
+        log::error!(
+            "Impossible to detect port for `{instance_name}` known: `{}`",
+            builders
+                .iter()
+                .map(|i| i.get_name().into())
+                .collect::<Vec<String>>()
+                .join(", ")
+        );
+        None
     }
 }
 
@@ -2273,16 +2675,16 @@ fn detect_instance_port(name: &InstanceName, builders: &[SqlInstanceBuilder]) ->
     builders
         .iter()
         .find(|b| b.get_name() == *name)
-        .map(|b| b.get_port())
+        .and_then(|b| b.get_port())
 }
 
-fn get_reasonable_port(builder: &SqlInstanceBuilder, endpoint: &Endpoint) -> Port {
-    if builder.get_port() == Port(0) {
-        log::info!("Connecting using port from endpoint {}", endpoint.port());
+fn get_reasonable_port(builder: &SqlInstanceBuilder, endpoint: &Endpoint) -> Option<Port> {
+    if builder.get_port().is_none() {
+        log::info!("Connecting using port from endpoint {:?}", endpoint.port());
         endpoint.port()
     } else {
         log::info!(
-            "Connecting using port from detection {}",
+            "Connecting using port from detection {:?}",
             builder.get_port()
         );
         builder.get_port()
@@ -2311,18 +2713,19 @@ pub async fn obtain_properties(
     None
 }
 
-/// converts detected instance and custom instance to SqlInstanceBuilder
+/// Update SqlInstanceBuilder with endpoint and properties obtained from custom connection query
 fn to_instance_builder(
+    builder: SqlInstanceBuilder,
     endpoint: &Endpoint,
     properties: &SqlInstanceProperties,
 ) -> SqlInstanceBuilder {
-    SqlInstanceBuilder::new()
+    builder
         .name(properties.name.clone())
         .computer_name(Some(properties.computer_name.clone()))
         .version(&properties.version)
         .edition(&properties.edition)
         .endpoint(endpoint)
-        .port(Some(endpoint.conn().port()))
+        .port(endpoint.conn().port())
 }
 /// returns
 /// - SQL instances with custom endpoint if any
@@ -2349,8 +2752,8 @@ fn determine_reconnect(
                 }
                 _ => {
                     log::info!(
-                        "Add detected instance {} reconnect not required ",
-                        &instance_builder.get_name()
+                        "Add detected instance {} reconnect not required",
+                        instance_builder.get_name()
                     );
                     (instance_builder, None)
                 }
@@ -2362,7 +2765,7 @@ fn determine_reconnect(
         .iter()
         .filter(|&(&k, _)| !found.contains(k))
         .map(|(&name, customization)| {
-            log::info!("Add custom instance {} ", name);
+            log::info!("Add custom instance {}", name);
             let builder = SqlInstanceBuilder::new().name(name.clone());
             (
                 apply_customization(builder, customization),
@@ -2393,6 +2796,7 @@ fn apply_customization(
     builder: SqlInstanceBuilder,
     customization: &CustomInstance,
 ) -> SqlInstanceBuilder {
+    log::debug!("Applying customization for instance {}", builder.get_name());
     builder
         .piggyback(
             customization
@@ -2401,6 +2805,7 @@ fn apply_customization(
                 .map(|h| h.clone().into()),
         )
         .alias(customization.alias())
+        .cluster(customization.cluster_name().cloned())
 }
 
 /// Intelligent async processing of the data
@@ -2502,7 +2907,7 @@ async fn _obtain_instance_builders(
             Ok(name) => {
                 let mut builder = SqlInstanceBuilder::new()
                     .name(name)
-                    .port(Some(endpoint.conn().port()));
+                    .port(endpoint.conn().port());
                 if let Ok(properties) = SqlInstanceProperties::obtain_by_query(client).await {
                     builder = builder
                         .version(&properties.version)
@@ -2586,24 +2991,255 @@ fn to_sql_instance(answers: &UniAnswer) -> Vec<SqlInstanceBuilder> {
 #[cfg(test)]
 mod tests {
     use super::{
-        generate_instance_entries, generate_signaling_blocks, SqlInstance, SqlInstanceBuilder,
+        chunk_databases, generate_instance_entries, generate_signaling_blocks,
+        get_active_local_instances, parse_has_access, partition_by_access, DatabaseEntry,
+        DbSection, DbSectionRequest, SqlInstance, SqlInstanceBuilder,
     };
     use crate::args::Args;
+    use crate::config::ms_sql::{Authentication, Connection, Endpoint};
+    use crate::config::section::names;
+    use crate::config::yaml::test_tools::create_yaml;
     use crate::setup::Env;
     use crate::types::Port;
     use std::path::Path;
 
+    // The HAS_DBACCESS flag decides connect (accessible) vs simulated error line
+    // (inaccessible). Only an explicit "1" grants access; "0" and NULL (rendered
+    // as an empty string) must both mean "do not connect".
+    #[test]
+    fn test_parse_has_access() {
+        assert!(parse_has_access("1"));
+        assert!(parse_has_access(" 1 "));
+        assert!(!parse_has_access("0"));
+        assert!(!parse_has_access(""));
+        assert!(!parse_has_access("NULL"));
+    }
+
+    fn db(name: &str, accessible: bool) -> DatabaseEntry {
+        DatabaseEntry {
+            name: name.to_string(),
+            accessible,
+        }
+    }
+
+    // Accessible databases are connected to for real data; inaccessible ones only
+    // get a simulated error line. The split must follow the flag and keep input
+    // order within each bucket.
+    #[test]
+    fn test_partition_by_access_splits_on_flag() {
+        let entries = [db("a", true), db("b", false), db("c", true), db("d", false)];
+        let (accessible, inaccessible) = partition_by_access(&entries, &[]);
+        assert_eq!(accessible, vec!["a".to_string(), "c".to_string()]);
+        assert_eq!(inaccessible, vec!["b".to_string(), "d".to_string()]);
+    }
+
+    // The chunking decides how many threads a run spawns, so the thresholds
+    // are pinned here.
+    #[test]
+    fn test_chunk_databases_sizes() {
+        let make = |n: usize| {
+            (0..n)
+                .map(|i| db(&format!("db{i}"), true))
+                .collect::<Vec<_>>()
+        };
+
+        // Below 8 databases everything stays in a single chunk.
+        for n in 1..8 {
+            let entries = make(n);
+            assert_eq!(chunk_databases(&entries).count(), 1, "n={n}");
+        }
+
+        // 8..64: two chunks, at least 4 databases each.
+        let entries = make(8);
+        let sizes: Vec<usize> = chunk_databases(&entries).map(|c| c.len()).collect();
+        assert_eq!(sizes, vec![4, 4]);
+
+        let entries = make(9);
+        let sizes: Vec<usize> = chunk_databases(&entries).map(|c| c.len()).collect();
+        assert_eq!(sizes, vec![5, 4]);
+
+        // From 64 on: four chunks, at least 16 databases each.
+        let entries = make(64);
+        let sizes: Vec<usize> = chunk_databases(&entries).map(|c| c.len()).collect();
+        assert_eq!(sizes, vec![16, 16, 16, 16]);
+
+        let entries = make(100);
+        let sizes: Vec<usize> = chunk_databases(&entries).map(|c| c.len()).collect();
+        assert_eq!(sizes, vec![25, 25, 25, 25]);
+    }
+
+    /// An empty list must not panic: `chunks(0)` does.
+    #[test]
+    fn test_chunk_databases_empty() {
+        assert_eq!(chunk_databases(&[]).count(), 0);
+    }
+
+    /// A failed connection is rendered in each section's own error format.
+    #[test]
+    fn test_format_per_database_connect_error() {
+        let i = SqlInstanceBuilder::new()
+            .name("test_name")
+            .build(&Endpoint::default());
+        let err = anyhow::anyhow!("boom");
+        let request = |section: DbSection, sep: char| DbSectionRequest {
+            section,
+            query: String::new(),
+            sep,
+        };
+
+        // TABLE_SPACES has its own layout, keyed by the MSSQL_ name.
+        let spaces = i.format_per_database_connect_error(
+            &request(DbSection::TableSpaces, ' '),
+            "db one",
+            &err,
+        );
+        assert!(spaces.starts_with("MSSQL_TEST_NAME db_one"), "{spaces}");
+
+        // The file sections share a layout keyed by the bare instance name.
+        for section in [DbSection::TransactionLog, DbSection::Datafiles] {
+            let out = i.format_per_database_connect_error(&request(section, '|'), "db one", &err);
+            assert!(out.starts_with("TEST_NAME|db_one|"), "{section:?}: {out}");
+        }
+    }
+
+    /// Only the per-database sections resolve; CLUSTERS has its own path.
+    #[test]
+    fn test_db_section_from_name() {
+        assert_eq!(
+            DbSection::from_name(names::TABLE_SPACES),
+            Some(DbSection::TableSpaces)
+        );
+        assert_eq!(
+            DbSection::from_name(names::TRANSACTION_LOG),
+            Some(DbSection::TransactionLog)
+        );
+        assert_eq!(
+            DbSection::from_name(names::DATAFILES),
+            Some(DbSection::Datafiles)
+        );
+        assert_eq!(DbSection::from_name(names::CLUSTERS), None);
+    }
+
+    // An excluded database is dropped entirely - neither connected to nor reported
+    // as an error - regardless of whether it is accessible.
+    #[test]
+    fn test_partition_by_access_drops_excluded() {
+        let entries = [db("keep", true), db("skip", true), db("gone", false)];
+        let exclude = vec!["skip".to_string(), "gone".to_string()];
+        let (accessible, inaccessible) = partition_by_access(&entries, &exclude);
+        assert_eq!(accessible, vec!["keep".to_string()]);
+        assert!(inaccessible.is_empty());
+    }
+
+    #[test]
+    fn test_format_inaccessible_databases() {
+        let i = SqlInstanceBuilder::new()
+            .name("test_name")
+            .build(&Endpoint::default());
+        let dbs = vec!["db_one".to_string(), "db two".to_string()];
+
+        // A per-database section renders one error line per inaccessible database;
+        // spaces in the name become underscores.
+        let out = i.format_inaccessible_databases(names::TABLE_SPACES, &dbs, '|');
+        assert_eq!(out.lines().count(), 2);
+        assert!(out.contains("MSSQL_TEST_NAME"));
+        assert!(out.contains("db_one"));
+        assert!(out.contains("db_two"));
+
+        // A section without a per-database error representation yields nothing.
+        assert_eq!(
+            i.format_inaccessible_databases("unknown_section", &dbs, '|'),
+            ""
+        );
+
+        // CLUSTERS is handled separately (see test_format_inaccessible_clusters),
+        // not by this dispatcher.
+        assert_eq!(
+            i.format_inaccessible_databases(names::CLUSTERS, &dbs, '|'),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_format_inaccessible_clusters() {
+        let i = SqlInstanceBuilder::new()
+            .name("test_name")
+            .build(&Endpoint::default());
+        let dbs = vec!["db_one".to_string(), "db two".to_string()];
+
+        // No inaccessible databases yields nothing, regardless of is_clustered.
+        assert_eq!(i.format_inaccessible_clusters(&[], '|', true), "");
+
+        // CLUSTERS is a SERVERPROPERTY, not a per-database fact: with is_clustered
+        // false, inaccessible databases yield nothing even though other sections
+        // would report them.
+        assert_eq!(i.format_inaccessible_clusters(&dbs, '|', false), "");
+
+        // With is_clustered true, renders one error line per inaccessible database.
+        let out = i.format_inaccessible_clusters(&dbs, '|', true);
+        assert_eq!(out.lines().count(), 2);
+        assert!(out.contains("db_one"));
+        assert!(out.contains("db_two"));
+    }
+
+    #[test]
+    fn test_get_active_local_instances_flag_false_returns_none() {
+        let config = crate::config::ms_sql::Config::from_string(
+            r#"
+---
+mssql:
+  main:
+    options:
+      ignore_inactive_local_instances: false
+    authentication:
+      username: "test_user"
+      type: "sql_server"
+    connection:
+      hostname: "localhost"
+"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(get_active_local_instances(&config).is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_get_active_local_instances_non_windows_returns_none() {
+        let config = crate::config::ms_sql::Config::from_string(
+            r#"
+---
+mssql:
+  main:
+    options:
+      ignore_inactive_local_instances: true
+    authentication:
+      username: "test_user"
+      type: "sql_server"
+    connection:
+      hostname: "localhost"
+"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(get_active_local_instances(&config).is_none());
+    }
+
     #[test]
     fn test_generate_state_entry() {
-        let i = SqlInstanceBuilder::new().name("test_name").build();
+        let i = SqlInstanceBuilder::new()
+            .name("test_name")
+            .build(&Endpoint::default());
 
         assert_eq!(
             i.generate_bad_state_entry('.', "bad"),
-            format!("MSSQL_TEST_NAME.state.0.bad\n")
+            "MSSQL_TEST_NAME.state.0.bad\n"
         );
         assert_eq!(
             i.generate_good_state_entry('.'),
-            format!("MSSQL_TEST_NAME.state.1.\n")
+            "MSSQL_TEST_NAME.state.1.\n"
         );
     }
 
@@ -2617,7 +3253,7 @@ mod tests {
 
         builders
             .into_iter()
-            .map(|b: SqlInstanceBuilder| b.build())
+            .map(|b: SqlInstanceBuilder| b.build(&Endpoint::default()))
             .collect::<Vec<SqlInstance>>()
     }
     #[test]
@@ -2691,13 +3327,15 @@ mssql:
 
     #[test]
     fn test_instance_header_footer() {
-        let normal = SqlInstanceBuilder::new().name("test_name").build();
+        let normal = SqlInstanceBuilder::new()
+            .name("test_name")
+            .build(&Endpoint::default());
         assert_eq!(normal.generate_header(), "");
         assert_eq!(normal.generate_footer(), "");
         let piggyback = SqlInstanceBuilder::new()
             .name("test_name")
             .piggyback(Some("Y".to_string().into()))
-            .build();
+            .build(&Endpoint::default());
         assert_eq!(piggyback.generate_header(), "<<<<Y>>>>\n");
         assert_eq!(piggyback.generate_footer(), "<<<<>>>>\n");
     }
@@ -2716,6 +3354,17 @@ mssql:
         assert!(calc_unused("500 KB", "", "500 KB").is_none());
         assert!(calc_unused("500 KB", "A", "500 KB").is_none());
     }
+    const AUTHENTICATION_MINI: &str = r#"
+authentication:
+  username: "foo"
+  password: "x"
+  type: sql_server
+"#;
+
+    const CONNECTION_MINI: &str = r#"
+connection:
+  hostname: "alice"
+"#;
 
     #[test]
     fn test_sql_builder() {
@@ -2728,6 +3377,7 @@ mssql:
             .alias(&Some("alias".to_string().into()))
             .dynamic_port(Some(Port(1u16)))
             .port(Some(Port(2u16)))
+            .dynamic_port(Some(Port(3u16)))
             .computer_name(Some("computer_name".to_string().into()))
             .cache_dir("hash")
             .version(&"version".to_string().into())
@@ -2735,19 +3385,19 @@ mssql:
             .environment(&Env::new(&args))
             .id("id")
             .piggyback(Some("piggYback".to_string().into()));
-        assert_eq!(standard.get_port(), Port(2u16));
+        assert_eq!(standard.get_port(), Some(Port(2u16)));
         let cluster = standard.clone().cluster(Some("cluster".to_string().into()));
+        let parent_ep = standard.clone();
 
-        let s = standard.build();
+        let s = standard.build(&Endpoint::default());
         assert_eq!(s.id.to_string(), "id");
         assert_eq!(s.name.to_string(), "NAME");
         assert_eq!(s.alias, Some("alias".to_string().into()));
-        assert!(s.cluster.is_none());
+        assert!(s.cluster_name.is_none());
         assert_eq!(s.version.to_string(), "version");
         assert_eq!(s.edition.to_string(), "edition");
         assert_eq!(s.cache_dir, "hash");
-        assert_eq!(s.port, Some(Port(2u16)));
-        assert_eq!(s.dynamic_port, Some(Port(1u16)));
+        assert_eq!(s.port, Some(Port(3u16)));
 
         assert_eq!(s.piggyback(), &Some("piggYback".to_string().into()));
         assert_eq!(s.computer_name(), &Some("computer_name".to_string().into()));
@@ -2760,12 +3410,22 @@ mssql:
             "MSSQL_NAME.config.version.edition.\n"
         );
 
-        let c = cluster.build();
-        assert_eq!(c.cluster, Some("cluster".to_string().into()));
+        let c = cluster.build(&Endpoint::default());
+        assert_eq!(c.cluster_name, Some("cluster".to_string().into()));
         assert_eq!(c.legacy_name(), "cluster/NAME");
         assert_eq!(
             c.generate_leading_entry('.'),
             "MSSQL_NAME.config.version.edition.cluster\n"
         );
+        assert_eq!(c.endpoint.conn().hostname().to_string(), "localhost");
+
+        let a = Authentication::from_yaml(&create_yaml(AUTHENTICATION_MINI)).unwrap();
+        let c = Connection::from_yaml(&create_yaml(CONNECTION_MINI), Some(&a))
+            .unwrap()
+            .unwrap();
+        let ep = Endpoint::new(&a, &c);
+        let p = parent_ep.build(&ep);
+        assert_eq!(p.endpoint.conn().hostname().to_string(), "alice");
+        assert_eq!(p.endpoint.auth().username().to_string(), "foo");
     }
 }

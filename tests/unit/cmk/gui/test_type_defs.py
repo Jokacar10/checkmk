@@ -3,7 +3,9 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Literal
+# mypy: disable-error-code="type-arg"
+
+from typing import get_args, Literal
 
 import pytest
 
@@ -11,9 +13,12 @@ from cmk.gui.type_defs import (
     _RawColumnSpec,
     _RawLegacyColumnSpec,
     ColumnSpec,
+    ContextualLinkEntryConfig,
+    DismissableWarning,
     PainterParameters,
     VisualLinkSpec,
 )
+from cmk.shared_typing.dialog import Key as DialogDismissalKey
 
 
 @pytest.mark.parametrize(
@@ -242,7 +247,7 @@ from cmk.gui.type_defs import (
         ),
     ],
 )
-def test_column_spec_from_raw(
+def test_column_spec_from_raw(  # type: ignore[misc]
     raw_column_spec: _RawColumnSpec | _RawLegacyColumnSpec | tuple,
     expected_column_spec: ColumnSpec,
     expected_column_type: Literal["column", "join_column"],
@@ -304,3 +309,39 @@ def test_column_spec_to_raw(
     expected_raw_column_spec: _RawColumnSpec,
 ) -> None:
     assert column_spec.to_raw() == expected_raw_column_spec
+
+
+def test_column_spec_keeps_its_column_link_through_raw() -> None:
+    column_spec = ColumnSpec(
+        name="host",
+        column_link=ContextualLinkEntryConfig(
+            location=("views", "host"),
+            filters=[],
+            include_context=True,
+            include_time_range=True,
+            show_filter_form=False,
+        ),
+    )
+
+    assert ColumnSpec.from_raw(column_spec.to_raw()).column_link == column_spec.column_link
+
+
+def test_column_spec_keeps_its_hover_menu_through_raw() -> None:
+    column_spec = ColumnSpec(
+        name="host",
+        hover_menu="target_only",
+    )
+
+    assert ColumnSpec.from_raw(column_spec.to_raw()).hover_menu == column_spec.hover_menu
+
+
+def test_dialog_dismissal_keys_match_dismissable_warning() -> None:
+    """The dismissal keys are declared twice and nothing generates one from the other.
+
+    `DismissableWarning` is what the REST API accepts and what the user config
+    stores. `dialog.json` declares the same keys again, because the shared-typing
+    generator turns JSON into Python and TypeScript, not the other way round.
+    A key added to one and not the other is rejected by the server at runtime,
+    which is easy to miss since the dismissal call is fire-and-forget.
+    """
+    assert {key.value for key in DialogDismissalKey} == set(get_args(DismissableWarning))

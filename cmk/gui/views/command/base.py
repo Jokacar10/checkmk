@@ -3,8 +3,6 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-import abc
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -12,16 +10,20 @@ from typing import Literal
 from cmk.ccc.site import SiteId
 from cmk.gui import sites
 from cmk.gui.i18n import _, _l, ungettext
+from cmk.gui.logged_in import LoggedInUser
+from cmk.gui.page_menu import PageMenuVue
 from cmk.gui.permissions import Permission
 from cmk.gui.type_defs import Row, Rows
-from cmk.gui.utils.html import HTML
-from cmk.gui.utils.speaklater import LazyString
+from cmk.livestatus_client import Command as LivestatusCommand
+from cmk.livestatus_client import LivestatusClient
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import DynamicIconName
+from cmk.web.utils.speaklater import LazyString
 
 from .group import CommandGroup
 
-CommandSpecWithoutSite = str
-CommandSpecWithSite = tuple[SiteId | None, CommandSpecWithoutSite]
-CommandSpec = CommandSpecWithoutSite | CommandSpecWithSite
+CommandSpecWithSite = tuple[SiteId | None, LivestatusCommand]
+CommandSpec = LivestatusCommand | CommandSpecWithSite
 
 
 @dataclass
@@ -33,25 +35,27 @@ class CommandConfirmDialogOptions:
     confirm_button: LazyString
     cancel_button: LazyString
     deny_button: LazyString | None = None
-    deny_js_function: str | None = None
+    deny_popup_id: str | None = None
 
 
 CommandActionResult = (
-    tuple[CommandSpecWithoutSite | Sequence[CommandSpec], CommandConfirmDialogOptions] | None
+    tuple[LivestatusCommand | Sequence[CommandSpec], CommandConfirmDialogOptions] | None
 )
 CommandExecutor = Callable[[CommandSpec, SiteId | None], None]
 
 
-class Command(abc.ABC):
+class Command:
     def __init__(
         self,
+        *,
         ident: str,
         title: LazyString,
         permission: Permission,
+        additional_permissions: Sequence[Permission] = (),
         tables: Sequence[str],
         render: Callable[[str], None],
         action: Callable[
-            ["Command", Literal["HOST", "SVC"], str, Row, int, Rows], CommandActionResult
+            [Command, Literal["HOST", "SVC"], str, Row, int, Rows], CommandActionResult
         ],
         group: type[CommandGroup],
         confirm_button: LazyString | Callable[[], LazyString],
@@ -60,15 +64,17 @@ class Command(abc.ABC):
         confirm_dialog_icon_class: Callable[[], Literal["question", "warning"]] | None = None,
         cancel_button: LazyString = _l("Cancel"),
         deny_button: LazyString | None = None,
-        deny_js_function: str | None = None,
+        deny_popup_id: str | None = None,
         affected_output_cb: Callable[[int, Literal["HOST", "SVC"]], HTML] | None = None,
-        icon_name: str = "commands",
+        icon_name: DynamicIconName = DynamicIconName("commands"),
         is_show_more: bool = False,
         is_shortcut: bool = False,
         is_suggested: bool = False,
         only_view: str | None = None,
         show_command_form: bool = True,
         executor: CommandExecutor | None = None,
+        vue_props: Callable[[LoggedInUser, Rows], PageMenuVue | None] | None = None,
+        enabled: Callable[[], bool] | None = None,
     ) -> None:
         self.ident = ident
         self.title = title
@@ -76,8 +82,10 @@ class Command(abc.ABC):
         self._confirm_title = confirm_title
         self.cancel_button = cancel_button
         self.deny_button = deny_button
-        self.deny_js_function = deny_js_function
+        self.deny_popup_id = deny_popup_id
         self.permission = permission
+        # Checked inside the action; listed here so pages can hide the command up front.
+        self.additional_permissions = additional_permissions
         self.tables = tables
         self.render = render
         self._action = action
@@ -92,6 +100,8 @@ class Command(abc.ABC):
         self._confirm_dialog_icon_class = confirm_dialog_icon_class
         self._affected_output_cb = affected_output_cb
         self._executor = executor
+        self._vue_props = vue_props
+        self.enabled: Callable[[], bool] = enabled if enabled else lambda: True
 
     @property
     def confirm_title(self) -> str:
@@ -103,6 +113,12 @@ class Command(abc.ABC):
             self.confirm_button() if callable(self.confirm_button) else self.confirm_button,
             str(self.title).lower(),
         )
+
+    def is_vue(self) -> bool:
+        return self._vue_props is not None
+
+    def get_vue_page_menu(self, user: LoggedInUser, rows: Rows) -> PageMenuVue | None:
+        return self._vue_props(user, rows) if self._vue_props else None
 
     def confirm_dialog_options(
         self, cmdtag: Literal["HOST", "SVC"], row: Row, action_rows: Rows
@@ -123,16 +139,16 @@ class Command(abc.ABC):
             self.confirm_button() if callable(self.confirm_button) else self.confirm_button,
             self.cancel_button,
             self.deny_button,
-            self.deny_js_function,
+            self.deny_popup_id,
         )
 
     def affected(self, len_action_rows: int, cmdtag: Literal["HOST", "SVC"]) -> HTML:
         if self._affected_output_cb:
             return self._affected_output_cb(len_action_rows, cmdtag)
         return HTML.with_escaping(
-            _("Affected %s: %s")
-            % (
-                (
+            _("Affected %(objects)s: %(count)s")
+            % {
+                "objects": (
                     ungettext(
                         "host",
                         "hosts",
@@ -145,12 +161,14 @@ class Command(abc.ABC):
                         len_action_rows,
                     )
                 ),
-                len_action_rows,
-            )
+                "count": len_action_rows,
+            }
         )
 
     def user_confirm_options(
-        self, len_rows: int, cmdtag: Literal["HOST", "SVC"]
+        self,
+        len_rows: int,  # noqa: ARG002
+        cmdtag: Literal["HOST", "SVC"],  # noqa: ARG002
     ) -> list[tuple[str, str]]:
         return [(_("Confirm"), "_do_confirm")]
 
@@ -167,8 +185,8 @@ class Command(abc.ABC):
         """Function that is called to execute this action"""
         # We only get CommandSpecWithoutSite here. Can be cleaned up once we have a dedicated
         # object type for the command
-        assert isinstance(command, str)
+        assert isinstance(command, LivestatusCommand)
         if self._executor:
             self._executor(command, site)
             return
-        sites.live().command("[%d] %s" % (int(time.time()), command), site)
+        LivestatusClient(sites.live()).command(command, site)

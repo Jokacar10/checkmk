@@ -12,8 +12,8 @@ import cmk.utils.paths
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostName
 from cmk.checkengine.plugins import SectionName
-from cmk.utils.labels import (
-    _Label,
+from cmk.ruleset_matcher.labels import (
+    BaseLabel,
     DiscoveredHostLabelsStore,
     HostLabel,
     HostLabelValueDict,
@@ -72,7 +72,7 @@ def discovered_host_labels_dir_fixture(tmp_path: Path, monkeypatch: MonkeyPatch)
 
 
 def test_discovered_host_labels_store_save(discovered_host_labels_dir: Path) -> None:
-    store = DiscoveredHostLabelsStore(HostName("host"))
+    store = DiscoveredHostLabelsStore(HostName("host"), discovered_host_labels_dir)
 
     labels = [HostLabel("xyz", "äbc", SectionName("sectionname"))]
 
@@ -80,29 +80,31 @@ def test_discovered_host_labels_store_save(discovered_host_labels_dir: Path) -> 
 
     store.save(labels)
     assert store.file_path.exists()
-    assert store.load() == labels
+    assert store.load(debug=False) == labels
 
 
 def test_label() -> None:
     name, value = "äbc", "d{--lulu--}dd"
-    l = _Label(name, value)
+    l = BaseLabel(name, value)
     assert l.name == name
     assert l.value == value
     assert l.label == f"{name}:{value}"
 
 
-def test_label_validation() -> None:
+def test_invalid_label_name_raises() -> None:
     with pytest.raises(MKGeneralException, match="Invalid label name"):
-        _Label(b"\xc3\xbcbc", "abc")  # type: ignore[arg-type]
+        BaseLabel(b"\xc3\xbcbc", "abc")  # type: ignore[arg-type]
 
+
+def test_invalid_label_value_raises() -> None:
     with pytest.raises(MKGeneralException, match="Invalid label value"):
-        _Label("äbc", b"\xc3\xbcbc")  # type: ignore[arg-type]
+        BaseLabel("äbc", b"\xc3\xbcbc")  # type: ignore[arg-type]
 
 
 def test_discovered_host_labels_path(discovered_host_labels_dir: Path) -> None:
     hostname = "test.host.de"
     assert not (discovered_host_labels_dir / hostname).exists()
-    DiscoveredHostLabelsStore(HostName(hostname)).save(
+    DiscoveredHostLabelsStore(HostName(hostname), discovered_host_labels_dir).save(
         [HostLabel("something", "wonderful", SectionName("norris"))]
     )
     assert (discovered_host_labels_dir / (hostname + ".mk")).exists()

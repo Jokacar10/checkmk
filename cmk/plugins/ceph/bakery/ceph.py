@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from cmk.bakery.v2_alpha import BakeryPlugin, OS, Plugin, PluginConfig
+from cmk.bakery.v2 import BakeryPlugin, OS, Plugin, PluginConfig
 
 
 class CephConfig(BaseModel):
@@ -42,5 +42,6 @@ def get_ceph_files(confm: CephConfig) -> Iterable[Plugin | PluginConfig]:
 bakery_plugin_ceph = BakeryPlugin(
     name="ceph",
     parameter_parser=CephConfig.model_validate,
+    default_parameters=None,
     files_function=get_ceph_files,
 )

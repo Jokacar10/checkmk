@@ -92,7 +92,7 @@ agent_section_check_mk = AgentSection(
 )
 
 
-def inventory_checkmk(section: CheckmkSection) -> InventoryResult:
+def inventorize_checkmk(section: CheckmkSection) -> InventoryResult:
     yield Attributes(
         path=["networking"],
         inventory_attributes={"hostname": section.get("hostname")},
@@ -103,11 +103,11 @@ def inventory_checkmk(section: CheckmkSection) -> InventoryResult:
             label: section[key]
             for key, label in (
                 ("version", "version"),
-                # Labels for single directory installation
+                # Labels for single-directory installation
                 ("installationdirectory", "installation_directory"),
                 ("packagedirectory", "package_directory"),
                 ("runtimedirectory", "runtime_directory"),
-                # Labels for multi directory installation
+                # Labels for multi-directory installation
                 ("agentdirectory", "agent_directory"),
                 ("datadirectory", "data_directory"),
                 ("spooldirectory", "spool_directory"),
@@ -122,5 +122,5 @@ def inventory_checkmk(section: CheckmkSection) -> InventoryResult:
 
 inventory_plugin_check_mk = InventoryPlugin(
     name="check_mk",
-    inventory_function=inventory_checkmk,
+    inventory_function=inventorize_checkmk,
 )

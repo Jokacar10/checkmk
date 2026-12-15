@@ -5,8 +5,8 @@
 
 import pytest
 
-from cmk.gui.utils.html import HTML
 from cmk.gui.utils.rendering import text_with_links_to_user_translated_html
+from cmk.web.utils.html import HTML
 
 
 @pytest.mark.parametrize(
@@ -41,13 +41,23 @@ from cmk.gui.utils.rendering import text_with_links_to_user_translated_html
                 '<a href="link1" title="element1">element1</a> / element2 / <a href="link3" title="element3">element3</a>'
             ),
         ),
+        # CMK-31914: javascript: URLs must not render as clickable links
+        (
+            [("element", "javascript:alert(1)")],
+            None,
+            HTML.without_escaping("element"),
+        ),
+        # CMK-31914: data: URLs must not render as clickable links
+        (
+            [("element", "data:text/html,<script>alert(1)</script>")],
+            None,
+            HTML.without_escaping("element"),
+        ),
     ],
 )
+@pytest.mark.usefixtures("request_context")
 def test_text_with_links_to_user_translated_html(
-    request_context: None,
-    elements: list[tuple[str, str | None]],
-    separator: HTML | None,
-    rendered_title: HTML,
+    elements: list[tuple[str, str | None]], separator: HTML | None, rendered_title: HTML
 ) -> None:
     assert (
         text_with_links_to_user_translated_html(

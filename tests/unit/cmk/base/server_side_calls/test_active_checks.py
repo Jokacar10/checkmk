@@ -3,15 +3,18 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Never
 
 import pytest
 
-import cmk.utils.paths
 from cmk.ccc.hostaddress import HostName
+from cmk.checkengine.fetcher_utils.secrets import StoredSecrets
 from cmk.discover_plugins import PluginLocation
+from cmk.password_store.v1 import Secret
 from cmk.server_side_calls.v1 import (
     ActiveCheckCommand,
     ActiveCheckConfig,
@@ -20,8 +23,13 @@ from cmk.server_side_calls.v1 import (
     IPv4Config,
     IPv6Config,
 )
-from cmk.server_side_calls_backend import ActiveCheck, ActiveServiceData
-from cmk.utils import password_store
+from cmk.server_side_calls_backend import (
+    ActiveCheck,
+    ActiveServiceData,
+    config_processing,
+    NotSupportedError,
+)
+from cmk.utils import config_warnings, password_store
 
 HOST_CONFIG = HostConfig(
     name="hostname",
@@ -87,19 +95,203 @@ def test_get_active_service_data_respects_finalizer(
         TEST_PLUGIN_STORE,
         HostName("myhost"),
         HOST_CONFIG,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x.upper(),
-        stored_passwords={},
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     (service,) = active_check.get_active_service_data("my_active_check", [{}])
     assert service.description == "MY SERVICE"
 
 
-def argument_function_with_exception(*args, **kwargs):
+def test_get_active_service_data_raises_for_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(password_store.hack.HACK_CHECKS, "my_active_check", False)
+    active_check = ActiveCheck(
+        TEST_PLUGIN_STORE,
+        HostName("myhost"),
+        HOST_CONFIG,
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        service_name_finalizer=str,
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
+        ip_lookup_failed=False,
+        for_relay=True,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
+    )
+
+    with pytest.raises(NotSupportedError):
+        active_check.get_active_service_data("my_active_check", [{}])
+
+
+@pytest.mark.parametrize("plugin_name", ["httpv2", "cert"])
+def test_get_active_service_data_relay_supported_check_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_name: str,
+) -> None:
+    monkeypatch.setitem(password_store.hack.HACK_CHECKS, plugin_name, False)
+    plugin_store = {
+        PluginLocation(f"{__name__}", f"active_check_{plugin_name}"): ActiveCheckConfig(
+            name=plugin_name,
+            parameter_parser=lambda p: p,
+            commands_function=lambda *_: [
+                ActiveCheckCommand(
+                    service_description=f"{plugin_name} service",
+                    command_arguments=(),
+                ),
+            ],
+        )
+    }
+    active_check = ActiveCheck(
+        plugin_store,
+        HostName("myhost"),
+        HOST_CONFIG,
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        service_name_finalizer=str,
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
+        ip_lookup_failed=False,
+        for_relay=True,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
+    )
+
+    # These are relay-supported active checks, so dispatch must not raise.
+    (service,) = active_check.get_active_service_data(plugin_name, [{}])
+    assert service.plugin_name == plugin_name
+
+
+def test_get_active_service_data_cmk_inv_is_site_side_and_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(password_store.hack.HACK_CHECKS, "cmk_inv", False)
+    plugin_store = {
+        PluginLocation(f"{__name__}", "active_check_cmk_inv"): ActiveCheckConfig(
+            name="cmk_inv",
+            parameter_parser=lambda p: p,
+            commands_function=lambda *_: [
+                ActiveCheckCommand(
+                    service_description="Check_MK HW/SW Inventory",
+                    command_arguments=(),
+                ),
+            ],
+        )
+    }
+    active_check = ActiveCheck(
+        plugin_store,
+        HostName("myhost"),
+        HOST_CONFIG,
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        service_name_finalizer=str,
+        secrets_config=StoredSecrets(path=Path("/pw/store"), secrets={}),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
+        ip_lookup_failed=False,
+        for_relay=True,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
+    )
+
+    # cmk_inv is NOT in the supported set, yet it is a site-side exception:
+    # the gate must not reject it. The site runs it ad hoc, and with the CMC its
+    # helper service fetches through the relay.
+    (service,) = active_check.get_active_service_data("cmk_inv", [{}])
+    assert service.plugin_name == "cmk_inv"
+
+
+def test_relay_host_with_fallback_ip_gets_the_dns_fallback_backstop() -> None:
+    active_check = ActiveCheck(
+        TEST_PLUGIN_STORE,
+        HostName("myhost"),
+        HOST_CONFIG,
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        service_name_finalizer=str,
+        secrets_config=StoredSecrets(path=Path("/pw/store"), secrets={}),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
+        ip_lookup_failed=True,
+        for_relay=True,
+        relay_supported_active_checks=frozenset({"my_active_check"}),
+        site_side_only_active_checks=frozenset(),
+    )
+
+    (service,) = active_check.get_active_service_data("my_active_check", [{}])
+    assert service.command == (
+        "/path/to/check_always_crit",
+        (
+            "'Unexpected Error: Unresolved DNS fallback IP 0.0.0.0 from the CMK site reached the"
+            " Relay, a Dyn DNS was expected instead.'"
+        ),
+    )
+
+
+def test_line_break_in_an_argument_gets_the_always_crit_backstop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(password_store.hack.HACK_CHECKS, "my_active_check", False)
+    active_check = ActiveCheck(
+        TEST_PLUGIN_STORE,
+        HostName("myhost"),
+        HOST_CONFIG,
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
+        service_name_finalizer=str,
+        secrets_config=StoredSecrets(path=Path("/pw/store"), secrets={}),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
+        ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset(),
+        site_side_only_active_checks=frozenset(),
+    )
+
+    config_warnings.initialize()
+    (service,) = active_check.get_active_service_data(
+        "my_active_check", [{"--header": "X-A: 1\nB"}]
+    )
+    assert service.command == (
+        "/path/to/check_always_crit",
+        "'An argument of this check contains a line break.'",
+    )
+    assert config_warnings.get_configuration(additional_warnings=()) == [
+        (
+            'An argument of the active check "my_active_check" for service "My service" on host'
+            ' "myhost" contains a line break.'
+        )
+    ]
+
+
+def argument_function_with_exception(*args: object, **kwargs: object) -> Never:  # noqa: ARG001
     raise Exception("Can't create argument list")
 
 
@@ -231,7 +423,7 @@ def argument_function_with_exception(*args, **kwargs):
             },
             HostName("myhost"),
             HOST_CONFIG,
-            {"stored_password": "mypassword"},
+            {"stored_password": Secret("mypassword")},
             [
                 ActiveServiceData(
                     plugin_name="my_active_check",
@@ -256,13 +448,13 @@ def argument_function_with_exception(*args, **kwargs):
         ),
     ],
 )
-def test_get_active_service_data(
+def test_get_active_service_data(  # type: ignore[misc]
     monkeypatch: pytest.MonkeyPatch,
     active_check_rule: tuple[str, Sequence[Mapping[str, object]]],
     active_check_plugins: Mapping[PluginLocation, ActiveCheckConfig],
     hostname: HostName,
     host_config: HostConfig,
-    stored_passwords: Mapping[str, str],
+    stored_passwords: Mapping[str, Secret[str]],
     expected_result: Sequence[ActiveServiceData],
 ) -> None:
     monkeypatch.setitem(password_store.hack.HACK_CHECKS, "my_active_check", True)
@@ -270,12 +462,20 @@ def test_get_active_service_data(
         active_check_plugins,
         hostname,
         host_config,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x,
-        stored_passwords=stored_passwords,
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets=stored_passwords,
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     services = active_check.get_active_service_data(*active_check_rule)
@@ -314,12 +514,20 @@ def test_get_active_service_data_password_with_hack(
         plugins=_PASSWORD_TEST_ACTIVE_CHECKS,
         host_name=HostName("myhost"),
         host_config=HOST_CONFIG,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x,
-        stored_passwords={"uuid1234": "p4ssw0rd!"},
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={"uuid1234": Secret("p4ssw0rd!")},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     assert active_check.get_active_service_data(
@@ -360,12 +568,20 @@ def test_get_active_service_data_password_without_hack() -> None:
         plugins=_PASSWORD_TEST_ACTIVE_CHECKS,
         host_name=HostName("myhost"),
         host_config=HOST_CONFIG,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x,
-        stored_passwords={"uuid1234": "p4ssw0rd!"},
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={"uuid1234": Secret("p4ssw0rd!")},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     assert active_check.get_active_service_data(
@@ -418,27 +634,28 @@ def test_get_active_service_data_password_without_hack() -> None:
         ),
     ],
 )
-def test_test_get_active_service_data_crash_with_debug(
+def test_get_active_service_data_crash(  # type: ignore[misc]
     active_check_rule: tuple[str, Sequence[Mapping[str, object]]],
     active_check_plugins: Mapping[PluginLocation, ActiveCheckConfig],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        cmk.ccc.debug,
-        "enabled",
-        lambda: True,
-    )
-
     active_check = ActiveCheck(
         active_check_plugins,
         HostName("test_host"),
         HOST_CONFIG,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x,
-        stored_passwords={},
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     with pytest.raises(
@@ -461,7 +678,7 @@ def test_test_get_active_service_data_crash_with_debug(
                 ): ActiveCheckConfig(
                     name="my_active_check",
                     parameter_parser=lambda p: p,
-                    commands_function=lambda p, *_: (
+                    commands_function=lambda p, *_: (  # noqa: ARG005
                         [
                             ActiveCheckCommand(
                                 service_description="",
@@ -538,7 +755,7 @@ def test_test_get_active_service_data_crash_with_debug(
         ),
     ],
 )
-def test_get_active_service_data_warnings(
+def test_get_active_service_data_warnings(  # type: ignore[misc]
     monkeypatch: pytest.MonkeyPatch,
     active_check_rule: tuple[str, Sequence[Mapping[str, object]]],
     active_check_plugins: Mapping[PluginLocation, ActiveCheckConfig],
@@ -552,12 +769,20 @@ def test_get_active_service_data_warnings(
         active_check_plugins,
         hostname,
         HOST_CONFIG,
-        http_proxies={},
+        global_proxies_with_lookup=config_processing.GlobalProxiesWithLookup(
+            global_proxies={}, password_lookup=lambda _name: None
+        ),
+        oauth2_connections={},
         service_name_finalizer=lambda x: x,
-        stored_passwords={},
-        password_store_file=Path("/pw/store"),
-        finder=lambda executable, module: f"/path/to/{executable}",
+        secrets_config=StoredSecrets(
+            path=Path("/pw/store"),
+            secrets={},
+        ),
+        finder=lambda executable, module: f"/path/to/{executable}",  # noqa: ARG005
         ip_lookup_failed=False,
+        for_relay=False,
+        relay_supported_active_checks=frozenset({"httpv2", "cert", "icmp"}),
+        site_side_only_active_checks=frozenset({"cmk_inv"}),
     )
 
     services = active_check_config.get_active_service_data(*active_check_rule)

@@ -3,36 +3,39 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 """Ajax webservice for reschedulung host- and service checks"""
 
 import time
-from typing import Any
+from datetime import datetime
+from typing import Any, override
 
-import livestatus
-
+import cmk.livestatus_client as livestatus
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.site import SiteId
 from cmk.gui import sites
-from cmk.gui.config import Config
-from cmk.gui.http import request
 from cmk.gui.i18n import _
+from cmk.gui.log import logger
 from cmk.gui.logged_in import user
-from cmk.gui.pages import AjaxPage, PageResult
-from cmk.gui.utils.csrf_token import check_csrf_token
+from cmk.gui.pages import AjaxPage, PageContext, PageResult
+from cmk.livestatus_client import (
+    Command,
+    LivestatusClient,
+    MKLivestatusNotFoundError,
+    ScheduleForcedHostCheck,
+    ScheduleForcedServiceCheck,
+)
+from cmk.web.utils.csrf_token import check_csrf_token
 
 
 class PageRescheduleCheck(AjaxPage):
     """Is called to trigger a host / service check"""
 
-    def page(self, config: Config) -> PageResult:
-        api_request = request.get_request()
-        return self._do_reschedule(api_request, config.reschedule_timeout)
-
-    @staticmethod
-    def _force_check(now: int, cmd: str, spec: str, site: SiteId) -> None:
-        sites.live().command(
-            "[%d] SCHEDULE_FORCED_%s_CHECK;%s;%d" % (now, cmd, livestatus.lqencode(spec), now), site
-        )
+    @override
+    def page(self, ctx: PageContext) -> PageResult:
+        api_request = ctx.request.get_request()
+        return self._do_reschedule(ctx, api_request, ctx.config.reschedule_timeout)
 
     @staticmethod
     def _wait_for(
@@ -40,36 +43,56 @@ class PageRescheduleCheck(AjaxPage):
         host: str,
         what: str,
         wait_spec: str,
-        now: int,
+        now: datetime,
         add_filter: str,
         reschedule_timeout: float,
     ) -> livestatus.LivestatusRow:
         with sites.only_sites(site):
-            return sites.live().query_row(
-                (
-                    "GET %ss\n"
-                    "WaitObject: %s\n"
-                    "WaitCondition: last_check >= %d\n"
-                    "WaitTimeout: %d\n"
-                    "WaitTrigger: check\n"
-                    "Columns: last_check state plugin_output\n"
-                    "Filter: host_name = %s\n%s"
+            try:
+                return sites.live().query_row(
+                    (
+                        "GET %ss\n"
+                        "WaitObject: %s\n"
+                        "WaitCondition: last_check >= %d\n"
+                        "WaitTimeout: %d\n"
+                        "WaitTrigger: check\n"
+                        "Columns: last_check state plugin_output\n"
+                        "Filter: host_name = %s\n%s"
+                    )
+                    % (
+                        what,
+                        livestatus.lqencode(wait_spec),
+                        int(now.timestamp()),
+                        reschedule_timeout * 1000,
+                        livestatus.lqencode(host),
+                        add_filter,
+                    )
                 )
-                % (
-                    what,
-                    livestatus.lqencode(wait_spec),
-                    now,
-                    reschedule_timeout * 1000,
-                    livestatus.lqencode(host),
-                    add_filter,
-                )
-            )
+            except MKLivestatusNotFoundError as err:
+                logger.error(err)
+                raise MKGeneralException("The check to reschedule was not found.")
 
-    def _do_reschedule(self, api_request: dict[str, Any], reschedule_timeout: float) -> PageResult:
-        if not user.may("action.reschedule"):
+    @staticmethod
+    def _ensure_visible(site: SiteId, what: str, host: str, service: str) -> None:
+        """Raise unless the user may see the target, since Livestatus commands carry no user."""
+        service_filter = (
+            "Filter: service_description = %s\n" % livestatus.lqencode(service) if service else ""
+        )
+        with sites.only_sites(site):
+            rows = sites.live().query(
+                "GET %ss\nColumns: host_name\nFilter: host_name = %s\n%s"
+                % (what, livestatus.lqencode(host), service_filter)
+            )
+        if not rows:
+            raise MKGeneralException("The check to reschedule was not found.")
+
+    def _do_reschedule(
+        self, ctx: PageContext, api_request: dict[str, Any], reschedule_timeout: float
+    ) -> PageResult:
+        if not user.may("general.act") or not user.may("action.reschedule"):
             raise MKGeneralException("You are not allowed to reschedule checks.")
 
-        check_csrf_token()
+        check_csrf_token(ctx.session, ctx.request, i18n=_)
 
         site = api_request.get("site")
         host = api_request.get("host")
@@ -78,11 +101,12 @@ class PageRescheduleCheck(AjaxPage):
 
         service = api_request.get("service", "")
         wait_svc = api_request.get("wait_svc", "")
+        now = datetime.now()
 
         if service:
-            cmd = "SVC"
-            what = "service"
+            cmd: Command = ScheduleForcedServiceCheck(host, now, service)
             spec = f"{host};{service}"
+            what = "service"
 
             if wait_svc:
                 wait_spec = f"{host};{wait_svc}"
@@ -91,21 +115,24 @@ class PageRescheduleCheck(AjaxPage):
                 wait_spec = spec
                 add_filter = "Filter: service_description = %s\n" % livestatus.lqencode(service)
         else:
-            cmd = "HOST"
+            cmd = ScheduleForcedHostCheck(host, now)
             what = "host"
             spec = host
             wait_spec = spec
             add_filter = ""
 
-        now = int(time.time())
+        self._ensure_visible(site, what, host, service)
 
-        if service in ("Check_MK Discovery", "Check_MK Inventory"):
+        # "Check_MK inventory" is the old name of the discovery service.
+        if service in ("Check_MK Discovery", "Check_MK inventory"):
             # During discovery, the allowed cache age is (by default) 120 seconds, such that the
             # discovery service won't steal data in the TCP case.
             # But we do want to see new services, so for SNMP we set the cache age to zero.
             # For TCP, we ensure updated caches by triggering the "Check_MK" service whenever the
             # user manually triggers "Check_MK Discovery".
-            self._force_check(now, "SVC", f"{host};Check_MK", site)
+            LivestatusClient(sites.live()).command(
+                ScheduleForcedServiceCheck(host, now, "Check_MK"), site
+            )
             self._wait_for(
                 site,
                 host,
@@ -116,14 +143,15 @@ class PageRescheduleCheck(AjaxPage):
                 reschedule_timeout,
             )
 
-        self._force_check(now, cmd, spec, site)
+        LivestatusClient(sites.live()).command(cmd, site)
         row = self._wait_for(site, host, what, wait_spec, now, add_filter, reschedule_timeout)
 
         last_check = row[0]
-        if last_check < now:
+        if last_check < int(now.timestamp()):
             return {
                 "state": "TIMEOUT",
-                "message": _("Check not executed within %d seconds") % (reschedule_timeout),
+                "message": _("Check not executed within %(reschedule_timeout)d seconds")
+                % {"reschedule_timeout": reschedule_timeout},
             }
 
         if service == "Check_MK":

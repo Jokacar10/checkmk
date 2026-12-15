@@ -4,15 +4,46 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast, Final, get_args, Literal
+from typing import cast, Final, get_args, Literal, Protocol
 
 from cmk.ccc import store
 from cmk.ccc.user import UserId
-from cmk.gui.config import active_config, Config
-from cmk.gui.permissions import Permission, permission_registry
+from cmk.gui.permissions import Permission
 from cmk.gui.role_types import BuiltInUserRole, BuiltInUserRoleID, CustomUserRole
+from cmk.gui.type_defs import UserSpec
 from cmk.utils import paths
+
+
+class SupportsUserPermissionConfig(Protocol):
+    @property
+    def roles(self) -> Mapping[str, BuiltInUserRole | CustomUserRole]: ...
+
+    @property
+    def multisite_users(self) -> Mapping[str, UserSpec]: ...
+
+    @property
+    def default_user_profile(self) -> UserSpec: ...
+
+
+@dataclass(frozen=True)
+class UserPermissionSerializableConfig:
+    """Used for hand over of configs to background jobs"""
+
+    roles: Mapping[str, BuiltInUserRole | CustomUserRole]
+    user_roles: Mapping[str, Sequence[str]]
+    default_user_profile_roles: Sequence[str]
+
+    @classmethod
+    def from_global_config(
+        cls, config: SupportsUserPermissionConfig
+    ) -> UserPermissionSerializableConfig:
+        return cls(
+            roles=config.roles,
+            user_roles={user_id: user["roles"] for user_id, user in config.multisite_users.items()},
+            default_user_profile_roles=config.default_user_profile["roles"],
+        )
 
 
 class UserPermissions:
@@ -32,8 +63,8 @@ class UserPermissions:
 
     @classmethod
     def from_config(
-        cls, config: Config, permissions: Mapping[str, Permission]
-    ) -> "UserPermissions":
+        cls, config: SupportsUserPermissionConfig, permissions: Mapping[str, Permission]
+    ) -> UserPermissions:
         return cls(
             roles=config.roles,
             permissions=permissions,
@@ -41,6 +72,21 @@ class UserPermissions:
                 UserId(user_id): user["roles"] for user_id, user in config.multisite_users.items()
             },
             default_user_profile_roles=config.default_user_profile["roles"],
+        )
+
+    @classmethod
+    def from_serialized_config(
+        cls,
+        serializable_config: UserPermissionSerializableConfig,
+        permissions: Mapping[str, Permission],
+    ) -> UserPermissions:
+        return cls(
+            roles=serializable_config.roles,
+            permissions=permissions,
+            user_roles={
+                UserId(user_id): roles for user_id, roles in serializable_config.user_roles.items()
+            },
+            default_user_profile_roles=serializable_config.default_user_profile_roles,
         )
 
     def __init__(
@@ -72,6 +118,9 @@ class UserPermissions:
         if user_id is not None and is_automation_user(user_id):
             return ["guest"]  # unknown user with automation account
         return existing_role_ids(self._default_user_profile_roles)
+
+    def permission_exists(self, permission_name: str) -> bool:
+        return permission_name in self._permissions
 
     def user_may(self, user_id: UserId | None, permission_name: str) -> bool:
         key = (user_id, permission_name)
@@ -125,21 +174,18 @@ class UserPermissions:
                     role_permissions[role_id].append(perm.name)
         return role_permissions
 
+    def to_serializable_config(self) -> UserPermissionSerializableConfig:
+        return UserPermissionSerializableConfig(
+            roles=self._roles,
+            user_roles={str(user_id): roles for user_id, roles in self._user_roles.items()},
+            default_user_profile_roles=self._default_user_profile_roles,
+        )
+
 
 def builtin_role_id_from_str(role_id: str) -> BuiltInUserRoleID:
     if role_id not in get_args(BuiltInUserRoleID):
         raise ValueError("Invalid built-in role ID: {role_id}")
     return cast(BuiltInUserRoleID, role_id)
-
-
-def is_two_factor_required(user_permissions: UserPermissions, user_id: UserId) -> bool:
-    users_roles = user_permissions.roles_of_user(user_id)
-
-    return any(
-        active_config.roles[role_id].get("two_factor", False)
-        for role_id in users_roles
-        if role_id in active_config.roles
-    )
 
 
 def is_user_with_publish_permissions(
@@ -177,11 +223,6 @@ def is_user_with_publish_permissions(
     )
 
 
-# TODO: Move to UserPermissions.user_may
-def roles_of_user(user_id: UserId | None) -> list[str]:
-    return UserPermissions.from_config(active_config, permission_registry).roles_of_user(user_id)
-
-
 def is_automation_user(user_id: UserId) -> bool:
     return AutomationUserFile(user_id).load()
 
@@ -193,7 +234,10 @@ class AutomationUserFile:
         self.path = profile_dir / user_id / "automation_user.mk"
 
     def load(self) -> bool:
-        return store.load_object_from_file(self.path, default=False)
+        value = store.load_object_from_file(self.path, default=False, debug=False)
+        if not isinstance(value, bool):
+            raise TypeError(value)
+        return value
 
     def save(self, value: bool) -> None:
         self.path.parent.mkdir(mode=0o770, exist_ok=True)

@@ -3,94 +3,80 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from typing import Any
+
+from collections.abc import Mapping, Sequence
+from typing import Literal
 
 import pytest
 
-import cmk.ccc.version as cmk_version
-import cmk.gui.permissions
-import cmk.gui.views
+from cmk.ccc.hostaddress import HostName
+from cmk.ccc.site import SiteId
 from cmk.gui.config import active_config
-from cmk.gui.type_defs import BuiltinIconVisibility, IconSpec
+from cmk.gui.type_defs import BuiltinIconVisibility, IconSpec, Row
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.views import legacy_plugins
 from cmk.gui.views.icon import (
     Icon,
-    icon_and_action_registry,
+    IconConfig,
 )
 from cmk.gui.views.icon import registry as icon_registry
-from cmk.utils import paths
-
-
-def test_builtin_icons_and_actions() -> None:
-    expected_icons_and_actions = [
-        "action_menu",
-        "aggregation_checks",
-        "aggregations",
-        "check_manpage",
-        "check_period",
-        "crashed_check",
-        "custom_action",
-        "download_agent_output",
-        "download_snmp_walk",
-        "icon_image",
-        "inventory",
-        "inventory_history",
-        "logwatch",
-        "mkeventd",
-        "network_topology",
-        "notes",
-        "parent_child_topology",
-        "perfgraph",
-        "prediction",
-        "reschedule",
-        "rule_editor",
-        "stars",
-        "status_acknowledged",
-        "status_active_checks",
-        "status_comments",
-        "status_downtimes",
-        "status_flapping",
-        "status_notification_period",
-        "status_notifications_enabled",
-        "status_passive_checks",
-        "status_service_period",
-        "status_stale",
-        "wato",
-    ]
-
-    if cmk_version.edition(paths.omd_root) is not cmk_version.Edition.CRE:
-        expected_icons_and_actions += [
-            "agent_deployment",
-            "deployment_status",
-            "status_shadow",
-            "ntop_host",
-            "robotmk_html_log",
-        ]
-
-    cmk.gui.views.register_legacy_icons()
-    builtin_icons = sorted(icon_and_action_registry.keys())
-    assert builtin_icons == sorted(expected_icons_and_actions)
+from cmk.gui.views.icon.base import IconSpec as IconSpecUnion
+from cmk.gui.views.icon.entries import iconpainter_columns, query_icon_row
+from cmk.livestatus_client.testing import MockLiveStatusConnection
+from cmk.ruleset_matcher.tags import TagID
+from cmk.utils.servicename import ServiceName
+from cmk.web.utils.icons import DynamicIconName
 
 
 def test_legacy_icon_plugin(monkeypatch: pytest.MonkeyPatch) -> None:
-    icon: dict[str, Any] = {
+    icon: dict[str, object] = {
         "columns": ["column"],
         "host_columns": ["hcol"],
         "service_columns": ["scol"],
-        "paint": lambda what, row, tags, custom_vars: "bla",
+        "paint": lambda what, row, tags, custom_vars, user_permissions, icon_config: "bla",  # noqa: ARG005
         "sort_index": 10,
         "toplevel": True,
     }
     monkeypatch.setattr(
-        cmk.gui.views, "icon_and_action_registry", registry := icon_registry.IconRegistry()
+        legacy_plugins, "icon_and_action_registry", registry := icon_registry.IconRegistry()
     )
-    monkeypatch.setitem(cmk.gui.views.multisite_icons_and_actions, "legacy", icon)
-    cmk.gui.views.register_legacy_icons()
+    monkeypatch.setitem(legacy_plugins.multisite_icons_and_actions, "legacy", icon)
+    legacy_plugins.register_legacy_icons()
+    user_permissions = UserPermissions({}, {}, {}, [])
 
     registered_icon = registry["legacy"]
     assert registered_icon.columns == icon["columns"]
     assert registered_icon.host_columns == icon["host_columns"]
     assert registered_icon.service_columns == icon["service_columns"]
-    assert registered_icon.render("host", {}, [], {}) == icon["paint"]("host", {}, [], {})
+    paint = icon["paint"]
+    assert callable(paint)
+    assert registered_icon.render(
+        "host",
+        {},
+        [],
+        {},
+        user_permissions,
+        IconConfig(
+            wato_enabled=True,
+            mkeventd_enabled=True,
+            multisite_draw_ruleicon=True,
+            staleness_threshold=1.5,
+            debug=True,
+        ),
+    ) == paint(
+        "host",
+        {},
+        [],
+        {},
+        user_permissions,
+        IconConfig(
+            wato_enabled=True,
+            mkeventd_enabled=True,
+            multisite_draw_ruleicon=True,
+            staleness_threshold=1.5,
+            debug=True,
+        ),
+    )
     assert registered_icon.toplevel is True
     assert registered_icon.sort_index == 10
 
@@ -103,10 +89,10 @@ def test_legacy_icon_plugin_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "paint": lambda: "bla",
     }
     monkeypatch.setattr(
-        cmk.gui.views, "icon_and_action_registry", registry := icon_registry.IconRegistry()
+        legacy_plugins, "icon_and_action_registry", registry := icon_registry.IconRegistry()
     )
-    monkeypatch.setitem(cmk.gui.views.multisite_icons_and_actions, "legacy", icon)
-    cmk.gui.views.register_legacy_icons()
+    monkeypatch.setitem(legacy_plugins.multisite_icons_and_actions, "legacy", icon)
+    legacy_plugins.register_legacy_icons()
 
     registered_icon = registry["legacy"]
     assert registered_icon.toplevel is False
@@ -114,8 +100,15 @@ def test_legacy_icon_plugin_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_register_icon_plugin_with_default_registry_works(monkeypatch: pytest.MonkeyPatch) -> None:
-    def render(what, row, tags, custom_vars):
-        return "agents", "Title", "url"
+    def render(
+        what: Literal["host", "service"],  # noqa: ARG001
+        row: Row,  # noqa: ARG001
+        tags: Sequence[TagID],  # noqa: ARG001
+        custom_vars: Mapping[str, str],  # noqa: ARG001
+        user_permissions: UserPermissions,  # noqa: ARG001
+        icon_config: IconConfig,  # noqa: ARG001
+    ) -> tuple[IconSpecUnion, str, str]:
+        return DynamicIconName("agents"), "Title", "url"
 
     TestIcon = Icon(
         ident="test_icon",
@@ -143,7 +136,7 @@ def test_config_icon_registered(monkeypatch: pytest.MonkeyPatch) -> None:
             {
                 "config_icon": IconSpec(
                     {
-                        "icon": "icon",
+                        "icon": DynamicIconName("icon"),
                         "title": "Config Icon",
                         "sort_index": 10,
                         "toplevel": True,
@@ -160,8 +153,15 @@ def test_config_override_builtin_icons(monkeypatch: pytest.MonkeyPatch) -> None:
         icon_registry, "icon_and_action_registry", registry := icon_registry.IconRegistry()
     )
 
-    def render(what, row, tags, custom_vars):
-        return "agents", "Title", "url"
+    def render(
+        what: Literal["host", "service"],  # noqa: ARG001
+        row: Row,  # noqa: ARG001
+        tags: Sequence[TagID],  # noqa: ARG001
+        custom_vars: Mapping[str, str],  # noqa: ARG001
+        user_permissions: UserPermissions,  # noqa: ARG001
+        icon_config: IconConfig,  # noqa: ARG001
+    ) -> tuple[IconSpecUnion, str, str]:
+        return DynamicIconName("agents"), "Title", "url"
 
     TestIcon = Icon(ident="test_icon", title="Test icon", sort_index=50, render=render)
 
@@ -180,3 +180,39 @@ def test_config_override_builtin_icons(monkeypatch: pytest.MonkeyPatch) -> None:
             },
         )
         assert icon_registry.all_icons()["test_icon"].toplevel is True
+
+
+@pytest.mark.usefixtures("request_context")
+def test_icon_row_carries_the_columns_its_caller_names_whichever_icons_there_are(
+    monkeypatch: pytest.MonkeyPatch, mock_livestatus: MockLiveStatusConnection
+) -> None:
+    # No icon asks for the host's file, so the row carries it only because the caller names it.
+    monkeypatch.setattr(icon_registry, "icon_and_action_registry", icon_registry.IconRegistry())
+    assert "host_filename" not in iconpainter_columns("service", toplevel=False)
+    mock_livestatus.add_table(
+        "services",
+        [
+            {
+                "host_name": "heute",
+                "host_address": "127.0.0.1",
+                "host_custom_variable_names": [],
+                "host_custom_variable_values": [],
+                "host_filename": "/wato/hosts.mk",
+                "service_description": "CPU load",
+                "service_custom_variable_names": [],
+                "service_custom_variable_values": [],
+            }
+        ],
+    )
+    mock_livestatus.expect_query(["GET services"], match_type="loose", sites=["NO_SITE"])
+
+    with mock_livestatus(expect_status_query=True):
+        row = query_icon_row(
+            "service",
+            HostName("heute"),
+            SiteId("NO_SITE"),
+            ServiceName("CPU load"),
+            extra_columns=["host_filename"],
+        )
+
+    assert row["host_filename"] == "/wato/hosts.mk"

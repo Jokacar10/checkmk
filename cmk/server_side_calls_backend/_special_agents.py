@@ -3,19 +3,22 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Iterator, Mapping
+# mypy: disable-error-code="type-arg"
+
+from collections.abc import Container, Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
 from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.discover_plugins import PluginLocation
-from cmk.server_side_calls.v1 import HostConfig, SpecialAgentConfig
+from cmk.server_side_calls import internal, v1
 from cmk.utils import password_store
 
-from ._commons import ExecutableFinderProtocol, replace_passwords
+from ._commons import ExecutableFinderProtocol, replace_passwords, SecretsConfig
+from ._relay_compatibility import NotSupportedError, PluginFamily
 from .config_processing import (
+    GlobalProxiesWithLookup,
+    OAuth2Connection,
     process_configuration_to_parameters,
-    ProxyConfig,
 )
 
 
@@ -28,15 +31,17 @@ class SpecialAgentCommandLine:
 class SpecialAgent:
     def __init__(
         self,
-        plugins: Mapping[PluginLocation, SpecialAgentConfig],
+        plugins: Mapping[PluginLocation, v1.SpecialAgentConfig | internal.SpecialAgentConfig],
         host_name: HostName,
         host_address: HostAddress | None,
-        host_config: HostConfig,
+        host_config: v1.HostConfig,
         host_attrs: Mapping[str, str],
-        http_proxies: Mapping[str, Mapping[str, str]],
-        stored_passwords: Mapping[str, str],
-        password_store_file: Path,
+        global_proxies_with_lookup: GlobalProxiesWithLookup,
+        oauth2_connections: Mapping[str, OAuth2Connection],
+        secrets_config: SecretsConfig,
         finder: ExecutableFinderProtocol,
+        for_relay: bool,
+        relay_compatible_families: Container[PluginFamily],
     ):
         self._plugins = {p.name: p for p in plugins.values()}
         self._modules = {p.name: l.module for l, p in plugins.items()}
@@ -44,27 +49,42 @@ class SpecialAgent:
         self.host_address = host_address
         self.host_config = host_config
         self.host_attrs = host_attrs
-        self._http_proxies = http_proxies
-        self.stored_passwords = stored_passwords
-        self.password_store_file = password_store_file
+        self._global_proxies_with_lookup = global_proxies_with_lookup
+        self._oauth2_connections = oauth2_connections
+        self._secrets_config = secrets_config
         self._finder = finder
+        self._for_relay = for_relay
+        self._relay_compatible_families = relay_compatible_families
 
     def _make_source_path(self, agent_name: str) -> str:
         return self._finder(f"agent_{agent_name}", self._modules.get(agent_name))
 
+    def _make_family(self, agent_name: str) -> PluginFamily:
+        match self._modules[agent_name].split("."):
+            case ("cmk" | "cmk_addons", "plugins", family, *_):
+                return PluginFamily(family)
+            case _:
+                raise ValueError(f"Cannot determine family for special agent {agent_name}")
+
     def _iter_commands(
-        self, special_agent: SpecialAgentConfig, conf_dict: Mapping[str, object]
+        self,
+        special_agent: v1.SpecialAgentConfig | internal.SpecialAgentConfig,
+        conf_dict: Mapping[str, object],
     ) -> Iterator[SpecialAgentCommandLine]:
-        proxy_config = ProxyConfig(self.host_name, self._http_proxies)
-        processed = process_configuration_to_parameters(conf_dict, proxy_config)
+        processed = process_configuration_to_parameters(
+            conf_dict,
+            self._global_proxies_with_lookup,
+            self._oauth2_connections,
+            usage_hint=f"special agent: {special_agent.name}",
+            is_internal=isinstance(special_agent, internal.SpecialAgentConfig),
+        )
 
         for command in special_agent(processed.value, self.host_config):
             args = " ".join(
                 replace_passwords(
                     self.host_name,
                     command.command_arguments,
-                    self.stored_passwords,
-                    self.password_store_file,
+                    self._secrets_config,
                     processed.surrogates,
                     apply_password_store_hack=password_store.hack.HACK_AGENTS.get(
                         special_agent.name, False
@@ -78,5 +98,11 @@ class SpecialAgent:
     def iter_special_agent_commands(
         self, agent_name: str, params: Mapping[str, object]
     ) -> Iterator[SpecialAgentCommandLine]:
-        if (special_agent := self._plugins.get(agent_name.removeprefix("agent_"))) is not None:
-            yield from self._iter_commands(special_agent, params)
+        name = agent_name.removeprefix("agent_")
+        if (special_agent := self._plugins.get(name)) is None:
+            return
+
+        if self._for_relay and self._make_family(name) not in self._relay_compatible_families:
+            raise NotSupportedError("This special agent is not supported on relays.")
+
+        yield from self._iter_commands(special_agent, params)

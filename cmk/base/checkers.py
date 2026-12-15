@@ -3,25 +3,23 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+
 """Concrete implementation of checkers functionality."""
 
-from __future__ import annotations
-
 import functools
-import itertools
 import logging
 import socket
+import sys
 import time
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, override
 
-import livestatus
-
-import cmk.ccc.debug
 import cmk.ccc.resulttype as result
 import cmk.checkengine.plugin_backend as agent_based_register
+import cmk.livestatus_client as livestatus
 import cmk.utils.paths
 from cmk.agent_based.prediction_backend import (
     InjectedParameters,
@@ -30,44 +28,54 @@ from cmk.agent_based.prediction_backend import (
 )
 from cmk.agent_based.v1 import IgnoreResults, IgnoreResultsError, Metric, State
 from cmk.agent_based.v1 import Result as CheckFunctionResult
+from cmk.agent_based.v3_unstable import Metric as MetricV3Unstable
+from cmk.agent_based.v3_unstable import ParseFailure
 from cmk.base.config import ConfigCache
 from cmk.base.errorhandling import create_check_crash_dump
-from cmk.base.sources import (
-    FetcherFactory,
-    make_parser,
-    make_sources,
-    ParserConfig,
-    Source,
-    SpecialAgentSource,
-)
-from cmk.ccc import tty
-from cmk.ccc.cpu_tracking import CPUTracker, Snapshot
+from cmk.ccc.cpu_tracking import CPUTracker
 from cmk.ccc.exceptions import MKTimeout
-from cmk.ccc.hostaddress import HostAddress, HostName
-from cmk.checkengine.checkerplugin import AggregatedResult, CheckerPlugin, ConfiguredService
-from cmk.checkengine.checking import cluster_mode
-from cmk.checkengine.checkresults import (
-    ActiveCheckResult,
-    MetricTuple,
-    ServiceCheckResult,
-    state_markers,
-    SubmittableServiceCheckResult,
-    UnsubmittableServiceCheckResult,
+from cmk.ccc.hostaddress import Cluster, HostAddress, HostName, MonitoredHost, RealHost
+from cmk.checkengine.checkerplugin import (
+    AggregatedResult,
+    CheckerPlugin,
+    ConfiguredService,
 )
+from cmk.checkengine.checking import cluster_mode
 from cmk.checkengine.discovery import (
     ABCDiscoveryConfig,
     get_plugin_parameters,
     HostLabelPlugin,
 )
-from cmk.checkengine.fetcher import HostKey
-from cmk.checkengine.parameters import Parameters
-from cmk.checkengine.parser import HostSections, parse_raw_data, SectionNameCollection
+from cmk.checkengine.fetcher_abc import Fetcher, FetcherFunction, FetchResult, Mode
+from cmk.checkengine.fetcher_utils.secrets import AdHocSecrets, FetcherSecrets, StoredSecrets
+from cmk.checkengine.fetcher_utils.trigger import FetcherTrigger
+from cmk.checkengine.fetchers.program import ProgramFetcher
+from cmk.checkengine.fetchers.tcp import TLSConfig
+from cmk.checkengine.filecache import FileCache, FileCacheOptions, MaxAge, NoCache
+from cmk.checkengine.helper_interface import (
+    AgentRawData,
+    FetcherType,
+    HostKey,
+    SourceInfo,
+    SourceType,
+)
+from cmk.checkengine.parser import (
+    HostSections,
+    make_parser,
+    parse_raw_data,
+    ParserConfig,
+    SectionNameCollection,
+    SectionStore,
+)
 from cmk.checkengine.plugins import (
     AgentBasedPlugins,
     AutocheckEntry,
     CheckPluginName,
     DiscoveryPlugin,
+    FinalCheckFunction,
+    FinalCheckResult,
     ParsedSectionName,
+    ReportedParseFailure,
     SectionName,
 )
 from cmk.checkengine.plugins import AgentSectionPlugin as AgentSectionPluginAPI
@@ -83,32 +91,35 @@ from cmk.checkengine.sectionparserutils import (
     get_section_cluster_kwargs,
     get_section_kwargs,
 )
-from cmk.checkengine.submitters import ServiceState
+from cmk.checkengine.snmplib import SNMPBackendEnum
+from cmk.checkengine.source_abc import (
+    Source,
+    SourceConfig,
+)
+from cmk.checkengine.source_builder import SourceBuilder
+from cmk.checkengine.specs.checkresults import (
+    ActiveCheckResult,
+    MetricTuple,
+    ServiceCheckResult,
+    ServiceState,
+    state_markers,
+    SubmittableServiceCheckResult,
+    UnsubmittableServiceCheckResult,
+)
+from cmk.checkengine.specs.parameters import Parameters
 from cmk.checkengine.summarize import summarize, SummaryConfig
 from cmk.checkengine.value_store import ValueStoreManager
-from cmk.fetchers import (
-    Fetcher,
-    FetcherTrigger,
-    Mode,
-    TLSConfig,
-)
-from cmk.fetchers.config import make_persisted_section_dir
-from cmk.fetchers.filecache import FileCache, FileCacheOptions, MaxAge
-from cmk.helper_interface import AgentRawData, SourceInfo, SourceType
-from cmk.server_side_calls_backend import SpecialAgentCommandLine
-from cmk.snmplib import SNMPBackendEnum, SNMPRawData
-from cmk.utils import password_store
-from cmk.utils.check_utils import ParametersTypeAlias
+from cmk.ruleset_matcher.ruleset_name import RuleSetName
+from cmk.ruleset_matcher.tags import HostTags
+from cmk.server_side_calls_backend import ExecutableFinder, SpecialAgentCommandLine
 from cmk.utils.ip_lookup import (
     IPLookup,
     IPLookupOptional,
     IPStackConfig,
 )
-from cmk.utils.log import console
 from cmk.utils.prediction import make_updated_predictions, MetricRecord, PredictionStore
-from cmk.utils.rulesets import RuleSetName
+from cmk.utils.prediction import Paths as PredictionPaths
 from cmk.utils.servicename import ServiceName
-from cmk.utils.timeperiod import timeperiod_active
 
 __all__ = [
     "CheckerPluginMapper",
@@ -123,71 +134,60 @@ __all__ = [
 ]
 
 type _Labels = Mapping[str, str]
+logger = logging.getLogger(__name__)
 
 
-class CheckerConfig(Protocol):  # protocol for now.
-    def only_from(self, host_name: HostName) -> None | str | list[str]: ...
-
-    def effective_service_level(
-        self, host_name: HostName, service_name: ServiceName, labels: _Labels
-    ) -> int: ...
-
-    def get_clustered_service_configuration(
-        self, host_name: HostName, service_name: ServiceName, labels: _Labels
-    ) -> tuple[cluster_mode.ClusterMode, Mapping[str, object]]: ...
-
-    def nodes(self, host_name: HostName) -> Sequence[HostName]: ...
-
-    def effective_host(
-        self, host_name: HostName, service_name: ServiceName, labels: _Labels
-    ) -> HostName: ...
-
-    def get_snmp_backend(self, host_name: HostName) -> SNMPBackendEnum: ...
+@dataclass(frozen=True)
+class CheckerConfig:
+    only_from: Callable[[HostName], None | str | list[str]]
+    effective_service_level: Callable[[HostName, ServiceName, _Labels], int]
+    get_clustered_service_configuration: Callable[
+        [HostName, ServiceName, _Labels],
+        tuple[cluster_mode.ClusterMode, Mapping[str, object]],
+    ]
+    effective_host: Callable[[HostName, ServiceName, _Labels], HostName]
+    get_snmp_backend: Callable[[HostName], SNMPBackendEnum]
+    timeperiods_active: Mapping[str, bool]
 
 
 def _fetch_all(
     trigger: FetcherTrigger,
     sources: Iterable[Source],
-    *,
-    simulation: bool,
     file_cache_options: FileCacheOptions,
     mode: Mode,
-) -> Sequence[
-    tuple[
-        SourceInfo,
-        result.Result[AgentRawData | SNMPRawData, Exception],
-        Snapshot,
-    ]
-]:
-    console.verbose(f"{tty.yellow}+{tty.normal} FETCHING DATA")
+    secrets: FetcherSecrets,
+    *,
+    simulation: bool,
+    debug: bool,
+) -> Sequence[FetchResult]:
     return [
         _do_fetch(
             trigger,
             source.source_info(),
             source.file_cache(simulation=simulation, file_cache_options=file_cache_options),
             source.fetcher(),
-            mode=mode,
+            mode,
+            secrets,
+            debug=debug,
         )
         for source in sources
     ]
 
 
-def _do_fetch(
+def _do_fetch(  # type: ignore[explicit-any]
     trigger: FetcherTrigger,
     source_info: SourceInfo,
     file_cache: FileCache,
     fetcher: Fetcher,
-    *,
     mode: Mode,
-) -> tuple[
-    SourceInfo,
-    result.Result[AgentRawData | SNMPRawData, Exception],
-    Snapshot,
-]:
-    console.debug(f"  Source: {source_info}")
-    with CPUTracker(console.debug) as tracker:
-        raw_data = trigger.get_raw_data(file_cache, fetcher, mode)
-    return source_info, raw_data, tracker.duration
+    secrets: FetcherSecrets,
+    *,
+    debug: bool,
+) -> FetchResult:
+    logger.debug("Fetching source: %(source_info)s", {"source_info": source_info})
+    with CPUTracker(logger.debug) as tracker:
+        raw_data, cached_at = trigger.get_raw_data(file_cache, fetcher, mode, secrets, debug=debug)
+    return FetchResult(source_info, raw_data, tracker.duration, cached_at)
 
 
 class CMKParser:
@@ -197,45 +197,42 @@ class CMKParser:
         *,
         selected_sections: SectionNameCollection,
         keep_outdated: bool,
-        logger: logging.Logger,
+        debug: bool,
     ) -> None:
         self.config: Final = config
         self.selected_sections: Final = selected_sections
         self.keep_outdated: Final = keep_outdated
-        self.logger: Final = logger
+        self.debug: Final = debug
 
     def __call__(
         self,
-        fetched: Iterable[
-            tuple[
-                SourceInfo,
-                result.Result[AgentRawData | SNMPRawData, Exception],
-            ]
-        ],
+        fetched: Iterable[FetchResult],
     ) -> Sequence[tuple[SourceInfo, result.Result[HostSections, Exception]]]:
         """Parse fetched data."""
-        console.debug(f"{tty.yellow}+{tty.normal} PARSE FETCHER RESULTS")
+        logger.debug("Parse fetcher results")
         output: list[tuple[SourceInfo, result.Result[HostSections, Exception]]] = []
         section_cache_path = cmk.utils.paths.var_dir
         # Special agents can produce data for the same check_plugin_name on the same host, in this case
         # the section lines need to be extended
-        for source, raw_data in fetched:
+        for fetch_result in fetched:
+            source = fetch_result.source
             source_result = parse_raw_data(
                 make_parser(
                     self.config,
                     source.hostname,
                     source.ipaddress,
                     source.fetcher_type,
+                    cached_at=fetch_result.cached_at,
                     omd_root=cmk.utils.paths.omd_root,
-                    persisted_section_dir=make_persisted_section_dir(
+                    persisted_section_dir=SectionStore.make_persisted_section_dir(
                         source.hostname,
                         ident=source.ident,
                         section_cache_path=section_cache_path,
                     ),
                     keep_outdated=self.keep_outdated,
-                    logger=self.logger,
+                    debug=self.debug,
                 ),
-                raw_data,
+                fetch_result.raw_data,
                 selection=self.selected_sections,
             )
             output.append((source, source_result))
@@ -258,15 +255,22 @@ class CMKSummarizer:
         self,
         host_sections: Iterable[tuple[SourceInfo, result.Result[HostSections, Exception]]],
     ) -> Iterable[ActiveCheckResult]:
-        return [
-            _summarize_host_sections(
-                host_sections,
-                source,
-                self.summary_config(source.hostname, source.ident),
-                override_non_ok_state=self.override_non_ok_state,
+        return (
+            results
+            if (
+                results := [
+                    _summarize_host_sections(
+                        host_sections,
+                        source,
+                        self.summary_config(source.hostname, source.ident),
+                        override_non_ok_state=self.override_non_ok_state,
+                        node_name=(source.hostname if source.hostname != self.host_name else None),
+                    )
+                    for source, host_sections in host_sections
+                ]
             )
-            for source, host_sections in host_sections
-        ]
+            else [ActiveCheckResult(state=3, summary="No data source configured")]
+        )
 
 
 def _summarize_host_sections(
@@ -275,7 +279,9 @@ def _summarize_host_sections(
     config: SummaryConfig,
     *,
     override_non_ok_state: ServiceState | None = None,
+    node_name: HostName | None = None,
 ) -> ActiveCheckResult:
+    node_suffix = f" on node {node_name}" if node_name is not None else ""
     return ActiveCheckResult.from_subresults(
         *(
             ActiveCheckResult(
@@ -284,7 +290,7 @@ def _summarize_host_sections(
                     if (s.state == 0 or override_non_ok_state is None)
                     else override_non_ok_state
                 ),
-                summary=f"[{source.ident}] {s.summary}" if idx == 0 else s.summary,
+                summary=f"[{source.ident}] {s.summary}{node_suffix}" if idx == 0 else s.summary,
                 details=s.details,
                 metrics=s.metrics,
             )
@@ -299,62 +305,66 @@ def _summarize_host_sections(
     )
 
 
-class SpecialAgentFetcher:
+class SpecialAgentFetcher(FetcherFunction):
     def __init__(
         self,
         trigger: FetcherTrigger,
-        factory: FetcherFactory,
+        secrets: FetcherSecrets,
         *,
-        # alphabetically sorted
         agent_name: str,
         cmds: Iterator[SpecialAgentCommandLine],
-        file_cache_options: FileCacheOptions,
+        is_cmc: bool,
+        debug: bool,
     ) -> None:
         self.trigger: Final = trigger
-        self.factory: Final = factory
+        self.debug: Final = debug
         self.agent_name: Final = agent_name
         self.cmds: Final = cmds
-        self.file_cache_options: Final = file_cache_options
+        self.secrets: Final = secrets
+        self.is_cmc: Final = is_cmc
 
+    @override
     def __call__(
-        self, host_name: HostName, *, ip_address: HostAddress | None
-    ) -> Sequence[
-        tuple[
-            SourceInfo,
-            result.Result[AgentRawData | SNMPRawData, Exception],
-            Snapshot,
-        ]
-    ]:
-        max_age = MaxAge.zero()
-        file_cache_path = cmk.utils.paths.data_source_cache_dir
-
-        return _fetch_all(
-            self.trigger,
-            [
-                SpecialAgentSource(
-                    self.factory,
-                    host_name,
-                    ip_address,
-                    agent_name=self.agent_name,
-                    stdin=cmd.stdin,
-                    cmdline=cmd.cmdline,
-                    max_age=max_age,
-                    file_cache_path=file_cache_path,
-                )
-                for cmd in self.cmds
-            ],
-            simulation=False,
-            file_cache_options=self.file_cache_options,
-            mode=Mode.DISCOVERY,
+        self, host: MonitoredHost, *, ip_address: HostAddress | None
+    ) -> Sequence[FetchResult]:
+        source_info = SourceInfo(
+            hostname=host.name,
+            ipaddress=ip_address,
+            ident=f"special_{self.agent_name}",
+            fetcher_type=FetcherType.SPECIAL_AGENT,
+            source_type=SourceType.HOST,
         )
+        return [
+            _do_fetch(
+                self.trigger,
+                source_info,
+                NoCache(),
+                ProgramFetcher(cmdline=cmd.cmdline, stdin=cmd.stdin, is_cmc=self.is_cmc),
+                Mode.DISCOVERY,
+                self.secrets,
+                debug=self.debug,
+            )
+            for cmd in self.cmds
+        ]
 
 
-class CMKFetcher:
+@dataclass(frozen=True, kw_only=True)
+class _FetchTarget:
+    host_name: HostName
+    ip_family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6]
+    ip_stack_config: IPStackConfig
+    ip_address: HostAddress | None
+    force_snmp_cache_refresh: bool
+
+
+class CMKFetcher(FetcherFunction):
     def __init__(
         self,
         config_cache: ConfigCache,
-        make_trigger: Callable[[HostName], FetcherTrigger],
-        factory: FetcherFactory,
+        host_tags: HostTags,
+        get_relay_id: Callable[[HostName], str | None],
+        make_trigger: Callable[[str | None], FetcherTrigger],
+        source_config: SourceConfig,
         plugins: AgentBasedPlugins,
         *,
         # alphabetically sorted
@@ -365,17 +375,27 @@ class CMKFetcher:
         force_snmp_cache_refresh: bool,
         get_ip_stack_config: Callable[[HostName], IPStackConfig],
         ip_address_of: IPLookup,
-        ip_address_of_mandatory: IPLookup,  # slightly different :-| TODO: clean up!!
+        # Strict lookup for the host's own address, raising if it fails.  Discovery
+        # deliberately omits it: a failed lookup must not abort the discovery of the
+        # sources that need no address at all.  The inventory of marked hosts omits it,
+        # too, so that one host cannot end the run.  Checking and the other inventories
+        # pass it.
+        ip_address_of_mandatory: IPLookup | None = None,
         ip_address_of_mgmt: IPLookupOptional,
         mode: Mode,
-        password_store_file: Path,
+        secrets_config_relay: AdHocSecrets | StoredSecrets,
+        secrets_config_site: StoredSecrets,
         simulation_mode: bool,
         max_cachefile_age: MaxAge | None = None,
+        debug: bool,
     ) -> None:
         self.config_cache: Final = config_cache
+        self.debug: Final = debug
+        self.host_tags: Final = host_tags
+        self.get_relay_id: Final = get_relay_id
         self.make_trigger: Final = make_trigger
         self.default_address_family: Final = default_address_family
-        self.factory: Final = factory
+        self.source_config: Final = source_config
         self.plugins: Final = plugins
         self.file_cache_options: Final = file_cache_options
         self.force_snmp_cache_refresh: Final = force_snmp_cache_refresh
@@ -384,113 +404,133 @@ class CMKFetcher:
         self.ip_address_of_mandatory: Final = ip_address_of_mandatory
         self.ip_address_of_mgmt: Final = ip_address_of_mgmt
         self.mode: Final = mode
-        self.password_store_file: Final = password_store_file
+        self.secrets_config_relay: Final = secrets_config_relay
+        self.secrets_config_site: Final = secrets_config_site
         self.simulation_mode: Final = simulation_mode
         self.max_cachefile_age: Final = max_cachefile_age
 
-    def __call__(
-        self, host_name: HostName, *, ip_address: HostAddress | None
-    ) -> Sequence[
-        tuple[
-            SourceInfo,
-            result.Result[AgentRawData | SNMPRawData, Exception],
-            Snapshot,
-        ]
-    ]:
-        hosts_config = self.config_cache.hosts_config
-        is_cluster = host_name in hosts_config.clusters
-        if not is_cluster:
-            # In case of keepalive we always have an ipaddress (can be 0.0.0.0 or :: when
-            # address is unknown). When called as non keepalive ipaddress may be None or
-            # is already an address (2nd argument)
-            hosts = [
-                (
-                    host_name,
-                    self.default_address_family(host_name),
-                    (ip_stack_config := self.config_cache.ip_stack_config(host_name)),
-                    ip_address
-                    or (
-                        None
-                        if ip_stack_config is IPStackConfig.NO_IP
-                        else self.ip_address_of_mandatory(
-                            host_name, self.default_address_family(host_name)
-                        )
-                    ),
-                )
-            ]
-        else:
-            hosts = [
-                (
-                    node,
-                    self.default_address_family(node),
-                    (ip_stack_config := self.get_ip_stack_config(node)),
-                    (
-                        None
-                        if ip_stack_config is IPStackConfig.NO_IP
-                        else self.ip_address_of_mandatory(node, self.default_address_family(node))
-                    ),
-                )
-                for node in self.config_cache.nodes(host_name)
-            ]
+    def _lookup_ip_address(
+        self, host_name: HostName, ip_stack_config: IPStackConfig
+    ) -> HostAddress | None:
+        """Look up the host address.
 
-        file_cache_path = cmk.utils.paths.data_source_cache_dir
-        tcp_cache_path = cmk.utils.paths.tcp_cache_dir
+        The answer may be the unspecified address (``0.0.0.0`` / ``::``): a
+        tolerant `ConfiguredIPLookup` substitutes it for one it failed to
+        obtain, and it can just as well be configured or faked explicitly.
+        Either way it is passed on unchanged -- the consumers of the result
+        recognise it as "no address" and refuse to contact it.
+        """
+        if ip_stack_config is IPStackConfig.NO_IP:
+            return None
+        if self.ip_address_of_mandatory is not None:
+            return self.ip_address_of_mandatory(host_name, self.default_address_family(host_name))
+        return self.ip_address_of(host_name, self.default_address_family(host_name))
+
+    def _fetch_target(
+        self,
+        host_name: HostName,
+        ip_address: HostAddress | None,
+        *,
+        force_snmp_cache_refresh: bool,
+    ) -> _FetchTarget:
+        ip_stack_config = self.get_ip_stack_config(host_name)
+        return _FetchTarget(
+            host_name=host_name,
+            ip_family=self.default_address_family(host_name),
+            ip_stack_config=ip_stack_config,
+            ip_address=ip_address or self._lookup_ip_address(host_name, ip_stack_config),
+            force_snmp_cache_refresh=force_snmp_cache_refresh,
+        )
+
+    def _fetch_targets(
+        self, host: MonitoredHost, ip_address: HostAddress | None
+    ) -> Sequence[_FetchTarget]:
+        match host:
+            case RealHost():
+                return [
+                    self._fetch_target(
+                        host.name,
+                        ip_address,
+                        force_snmp_cache_refresh=self.force_snmp_cache_refresh,
+                    )
+                ]
+            case Cluster():
+                return [
+                    self._fetch_target(node, None, force_snmp_cache_refresh=False)
+                    for node in host.nodes
+                ]
+
+    @override
+    def __call__(
+        self, host: MonitoredHost, *, ip_address: HostAddress | None
+    ) -> Sequence[FetchResult]:
+        host_name = host.name
+        # we might be checking a cluster, but the relay id is always the same.
+        relay_id = self.get_relay_id(host_name)
+        file_cache_max_age = self.max_cachefile_age or self.config_cache.max_cachefile_age(host)
+
         tls_config = TLSConfig(
             cas_dir=Path(cmk.utils.paths.agent_cas_dir),
             ca_store=Path(cmk.utils.paths.agent_cert_store),
             site_crt=Path(cmk.utils.paths.site_cert_file),
         )
-        passwords = password_store.load(self.password_store_file)
-        return _fetch_all(
-            self.make_trigger(host_name),
-            itertools.chain.from_iterable(
-                make_sources(
+        secrets_config = self.secrets_config_relay if relay_id else self.secrets_config_site
+        logger.debug("Fetching data")
+        return [
+            *_fetch_all(
+                self.make_trigger(relay_id),
+                SourceBuilder(
                     self.plugins,
-                    current_host_name,
-                    current_ip_family,
-                    current_ip_address,
-                    current_ip_stack_config,
-                    fetcher_factory=self.factory,
-                    force_snmp_cache_refresh=(
-                        self.force_snmp_cache_refresh if not is_cluster else False
-                    ),
+                    target.host_name,
+                    target.ip_family,
+                    target.ip_address,
+                    target.ip_stack_config,
+                    source_config=self.source_config,
+                    force_snmp_cache_refresh=target.force_snmp_cache_refresh,
                     simulation_mode=self.simulation_mode,
                     file_cache_options=self.file_cache_options,
-                    file_cache_max_age=(
-                        self.max_cachefile_age or self.config_cache.max_cachefile_age(host_name)
-                    ),
-                    snmp_backend=self.config_cache.get_snmp_backend(current_host_name),
-                    file_cache_path=file_cache_path,
-                    tcp_cache_path=tcp_cache_path,
+                    file_cache_max_age=file_cache_max_age,
+                    snmp_backend=self.config_cache.get_snmp_backend(target.host_name),
+                    file_cache_path_base=cmk.utils.paths.omd_root,
+                    file_cache_path_relative=cmk.utils.paths.relative_data_source_cache_dir,
+                    tcp_cache_path_relative=cmk.utils.paths.relative_tcp_cache_dir,
                     tls_config=tls_config,
-                    computed_datasources=self.config_cache.computed_datasources(current_host_name),
-                    datasource_programs=self.config_cache.datasource_programs(current_host_name),
-                    tag_list=self.config_cache.host_tags.tag_list(current_host_name),
-                    management_ip=self.ip_address_of_mgmt(
-                        current_host_name, self.default_address_family(current_host_name)
-                    ),
-                    management_protocol=self.config_cache.management_protocol(current_host_name),
+                    computed_datasources=self.config_cache.computed_datasources(target.host_name),
+                    datasource_programs=self.config_cache.datasource_programs(target.host_name),
+                    tag_list=self.host_tags.tag_list(target.host_name),
+                    management_ip=self.ip_address_of_mgmt(target.host_name, target.ip_family),
+                    management_protocol=self.config_cache.management_protocol(target.host_name),
                     special_agent_command_lines=self.config_cache.special_agent_command_lines(
-                        current_host_name,
-                        current_ip_family,
-                        current_ip_address,
-                        passwords,
-                        self.password_store_file,
+                        target.host_name,
+                        target.ip_family,
+                        target.ip_address,
+                        secrets_config=secrets_config,
                         ip_address_of=self.ip_address_of,
+                        executable_finder=ExecutableFinder(
+                            # NOTE: we can't ignore these, they're an API promise.
+                            cmk.utils.paths.local_special_agents_dir,
+                            cmk.utils.paths.special_agents_dir,
+                            prefix_map=(
+                                () if relay_id is None else ((cmk.utils.paths.omd_root, Path()),)
+                            ),
+                        ),
+                        for_relay=relay_id is not None,
                     ),
-                    agent_connection_mode=self.config_cache.agent_connection_mode(
-                        current_host_name
-                    ),
+                    is_pull_host=self.config_cache.is_pull_host(target.host_name),
                     check_mk_check_interval=self.config_cache.check_mk_check_interval(
-                        current_host_name
+                        target.host_name
                     ),
-                )
-                for current_host_name, current_ip_family, current_ip_stack_config, current_ip_address in hosts
-            ),
-            simulation=self.simulation_mode,
-            file_cache_options=self.file_cache_options,
-            mode=self.mode,
-        )
+                    metrics_association=self.config_cache.metrics_association(target.host_name),
+                    omd_root=cmk.utils.paths.omd_root,
+                ).sources,
+                file_cache_options=self.file_cache_options,
+                mode=self.mode,
+                secrets=secrets_config,
+                simulation=self.simulation_mode,
+                debug=self.debug,
+            )
+            for target in self._fetch_targets(host, ip_address)
+        ]
 
 
 class SectionPluginMapper(Mapping[SectionName, SectionPlugin]):
@@ -500,6 +540,7 @@ class SectionPluginMapper(Mapping[SectionName, SectionPlugin]):
     ) -> None:
         self._sections = sections
 
+    @override
     def __getitem__(self, __key: SectionName) -> SectionPlugin:
         plugin = self._sections.get(__key)
         return (
@@ -512,9 +553,11 @@ class SectionPluginMapper(Mapping[SectionName, SectionPlugin]):
             )
         )
 
+    @override
     def __iter__(self) -> Iterator[SectionName]:
         return iter(self._sections)
 
+    @override
     def __len__(self) -> int:
         return len(self._sections)
 
@@ -548,6 +591,7 @@ class HostLabelPluginMapper(Mapping[SectionName, HostLabelPlugin]):
         self._discovery_config: Final = discovery_config
         self._sections = sections
 
+    @override
     def __getitem__(self, __key: SectionName) -> HostLabelPlugin:
         plugin = self._sections.get(__key)
         return (
@@ -559,9 +603,11 @@ class HostLabelPluginMapper(Mapping[SectionName, HostLabelPlugin]):
             else HostLabelPlugin.trivial()
         )
 
+    @override
     def __iter__(self) -> Iterator[SectionName]:
         return iter(self._sections)
 
+    @override
     def __len__(self) -> int:
         return len(self._sections)
 
@@ -573,53 +619,54 @@ class CheckerPluginMapper(Mapping[CheckPluginName, CheckerPlugin]):
         config: CheckerConfig,
         check_plugins: Mapping[CheckPluginName, CheckPluginAPI],
         value_store_manager: ValueStoreManager,
-        logger: logging.Logger,
         *,
-        clusters: Container[HostName],
-        rtc_package: AgentRawData | None,
+        get_agent_output: Callable[[], AgentRawData | None],
+        omd_root: Path,
+        debug: bool,
     ):
         self.config: Final = config
         self.value_store_manager: Final = value_store_manager
-        self._logger: Final = logger
-        self.clusters: Final = clusters
-        self.rtc_package: Final = rtc_package
+        self.get_agent_output: Final = get_agent_output
         self.check_plugins: Final = check_plugins
+        self.omd_root: Final = omd_root
+        self.debug: Final = debug
 
+    @override
     def __getitem__(self, __key: CheckPluginName) -> CheckerPlugin:
         plugin = agent_based_register.get_check_plugin(__key, self.check_plugins)
         if plugin is None:
             raise KeyError(__key)
 
         def check_function(
-            host_name: HostName,
+            host: MonitoredHost,
             service: ConfiguredService,
             *,
             providers: Mapping[HostKey, Provider],
+            is_preview: bool,
         ) -> AggregatedResult:
+            host_name = host.name
             check_function = _get_check_function(
                 plugin,
                 lambda: self.config.get_clustered_service_configuration(
                     host_name, service.description, service.labels
                 ),
-                host_name,
+                host,
                 service,
                 self.value_store_manager,
-                clusters=self.clusters,
             )
             return get_aggregated_result(
-                host_name,
-                host_name in self.clusters,
-                cluster_nodes=self.config.nodes(host_name),
+                host,
                 providers=providers,
                 service=service,
                 plugin=plugin,
                 check_function=check_function,
-                rtc_package=self.rtc_package,
+                get_agent_output=self.get_agent_output,
                 get_effective_host=self.config.effective_host,
                 snmp_backend=self.config.get_snmp_backend(host_name),
-                parameters=_compute_final_check_parameters(
-                    host_name, service, self.config, self._logger
+                get_parameters=lambda: _compute_final_check_parameters(
+                    host_name, service, self.config, is_preview, self.omd_root, debug=self.debug
                 ),
+                debug=self.debug,
             )
 
         return CheckerPlugin(
@@ -630,15 +677,17 @@ class CheckerPluginMapper(Mapping[CheckPluginName, CheckerPlugin]):
             discovery_ruleset_name=plugin.discovery_ruleset_name,
         )
 
+    @override
     def __iter__(self) -> Iterator[CheckPluginName]:
         return iter(self.check_plugins)
 
+    @override
     def __len__(self) -> int:
         return len(self.check_plugins)
 
 
 def _make_rrd_data_getter(
-    host_name: HostAddress, service_name: ServiceName, logger: logging.Logger
+    host_name: HostAddress, service_name: ServiceName, *, debug: bool
 ) -> Callable[[str, int, int], MetricRecord | None]:
     """Replacement for `partial` which is not supported by mypy"""
 
@@ -649,25 +698,38 @@ def _make_rrd_data_getter(
             )
         except (
             ()
-            if cmk.ccc.debug.enabled()
+            if debug
             else (
                 livestatus.MKLivestatusSocketError,
                 livestatus.MKLivestatusNotFoundError,
+                livestatus.LqUnsafeValueError,
             )
         ) as e:
-            logger.warning(f"Cannot get historic metrics via Livestatus: {e}")
+            logger.warning("Cannot get historic metrics via Livestatus: %(error)s", {"error": e})
         return None
 
     return get_rrd_data
 
 
-def update_predictive_levels(metric_name: str, levels: tuple) -> tuple:
+_PLUGINS_WITH_PREDICTIVE_OTEL_METRICS_HACK: Final = (
+    CheckPluginName("otel_metrics"),
+    CheckPluginName("otel_azure_metrics"),
+)
+
+
+def update_predictive_levels(
+    metric_name: str, levels: tuple, direction: Literal["upper", "lower"]
+) -> tuple:
     match levels:
         case ("cmk_postprocessed", "predictive_levels", dict() as lvl):
             return (
                 "cmk_postprocessed",
                 "predictive_levels",
-                {**lvl, "__reference_metric__": metric_name},
+                {
+                    **lvl,
+                    "__reference_metric__": metric_name,
+                    "__direction__": direction,
+                },
             )
         case _:
             return levels
@@ -680,10 +742,14 @@ def _special_processing_hack_for_predictive_otel_metrics(
         case {"metrics": ("multi_metrics", list() as metrics)}:
             for metric in metrics:
                 metric["levels_lower"] = update_predictive_levels(
-                    metric["metric_name"], metric["levels_lower"]
+                    metric["metric_name"],
+                    metric.get("levels_lower", ("no_levels", None)),
+                    "lower",
                 )
                 metric["levels_upper"] = update_predictive_levels(
-                    metric["metric_name"], metric["levels_upper"]
+                    metric["metric_name"],
+                    metric.get("levels_upper", ("no_levels", None)),
+                    "upper",
                 )
             return {"metrics": ("multi_metrics", metrics)}
         case _:
@@ -694,23 +760,27 @@ def _compute_final_check_parameters(
     host_name: HostName,
     service: ConfiguredService,
     checker_config: CheckerConfig,
-    logger: logging.Logger,
+    is_preview: bool,
+    omd_root: Path,
+    debug: bool,
 ) -> Parameters:
-    params = service.parameters.evaluate(timeperiod_active)
+    params = service.parameters.evaluate(checker_config.timeperiods_active.get, debug=debug)
 
     if not _needs_postprocessing(params):
         return Parameters(params)
 
-    # We have this special case for the otel plugin, where we want to have predictive levels,
-    # but don't know the metric names ahead of time.
-    if service.check_plugin_name == CheckPluginName("otel_metrics"):
+    # We have this special case for the otel and otel_azure plug-ins, where we want to have
+    # predictive levels, but don't know the metric names ahead of time.
+    if service.check_plugin_name in _PLUGINS_WITH_PREDICTIVE_OTEL_METRICS_HACK:
         params = _special_processing_hack_for_predictive_otel_metrics(params)
 
     # Most of the following are only needed for individual plugins, actually.
     # We delay every computation until needed.
 
-    def make_prediction():
-        prediction_store = PredictionStore(host_name=host_name, service_name=service.description)
+    def make_prediction() -> InjectedParameters:
+        prediction_store = PredictionStore(
+            PredictionPaths(omd_root).service_dir(host_name, service.description)
+        )
         # In the past the creation of predictions (and the livestatus query needed)
         # was performed inside the check plug-ins context.
         # We should consider moving this side effect even further up the stack
@@ -718,7 +788,7 @@ def _compute_final_check_parameters(
             meta_file_path_template=prediction_store.meta_file_path_template,
             predictions=make_updated_predictions(
                 prediction_store,
-                _make_rrd_data_getter(host_name, service.description, logger),
+                _make_rrd_data_getter(host_name, service.description, debug=debug),
                 time.time(),
             ),
         )
@@ -731,48 +801,69 @@ def _compute_final_check_parameters(
         ),
         host_name=str(host_name),
         service_name=str(service.description),
+        is_preview=is_preview,
     )
     return Parameters({k: postprocess_configuration(v, config) for k, v in params.items()})
 
 
-def _get_check_function(
+def _plugin_check_function(
     plugin: CheckPluginAPI,
     get_clustered_service_configuration: Callable[
         [], tuple[cluster_mode.ClusterMode, Mapping[str, object]]
     ],
-    host_name: HostName,
+    host: MonitoredHost,
     service: ConfiguredService,
     value_store_manager: ValueStoreManager,
-    *,
-    clusters: Container[HostName],
-) -> Callable[..., ServiceCheckResult]:
+) -> FinalCheckFunction:
+    match host:
+        case RealHost():
+            return plugin.check_function
+        case Cluster():
+            return cluster_mode.get_cluster_check_function(
+                *get_clustered_service_configuration(),
+                plugin=plugin,
+                service_id=service.id(),
+                value_store_manager=value_store_manager,
+            )
+
+
+def _get_check_function(  # type: ignore[explicit-any]
+    plugin: CheckPluginAPI,
+    get_clustered_service_configuration: Callable[
+        [], tuple[cluster_mode.ClusterMode, Mapping[str, object]]
+    ],
+    host: MonitoredHost,
+    service: ConfiguredService,
+    value_store_manager: ValueStoreManager,
+) -> Callable[..., _Subresults]:
     assert plugin.name == service.check_plugin_name
-    check_function = (
-        cluster_mode.get_cluster_check_function(
-            *get_clustered_service_configuration(),
-            plugin=plugin,
-            service_id=service.id(),
-            value_store_manager=value_store_manager,
-        )
-        if host_name in clusters
-        else plugin.check_function
+    check_function = _plugin_check_function(
+        plugin, get_clustered_service_configuration, host, service, value_store_manager
     )
 
     @functools.wraps(check_function)
-    def __check_function(*args: object, **kw: object) -> ServiceCheckResult:
+    def __check_function(*args: object, **kw: object) -> _Subresults:
         with value_store_manager.namespace(service.id()):
-            return _aggregate_results(consume_check_results(check_function(*args, **kw)))
+            return _consume_check_results(check_function(*args, **kw))
 
     return __check_function
 
 
+@dataclass(frozen=True)
+class _Subresults:
+    ignore_results: Sequence[IgnoreResults]
+    metrics: Sequence[MetricTuple]
+    results: Sequence[CheckFunctionResult]
+    parse_failures: Sequence[ParseFailure]
+
+
 def _aggregate_results(
-    subresults: tuple[
-        Sequence[IgnoreResults], Sequence[MetricTuple], Sequence[CheckFunctionResult]
-    ],
+    subresults: _Subresults, crash_reports: Sequence[CheckFunctionResult]
 ) -> ServiceCheckResult:
     # Impedance matching part of `get_check_function()`.
-    ignore_results, metrics, results = subresults
+    ignore_results = subresults.ignore_results
+    metrics = subresults.metrics
+    results = [*subresults.results, *crash_reports]
 
     if not ignore_results and not results:  # Check returned nothing
         return SubmittableServiceCheckResult.item_not_found()
@@ -822,42 +913,58 @@ def _aggregate_texts(
     return "\n".join([", ".join(summaries)] + details)
 
 
-def consume_check_results(
-    # we need to accept `object`, in order to explicitly protect against plugins
-    # creating invalid output.
-    # Typing this as `CheckResult` will make linters complain about unreachable code.
-    subresults: Iterable[object],
-) -> tuple[Sequence[IgnoreResults], Sequence[MetricTuple], Sequence[CheckFunctionResult]]:
+def _clamp(v: float | None) -> float | None:
+    if v is None:
+        return None
+    if v > sys.float_info.max:
+        return sys.float_info.max
+    if v < -sys.float_info.max:
+        return -sys.float_info.max
+    return v
+
+
+def _consume_check_results(subresults: FinalCheckResult) -> _Subresults:
     """Impedance matching between the Check API and the Check Engine."""
     ignore_results: list[IgnoreResults] = []
     results: list[CheckFunctionResult] = []
     perfdata: list[MetricTuple] = []
+    parse_failures: list[ParseFailure] = []
     try:
         for subr in subresults:
             match subr:
                 case IgnoreResults():
                     ignore_results.append(subr)
-                case Metric():
-                    perfdata.append((subr.name, subr.value) + subr.levels + subr.boundaries)
+                case Metric() | MetricV3Unstable():
+                    lower_levels = getattr(subr, "lower_levels", (None, None))
+                    perfdata.append(
+                        MetricTuple(
+                            name=subr.name,
+                            value=subr.value,
+                            warn=_clamp(subr.levels[0]),
+                            crit=_clamp(subr.levels[1]),
+                            min_=_clamp(subr.boundaries[0]),
+                            max_=_clamp(subr.boundaries[1]),
+                            warn_lower=_clamp(lower_levels[0]),
+                            crit_lower=_clamp(lower_levels[1]),
+                        )
+                    )
                 case CheckFunctionResult():
                     results.append(subr)
-                case _:
-                    raise TypeError(subr)
+                case ReportedParseFailure():
+                    parse_failures.append(subr.failure)
     except IgnoreResultsError as exc:
-        return [IgnoreResults(str(exc))], perfdata, results
+        return _Subresults([IgnoreResults(str(exc))], perfdata, results, parse_failures)
 
-    return ignore_results, perfdata, results
+    return _Subresults(ignore_results, perfdata, results, parse_failures)
 
 
 def _get_monitoring_data_kwargs(
-    host_name: HostName,
-    is_cluster: bool,
+    host: MonitoredHost,
     providers: Mapping[HostKey, Provider],
     service: ConfiguredService,
     sections: Sequence[ParsedSectionName],
     source_type: SourceType | None = None,
     *,
-    cluster_nodes: Sequence[HostName],
     get_effective_host: Callable[[HostName, ServiceName, _Labels], HostName],
 ) -> tuple[Mapping[str, object], UnsubmittableServiceCheckResult]:
     # Mapping[str, object] stands for either
@@ -870,68 +977,108 @@ def _get_monitoring_data_kwargs(
             else SourceType.HOST
         )
 
-    if is_cluster:
-        nodes = _get_clustered_service_node_keys(
-            host_name,
-            source_type,
-            service,
-            cluster_nodes=cluster_nodes,
-            get_effective_host=get_effective_host,
-        )
-        return (
-            get_section_cluster_kwargs(
-                providers,
-                nodes,
-                sections,
-            ),
-            UnsubmittableServiceCheckResult.cluster_received_no_data([nk.hostname for nk in nodes]),
-        )
-
-    return (
-        get_section_kwargs(
-            providers,
-            HostKey(host_name, source_type),
-            sections,
-        ),
-        UnsubmittableServiceCheckResult.received_no_data(),
-    )
+    match host:
+        case RealHost():
+            return (
+                get_section_kwargs(
+                    providers,
+                    HostKey(host.name, source_type),
+                    sections,
+                ),
+                UnsubmittableServiceCheckResult.received_no_data(),
+            )
+        case Cluster():
+            nodes = _get_clustered_service_node_keys(
+                host,
+                source_type,
+                service,
+                get_effective_host=get_effective_host,
+            )
+            return (
+                get_section_cluster_kwargs(
+                    providers,
+                    nodes,
+                    sections,
+                ),
+                UnsubmittableServiceCheckResult.cluster_received_no_data(
+                    [nk.hostname for nk in nodes]
+                ),
+            )
 
 
 def _get_clustered_service_node_keys(
-    cluster_name: HostName,
+    cluster: Cluster,
     source_type: SourceType,
     service: ConfiguredService,
     *,
-    cluster_nodes: Sequence[HostName],
     get_effective_host: Callable[[HostName, ServiceName, _Labels], HostName],
 ) -> Sequence[HostKey]:
-    """Returns the node keys if a service is clustered, otherwise an empty sequence"""
-    used_nodes = (
-        [
-            nn
-            for nn in cluster_nodes
-            if cluster_name == get_effective_host(nn, service.description, service.labels)
-        ]
-        or cluster_nodes  # IMHO: this can never happen, but if it does, using nodes is wrong.
-        or ()
-    )
+    used_nodes = [
+        nn
+        for nn in cluster.nodes
+        if cluster.name == get_effective_host(nn, service.description, service.labels)
+    ] or cluster.nodes
 
     return [HostKey(nodename, source_type) for nodename in used_nodes]
 
 
-def get_aggregated_result(
-    host_name: HostName,
-    is_cluster: bool,
-    cluster_nodes: Sequence[HostName],
+def _report_parse_failures(
+    parse_failures: Sequence[ParseFailure],
+    host: MonitoredHost,
+    service: ConfiguredService,
+    *,
+    plugin_kwargs: Mapping[str, object],
+    snmp_backend: SNMPBackendEnum,
+    get_agent_output: Callable[[], AgentRawData | None],
+    debug: bool,
+) -> Sequence[CheckFunctionResult]:
+    """Create a crash report for every value the check function could not parse
+
+    The error of each failure is raised again on its own, so that its crash report
+    leads back to where the value was parsed. Its traceback is restored afterwards,
+    so that every report of the same failure has the same traceback.
+    The failures are already part of the results, so the returned results neither
+    change the state of the service nor show up in its summary.
+    """
+    if parse_failures and debug:
+        raise ExceptionGroup(
+            "Check function received data it could not parse",
+            [failure.exception for failure in parse_failures],
+        )
+    crash_reports = []
+    for failure in parse_failures:
+        parse_traceback = failure.exception.__traceback__
+        try:
+            raise failure.exception
+        except Exception:
+            crash_text = create_check_crash_dump(
+                host,
+                service.description,
+                plugin_name=service.check_plugin_name,
+                plugin_kwargs=plugin_kwargs,
+                is_enforced=service.is_enforced,
+                snmp_backend=snmp_backend,
+                get_agent_output=get_agent_output,
+                summary=f"Could not parse {failure.field!r}",
+            )
+        finally:
+            failure.exception.__traceback__ = parse_traceback
+        crash_reports.append(CheckFunctionResult(state=State.OK, notice=crash_text))
+    return crash_reports
+
+
+def get_aggregated_result(  # type: ignore[explicit-any]
+    host: MonitoredHost,
     providers: Mapping[HostKey, Provider],
     service: ConfiguredService,
     plugin: CheckPluginAPI,
-    check_function: Callable[..., ServiceCheckResult],
+    check_function: Callable[..., _Subresults],
     *,
-    parameters: Mapping[str, object],
-    rtc_package: AgentRawData | None,
+    get_parameters: Callable[[], Mapping[str, object]],
+    get_agent_output: Callable[[], AgentRawData | None],
     get_effective_host: Callable[[HostName, ServiceName, _Labels], HostName],
     snmp_backend: SNMPBackendEnum,
+    debug: bool,
 ) -> AggregatedResult:
     # Mostly API-specific error-handling around the check function.
     #
@@ -972,12 +1119,10 @@ def get_aggregated_result(
     # isn't much better, I couldn't find an easy solution on my own.
     #
     section_kws, error_result = _get_monitoring_data_kwargs(
-        host_name,
-        is_cluster,
+        host,
         providers,
         service,
         plugin.sections,
-        cluster_nodes=cluster_nodes,
         get_effective_host=get_effective_host,
     )
     if not section_kws:  # no data found
@@ -989,26 +1134,41 @@ def get_aggregated_result(
         )
 
     item_kw = {} if service.item is None else {"item": service.item}
-    params_kw = {} if plugin.check_default_parameters is None else {"params": parameters}
+    params_kw: dict[str, object] = {}
 
+    check_result: ServiceCheckResult
     try:
-        check_result = check_function(**item_kw, **params_kw, **section_kws)
+        if plugin.check_default_parameters is not None:
+            params_kw["params"] = get_parameters()
+        subresults = check_function(**item_kw, **params_kw, **section_kws)
     except MKTimeout:
         raise
     except Exception:
-        if cmk.ccc.debug.enabled():
+        if debug:
             raise
         check_result = SubmittableServiceCheckResult(
             3,
             create_check_crash_dump(
-                host_name,
+                host,
                 service.description,
                 plugin_name=service.check_plugin_name,
                 plugin_kwargs={**item_kw, **params_kw, **section_kws},
-                is_cluster=is_cluster,
                 is_enforced=service.is_enforced,
                 snmp_backend=snmp_backend,
-                rtc_package=rtc_package,
+                get_agent_output=get_agent_output,
+            ),
+        )
+    else:
+        check_result = _aggregate_results(
+            subresults,
+            _report_parse_failures(
+                subresults.parse_failures,
+                host,
+                service,
+                plugin_kwargs={**item_kw, **params_kw, **section_kws},
+                snmp_backend=snmp_backend,
+                get_agent_output=get_agent_output,
+                debug=debug,
             ),
         )
 
@@ -1046,7 +1206,8 @@ def _needs_postprocessing(params: object) -> bool:
             return True
         case {**mapping}:
             return any(_needs_postprocessing(p) for p in mapping.values())
-    return False
+        case _:
+            return False
 
 
 @dataclass
@@ -1056,6 +1217,7 @@ class PostprocessingServiceConfig:
     service_level: Callable[[], int]
     host_name: str
     service_name: str
+    is_preview: bool
 
 
 def postprocess_configuration(
@@ -1087,10 +1249,12 @@ def postprocess_configuration(
             return config.service_level()
         case tuple(("cmk_postprocessed", "service_name", _)):
             return config.service_name
+        case tuple(("cmk_postprocessed", "is_preview", _)):
+            return config.is_preview
         case tuple():
             return tuple(postprocess_configuration(v, config) for v in params)
         case list():
-            return list(postprocess_configuration(v, config) for v in params)
+            return [postprocess_configuration(v, config) for v in params]
         case dict():  # check for legacy predictive levels :-(
             return {
                 k: (
@@ -1100,7 +1264,8 @@ def postprocess_configuration(
                 )
                 for k, v in params.items()
             }
-    return params
+        case _:
+            return params
 
 
 def _postprocess_predictive_levels(
@@ -1108,7 +1273,7 @@ def _postprocess_predictive_levels(
 ) -> tuple[Literal["predictive"], tuple[str, float | None, tuple[float, float] | None]]:
     match params:
         case {
-            "__reference_metric__": str(metric),
+            "__reference_metric__": str() as metric,
             "__direction__": "upper" | "lower" as direction,
             **raw_prediction_params,
         }:
@@ -1124,7 +1289,8 @@ def _postprocess_predictive_levels(
                     ),
                 ),
             )
-    raise ValueError(f"Invalid predictive levels: {params!r}")
+        case _:
+            raise ValueError(f"Invalid predictive levels: {params!r}")
 
 
 class DiscoveryPluginMapper(Mapping[CheckPluginName, DiscoveryPlugin]):
@@ -1139,6 +1305,7 @@ class DiscoveryPluginMapper(Mapping[CheckPluginName, DiscoveryPlugin]):
         self._discovery_config: Final = discovery_config
         self._check_plugins: Final = check_plugins
 
+    @override
     def __getitem__(self, __key: CheckPluginName) -> DiscoveryPlugin:
         # `get_check_plugin()` is not an error.  Both check plug-ins and
         # discovery are declared together in the check API.
@@ -1172,9 +1339,11 @@ class DiscoveryPluginMapper(Mapping[CheckPluginName, DiscoveryPlugin]):
             ),
         )
 
+    @override
     def __iter__(self) -> Iterator[CheckPluginName]:
         return iter(self._check_plugins)
 
+    @override
     def __len__(self) -> int:
         return len(self._check_plugins)
 
@@ -1183,7 +1352,7 @@ def _make_discovery_parameters_getter(
     discovery_config: ABCDiscoveryConfig,
     check_plugin_name: CheckPluginName,
     *,
-    default_parameters: ParametersTypeAlias | None,
+    default_parameters: Mapping[str, object] | None,
     ruleset_name: RuleSetName | None,
     ruleset_type: Literal["all", "merged"],
 ) -> Callable[[HostName], None | Parameters | list[Parameters]]:

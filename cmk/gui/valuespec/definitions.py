@@ -3,6 +3,12 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="no-any-return"
+# mypy: disable-error-code="no-untyped-call"
+# mypy: disable-error-code="type-arg"
+
 # FIXME: Cleanups
 # - Consolidate ListChoice and DualListChoice to use the same class
 #   and rename to better name
@@ -15,6 +21,7 @@
 # - Refactor "orientation" argument to use some Enum, similar to Labels.World
 import abc
 import base64
+import contextlib
 import datetime
 import hashlib
 import ipaddress
@@ -41,58 +48,37 @@ from collections.abc import (
 from enum import Enum
 from pathlib import Path
 from re import Pattern
-from typing import (
-    Any,
-    cast,
-    Final,
-    Generic,
-    Literal,
-    NamedTuple,
-    Protocol,
-    SupportsFloat,
-    TypeAlias,
-    TypeVar,
-)
+from typing import Any, cast, Final, Literal, NamedTuple, override, Protocol, SupportsFloat
 
 import dateutil.parser
 from dateutil.relativedelta import relativedelta
 from dateutil.tz import tzlocal
 
-import cmk.ccc.plugin_registry
+import cmk.ccc.regex
 import cmk.utils.log
-import cmk.utils.paths
-import cmk.utils.regex
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostAddress as HostAddressType
+from cmk.ccc.regex import RegexFutureWarning
 from cmk.ccc.site import SiteId
 from cmk.ccc.user import UserId
 from cmk.ccc.version import Version
-from cmk.crypto import certificate, keys
-from cmk.crypto.hash import HashAlgorithm
-from cmk.gui import forms, site_config, user_sites, utils
+from cmk.crypto import keys
+from cmk.crypto.symmetric import DecryptionError
+from cmk.gui import forms, site_config, sites, user_sites
 from cmk.gui.config import active_config
 from cmk.gui.exceptions import MKUserError
 from cmk.gui.htmllib.foldable_container import foldable_container
-from cmk.gui.htmllib.generator import HTMLWriter
-from cmk.gui.htmllib.html import html
+from cmk.gui.htmllib.generator import ClickAction, HTMLWriter, TSFunctionCall
+from cmk.gui.htmllib.html import DropHandler, html
 from cmk.gui.htmllib.tag_rendering import HTMLTagAttributes
 from cmk.gui.http import request, UploadedFile
 from cmk.gui.i18n import _
+from cmk.gui.icons import all_available_icon_emblems, all_available_icons
 from cmk.gui.logged_in import user
 from cmk.gui.theme.current_theme import theme
-from cmk.gui.type_defs import (
-    _Icon,
-    ChoiceGroup,
-    ChoiceId,
-    Choices,
-    ChoiceText,
-    GroupedChoices,
-    Icon,
-)
-from cmk.gui.utils import escaping
-from cmk.gui.utils.autocompleter_config import AutocompleterConfig, ContextAutocompleterConfig
+from cmk.gui.type_defs import ChoiceGroup, GroupedChoices
 from cmk.gui.utils.encrypter import Encrypter
-from cmk.gui.utils.html import HTML
+from cmk.gui.utils.images import CMKImage, ImageType
 from cmk.gui.utils.labels import (
     encode_labels_for_http,
     get_labels_from_config,
@@ -103,16 +89,27 @@ from cmk.gui.utils.labels import (
     parse_label_groups_from_http_vars,
     parse_labels_value,
 )
+from cmk.gui.utils.misc import savefloat
 from cmk.gui.utils.output_funnel import output_funnel
 from cmk.gui.utils.popups import MethodAjax, MethodColorpicker
-from cmk.gui.utils.speaklater import LazyString
-from cmk.gui.utils.urls import makeuri, urlencode
 from cmk.gui.view_utils import render_labels
+from cmk.livestatus_client import LivestatusResponse
+from cmk.ruleset_matcher.labels import AndOrNotLiteral, LabelSources
 from cmk.utils import dateutils
-from cmk.utils.images import CMKImage, ImageType
-from cmk.utils.labels import AndOrNotLiteral, LabelSources
 from cmk.utils.render import SecondsRenderer
-from cmk.utils.urls import is_allowed_url
+from cmk.web.utils import escaping
+from cmk.web.utils.autocompleter_config import AutocompleterConfig, ContextAutocompleterConfig
+from cmk.web.utils.choices import Choice, ChoiceId, ChoiceText
+from cmk.web.utils.html import HTML
+from cmk.web.utils.icons import (
+    DynamicIcon,
+    DynamicIconName,
+    DynamicIconWithEmblem,
+    IconNames,
+    StaticIcon,
+)
+from cmk.web.utils.speaklater import LazyString
+from cmk.web.utils.urls import is_allowed_url, makeuri, urlencode
 
 seconds_per_day = 86400
 
@@ -121,47 +118,40 @@ class Sentinel:
     pass
 
 
-class RegexFutureWarning(FutureWarning): ...
-
-
 # Some arbitrary object for checking whether or not default_value was set
 DEF_VALUE = Sentinel()
-
-T = TypeVar("T")
 
 # A value which can be delayed.
 # NOTE: Due to the use of Union below, we can't have Callables as values.
 # NOTE: No caching, so it's different from e.g. Scheme's delay/force.
-Promise: TypeAlias = T | Callable[[], T]
+type Promise[T] = T | Callable[[], T]
 
 
 # NOTE: This helper function should be used everywhere instead of dispatching on
 # callable() all over the place, but there is currently a bug in mypy, which would
 # result in a return type of "object". :-/ https://github.com/python/mypy/issues/6751
-def force(p: Promise[T]) -> T:
+def force[T](p: Promise[T]) -> T:
     return p() if callable(p) else p
 
 
-ValueSpecValidateFunc = Callable[[T, str], None]
-ValueSpecDefault = Promise[Sentinel | T]
+type ValueSpecValidateFunc[T] = Callable[[T, str], None]
+type ValueSpecDefault[T] = Promise[Sentinel | T]
 ValueSpecText = str | HTML
 ValueSpecHelp = Promise[ValueSpecText]
 # TODO: redefine after https://github.com/python/mypy/pull/13516 is released
 JSONValue = Any
 
-C = TypeVar("C", bound="Comparable")
-
 
 # Look, mom, we finally have Haskell type classes! :-D Naive version requiring
 # only <, hopefully some similar class will make it into typing soon...
-class Comparable(Protocol):
+class Comparable[C: Comparable](Protocol):
     @abc.abstractmethod
     def __lt__(self: C, other: C) -> bool:
         pass
 
 
 # NOTE: Bounds are inclusive!
-class Bounds(Generic[C]):
+class Bounds[C: Comparable]:
     def __init__(self, lower: C | None, upper: C | None) -> None:
         super().__init__()
         self._lower = lower
@@ -206,7 +196,7 @@ class Bounds(Generic[C]):
         return value
 
 
-class ValueSpec(abc.ABC, Generic[T]):
+class ValueSpec[T](abc.ABC):
     """Abstract base class of all value declaration classes"""
 
     # TODO: Cleanup help argument redefined-builtin
@@ -214,7 +204,7 @@ class ValueSpec(abc.ABC, Generic[T]):
         self,
         title: str | None = None,
         label: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T] | None = None,
     ):
@@ -241,8 +231,8 @@ class ValueSpec(abc.ABC, Generic[T]):
         if self._help is None:
             return None
 
-        if isinstance(self._help, LazyString):
-            return str(self._help)
+        if isinstance(self._help, LazyString):  # type: ignore[unreachable]
+            return str(self._help)  # type: ignore[unreachable]
 
         if not isinstance(self._help, str):
             raise ValueError(self._help)
@@ -252,6 +242,7 @@ class ValueSpec(abc.ABC, Generic[T]):
         """Whether the valuespec is allowed to be left empty."""
         return True
 
+    @abc.abstractmethod
     def render_input(self, varprefix: str, value: T) -> None:
         """Create HTML-form elements that represent a given
         value and let the user edit that value
@@ -271,17 +262,14 @@ class ValueSpec(abc.ABC, Generic[T]):
     def canonical_value(self) -> T:
         """Create a canonical, minimal, default value that matches the datatype
         of the value specification and fulfills also data validation."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def default_value(self) -> T:
         """Return a default value for this variable
 
         This is optional and only used in the value editor for same cases where
         the default value is known."""
-        if callable(self._default_value):
-            value = self._default_value()
-        else:
-            value = self._default_value
+        value = self._default_value() if callable(self._default_value) else self._default_value
 
         if isinstance(value, Sentinel):
             return self.canonical_value()
@@ -302,15 +290,15 @@ class ValueSpec(abc.ABC, Generic[T]):
         Container-like ValueSpecs must recurse over their items, allow these to mask their
         values. Other ValueSpecs that don't have a need for masking sensitive information
         can simply return the input value."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def value_to_json(self, value: T) -> JSONValue:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def value_from_json(self, json_value: JSONValue) -> T:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     @abc.abstractmethod
     def from_html_vars(self, varprefix: str) -> T:
@@ -318,7 +306,7 @@ class ValueSpec(abc.ABC, Generic[T]):
 
         This function must also check the validity and may raise a MKUserError
         in case of invalid set variables."""
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def validate_value(self, value: T, varprefix: str) -> None:
         """Check if a given value is a valid structure for the current valuespec
@@ -345,15 +333,17 @@ class ValueSpec(abc.ABC, Generic[T]):
 
     # TODO: Better signature: def (value: object, varprefix: builtins.str) -> _VT
     # Remember: Parse, don't validate!
-    def validate_datatype(self, value: T, varprefix: str) -> None:
+    def validate_datatype(self, value: T, varprefix: str) -> None:  # noqa: ARG002
         """Check if a given value matches the datatype of described by this class."""
+        return
 
-    def _validate_value(self, value: T, varprefix: str) -> None:
+    def _validate_value(self, value: T, varprefix: str) -> None:  # noqa: ARG002
         """Override this method to implement custom validation functions for sub-valuespec types
 
         This function should assume that the data type is valid (either because
         it has been returned by from_html_vars() or because it has been checked
         with validate_datatype())."""
+        return
 
     # FIXME: The signature seem to be utter nonsense...
     def transform_value(self, value: T) -> T:
@@ -366,7 +356,7 @@ class ValueSpec(abc.ABC, Generic[T]):
 
 
 # TODO: T should be bound to JSONValue
-class FixedValue(ValueSpec[T]):
+class FixedValue[T](ValueSpec[T]):
     """A fixed non-editable value, e.g. to be used in 'Alternative'"""
 
     def __init__(
@@ -374,7 +364,7 @@ class FixedValue(ValueSpec[T]):
         value: T,
         totext: str | HTML | None = None,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T] | None = None,
     ):
@@ -382,12 +372,15 @@ class FixedValue(ValueSpec[T]):
         self._value = value
         self._totext = totext
 
+    @override
     def canonical_value(self) -> T:
         return self._value
 
+    @override
     def render_input(self, varprefix: str, value: T) -> None:
         html.span(self.value_to_html(value), class_="vs_fixed_value")
 
+    @override
     def value_to_html(self, value: T) -> ValueSpecText:
         if self._totext is not None:
             return self._totext
@@ -395,23 +388,29 @@ class FixedValue(ValueSpec[T]):
             return value
         return str(value)
 
+    @override
     def mask(self, value: T) -> T:
         return value
 
+    @override
     def value_to_json(self, value: T) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> T:
         return json_value
 
+    @override
     def from_html_vars(self, varprefix: str) -> T:
         return self._value
 
+    @override
     def validate_datatype(self, value: T, varprefix: str) -> None:
         if not self._value == value:
             raise MKUserError(
                 varprefix,
-                _("Invalid value, must be '%r' but is '%r'") % (self._value, value),
+                _("Invalid value, must be '%(expected)r' but is '%(actual)r'")
+                % {"expected": self._value, "actual": value},
             )
 
 
@@ -426,7 +425,7 @@ class Age(ValueSpec[int]):
         maxvalue: int | None = None,
         display: (Container[Literal["days", "hours", "minutes", "seconds"]] | None) = None,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[int] = DEF_VALUE,
         validate: ValueSpecValidateFunc[int] | None = None,
         cssclass: str | None = None,
@@ -444,9 +443,11 @@ class Age(ValueSpec[int]):
         self._display = display if display is not None else ["days", "hours", "minutes", "seconds"]
         self._cssclass = [] if cssclass is None else [cssclass]
 
+    @override
     def canonical_value(self) -> int:
         return self._bounds.lower(0)
 
+    @override
     def render_input(self, varprefix: str, value: int) -> None:
         days, rest = divmod(value, 60 * 60 * 24)
         hours, rest = divmod(rest, 60 * 60)
@@ -460,14 +461,14 @@ class Age(ValueSpec[int]):
         for uid, title, val, tkovr_fac in [
             ("days", _("days"), days, 24),
             ("hours", _("hours"), hours, 60),
-            ("minutes", _("mins"), minutes, 60),
+            ("minutes", _("min"), minutes, 60),
             ("seconds", _("secs"), seconds, 60),
         ]:
             if uid in self._display:
                 val += takeover
                 takeover = 0
                 html.text_input(
-                    varprefix + "_" + uid,
+                    varname=varprefix + "_" + uid,
                     default_value=str(val),
                     size=4,
                     cssclass="number",
@@ -481,6 +482,7 @@ class Age(ValueSpec[int]):
 
         html.close_div()
 
+    @override
     def from_html_vars(self, varprefix: str) -> int:
         # TODO: Validate for correct numbers!
         return (
@@ -490,30 +492,38 @@ class Age(ValueSpec[int]):
             + request.get_integer_input_mandatory(varprefix + "_seconds", 0)
         )
 
+    @override
     def mask(self, value: int) -> int:
         return value
 
+    @override
     def value_to_html(self, value: int) -> ValueSpecText:
         if value == 0:
             return _("no time")
         return SecondsRenderer.detailed_str(value)
 
+    @override
     def value_to_json(self, value: int) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> int:
         return json_value
 
+    @override
     def validate_datatype(self, value: int, varprefix: str) -> None:
         if not isinstance(value, int):
             raise MKUserError(
                 varprefix,
-                _("The value %r has type %s, but must be of type int") % (value, type_name(value)),
+                _("The value %(value)r has type %(type)s, but must be of type int")
+                % {"value": value, "type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: int, varprefix: str) -> None:
         self._bounds.validate_value(value, varprefix)
 
+    @override
     def transform_value(self, value: int) -> int:
         return self._bounds.transform_value(value)
 
@@ -531,7 +541,7 @@ class TimeSpan(ValueSpec[float]):
             Container[Literal["days", "hours", "minutes", "seconds", "milliseconds"]] | None
         ) = None,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[float] = DEF_VALUE,
         validate: ValueSpecValidateFunc[float] | None = None,
         cssclass: str | None = None,
@@ -553,9 +563,11 @@ class TimeSpan(ValueSpec[float]):
         )
         self._cssclass = [] if cssclass is None else [cssclass]
 
+    @override
     def canonical_value(self) -> float:
         return self._bounds.lower(0)
 
+    @override
     def render_input(self, varprefix: str, value: float) -> None:
         days, rest = divmod(value, 60 * 60 * 24)
         hours, rest = divmod(rest, 60 * 60)
@@ -570,7 +582,7 @@ class TimeSpan(ValueSpec[float]):
         for uid, title, val, tkovr_fac in [
             ("days", _("days"), int(days), 24),
             ("hours", _("hours"), int(hours), 60),
-            ("minutes", _("mins"), int(minutes), 60),
+            ("minutes", _("min"), int(minutes), 60),
             ("seconds", _("s"), int(seconds_whole), 1),
             ("milliseconds", _("ms"), seconds_frac * 1000, 0.001),
         ]:
@@ -578,7 +590,7 @@ class TimeSpan(ValueSpec[float]):
                 val += takeover
                 takeover = 0
                 html.text_input(
-                    varprefix + "_" + uid,
+                    varname=varprefix + "_" + uid,
                     default_value=str(round(val)),
                     size=4,
                     cssclass="number",
@@ -592,6 +604,7 @@ class TimeSpan(ValueSpec[float]):
 
         html.close_div()
 
+    @override
     def from_html_vars(self, varprefix: str) -> float:
         # TODO: Validate for correct numbers!
         return (
@@ -602,9 +615,11 @@ class TimeSpan(ValueSpec[float]):
             + request.get_integer_input_mandatory(varprefix + "_milliseconds", 0) / 1000.0
         )
 
+    @override
     def mask(self, value: float) -> float:
         return value
 
+    @override
     def value_to_html(self, value: float) -> ValueSpecText:
         if value == 0:
             return _("no time (zero)")
@@ -613,23 +628,28 @@ class TimeSpan(ValueSpec[float]):
             f" {round(frac * 1000)} ms" if frac else ""
         )
 
+    @override
     def value_to_json(self, value: float) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> float:
         return json_value
 
+    @override
     def validate_datatype(self, value: float, varprefix: str) -> None:
         if not isinstance(value, float):
             raise MKUserError(
                 varprefix,
-                _("The value %r has type %s, but must be of type float")
-                % (value, type_name(value)),
+                _("The value %(value)r has type %(type)s, but must be of type float")
+                % {"value": value, "type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: float, varprefix: str) -> None:
         self._bounds.validate_value(value, varprefix)
 
+    @override
     def transform_value(self, value: float) -> float:
         return self._bounds.transform_value(value)
 
@@ -656,7 +676,7 @@ class NumericRenderer:
 
     def text_input(self, varprefix: str, text: str) -> None:
         html.text_input(
-            varprefix,
+            varname=varprefix,
             default_value=text,
             cssclass="number",
             size=self._size,
@@ -690,7 +710,7 @@ class Integer(ValueSpec[int]):
         align: Literal["left", "right"] = "left",
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[int] = DEF_VALUE,
         validate: ValueSpecValidateFunc[int] | None = None,
     ):
@@ -711,9 +731,11 @@ class Integer(ValueSpec[int]):
         )
         self._display_format = display_format
 
+    @override
     def canonical_value(self) -> int:
         return self._bounds.lower(0)
 
+    @override
     def render_input(self, varprefix: str, value: int | None) -> None:
         # This is needed for displaying the "empty field" when using Integer valuespecs in
         # ListOfStrings()
@@ -727,30 +749,37 @@ class Integer(ValueSpec[int]):
     def _render_value(self, value: int) -> str:
         return self._display_format % value
 
+    @override
     def from_html_vars(self, varprefix: str) -> int:
         return request.get_integer_input_mandatory(varprefix)
 
+    @override
     def mask(self, value: int) -> int:
         return value
 
+    @override
     def value_to_html(self, value: int) -> ValueSpecText:
         return self._renderer.format_text(self._render_value(value))
 
+    @override
     def value_to_json(self, value: int) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> int:
         return int(json_value)
 
+    @override
     def validate_datatype(self, value: int, varprefix: str) -> None:
-        if isinstance(value, numbers.Integral):
-            return
+        if isinstance(value, numbers.Integral):  # type: ignore[unreachable]
+            return  # type: ignore[unreachable]
         raise MKUserError(
             varprefix,
-            _("The value %r has the wrong type %s, but must be of type int")
-            % (value, type_name(value)),
+            _("The value %(value)r has the wrong type %(type)s, but must be of type int")
+            % {"value": value, "type": type_name(value)},
         )
 
+    @override
     def _validate_value(self, value: int, varprefix: str) -> None:
         self._bounds.validate_value(value, varprefix)
 
@@ -768,6 +797,7 @@ class Filesize(Integer):
                 return exp, int(value / count)  # fixed: true-division
         raise ValueError("Invalid value: %r" % value)
 
+    @override
     def render_input(self, varprefix: str, value: int | None) -> None:
         # The value type is only Optional to be compatible with the base class
         if value is None:
@@ -775,22 +805,26 @@ class Filesize(Integer):
         exp, count = self.get_exponent(value)
         self._renderer.text_input(varprefix + "_size", str(count))
         html.nbsp()
-        choices: Choices = [(str(nr), name) for (nr, name) in enumerate(self._names)]
+        choices: list[Choice] = [(str(nr), name) for (nr, name) in enumerate(self._names)]
         html.dropdown(varprefix + "_unit", choices, deflt=str(exp))
 
+    @override
     def from_html_vars(self, varprefix: str) -> int:
         return int(
             request.get_float_input_mandatory(varprefix + "_size")
             * (1024 ** request.get_integer_input_mandatory(varprefix + "_unit"))
         )
 
+    @override
     def value_to_html(self, value: int) -> ValueSpecText:
         exp, count = self.get_exponent(value)
         return f"{count} {self._names[exp]}"
 
+    @override
     def value_to_json(self, value: int) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> int:
         return json_value
 
@@ -827,7 +861,7 @@ class LegacyDataSize(Integer):
         units: Sequence[LegacyBinaryUnit] | None = None,
         label: str | None = None,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[int] = DEF_VALUE,
         validate: ValueSpecValidateFunc[int] | None = None,
     ):
@@ -870,6 +904,7 @@ class LegacyDataSize(Integer):
         # but quite different in rendering / UX currently.
         return (u := sorted_units[-1]), f"{value / u.value!r}"
 
+    @override
     def render_input(self, varprefix: str, value: int | None) -> None:
         # This is utterly inconsistent with what TimeSpan does :-(
 
@@ -879,22 +914,26 @@ class LegacyDataSize(Integer):
         selected_unit, scaled_value = self._scale_value(value)
         self._renderer.text_input(varprefix + "_size", scaled_value)
         html.nbsp()
-        choices: Choices = [(str(unit.value), unit.name) for unit in self._units]
+        choices: list[Choice] = [(str(unit.value), unit.name) for unit in self._units]
         html.dropdown(varprefix + "_unit", choices, deflt=str(selected_unit.value))
 
+    @override
     def from_html_vars(self, varprefix: str) -> int:
         return int(
             request.get_float_input_mandatory(varprefix + "_size")
             * (request.get_integer_input_mandatory(varprefix + "_unit"))
         )
 
+    @override
     def value_to_html(self, value: int) -> ValueSpecText:
         selected_unit, scaled_value = self._scale_value(value)
         return f"{scaled_value} {selected_unit.name}"
 
+    @override
     def value_to_json(self, value: int) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> int:
         return json_value
 
@@ -904,6 +943,7 @@ class TextInput(ValueSpec[str]):
 
     def __init__(
         self,
+        *,
         label: str | None = None,
         size: int | Literal["max"] = 25,
         try_max_width: bool = False,
@@ -917,12 +957,11 @@ class TextInput(ValueSpec[str]):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         placeholder: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -953,22 +992,24 @@ class TextInput(ValueSpec[str]):
         )
         self._minlen = minlen
         self._maxlen = maxlen
-        self._oninput = oninput
         self._placeholder = placeholder
         self._autocomplete = autocomplete
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def canonical_value(self) -> str:
         return ""
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if self._label:
             html.span(self._label, class_="vs_floating_text")
 
         html.text_input(
-            varprefix,
+            varname=varprefix,
             default_value="%s" % value if value is not None else "",
             size=self._get_size(),
             try_max_width=self._try_max_width,
@@ -976,7 +1017,6 @@ class TextInput(ValueSpec[str]):
             cssclass=self._cssclass,
             type_="text",
             autocomplete=self._autocomplete,
-            oninput=self._oninput if self._oninput else None,
             placeholder=self._placeholder,
         )
 
@@ -992,34 +1032,40 @@ class TextInput(ValueSpec[str]):
             return placeholder_size
         return self._size
 
+    @override
     def mask(self, value: str) -> str:
         return value
 
+    @override
     def value_to_html(self, value: str) -> ValueSpecText:
         if not value:
             return self._empty_text
         return value
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         value = request.get_str_input_mandatory(varprefix, "")
         if self._strip and value:
             value = value.strip()
         return value
 
+    @override
     def validate_datatype(self, value: str, varprefix: str) -> None:
         if not isinstance(value, str):
             raise MKUserError(
                 varprefix,
-                _("The value must be of type str, but it has type %s") % type_name(value),
+                _("The value must be of type str, but it has type %(type)s")
+                % {"type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         if self._forbidden_chars:
             for c in self._forbidden_chars:
                 if c in value:
                     raise MKUserError(
                         varprefix,
-                        _("The character <tt>%s</tt> is not allowed here.") % c,
+                        _("The character <tt>%(c)s</tt> is not allowed here.") % {"c": c},
                     )
 
         if not self._allow_empty and (value == "" or (self._strip and value.strip() == "")):
@@ -1027,24 +1073,26 @@ class TextInput(ValueSpec[str]):
                 varprefix,
                 self._empty_text or _("An empty value is not allowed here."),
             )
-        if value and self._regex:
-            if not self._regex.match(value):
-                raise MKUserError(varprefix, self._regex_error)
+        if value and self._regex and not self._regex.match(value):
+            raise MKUserError(varprefix, self._regex_error)
 
         if self._minlen is not None and len(value) < self._minlen:
             raise MKUserError(
                 varprefix,
-                _("You need to provide at least %d characters.") % self._minlen,
+                _("You need to provide at least %(minlen)d characters.") % {"minlen": self._minlen},
             )
         if self._maxlen is not None and len(value) > self._maxlen:
             raise MKUserError(
                 varprefix,
-                _("You must not provide more than %d characters.") % self._maxlen,
+                _("You must not provide more than %(maxlen)d characters.")
+                % {"maxlen": self._maxlen},
             )
 
+    @override
     def value_to_json(self, value: str) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> str:
         return json_value
 
@@ -1056,17 +1104,20 @@ TextUnicode = TextInput  # alias added in 2.1.0 for compatibility
 class UUID(TextInput):
     """Documentation for UUID"""
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         value = request.get_str_input_mandatory(varprefix, "")
         if not value:
             value = str(uuid.uuid4())
         return value
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         html.hidden_field(varprefix, value, add_var=True)
 
 
 def ID(
+    *,
     label: str | None = None,
     size: int | Literal["max"] = 25,
     try_max_width: bool = False,
@@ -1078,12 +1129,11 @@ def ID(
     forbidden_chars: str = "",
     minlen: int | None = None,
     maxlen: int | None = None,
-    oninput: str | None = None,
     autocomplete: str | None = None,
     placeholder: str | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     validate: ValueSpecValidateFunc[str] | None = None,
 ) -> TextInput:
@@ -1102,11 +1152,10 @@ def ID(
         empty_text=empty_text,
         read_only=read_only,
         forbidden_chars=forbidden_chars,
-        regex=cmk.utils.regex.regex(cmk.utils.regex.REGEX_ID, re.ASCII),
+        regex=cmk.ccc.regex.regex(cmk.ccc.regex.REGEX_ID, re.ASCII),
         regex_error=regex_requirement_message,
         minlen=minlen,
         maxlen=maxlen,
-        oninput=oninput,
         autocomplete=autocomplete,
         placeholder=placeholder,
         title=title,
@@ -1117,6 +1166,7 @@ def ID(
 
 
 def UserID(
+    *,
     label: str | None = None,
     size: int | Literal["max"] = 25,
     try_max_width: bool = False,
@@ -1128,12 +1178,11 @@ def UserID(
     forbidden_chars: str = "",
     minlen: int | None = None,
     maxlen: int | None = None,
-    oninput: str | None = None,
     autocomplete: str | None = None,
     placeholder: str | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
 ) -> TextInput:
     """Internal ID as used in many places (for contact names, group name, an so on)"""
@@ -1164,7 +1213,6 @@ def UserID(
         forbidden_chars=forbidden_chars,
         minlen=minlen,
         maxlen=maxlen,
-        oninput=oninput,
         autocomplete=autocomplete,
         placeholder=placeholder,
         title=title,
@@ -1182,6 +1230,7 @@ class RegExp(TextInput):
 
     def __init__(
         self,
+        *,
         mode: Literal["infix", "prefix", "complete"],
         case_sensitive: bool = True,
         mingroups: int = 0,
@@ -1190,7 +1239,7 @@ class RegExp(TextInput):
         label: str | None = None,
         size: int | Literal["max"] = 25,
         try_max_width: bool = False,
-        cssclass: str = "text",
+        cssclass: str = "text",  # noqa: ARG002
         strip: bool = True,
         allow_empty: bool = True,
         empty_text: str = "",
@@ -1200,12 +1249,11 @@ class RegExp(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         placeholder: str | None = None,
         # From ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -1223,7 +1271,6 @@ class RegExp(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             title=title,
             help=help,
@@ -1237,6 +1284,7 @@ class RegExp(TextInput):
         self._mingroups = mingroups
         self._maxgroups = maxgroups
 
+    @override
     def help(self) -> str | HTML | None:
         help_text: list[str | HTML] = []
 
@@ -1280,7 +1328,7 @@ class RegExp(TextInput):
             help_text.append(_("The match is case insensitive."))
 
         help_text.append(
-            _("Read more about [regexes|regular expression matching in Checkmk] in our user guide.")
+            _("Read more about [regexes|regular expression matching in Checkmk] in our User Guide.")
         )
 
         return " ".join("%s" % h for h in help_text)
@@ -1298,6 +1346,7 @@ class RegExp(TextInput):
 
         return " ".join(classes)
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         super()._validate_value(value, varprefix)
 
@@ -1311,25 +1360,25 @@ class RegExp(TextInput):
             compiled = re.compile(value)
 
         except re.error as e:
-            raise MKUserError(varprefix, _("Invalid regular expression: %s") % e)
+            raise MKUserError(varprefix, _("Invalid regular expression: %(e)s") % {"e": e})
 
         if compiled.groups < self._mingroups:
             raise MKUserError(
                 varprefix,
                 _(
-                    "Your regular expression containes <b>%d</b> groups. "
-                    "You need at least <b>%d</b> groups."
+                    "Your regular expression containes <b>%(groups)d</b> groups. "
+                    "You need at least <b>%(mingroups)d</b> groups."
                 )
-                % (compiled.groups, self._mingroups),
+                % {"groups": compiled.groups, "mingroups": self._mingroups},
             )
         if self._maxgroups is not None and compiled.groups > self._maxgroups:
             raise MKUserError(
                 varprefix,
                 _(
-                    "Your regular expression containes <b>%d</b> groups. "
-                    "It must have at most <b>%d</b> groups."
+                    "Your regular expression containes <b>%(groups)d</b> groups. "
+                    "It must have at most <b>%(maxgroups)d</b> groups."
                 )
-                % (compiled.groups, self._maxgroups),
+                % {"groups": compiled.groups, "maxgroups": self._maxgroups},
             )
 
 
@@ -1339,6 +1388,7 @@ RegExpUnicode = RegExp  # alias added in 2.1.0 for compatibility
 class EmailAddress(TextInput):
     def __init__(
         self,
+        *,
         make_clickable: bool = False,
         # TextInput
         label: str | None = None,
@@ -1353,11 +1403,10 @@ class EmailAddress(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         # From ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -1405,7 +1454,6 @@ class EmailAddress(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             title=title,
             help=help,
@@ -1414,6 +1462,7 @@ class EmailAddress(TextInput):
         )
         self._make_clickable = make_clickable
 
+    @override
     def value_to_html(self, value: str) -> ValueSpecText:
         if not value:
             return super().value_to_html(value)
@@ -1429,7 +1478,7 @@ def IPNetwork(
     size: int | Literal["max"] = 34,
     # From ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
 ) -> TextInput:
     """Same as IPv4Network, but allowing both IPv4 and IPv6"""
@@ -1450,13 +1499,14 @@ def IPNetwork(
             ) is not None:
                 raise MKUserError(
                     varprefix,
-                    _("Invalid host or network address. IPv4: %s, IPv6: %s") % (e4, e6),
+                    _("Invalid host or network address. IPv4: %(e4)s, IPv6: %(e6)s")
+                    % {"e4": e4, "e6": e6},
                 )
         elif issubclass(ip_class, ipaddress.IPv4Network):
             if (e4 := _try(ipaddress.IPv4Network, value)) is not None:
-                raise MKUserError(varprefix, _("Invalid IPv4 address: %s") % e4)
+                raise MKUserError(varprefix, _("Invalid IPv4 address: %(e4)s") % {"e4": e4})
         elif (e6 := _try(ipaddress.IPv6Network, value)) is not None:
-            raise MKUserError(varprefix, _("Invalid IPv6 address: %s") % e6)
+            raise MKUserError(varprefix, _("Invalid IPv6 address: %(e6)s") % {"e6": e6})
 
     return TextInput(
         validate=_validate_value,
@@ -1468,7 +1518,7 @@ def IPNetwork(
     )
 
 
-def IPv4Network(title: str | None = None, help: ValueSpecHelp | None = None) -> TextInput:
+def IPv4Network(title: str | None = None, help: ValueSpecHelp | None = None) -> TextInput:  # noqa: A002
     """Network as used in routing configuration, such as '10.0.0.0/8' or '192.168.56.1'"""
     return IPNetwork(ip_class=ipaddress.IPv4Network, size=18, title=title, help=help)
 
@@ -1477,7 +1527,7 @@ def IPAddress(
     ip_class: type[ipaddress.IPv4Address] | type[ipaddress.IPv6Address] | None = None,
     size: int | Literal["max"] = 34,
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     allow_empty: bool = True,
 ) -> TextInput:
@@ -1499,13 +1549,14 @@ def IPAddress(
             ) is not None:
                 raise MKUserError(
                     varprefix,
-                    _("Invalid host or IP address. IPv4: %s, IPv6: %s") % (e4, e6),
+                    _("Invalid host or IP address. IPv4: %(e4)s, IPv6: %(e6)s")
+                    % {"e4": e4, "e6": e6},
                 )
         elif issubclass(ip_class, ipaddress.IPv4Address):
             if (e4 := _try(ipaddress.IPv4Address, value)) is not None:
-                raise MKUserError(varprefix, _("Invalid IPv4 address: %s") % e4)
+                raise MKUserError(varprefix, _("Invalid IPv4 address: %(e4)s") % {"e4": e4})
         elif (e6 := _try(ipaddress.IPv6Address, value)) is not None:
-            raise MKUserError(varprefix, _("Invalid IPv6 address: %s") % e6)
+            raise MKUserError(varprefix, _("Invalid IPv6 address: %(e6)s") % {"e6": e6})
 
     return TextInput(
         validate=_validate_value,
@@ -1519,7 +1570,7 @@ def IPAddress(
 
 def IPv4Address(
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
 ) -> TextInput:
     return IPAddress(
@@ -1553,7 +1604,7 @@ def Hostname(
     allow_empty: bool = False,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     size: int = 38,
 ) -> TextInput:
@@ -1573,6 +1624,7 @@ class HostAddress(TextInput):
 
     def __init__(
         self,
+        *,
         allow_host_name: bool = True,
         allow_ipv4_address: bool = True,
         allow_ipv6_address: bool = True,
@@ -1590,11 +1642,10 @@ class HostAddress(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -1612,7 +1663,6 @@ class HostAddress(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             title=title,
             help=help,
@@ -1623,6 +1673,7 @@ class HostAddress(TextInput):
         self._allow_ipv4_address = allow_ipv4_address
         self._allow_ipv6_address = allow_ipv6_address
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         if value and self._allow_host_name and self._is_valid_host_name(value):
             return
@@ -1638,8 +1689,8 @@ class HostAddress(TextInput):
 
         raise MKUserError(
             varprefix,
-            _("Invalid host address. You need to specify the address either as %s.")
-            % ", ".join(self._allowed_type_names()),
+            _("Invalid host address. You need to specify the address either as %(address_types)s.")
+            % {"address_types": ", ".join(self._allowed_type_names())},
         )
 
     def _is_valid_host_name(self, hostname: str) -> bool:
@@ -1679,7 +1730,7 @@ class HostAddress(TextInput):
     def _is_valid_ipv6_address(self, address: str) -> bool:
         # http://stackoverflow.com/questions/319279/how-to-validate-ip-address-in-python/4017219#4017219
         try:
-            address = address.split("%")[0]
+            address = address.split("%", maxsplit=1)[0]
             socket.inet_pton(socket.AF_INET6, address)
         except OSError:  # not a valid address
             return False
@@ -1705,7 +1756,7 @@ def AbsoluteDirname(
     size: int | Literal["max"] = 25,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     validate: ValueSpecValidateFunc[str] | None = None,
 ) -> TextInput:
@@ -1724,6 +1775,7 @@ def AbsoluteDirname(
 class Url(TextInput):
     def __init__(
         self,
+        *,
         default_scheme: str,
         allowed_schemes: Collection[str],
         show_as_link: bool = False,
@@ -1742,12 +1794,11 @@ class Url(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         placeholder: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -1765,7 +1816,6 @@ class Url(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             placeholder=placeholder,
             title=title,
@@ -1778,6 +1828,7 @@ class Url(TextInput):
         self._show_as_link = show_as_link
         self._link_target = target
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         if value is None:
             raise TypeError(value)
@@ -1793,27 +1844,27 @@ class Url(TextInput):
         if parts.scheme not in self._allowed_schemes:
             raise MKUserError(
                 varprefix,
-                _("Invalid URL scheme. Must be one of: %s") % ", ".join(self._allowed_schemes),
+                _("Invalid URL scheme. Must be one of: %(schemes)s")
+                % {"schemes": ", ".join(self._allowed_schemes)},
             )
         if not is_allowed_url(value, cross_domain=True, schemes=self._allowed_schemes):
             raise MKUserError(varprefix, _("Invalid URL given"))
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         value = super().from_html_vars(varprefix)
         if value and "://" not in value:
             value = self._default_scheme + "://" + value
         return value
 
+    @override
     def value_to_html(self, value: str) -> ValueSpecText:
         if not any(value.startswith(scheme + "://") for scheme in self._allowed_schemes):
             value = self._default_scheme + "://" + value
 
         try:
             parts = urllib.parse.urlparse(value)
-            if parts.path in ["", "/"]:
-                text = parts.netloc
-            else:
-                text = parts.netloc + parts.path
+            text = parts.netloc if parts.path in ["", "/"] else parts.netloc + parts.path
         except Exception:
             text = value[7:]
 
@@ -1838,7 +1889,7 @@ def HTTPUrl(
     size: int | Literal["max"] = 80,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     validate: ValueSpecValidateFunc[str] | None = None,
 ) -> Url:
@@ -1868,7 +1919,7 @@ def HTTPSUrl(
     size: int | Literal["max"] = 80,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     validate: ValueSpecValidateFunc[str] | None = None,
 ) -> Url:
@@ -1889,11 +1940,14 @@ def HTTPSUrl(
 
 
 class CheckmkVersionInput(TextInput):
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         try:
             Version.from_str(value)
         except ValueError:
-            raise MKUserError(varprefix, _("%s is not a valid version number.") % value)
+            raise MKUserError(
+                varprefix, _("%(value)s is not a valid version number.") % {"value": value}
+            )
 
         super()._validate_value(value, varprefix)
 
@@ -1901,6 +1955,7 @@ class CheckmkVersionInput(TextInput):
 class TextAreaUnicode(TextInput):
     def __init__(
         self,
+        *,
         cols: int = 60,
         rows: int | Literal["auto"] = 20,
         minrows: int = 0,
@@ -1919,11 +1974,10 @@ class TextAreaUnicode(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -1941,7 +1995,6 @@ class TextAreaUnicode(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             title=title,
             help=help,
@@ -1954,22 +2007,18 @@ class TextAreaUnicode(TextInput):
         self._minrows = minrows  # Minimum number of initial rows when "auto"
         self._monospaced = monospaced  # select TT font
 
+    @override
     def value_to_html(self, value: str) -> ValueSpecText:
         if self._monospaced:
             return HTMLWriter.render_pre(value, class_="ve_textarea")
         return value.replace("\n", "<br>")
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if value is None:
             value = ""  # should never happen, but avoids exception for invalid input
         if self._rows == "auto":
-            func = "cmk.valuespecs.textarea_resize(this);"
-            attrs = {
-                "onkeyup": func,
-                "onmousedown": func,
-                "onmouseup": func,
-                "onmouseout": func,
-            }
+            attrs = TSFunctionCall(function_name="valuespec_textarea_autoresize").data_attributes()
             if request.has_var(varprefix):
                 rows = len(self.from_html_vars(varprefix).splitlines())
             else:
@@ -1992,6 +2041,7 @@ class TextAreaUnicode(TextInput):
         )
 
     # Overridden because we do not want to strip() here and remove '\r'
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         text = request.get_str_input_mandatory(varprefix, "").replace("\r", "")
         if text and not text.endswith("\n"):
@@ -2007,7 +2057,8 @@ class Filename(TextInput):
     # TODO: Cleanup default / default_value?
     def __init__(
         self,
-        default: str = "/tmp/foo",  # nosec B108 # BNS:13b2c8
+        *,
+        default: str = "/tmp/foo",  # noqa: S108
         trans_func: Callable[[str], str] | None = None,
         # TextInput
         label: str | None = None,
@@ -2023,11 +2074,10 @@ class Filename(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ):
@@ -2045,7 +2095,6 @@ class Filename(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             title=title,
             help=help,
@@ -2055,9 +2104,11 @@ class Filename(TextInput):
         self._default_path = default
         self._trans_func = trans_func
 
+    @override
     def canonical_value(self) -> str:
         return self._default_path
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         # The transformation function only changes the value for validation. This is
         # usually a function which is later also used within the code which uses
@@ -2066,24 +2117,25 @@ class Filename(TextInput):
             value = self._trans_func(value)
 
         if len(value) == 0:
-            raise MKUserError(varprefix, _("Please enter a filename."))
+            raise MKUserError(varprefix, _("Please enter a file name."))
 
         if value[0] != "/":
             raise MKUserError(
                 varprefix,
                 _(
-                    "Sorry, only absolute filenames are allowed. "
-                    "Your filename must begin with a slash."
+                    "Sorry, only absolute file names are allowed. "
+                    "Your file name must begin with a slash."
                 ),
             )
         if value[-1] == "/":
-            raise MKUserError(varprefix, _("Your filename must not end with a slash."))
+            raise MKUserError(varprefix, _("Your file name must not end with a slash."))
 
         directory = Path(value).parent
         if not directory.is_dir():
             raise MKUserError(
                 varprefix,
-                _("The directory %s does not exist or is not a directory.") % directory,
+                _("The directory %(directory)s does not exist or is not a directory.")
+                % {"directory": directory},
             )
 
         # Write permissions to the file cannot be checked here since we run with Apache
@@ -2106,7 +2158,7 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
         split_separators: str = ";",
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[Sequence[str]] = DEF_VALUE,
         validate: ValueSpecValidateFunc[Sequence[str]] | None = None,
     ):
@@ -2124,6 +2176,7 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
         self._split_on_paste = split_on_paste
         self._split_separators = split_separators
 
+    @override
     def help(self) -> str | HTML | None:
         help_texts = [
             super().help(),
@@ -2134,18 +2187,20 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
             help_texts.append(
                 _(
                     "You may paste a text from your clipboard which contains several "
-                    'parts separated by "%s" characters into the last input field. The text will '
+                    'parts separated by "%(separators)s" characters into the last input field. The text will '
                     "then be split by these separators and the single parts are added into dedicated "
                     "input fields."
                 )
-                % self._split_separators
+                % {"separators": self._split_separators}
             )
 
         return " ".join("%s" % t for t in help_texts if t)
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def render_input(self, varprefix: str, value: Sequence[str]) -> None:
         # Form already submitted?
         if request.has_var(varprefix + "_0"):
@@ -2179,18 +2234,20 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
             html.close_div()
         html.close_div()
         html.div("", style="clear:left;")
-        html.javascript(
-            "cmk.valuespecs.list_of_strings_init(%s, %s, %s);"
-            % (
-                json.dumps(varprefix),
-                json.dumps(self._split_on_paste),
-                json.dumps(self._split_separators),
-            )
+        html.call_ts_function(
+            function_name="list_of_strings_init",
+            arguments={
+                "varprefix": varprefix,
+                "split_on_paste": self._split_on_paste,
+                "split_separators": self._split_separators,
+            },
         )
 
+    @override
     def canonical_value(self) -> Sequence[str]:
         return []
 
+    @override
     def value_to_html(self, value: Sequence[str]) -> ValueSpecText:
         if not value:
             return self._empty_text
@@ -2203,6 +2260,7 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
             return HTMLWriter.render_table(HTML.empty().join(s))
         return HTML.without_escaping(", ").join(self._valuespec.value_to_html(v) for v in value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> Sequence[str]:
         list_prefix = varprefix + "_"
         return [
@@ -2210,56 +2268,61 @@ class ListOfStrings(ValueSpec[Sequence[str]]):
             for varname, value in request.itervars()
             if varname.startswith(list_prefix)
             and varname[len(list_prefix) :].isdigit()
-            and value is not None
             and value.strip()
         ]
 
+    @override
     def validate_datatype(self, value: Sequence[str], varprefix: str) -> None:
         if not isinstance(value, list):
             raise MKUserError(
                 varprefix,
-                _("Expected data type is list, but your type is %s.") % type_name(value),
+                _("Expected data type is list, but your type is %(type)s.")
+                % {"type": type_name(value)},
             )
         for nr, s in enumerate(value):
             self._valuespec.validate_datatype(s, varprefix + "_%d" % nr)
 
+    @override
     def _validate_value(self, value: Sequence[str], varprefix: str) -> None:
         if len(value) == 0 and not self._allow_empty:
-            if self._empty_text:
-                msg = self._empty_text
-            else:
-                msg = _("Please specify at least one value")
+            msg = self._empty_text or _("Please specify at least one value")
             raise MKUserError(varprefix + "_0", msg)
 
         if self._max_entries is not None and len(value) > self._max_entries:
             raise MKUserError(
                 varprefix + "_%d" % self._max_entries,
-                _("You can specify at most %d entries") % self._max_entries,
+                _("You can specify at most %(max_entries)d entries")
+                % {"max_entries": self._max_entries},
             )
 
         for nr, s in enumerate(value):
             self._valuespec.validate_value(s, varprefix + "_%d" % nr)
 
+    @override
     def has_show_more(self) -> bool:
         return self._valuespec.has_show_more()
 
+    @override
     def mask(self, value: Sequence[str]) -> Sequence[str]:
         return [self._valuespec.mask(e) for e in value]
 
+    @override
     def value_to_json(self, value: Sequence[str]) -> JSONValue:
         return [self._valuespec.value_to_json(e) for e in value]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> Sequence[str]:
         return [self._valuespec.value_from_json(e) for e in json_value]
 
+    @override
     def transform_value(self, value: Sequence[str]) -> Sequence[str]:
         return [self._valuespec.transform_value(v) for v in value]
 
 
 def NetworkPort(
     title: str | None = None,
-    size: int | None = None,
-    help: str | None = None,
+    size: int | None = None,  # noqa: ARG001
+    help: str | None = None,  # noqa: A002
     minvalue: int = 0,
     maxvalue: int = 65535,
     label: str | None = None,
@@ -2285,10 +2348,10 @@ def ListOfNetworkPorts(title: str | None, default_value: Sequence[int]) -> ListO
     )
 
 
-ListOfModel = Sequence[T]
+type ListOfModel[T] = Sequence[T]
 
 
-class ListOf(ValueSpec[ListOfModel[T]]):
+class ListOf[T](ValueSpec[ListOfModel[T]]):
     """Generic list-of-valuespec ValueSpec with Javascript-based add/delete/move"""
 
     class Style(Enum):
@@ -2297,24 +2360,25 @@ class ListOf(ValueSpec[ListOfModel[T]]):
 
     def __init__(
         self,
+        *,
         valuespec: ValueSpec[T],
         magic: str = "@!@",
         add_label: str | None = None,
         del_label: str | None = None,
         movable: bool = True,
         # https://github.com/python/cpython/issues/90015
-        style: "ListOf.Style | None" = None,
+        style: ListOf.Style | None = None,
         totext: str | None = None,
         text_if_empty: str | None = None,
         allow_empty: bool = True,
         empty_text: str | None = None,
         sort_by: int | None = None,
         first_element_vs: ValueSpec[T] | None = None,
-        add_icon: Icon | None = None,
+        add_icon: StaticIcon | None = None,
         ignore_complain: bool = False,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[ListOfModel[T]] = DEF_VALUE,
         validate: ValueSpecValidateFunc[ListOfModel[T]] | None = None,
     ):
@@ -2341,9 +2405,11 @@ class ListOf(ValueSpec[ListOfModel[T]]):
         self._add_icon = add_icon
         self._ignore_complain = ignore_complain
 
+    @override
     def help(self) -> str | HTML | None:
         return " ".join(str(t) for t in [super().help(), self._valuespec.help()] if t)
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
@@ -2353,6 +2419,7 @@ class ListOf(ValueSpec[ListOfModel[T]]):
     # of entry, while beginning with 1 (this makes visual
     # numbering in labels, etc. possible). The current number
     # of entries is stored in the hidden variable 'varprefix'
+    @override
     def render_input(self, varprefix: str, value: ListOfModel[T]) -> None:
         html.open_div(class_=["valuespec_listof", self._style.value])
 
@@ -2387,9 +2454,8 @@ class ListOf(ValueSpec[ListOfModel[T]]):
         html.close_div()
 
         if count:
-            html.javascript(
-                "cmk.valuespecs.listof_update_indices(%s)" % json.dumps(varprefix),
-                data_cmk_execute_after_replace="",
+            html.call_ts_function(
+                function_name="listof_update_indices", arguments={"varprefix": varprefix}
             )
 
     def _show_entries(self, varprefix: str, value: ListOfModel[T]) -> None:
@@ -2413,33 +2479,43 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             html.close_table()
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
     def _list_buttons(self, varprefix: str) -> None:
-        onclick: str = f"cmk.valuespecs.listof_add({json.dumps(varprefix)}, {json.dumps(self._magic)}, {json.dumps(self._style.value)})"
+        add = ClickAction(
+            action="valuespec_listof_add",
+            arguments={"varprefix": varprefix, "magic": self._magic, "style": self._style.value},
+        )
         if self._add_icon:
             html.open_a(
                 id_=varprefix + "_add",
                 class_=["vlof_add_button"],
-                href="javascript:void(0)",
-                onclick=onclick,
+                href="#",
                 target="",
+                **add.data_attributes(),
             )
-            html.icon(self._add_icon)
+            html.static_icon(self._add_icon)
             html.span(self._add_label)
             html.close_a()
         else:
             html.jsbutton(
                 varname=varprefix + "_add",
                 text=self._add_label,
-                onclick=onclick,
+                click_action=add,
             )
 
         if self._sort_by is not None:
             html.jsbutton(
                 varprefix + "_sort",
                 _("Sort"),
-                f"cmk.valuespecs.listof_sort({json.dumps(varprefix)}, {json.dumps(self._magic)}, {json.dumps(self._sort_by)})",
+                click_action=ClickAction(
+                    action="valuespec_listof_sort",
+                    arguments={
+                        "varprefix": varprefix,
+                        "magic": self._magic,
+                        "sort_by": str(self._sort_by),
+                    },
+                ),
             )
 
     def _show_reference_entry(self, varprefix: str, index: str, value: T) -> None:
@@ -2472,7 +2548,7 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             html.close_div()
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
     def _show_current_entries(self, varprefix: str, value: ListOfModel[T]) -> None:
         if self._style == ListOf.Style.REGULAR:
@@ -2497,7 +2573,7 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             html.close_div()
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
     def _show_entry(self, varprefix: str, index: str, value: T) -> None:
         entry_id = f"{varprefix}_entry_{index}"
@@ -2517,7 +2593,7 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             html.close_table()
 
         else:
-            raise NotImplementedError()
+            raise NotImplementedError
 
     def _show_entry_cell(self, varprefix: str, index: str, value: T) -> None:
         html.open_td(class_="vlof_buttons")
@@ -2532,10 +2608,11 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             class_=["orig_index"],
         )
         if self._movable:
-            html.element_dragger_js(
-                "tr",
-                drop_handler="cmk.valuespecs.listof_drop_handler",
-                handler_args={"cur_index": index, "varprefix": varprefix},
+            html.write_html(
+                html.render_element_dragger(
+                    "tr",
+                    DropHandler(name="listof_drop_handler", arguments={"varprefix": varprefix}),
+                )
             )
         self._del_button(varprefix, index)
         html.close_td()
@@ -2549,13 +2626,21 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             self._valuespec.render_input(varprefix + "_" + index, value)
         html.close_td()
 
-    def _del_button(self, vp: str, nr: str) -> None:
-        js = f"cmk.valuespecs.listof_delete({json.dumps(vp)}, {json.dumps(nr)})"
-        html.icon_button("#", self._del_label, "close", onclick=js, class_=["delete_button"])
+    def _del_button(self, vp: str, nr: str) -> None:  # noqa: ARG002
+        # The entry to delete is the one containing the button, also for entries added later
+        html.icon_button(
+            "#",
+            self._del_label,
+            StaticIcon(IconNames.close),
+            click_action=ClickAction(action="valuespec_listof_delete", arguments={"varprefix": vp}),
+            class_=["delete_button"],
+        )
 
+    @override
     def canonical_value(self) -> ListOfModel[T]:
         return []
 
+    @override
     def value_to_html(self, value: ListOfModel[T]) -> ValueSpecText:
         if self._totext:
             if "%d" in self._totext:
@@ -2583,6 +2668,7 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             n += 1
         return indexes
 
+    @override
     def from_html_vars(self, varprefix: str) -> ListOfModel[T]:
         indexes = self.get_indexes(varprefix)
         value = []
@@ -2592,30 +2678,39 @@ class ListOf(ValueSpec[ListOfModel[T]]):
             value.append(val)
         return value
 
+    @override
     def validate_datatype(self, value: ListOfModel[T], varprefix: str) -> None:
         if not isinstance(value, list):
-            raise MKUserError(varprefix, _("The type must be list, but is %s") % type_name(value))
+            raise MKUserError(
+                varprefix, _("The type must be list, but is %(type)s") % {"type": type_name(value)}
+            )
         for n, v in enumerate(value):
             self._valuespec.validate_datatype(v, varprefix + "_%d" % (n + 1))
 
+    @override
     def _validate_value(self, value: ListOfModel[T], varprefix: str) -> None:
         if not self._allow_empty and len(value) == 0:
             raise MKUserError(varprefix, self._empty_text)
         for n, v in enumerate(value):
             self._valuespec.validate_value(v, varprefix + "_%d" % (n + 1))
 
+    @override
     def has_show_more(self) -> bool:
         return self._valuespec.has_show_more()
 
+    @override
     def mask(self, value: ListOfModel[T]) -> ListOfModel[T]:
         return [self._valuespec.mask(e) for e in value]
 
+    @override
     def value_to_json(self, value: ListOfModel[T]) -> JSONValue:
         return [self._valuespec.value_to_json(e) for e in value]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> ListOfModel[T]:
         return [self._valuespec.value_from_json(e) for e in json_value]
 
+    @override
     def transform_value(self, value: ListOfModel[T]) -> ListOfModel[T]:
         return [self._valuespec.transform_value(v) for v in value]
 
@@ -2647,7 +2742,7 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
         del_label: str | None = None,
         delete_style: str = "default",
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[Mapping[str, Any]] = DEF_VALUE,
         validate: ValueSpecValidateFunc[Mapping[str, Any]] | None = None,
         allow_empty: bool = True,
@@ -2672,13 +2767,23 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
         self._delete_style = delete_style  # or "filter"
         self._allow_empty = allow_empty
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
     def del_button(self, varprefix: str, ident: str) -> None:
-        js = f"cmk.valuespecs.listofmultiple_del({json.dumps(varprefix)}, {json.dumps(ident)})"
-        html.icon_button("#", self._del_label, "close", onclick=js, class_=["delete_button"])
+        html.icon_button(
+            "#",
+            self._del_label,
+            StaticIcon(IconNames.close),
+            click_action=ClickAction(
+                action="valuespec_listofmultiple_delete",
+                arguments={"varprefix": varprefix, "ident": ident},
+            ),
+            class_=["delete_button"],
+        )
 
+    @override
     def render_input(self, varprefix: str, value: ListOfMultipleModel) -> None:
         # Beware: the 'value' is only the default value in case the form
         # has not yet been filled in. In the complain phase we must
@@ -2738,15 +2843,19 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
             style="width: %dex" % self._size if self._size is not None else None,
             class_=["vlof_filter"] if self._delete_style == "filter" else [],
         )
-        html.javascript("cmk.valuespecs.listofmultiple_init(%s);" % json.dumps(varprefix))
+        html.call_ts_function(
+            function_name="listofmultiple_init", arguments={"varprefix": varprefix}
+        )
         html.jsbutton(
             varprefix + "_add",
             self._add_label,
-            "cmk.valuespecs.listofmultiple_add(%s, %s, %s)"
-            % (
-                json.dumps(varprefix),  #
-                json.dumps(self._choice_page_name),
-                json.dumps(self._page_request_vars),
+            click_action=ClickAction(
+                action="valuespec_listofmultiple_add",
+                arguments={
+                    "varprefix": varprefix,
+                    "choice_page_name": self._choice_page_name,
+                    "page_request_vars": json.dumps(self._page_request_vars),
+                },
             ),
         )
 
@@ -2769,12 +2878,15 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
         self.del_button(varprefix, ident)
         html.close_td()
 
+    @override
     def canonical_value(self) -> ListOfMultipleModel:
         return {}
 
+    @override
     def mask(self, value: ListOfMultipleModel) -> ListOfMultipleModel:
         return {ident: self._choice_dict[ident].mask(val) for ident, val in value.items()}
 
+    @override
     def value_to_html(self, value: ListOfMultipleModel) -> ValueSpecText:
         table_content = HTML.empty()
         for ident, val in value.items():
@@ -2784,15 +2896,18 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
             )
         return HTMLWriter.render_table(table_content)
 
+    @override
     def value_to_json(self, value: ListOfMultipleModel) -> JSONValue:
         return {ident: self._choice_dict[ident].value_to_json(val) for ident, val in value.items()}
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> ListOfMultipleModel:
         return {
             ident: self._choice_dict[ident].value_from_json(val)
             for ident, val in json_value.items()
         }
 
+    @override
     def from_html_vars(self, varprefix: str) -> ListOfMultipleModel:
         value: dict[str, Any] = {}
         active = request.get_str_input_mandatory("%s_active" % varprefix, "").strip()
@@ -2804,12 +2919,16 @@ class ListOfMultiple(ValueSpec[ListOfMultipleModel]):
             value[ident] = vs.from_html_vars(varprefix + "_" + ident)
         return value
 
+    @override
     def validate_datatype(self, value: ListOfMultipleModel, varprefix: str) -> None:
         if not isinstance(value, dict):
-            raise MKUserError(varprefix, _("The type must be dict, but is %s") % type_name(value))
+            raise MKUserError(
+                varprefix, _("The type must be dict, but is %(type)s") % {"type": type_name(value)}
+            )
         for ident, val in value.items():
             self._choice_dict[ident].validate_datatype(val, varprefix + "_" + ident)
 
+    @override
     def _validate_value(self, value: ListOfMultipleModel, varprefix: str) -> None:
         if not self._allow_empty and not value:
             raise MKUserError(varprefix, _("You must specify at least one element."))
@@ -2834,7 +2953,7 @@ class Float(ValueSpec[float]):
         align: Literal["left", "right"] = "left",
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[float] = DEF_VALUE,
         validate: ValueSpecValidateFunc[float] | None = None,
     ):
@@ -2857,42 +2976,55 @@ class Float(ValueSpec[float]):
         self._decimal_separator = decimal_separator
         self._allow_int = allow_int
 
+    @override
     def canonical_value(self) -> float:
         return self._bounds.lower(0.0)
 
+    @override
     def render_input(self, varprefix: str, value: float) -> None:
         self._renderer.render_input(varprefix, self._render_value(value))
 
     def _render_value(self, value: float) -> str:
-        return self._display_format % utils.savefloat(value)
+        return self._display_format % savefloat(value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> float:
         return request.get_float_input_mandatory(varprefix)
 
+    @override
     def mask(self, value: float) -> float:
         return value
 
+    @override
     def value_to_html(self, value: float) -> ValueSpecText:
         txt = self._renderer.format_text(self._render_value(value))
         return txt.replace(".", self._decimal_separator)
 
+    @override
     def value_to_json(self, value: float) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> float:
         return json_value
 
+    @override
     def validate_datatype(self, value: float, varprefix: str) -> None:
         if isinstance(value, float):
             return
-        if isinstance(value, numbers.Integral) and self._allow_int:
+        if isinstance(value, numbers.Integral) and self._allow_int:  # type: ignore[unreachable]
             return
         raise MKUserError(
             varprefix,
-            _("The value %r has type %s, but must be of type float%s")
-            % (value, type_name(value), _(" or int") if self._allow_int else ""),
+            _("The value %(value)r has type %(type)s, but must be of type float%(int_suffix)s")
+            % {
+                "value": value,
+                "type": type_name(value),
+                "int_suffix": _(" or int") if self._allow_int else "",
+            },
         )
 
+    @override
     def _validate_value(self, value: float, varprefix: str) -> None:
         self._bounds.validate_value(value, varprefix)
 
@@ -2913,7 +3045,7 @@ class Percentage(Float):
         align: Literal["left", "right"] = "left",
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[float] = DEF_VALUE,
         validate: ValueSpecValidateFunc[float] | None = None,
     ):
@@ -2933,16 +3065,18 @@ class Percentage(Float):
             validate=validate,
         )
 
+    @override
     def value_to_html(self, value: float) -> ValueSpecText:
         return (self._display_format + "%%") % value
 
+    @override
     def validate_datatype(self, value: float, varprefix: str) -> None:
         if self._allow_int:
             if not isinstance(value, int | float):
                 raise MKUserError(
                     varprefix,
-                    _("The value %r has type %s, but must be either float or int")
-                    % (value, type_name(value)),
+                    _("The value %(value)r has type %(type)s, but must be either float or int")
+                    % {"value": value, "type": type_name(value)},
                 )
         else:
             super().validate_datatype(value, varprefix)
@@ -2954,10 +3088,12 @@ class Checkbox(ValueSpec[bool]):
         label: str | None = None,
         true_label: str | None = None,
         false_label: str | None = None,
-        onclick: str | None = None,
+        *,
+        # Click actions have to keep the default action (return true) to toggle the checkbox
+        click_action: ClickAction | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[bool] = DEF_VALUE,
         validate: ValueSpecValidateFunc[bool] | None = None,
     ):
@@ -2971,44 +3107,66 @@ class Checkbox(ValueSpec[bool]):
         self._label = label
         self._true_label = true_label if true_label is not None else _("on")
         self._false_label = false_label if false_label is not None else _("off")
-        self._onclick = onclick
+        self._click_action = click_action
 
+    @override
     def canonical_value(self) -> bool:
         return False
 
+    @override
     def render_input(self, varprefix: str, value: bool) -> None:
-        html.checkbox(varprefix, value, label=self._label, onclick=self._onclick)
+        html.checkbox(
+            varprefix,
+            value,
+            label=self._label,
+            **(self._click_action.data_attributes() if self._click_action else {}),
+        )
 
+    @override
     def mask(self, value: bool) -> bool:
         return value
 
+    @override
     def value_to_html(self, value: bool) -> ValueSpecText:
         return self._true_label if value else self._false_label
 
+    @override
     def value_to_json(self, value: bool) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> bool:
         return json_value
 
+    @override
     def from_html_vars(self, varprefix: str) -> bool:
         return bool(request.var(varprefix))
 
+    @override
     def validate_datatype(self, value: bool, varprefix: str) -> None:
         if not isinstance(value, bool):
             raise MKUserError(
                 varprefix,
-                _("The value %r has type %s, but must be of type bool") % (value, type_name(value)),
+                _("The value %(value)r has type %(type)s, but must be of type bool")
+                % {"value": value, "type": type_name(value)},
             )
 
 
-DropdownChoiceEntry = tuple[T, str]
+type DropdownChoiceEntry[T] = tuple[T, str]
 DropdownChoiceEntries = Sequence[DropdownChoiceEntry]
 DropdownChoices = Promise[DropdownChoiceEntries]
 DropdownInvalidChoice = Literal[None, "complain", "replace"]
 
 
-class DropdownChoice(ValueSpec[T | None]):
+def _cascading_change(varprefix: str, count: int) -> TSFunctionCall:
+    """Shows the sub valuespec of the selected choice"""
+    return TSFunctionCall(
+        function_name="valuespec_cascading_change",
+        arguments={"varprefix": varprefix, "count": count},
+    )
+
+
+class DropdownChoice[T](ValueSpec[T | None]):
     """A type-safe dropdown choice
 
     Parameters:
@@ -3022,9 +3180,10 @@ class DropdownChoice(ValueSpec[T | None]):
     # TODO: Cleanup redefined builtin sorted
     def __init__(
         self,
+        *,
         # DropdownChoice
         choices: DropdownChoices,
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         label: str | None = None,
         help_separator: str | None = None,
         prefix_values: bool = False,
@@ -3033,14 +3192,14 @@ class DropdownChoice(ValueSpec[T | None]):
         invalid_choice_title: str | None = None,
         invalid_choice_error: str | None = None,
         no_preselect_title: str | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         read_only: bool = False,
         encode_value: bool = True,
         html_attrs: HTMLTagAttributes | None = None,
         deprecated_choices: Sequence[Any] = (),
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T | None] | None = None,
         default: ValueSpecDefault[T] | None = None,  # CMK-12228
@@ -3066,12 +3225,14 @@ class DropdownChoice(ValueSpec[T | None]):
         self._invalid_choice_title = (
             invalid_choice_title
             if invalid_choice_title is not None
-            else _("Element %r does not exist anymore")
+            else _("Element %(value)r does not exist anymore")
         )
         self._invalid_choice_error = (
             invalid_choice_error
             if invalid_choice_error is not None
-            else _("The selected element %r is not longer available. Please select something else.")
+            else _(
+                "The selected element %(value)r is not longer available. Please select something else."
+            )
         )
         self._no_preselect_title = no_preselect_title
         self._on_change = on_change
@@ -3080,6 +3241,7 @@ class DropdownChoice(ValueSpec[T | None]):
         self._deprecated_choices = deprecated_choices
         self._html_attrs: HTMLTagAttributes = {} if html_attrs is None else html_attrs
 
+    @override
     def allow_empty(self) -> bool:
         return self._read_only or self._no_preselect_title is None
 
@@ -3088,12 +3250,14 @@ class DropdownChoice(ValueSpec[T | None]):
         pre = [] if self._no_preselect_title is None else [(None, self._no_preselect_title)]
         return pre + list(result)
 
+    @override
     def canonical_value(self) -> T | None:
         choices = self.choices()
         if len(choices) > 0:
             return choices[0][0]
         return None
 
+    @override
     def render_input(self, varprefix: str, value: T | None) -> None:
         if self._label:
             html.span(self._label, class_="vs_floating_text")
@@ -3136,15 +3300,17 @@ class DropdownChoice(ValueSpec[T | None]):
             self._options_for_html(options),
             deflt=self._option_for_html(defval),
             locked_choice=None,
-            onchange=self._on_change,
+            ts_function=self._on_change,
             ordered=self._sorted,
             label=None,
             class_=[],
             size=1,
+            multiple=False,
             read_only=self._read_only,
             **self._html_attrs,
         )
 
+    @override
     def validate_datatype(self, value: T | None, varprefix: str) -> None:
         if (
             any(isinstance(value, type(choice[0])) for choice in self.choices())
@@ -3153,16 +3319,22 @@ class DropdownChoice(ValueSpec[T | None]):
             return
         raise MKUserError(
             varprefix,
-            _("The value %r has type %s, but does not match any of the available choice types.")
-            % (value, type_name(value)),
+            _(
+                "The value %(value)r has type %(type)s, but does not match any of the available choice types."
+            )
+            % {"value": value, "type": type_name(value)},
         )
 
     def _get_invalid_choice_text(self, tmpl: str, value: object) -> str:
+        if "%(value)s" in tmpl or "%(value)r" in tmpl:
+            return tmpl % {"value": value}
         return tmpl % (value,) if "%s" in tmpl or "%r" in tmpl else tmpl
 
+    @override
     def mask(self, value: T | None) -> T | None:
         return value
 
+    @override
     def value_to_html(self, value: T | None) -> ValueSpecText:
         for val, title in self.choices():
             if value == val:
@@ -3171,12 +3343,15 @@ class DropdownChoice(ValueSpec[T | None]):
                 return title
         return self._get_invalid_choice_text(self._invalid_choice_title, value)
 
+    @override
     def value_to_json(self, value: T | None) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> T | None:
         return json_value
 
+    @override
     def from_html_vars(self, varprefix: str) -> T | None:
         choices = self.choices()
 
@@ -3207,13 +3382,14 @@ class DropdownChoice(ValueSpec[T | None]):
             )
         return value
 
-    def _options_for_html(self, orig_options: DropdownChoiceEntries) -> Choices:
+    def _options_for_html(self, orig_options: DropdownChoiceEntries) -> list[Choice]:
         return [(self._option_for_html(val), title) for val, title in orig_options]
 
     @staticmethod
     def option_id(val: object) -> str:
         return "%s" % hashlib.sha256(repr(val).encode()).hexdigest()
 
+    @override
     def _validate_value(self, value: T | None, varprefix: str) -> None:
         if self._no_preselect_title is not None and value is None:
             raise MKUserError(varprefix, _("Please make a selection"))
@@ -3250,10 +3426,10 @@ class AjaxDropdownChoice(DropdownChoice[str]):
         # DropdownChoice
         label: str | None = None,
         html_attrs: HTMLTagAttributes | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         # From ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
@@ -3289,23 +3465,29 @@ class AjaxDropdownChoice(DropdownChoice[str]):
         )
         self._cssclass = cssclass
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         return request.get_str_input_mandatory(varprefix, "")
 
+    @override
     def validate_datatype(self, value: str | None, varprefix: str) -> None:
         if not isinstance(value, str):
             raise MKUserError(
                 varprefix,
-                _("The value must be of type str, but it has type %s") % type_name(value),
+                _("The value must be of type str, but it has type %(type)s")
+                % {"type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: str | None, varprefix: str) -> None:
         if value and self._regex and not self._regex.match(value):
             raise MKUserError(varprefix, self._regex_error)
 
+    @override
     def value_to_html(self, value: str | None) -> ValueSpecText:
         return super().value_to_html(value) if self.choices() else str(value)
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if self._label:
             html.write_text_permissive(self._label)
@@ -3317,12 +3499,13 @@ class AjaxDropdownChoice(DropdownChoice[str]):
             self._options_for_html(clean_choices),
             deflt=self._option_for_html(value),
             locked_choice=None,
-            onchange=self._on_change,
+            ts_function=self._on_change,
             ordered=self._sorted,
             label=None,
             class_=["ajax-vals", self._cssclass if self._cssclass else ""],
             data_autocompleter=json.dumps(self._autocompleter.config),
             size=1,
+            multiple=False,
             read_only=self._read_only,
             # kwargs following
             style="width: 250px;",
@@ -3352,8 +3535,9 @@ class MonitoredHostname(AjaxDropdownChoice):
         html_attrs: HTMLTagAttributes | None = None,
         # From ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
+        validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
         super().__init__(
             strict=strict,
@@ -3363,9 +3547,10 @@ class MonitoredHostname(AjaxDropdownChoice):
             title=title,
             help=help,
             default_value=default_value,
-            validate=_validate_hostname,
+            validate=_validate_hostname if validate is None else validate,
         )
 
+    @override
     def value_to_html(self, value: str | None) -> ValueSpecText:
         if value is None:
             return ""
@@ -3395,7 +3580,7 @@ class DropdownChoiceWithHostAndServiceHints(AjaxDropdownChoice):
         autocompleter: AutocompleterConfig | None = None,
         # From ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
@@ -3419,9 +3604,10 @@ class DropdownChoiceWithHostAndServiceHints(AjaxDropdownChoice):
         self._css_spec = css_spec
         self._hint_label = hint_label
 
-    def _choices_from_value(self, value: str | None) -> Choices:
-        raise NotImplementedError()
+    def _choices_from_value(self, value: str | None) -> list[Choice]:
+        raise NotImplementedError
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if self._label:
             html.span(self._label, class_="vs_floating_text")
@@ -3437,7 +3623,8 @@ class DropdownChoiceWithHostAndServiceHints(AjaxDropdownChoice):
         )
 
         vs_host = MonitoredHostname(
-            label=_("Filter %s selection by host name: ") % self._hint_label,
+            label=_("Filter %(hint_label)s selection by host name: ")
+            % {"hint_label": self._hint_label},
             strict="True",
         )
         html.br()
@@ -3450,7 +3637,8 @@ class DropdownChoiceWithHostAndServiceHints(AjaxDropdownChoice):
                 strict=True,
                 dynamic_params_callback_name="host_hinted_autocompleter",
             ),
-            label=_("Filter %s selection by service: ") % self._hint_label,
+            label=_("Filter %(hint_label)s selection by service: ")
+            % {"hint_label": self._hint_label},
         )
         html.br()
         vs_service.render_input(varprefix + "_service_hint", "")
@@ -3461,8 +3649,9 @@ type MonitoringStateValue = Literal[0, 1, 2, 3]
 
 # TODO: Rename to ServiceState() or something like this
 def MonitoringState(
+    *,
     # DropdownChoice
-    sorted: bool = False,
+    sorted: bool = False,  # noqa: A002
     label: str | None = None,
     help_separator: str | None = None,
     prefix_values: bool = False,
@@ -3471,13 +3660,13 @@ def MonitoringState(
     invalid_choice_title: str | None = None,
     invalid_choice_error: str | None = None,
     no_preselect_title: str | None = None,
-    on_change: str | None = None,
+    on_change: TSFunctionCall | None = None,
     read_only: bool = False,
     encode_value: bool = True,
     html_attrs: HTMLTagAttributes | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[int] = 0,  # NOTE: Different!
     validate: ValueSpecValidateFunc[int | None] | None = None,
     deprecated_choices: Sequence[int] = (),
@@ -3517,8 +3706,9 @@ type HostStateValue = Literal[0, 1, 2]
 class HostState(DropdownChoice):
     def __init__(
         self,
+        *,
         # DropdownChoice
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         label: str | None = None,
         help_separator: str | None = None,
         prefix_values: bool = False,
@@ -3527,13 +3717,13 @@ class HostState(DropdownChoice):
         invalid_choice_title: str | None = None,
         invalid_choice_error: str | None = None,
         no_preselect_title: str | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         read_only: bool = False,
         encode_value: bool = True,
         html_attrs: HTMLTagAttributes | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[int] = 0,  # NOTE: Different!
         validate: ValueSpecValidateFunc[int | None] | None = None,
         deprecated_choices: Sequence[int] = (),
@@ -3630,17 +3820,17 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
         choices: CascadingDropdownChoices,
         label: str | None = None,
         separator: str = ", ",
-        sorted: bool = True,
+        sorted: bool = True,  # noqa: A002
         orientation: Literal["vertical", "horizontal"] = "vertical",
         # https://github.com/python/cpython/issues/90015
-        render: "CascadingDropdown.Render | None" = None,
+        render: CascadingDropdown.Render | None = None,
         no_elements_text: str | None = None,
         no_preselect_title: str | None = None,
         render_sub_vs_page_name: str | None = None,
         render_sub_vs_request_vars: dict | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[CascadingDropdownChoiceValue] = DEF_VALUE,
         validate: ValueSpecValidateFunc[CascadingDropdownChoiceValue] | None = None,
         show_title_of_choices: bool = False,
@@ -3684,15 +3874,18 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
         self._render_sub_vs_request_vars = render_sub_vs_request_vars or {}
         self._show_title_of_choices = show_title_of_choices
 
+    @override
     def allow_empty(self) -> bool:
         return self._no_preselect_title is None
 
     def choices(self) -> Sequence[CascadingDropdownCleanChoice]:
         return list(itertools.chain(self._preselected, self._choices()))
 
+    @override
     def canonical_value(self) -> CascadingDropdownChoiceValue:
         return self._result_from_fallback_choice("canonical_value")
 
+    @override
     def default_value(self) -> CascadingDropdownChoiceValue:
         if isinstance(self._default_value, Sentinel):
             return self._result_from_fallback_choice("default_value")
@@ -3722,13 +3915,14 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
 
         return value, vs
 
+    @override
     def render_input(
         self,
         varprefix: str,
         value: CascadingDropdownChoiceValue,
     ) -> None:
         def_val = "0"
-        options: Choices = []
+        options: list[Choice] = []
         choices = self.choices()
         if not choices:
             html.write_text_permissive(self._no_elements_text)
@@ -3745,13 +3939,15 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
                 def_val = str(nr)
 
         vp = varprefix + "_sel"
-        onchange = "cmk.valuespecs.cascading_change(this, '%s', %d);" % (
-            varprefix,
-            len(choices),
-        )
         if self._label:
             html.span(self._label, class_="vs_floating_text")
-        html.dropdown(vp, options, deflt=def_val, onchange=onchange, ordered=self._sorted)
+        html.dropdown(
+            vp,
+            options,
+            deflt=def_val,
+            ordered=self._sorted,
+            ts_function=_cascading_change(varprefix, len(choices)),
+        )
 
         # make sure, that the visibility is done correctly, in both
         # cases:
@@ -3776,10 +3972,8 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
                 def_val_2 = vs.default_value()
                 # Only try to get the current value for the currently selected choice
                 if show:
-                    try:
+                    with contextlib.suppress(MKUserError):  # Fallback to default value here
                         def_val_2 = vs.from_html_vars(vp)
-                    except MKUserError:
-                        pass  # Fallback to default value here
 
             elif nr == int(def_val):
                 # This choice is the one choosen by the given value
@@ -3818,17 +4012,15 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
         }
         request_vars.update(self._render_sub_vs_request_vars)
 
-        html.javascript(
-            "cmk.valuespecs.add_cascading_sub_valuespec_parameters(%s, %s);"
-            % (
-                json.dumps(varprefix),
-                json.dumps(
-                    {
-                        "page_name": self._render_sub_vs_page_name,
-                        "request_vars": request_vars,
-                    }
-                ),
-            )
+        html.call_ts_function(
+            function_name="add_cascading_sub_valuespec_parameters",
+            arguments={
+                "varprefix": varprefix,
+                "parameters": {
+                    "page_name": self._render_sub_vs_page_name,
+                    "request_vars": request_vars,
+                },
+            },
         )
 
     def _choice_from_value_raise(self, message: str, varprefix: str | None) -> Exception:
@@ -3856,7 +4048,7 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
             )
         except StopIteration:
             raise self._choice_from_value_raise(
-                _("Could not find an entry matching %r in choices") % (ident,),
+                _("Could not find an entry matching %(ident)r in choices") % {"ident": ident},
                 varprefix,
             )
         ident, title, vs = result
@@ -3864,6 +4056,7 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
             return CascadingDropdownChoiceWithValue(ident, title, vs, value, index)
         return CascadingDropdownChoiceWithoutValue(ident, title, index)
 
+    @override
     def value_to_html(self, value: CascadingDropdownChoiceValue) -> ValueSpecText:
         choice = self._choice_from_value(value)
         if isinstance(choice, CascadingDropdownChoiceWithoutValue):
@@ -3879,7 +4072,11 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
                 foldable_container(
                     treename="foldable_cascading_dropdown",
                     id_=hashlib.sha256(repr(value).encode()).hexdigest(),
-                    isopen=False,
+                    isopen=user.get_tree_state(
+                        "foldable_cascading_dropdown",
+                        hashlib.sha256(repr(value).encode()).hexdigest(),
+                        False,
+                    ),
                     title=choice.title,
                     indent=False,
                 ),
@@ -3893,12 +4090,14 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
             + rendered_value
         )
 
+    @override
     def value_to_json(self, value: CascadingDropdownChoiceValue) -> JSONValue:
         choice = self._choice_from_value(value)
         if isinstance(choice, CascadingDropdownChoiceWithoutValue):
             return choice.ident
         return [choice.ident, choice.vs.value_to_json(choice.value)]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> CascadingDropdownChoiceValue:
         if isinstance(json_value, list):
             value: CascadingDropdownChoiceValue = (json_value[0], json_value[1])
@@ -3911,12 +4110,14 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
         # no value, just a ident:
         return json_value
 
+    @override
     def mask(self, value: CascadingDropdownChoiceValue) -> CascadingDropdownChoiceValue:
         choice = self._choice_from_value(value)
         if isinstance(choice, CascadingDropdownChoiceWithoutValue):
             return choice.ident
         return choice.ident, choice.vs.mask(choice.value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> CascadingDropdownChoiceValue:
         choices = self.choices()
 
@@ -3932,12 +4133,14 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
             return value
         return value, vs.from_html_vars(varprefix + "_%d" % sel)
 
+    @override
     def validate_datatype(self, value: CascadingDropdownChoiceValue, varprefix: str) -> None:
         choice = self._choice_from_value(value, varprefix)
         if isinstance(choice, CascadingDropdownChoiceWithoutValue):
             return
         choice.vs.validate_datatype(choice.value, varprefix + "_%d" % choice.index_)
 
+    @override
     def _validate_value(self, value: CascadingDropdownChoiceValue, varprefix: str) -> None:
         if self._no_preselect_title is not None and value is None:
             raise MKUserError(varprefix + "_sel", _("Please make a selection"))
@@ -3950,14 +4153,18 @@ class CascadingDropdown(ValueSpec[CascadingDropdownChoiceValue]):
                         raise TypeError(value)
                     vs.validate_value(value[1], varprefix + "_%d" % nr)
                 return
-        raise MKUserError(varprefix + "_sel", _("Value %r is not allowed here.") % (value,))
+        raise MKUserError(
+            varprefix + "_sel", _("Value %(value)r is not allowed here.") % {"value": value}
+        )
 
+    @override
     def transform_value(self, value: CascadingDropdownChoiceValue) -> CascadingDropdownChoiceValue:
         choice = self._choice_from_value(value)
         if isinstance(choice, CascadingDropdownChoiceWithoutValue):
             return choice.ident
         return (choice.ident, choice.vs.transform_value(choice.value))
 
+    @override
     def has_show_more(self) -> bool:
         return any(vs.has_show_more() for _name, _title, vs in self.choices() if vs is not None)
 
@@ -3998,7 +4205,7 @@ class ListChoice(ValueSpec[ListChoiceModel]):
         no_elements_text: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[ListChoiceModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[ListChoiceModel] | None = None,
     ):
@@ -4020,6 +4227,7 @@ class ListChoice(ValueSpec[ListChoiceModel]):
         )
         self._elements: Sequence[ListChoiceChoice] = []
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
@@ -4039,16 +4247,19 @@ class ListChoice(ValueSpec[ListChoiceModel]):
             raise ValueError("illegal type for choices")
 
     def get_elements(self) -> Sequence[ListChoiceChoice]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @override
     def canonical_value(self) -> ListChoiceModel:
         return []
 
     def _draw_listchoice(self, varprefix: str, value: ListChoiceModel) -> None:
         if self._toggle_all:
-            html.a(
+            html.action_link(
                 _("Check / Uncheck all"),
-                href="javascript:cmk.valuespecs.list_choice_toggle_all('%s')" % varprefix,
+                click_action=ClickAction(
+                    action="valuespec_list_choice_toggle_all", arguments={"varprefix": varprefix}
+                ),
             )
         html.open_table(id_="%s_tbl" % varprefix, class_=["listchoice"])
         for nr, (key, title) in enumerate(self._elements):
@@ -4062,6 +4273,7 @@ class ListChoice(ValueSpec[ListChoiceModel]):
         html.close_tr()
         html.close_table()
 
+    @override
     def render_input(self, varprefix: str, value: ListChoiceModel) -> None:
         self.load_elements()
         if not self._elements:
@@ -4073,9 +4285,11 @@ class ListChoice(ValueSpec[ListChoiceModel]):
         # Make sure that at least one variable with the prefix is present
         html.hidden_field(varprefix, "1", add_var=True)
 
+    @override
     def mask(self, value: ListChoiceModel) -> ListChoiceModel:
         return value
 
+    @override
     def value_to_html(self, value: ListChoiceModel) -> ValueSpecText:
         if not value:
             return self._empty_text
@@ -4090,6 +4304,7 @@ class ListChoice(ValueSpec[ListChoiceModel]):
             HTMLWriter.render_tr(HTMLWriter.render_td(HTMLWriter.render_br().join(texts)))
         )
 
+    @override
     def from_html_vars(self, varprefix: str) -> ListChoiceModel:
         self.load_elements()
         return [
@@ -4098,25 +4313,30 @@ class ListChoice(ValueSpec[ListChoiceModel]):
             if html.get_checkbox("%s_%d" % (varprefix, nr))
         ]  #
 
+    @override
     def value_to_json(self, value: ListChoiceModel) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> ListChoiceModel:
         return json_value
 
+    @override
     def validate_datatype(self, value: ListChoiceModel, varprefix: str) -> None:
         if not isinstance(value, list):
             raise MKUserError(
-                varprefix, _("The datatype must be list, but is %s") % type_name(value)
+                varprefix,
+                _("The data type must be list, but is %(type)s") % {"type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: ListChoiceModel, varprefix: str) -> None:
         if not self._allow_empty and not value:
             raise MKUserError(varprefix, _("You have to select at least one element."))
         self.load_elements()
         for v in value:
             if self._value_is_invalid(v):
-                raise MKUserError(varprefix, _("%s is not an allowed value") % v)
+                raise MKUserError(varprefix, _("%(v)s is not an allowed value") % {"v": v})
 
     def _value_is_invalid(self, value: ListChoiceChoiceIdent) -> bool:
         return all(value != val for val, _title in self._elements)
@@ -4138,6 +4358,7 @@ class DualListChoice(ListChoice):
 
     def __init__(
         self,
+        *,
         # DualListChoice
         autoheight: bool = False,
         custom_order: bool = False,
@@ -4157,7 +4378,7 @@ class DualListChoice(ListChoice):
         no_elements_text: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[ListChoiceModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[ListChoiceModel] | None = None,
         locked_choices: Sequence[str] | None = None,
@@ -4200,6 +4421,7 @@ class DualListChoice(ListChoice):
             else _("%%d locked elements")
         )
 
+    @override
     def render_input(
         self,
         varprefix: str,
@@ -4233,15 +4455,6 @@ class DualListChoice(ListChoice):
                 else:
                     unselected.append(e)
 
-        select_func = "cmk.valuespecs.duallist_switch('unselected', '%s', %d);" % (
-            varprefix,
-            1 if self._custom_order else 0,
-        )
-        unselect_func = "cmk.valuespecs.duallist_switch('selected', '%s', %d);" % (
-            varprefix,
-            1 if self._custom_order else 0,
-        )
-
         html.open_table(
             class_=["vs_duallist"],
             style="width: %dpx;" % (self._size * 6.4) if self._size else None,
@@ -4251,36 +4464,59 @@ class DualListChoice(ListChoice):
         html.open_td(class_="head")
         html.write_text_permissive(_("Available"))
         if not self._instant_add:
-            html.a(">", href="javascript:%s;" % select_func, class_=["control", "add"])
+            html.action_link(
+                ">",
+                click_action=ClickAction(
+                    action="valuespec_duallist_switch",
+                    arguments={
+                        "field_suffix": "unselected",
+                        "varprefix": varprefix,
+                        "keeporder": self._custom_order,
+                    },
+                ),
+                class_=["control", "add"],
+            )
         html.close_td()
 
         html.open_td(class_="head")
         html.write_text_permissive(_("Selected"))
         if not self._instant_add:
-            html.a("<", href="javascript:%s;" % unselect_func, class_=["control", "del"])
+            html.action_link(
+                "<",
+                click_action=ClickAction(
+                    action="valuespec_duallist_switch",
+                    arguments={
+                        "field_suffix": "selected",
+                        "varprefix": varprefix,
+                        "keeporder": self._custom_order,
+                    },
+                ),
+                class_=["control", "del"],
+            )
         html.close_td()
         html.close_tr()
 
         html.open_tr()
-        for suffix, choices, select_func in [
-            ("unselected", unselected, select_func),
-            ("selected", selected, unselect_func),
-        ]:
-            onchange_func = select_func if self._instant_add else ""
-            if self._enlarge_active:
-                onchange_func = f"cmk.valuespecs.duallist_enlarge({json.dumps(suffix)}, {json.dumps(varprefix)});"
-
+        for suffix, choices in [("unselected", unselected), ("selected", selected)]:
             html.open_td()
             html.dropdown(
                 f"{varprefix}_{suffix}",
                 [(str(k), v) for k, v in choices],
                 deflt="",
                 ordered=self._custom_order,
-                multiple="multiple",
+                multiple=True,
                 style=("height:auto" if self._autoheight else "height: %dpx" % (self._rows * 16)),
-                ondblclick=select_func if not self._instant_add else "",
-                onchange=onchange_func,
                 locked_choice=(self._locked_choice_text(value) if suffix == "selected" else None),
+                ts_function=TSFunctionCall(
+                    function_name="valuespec_dual_list_choice",
+                    arguments={
+                        "field_suffix": suffix,
+                        "varprefix": varprefix,
+                        "keeporder": self._custom_order,
+                        "instant_add": self._instant_add,
+                        "enlarge": self._enlarge_active,
+                    },
+                ),
             )
 
             html.close_td()
@@ -4306,17 +4542,19 @@ class DualListChoice(ListChoice):
             )
         )
 
+    @override
     def _value_is_invalid(self, value: ListChoiceChoiceIdent) -> bool:
         all_elements = [k for k, v in self._elements]
         all_elements.extend(self._locked_choices)
         return all(value != val for val in all_elements)
 
+    @override
     def from_html_vars(self, varprefix: str) -> ListChoiceModel:
         self.load_elements()
         value: list = []
         selection_str = request.var(varprefix, "")
         if selection_str is None:
-            return value
+            return value  # type: ignore[unreachable]
         selected = selection_str.split("|")
         if self._custom_order:
             edict = dict(self._elements)
@@ -4335,18 +4573,19 @@ class DualListChoice(ListChoice):
         return value
 
 
-class OptionalDropdownChoice(DropdownChoice[T]):
+class OptionalDropdownChoice[T](DropdownChoice[T]):
     """A type-safe dropdown choice with one extra field that
     opens a further value spec for entering an alternative
     Value."""
 
     def __init__(
         self,
+        *,
         explicit: ValueSpec,
         choices: DropdownChoices,
         otherlabel: str | None = None,
         # DropdownChoice
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         label: str | None = None,
         help_separator: str | None = None,
         prefix_values: bool = False,
@@ -4355,12 +4594,12 @@ class OptionalDropdownChoice(DropdownChoice[T]):
         invalid_choice_title: str | None = None,
         invalid_choice_error: str | None = None,
         no_preselect_title: str | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         read_only: bool = False,
         encode_value: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T | None] | None = None,
     ):
@@ -4387,12 +4626,14 @@ class OptionalDropdownChoice(DropdownChoice[T]):
         self._explicit = explicit
         self._otherlabel = otherlabel if otherlabel is not None else _("Other")
 
+    @override
     def canonical_value(self) -> Any:
         return self._explicit.canonical_value()
 
-    def value_is_explicit(self, value):
+    def value_is_explicit(self, value: Any) -> bool:
         return value not in [c[0] for c in self.choices()]
 
+    @override
     def render_input(self, varprefix: str, value: Any) -> None:
         defval = "other"
         options: list[tuple[str | None, str]] = []
@@ -4407,7 +4648,10 @@ class OptionalDropdownChoice(DropdownChoice[T]):
             varprefix,
             options,
             deflt=defval,  # style="float:left;",
-            onchange="cmk.valuespecs.toggle_dropdown(this, '%s_ex');" % varprefix,
+            ts_function=TSFunctionCall(
+                function_name="valuespec_optional_dropdown_choice",
+                arguments={"div_id": "%s_ex" % varprefix},
+            ),
         )
         if request.has_var(varprefix):
             div_is_open = request.var(varprefix) == "other"
@@ -4420,20 +4664,19 @@ class OptionalDropdownChoice(DropdownChoice[T]):
         )
         html.nbsp()
 
-        if defval == "other":
-            input_value = value
-        else:
-            input_value = self._explicit.default_value()
+        input_value = value if defval == "other" else self._explicit.default_value()
         html.help(self._explicit.help())
         self._explicit.render_input(varprefix + "_ex", input_value)
         html.close_span()
 
+    @override
     def value_to_html(self, value: Any) -> ValueSpecText:
         for val, title in self.choices():
             if val == value:
                 return title
         return self._explicit.value_to_html(value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> Any:
         choices = self.choices()
         sel = request.var(varprefix)
@@ -4445,10 +4688,12 @@ class OptionalDropdownChoice(DropdownChoice[T]):
                 return val
         return choices[0][0]  # can only happen if user garbled URL
 
+    @override
     def _validate_value(self, value: Any, varprefix: str) -> None:
         if self.value_is_explicit(value):
             self._explicit.validate_value(value, varprefix)
 
+    @override
     def validate_datatype(self, value: Any, varprefix: str) -> None:
         for val, _title in self.choices():
             if val == value:
@@ -4469,8 +4714,9 @@ _sorted = sorted
 
 
 def Weekday(
+    *,
     # DropdownChoice
-    sorted: bool = False,
+    sorted: bool = False,  # noqa: A002
     label: str | None = None,
     help_separator: str | None = None,
     prefix_values: bool = False,
@@ -4479,13 +4725,13 @@ def Weekday(
     invalid_choice_title: str | None = None,
     invalid_choice_error: str | None = None,
     no_preselect_title: str | None = None,
-    on_change: str | None = None,
+    on_change: TSFunctionCall | None = None,
     read_only: bool = False,
     encode_value: bool = True,
     html_attrs: HTMLTagAttributes | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = DEF_VALUE,
     validate: ValueSpecValidateFunc[str | None] | None = None,
     deprecated_choices: Sequence[str] = (),
@@ -4523,7 +4769,7 @@ class RelativeDate(OptionalDropdownChoice[int]):
         self,
         default_days: int = 0,
         # DropdownChoice
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         label: str | None = None,
         help_separator: str | None = None,
         prefix_values: bool = False,
@@ -4532,12 +4778,12 @@ class RelativeDate(OptionalDropdownChoice[int]):
         invalid_choice_title: str | None = None,
         invalid_choice_error: str | None = None,
         no_preselect_title: str | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         read_only: bool = False,
         encode_value: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         validate: ValueSpecValidateFunc[int | None] | None = None,
     ) -> None:
         choices = [
@@ -4548,12 +4794,9 @@ class RelativeDate(OptionalDropdownChoice[int]):
         for w in range(2, 7):
             wd = (weekday + w) % 7
             choices.append((w, dateutils.weekday_name(wd)))
-        for w in range(0, 7):
+        for w in range(7):
             wd = (weekday + w) % 7
-            if w < 2:
-                title = _(" next week")
-            else:
-                title = _(" in %d days") % (w + 7)
+            title = _(" next week") if w < 2 else _(" in %(days)d days") % {"days": w + 7}
             choices.append((w + 7, dateutils.weekday_name(wd) + title))
 
         super().__init__(
@@ -4578,15 +4821,18 @@ class RelativeDate(OptionalDropdownChoice[int]):
             validate=validate,
         )
 
+    @override
     def canonical_value(self) -> int | None:
         return self.default_value()
 
+    @override
     def render_input(self, varprefix: str, value: int | None) -> None:
         if not isinstance(value, int | float):
             raise TypeError(value)
         reldays = int((_round_date(value) - _today()) / seconds_per_day)  # fixed: true-division
         super().render_input(varprefix, reldays)
 
+    @override
     def value_to_html(self, value: int | None) -> ValueSpecText:
         if not isinstance(value, int | float):
             raise TypeError(value)
@@ -4596,16 +4842,18 @@ class RelativeDate(OptionalDropdownChoice[int]):
         if reldays == -2:
             return _("two days ago")
         if reldays < 0:
-            return _("%d days ago") % -reldays
+            return _("%(days)d days ago") % {"days": -reldays}
         choices = self.choices()  # TODO: Is this correct when no_preselect_title is not None?
         if reldays < len(choices):
             return choices[reldays][1]
-        return _("in %d days") % reldays
+        return _("in %(reldays)d days") % {"reldays": reldays}
 
+    @override
     def from_html_vars(self, varprefix: str) -> int:
         reldays = super().from_html_vars(varprefix)
         return _today() + reldays * seconds_per_day
 
+    @override
     def validate_datatype(self, value: int | None, varprefix: str) -> None:
         if not isinstance(value, int | float):
             raise MKUserError(varprefix, _("Date must be a number value"))
@@ -4623,13 +4871,13 @@ class AbsoluteDate(ValueSpec[None | float]):
         show_titles: bool = True,
         label: str | None = None,
         include_time: bool = False,
-        format: str | None = None,
+        format: str | None = None,  # noqa: A002
         allow_empty: bool = False,
         none_means_empty: bool = False,
         submit_form_name: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[float | None] = DEF_VALUE,
         validate: ValueSpecValidateFunc[float | None] | None = None,
     ):
@@ -4651,9 +4899,11 @@ class AbsoluteDate(ValueSpec[None | float]):
         self._none_means_empty = none_means_empty
         self._submit_form_name = submit_form_name
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def default_value(self) -> float | None:
         # TODO: Remove the copy-n-paste with ValueSpec.
         if callable(self._default_value):
@@ -4673,6 +4923,7 @@ class AbsoluteDate(ValueSpec[None | float]):
             return time.time()
         return _today()
 
+    @override
     def canonical_value(self) -> float | None:
         return self.default_value()  # TODO: Hmmm...
 
@@ -4684,6 +4935,7 @@ class AbsoluteDate(ValueSpec[None | float]):
         lt = time.localtime(value)
         return lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec
 
+    @override
     def render_input(
         self,
         varprefix: str,
@@ -4725,7 +4977,7 @@ class AbsoluteDate(ValueSpec[None | float]):
                     html.nbsp()
                 else:
                     html.text_input(
-                        varprefix + val[0],
+                        varname=varprefix + val[0],
                         default_value=str(val[1]) if val[1] is not None else "",
                         size=val[2],
                         cssclass="number",
@@ -4744,29 +4996,35 @@ class AbsoluteDate(ValueSpec[None | float]):
                     html.nbsp()
                 else:
                     html.text_input(
-                        varprefix + val[0],
+                        varname=varprefix + val[0],
                         default_value=str(val[1]),
                         size=val[2],
                         cssclass="number",
                         submit=self._submit_form_name,
                     )
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         html.set_focus(varprefix + "_year")
 
+    @override
     def mask(self, value: float | None) -> float | None:
         return value
 
+    @override
     def value_to_html(self, value: float | None) -> ValueSpecText:
         return time.strftime(self._format, time.localtime(value))
 
+    @override
     def value_to_json(self, value: float | None) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> float | None:
         return json_value
 
     # TODO: allow_empty is a *very* bad idea typing-wise! We are poisoned by Optional... :-P
+    @override
     def from_html_vars(self, varprefix: str) -> float | None:
         parts = []
         entries = [
@@ -4790,11 +5048,12 @@ class AbsoluteDate(ValueSpec[None | float]):
             except ValueError:
                 if self._allow_empty:
                     return None
-                raise MKUserError(varname, _("Please enter a valid number"))
+                raise MKUserError(varname, _("Please enter a valid number"))  # type: ignore[possibly-undefined]
             if part < mmin or part > mmax:
                 raise MKUserError(
                     varname,
-                    _("The value for %s must be between %d and %d") % (title, mmin, mmax),
+                    _("The value for %(title)s must be between %(mmin)d and %(mmax)d")
+                    % {"title": title, "mmin": mmin, "mmax": mmax},
                 )
             parts.append(part)
 
@@ -4833,20 +5092,25 @@ class AbsoluteDate(ValueSpec[None | float]):
             )
         )
 
+    @override
     def validate_datatype(self, value: Any, varprefix: str) -> None:
         if value is None and self._allow_empty:
             return
         if not isinstance(value, int | float):
             raise MKUserError(
                 varprefix,
-                _("The type of the timestamp must be int or float, but is %s") % type_name(value),
+                _("The type of the timestamp must be int or float, but is %(type)s")
+                % {"type": type_name(value)},
             )
 
+    @override
     def _validate_value(self, value: float | None, varprefix: str) -> None:
         if (not self._allow_empty and value is None) or (
             value is not None and (value < 0 or int(value) > (2**31 - 1))
         ):
-            raise MKUserError(varprefix, _("%s is not a valid Unix timestamp") % value)
+            raise MKUserError(
+                varprefix, _("%(value)s is not a valid Unix timestamp") % {"value": value}
+            )
 
 
 TimeofdayValue = tuple[int, int] | None
@@ -4867,7 +5131,7 @@ class Timeofday(ValueSpec[TimeofdayValue]):
         placeholder_value: TimeofdayValue = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[TimeofdayValue] = DEF_VALUE,
         validate: ValueSpecValidateFunc[TimeofdayValue] | None = None,
     ):
@@ -4876,26 +5140,34 @@ class Timeofday(ValueSpec[TimeofdayValue]):
         self._allow_empty = allow_empty
         self._placeholder = ("%02d:%02d" % placeholder_value) if placeholder_value else None
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def canonical_value(self) -> TimeofdayValue:
         if self._allow_empty:
             return None
         return (0, 0)
 
+    @override
     def render_input(self, varprefix: str, value: TimeofdayValue) -> None:
         text = ("%02d:%02d" % value) if value else ""
-        html.text_input(varprefix, text, size=5, placeholder=self._placeholder)
+        html.text_input(
+            varname=varprefix, default_value=text, size=5, placeholder=self._placeholder
+        )
 
+    @override
     def mask(self, value: TimeofdayValue) -> TimeofdayValue:
         return value
 
+    @override
     def value_to_html(self, value: TimeofdayValue) -> ValueSpecText:
         if value is None:
             return ""
         return "%02d:%02d" % value
 
+    @override
     def from_html_vars(self, varprefix: str) -> TimeofdayValue:
         # Fully specified
         text = request.get_str_input_mandatory(varprefix, "").strip()
@@ -4913,9 +5185,11 @@ class Timeofday(ValueSpec[TimeofdayValue]):
         except Exception:
             raise MKUserError(
                 varprefix,
-                _("Invalid time format '<tt>%s</tt>', please use <tt>24:00</tt> format.") % text,
+                _("Invalid time format '<tt>%(text)s</tt>', please use <tt>24:00</tt> format.")
+                % {"text": text},
             )
 
+    @override
     def validate_datatype(self, value: TimeofdayValue, varprefix: str) -> None:
         if self._allow_empty and value is None:
             return
@@ -4923,22 +5197,25 @@ class Timeofday(ValueSpec[TimeofdayValue]):
         if not isinstance(value, tuple):
             raise MKUserError(
                 varprefix,
-                _("The datatype must be tuple, but ist %s") % type_name(value),
+                _("The data type must be tuple, but is %(type)s") % {"type": type_name(value)},
             )
 
         if len(value) != 2:
             raise MKUserError(
                 varprefix,
-                _("The tuple must contain two elements, but you have %d") % len(value),
+                _("The tuple must contain two elements, but you have %(count)d")
+                % {"count": len(value)},
             )
 
         for x in value:
             if not isinstance(x, int):
                 raise MKUserError(
                     varprefix,
-                    _("All elements of the tuple must be of type int, you have %s") % type_name(x),
+                    _("All elements of the tuple must be of type int, you have %(type)s")
+                    % {"type": type_name(x)},
                 )
 
+    @override
     def _validate_value(self, value: TimeofdayValue, varprefix: str) -> None:
         if not self._allow_empty and value is None:
             raise MKUserError(varprefix, _("Please enter a time."))
@@ -4946,21 +5223,22 @@ class Timeofday(ValueSpec[TimeofdayValue]):
         if value is None:
             return
 
-        if self._allow_24_00:
-            max_value = (24, 0)
-        else:
-            max_value = (23, 59)
+        max_value = (24, 0) if self._allow_24_00 else (23, 59)
 
         if value > max_value:
             raise MKUserError(
-                varprefix, _("The time must not be greater than %02d:%02d.") % max_value
+                varprefix,
+                _("The time must not be greater than %(hours)02d:%(minutes)02d.")
+                % {"hours": max_value[0], "minutes": max_value[1]},
             )
         if value[0] < 0 or value[1] < 0 or value[0] > 24 or value[1] > 59:
-            raise MKUserError(varprefix, _("Hours/Minutes out of range"))
+            raise MKUserError(varprefix, _("Hours/minutes out of range"))
 
+    @override
     def value_to_json(self, value: TimeofdayValue) -> JSONValue:
         return None if value is None else [value[0], value[1]]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> tuple[Any, Any]:
         return (json_value[0], json_value[1])
 
@@ -4976,7 +5254,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
         allow_empty: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[TimeofdayRangeValue] = DEF_VALUE,
         validate: ValueSpecValidateFunc[TimeofdayRangeValue] | None = None,
     ):
@@ -4987,14 +5265,17 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
             Timeofday(allow_empty=self._allow_empty, allow_24_00=True, placeholder_value=(24, 0)),
         )
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def canonical_value(self) -> TimeofdayRangeValue:
         if self._allow_empty:
             return None
         return (0, 0), (24, 0)
 
+    @override
     def render_input(self, varprefix: str, value: TimeofdayRangeValue) -> None:
         self._bounds[0].render_input(varprefix + "_from", value[0] if value is not None else None)
         html.nbsp()
@@ -5002,9 +5283,11 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
         html.nbsp()
         self._bounds[1].render_input(varprefix + "_until", value[1] if value is not None else None)
 
+    @override
     def mask(self, value: TimeofdayRangeValue) -> TimeofdayRangeValue:
         return value
 
+    @override
     def value_to_html(self, value: TimeofdayRangeValue) -> ValueSpecText:
         if value is None:
             return ""
@@ -5013,6 +5296,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
             self._bounds[0].value_to_html(value[0]) + "-" + self._bounds[1].value_to_html(value[1])
         )
 
+    @override
     def from_html_vars(self, varprefix: str) -> TimeofdayRangeValue:
         from_value = self._bounds[0].from_html_vars(varprefix + "_from")
         until_value = self._bounds[1].from_html_vars(varprefix + "_until")
@@ -5027,6 +5311,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
             return None
         return (from_value, until_value)
 
+    @override
     def validate_datatype(self, value: TimeofdayRangeValue, varprefix: str) -> None:
         if self._allow_empty and value is None:
             return
@@ -5034,18 +5319,20 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
         if not isinstance(value, tuple):
             raise MKUserError(
                 varprefix,
-                _("The datatype must be tuple, but ist %s") % type_name(value),
+                _("The data type must be tuple, but is %(type)s") % {"type": type_name(value)},
             )
 
         if len(value) != 2:
             raise MKUserError(
                 varprefix,
-                _("The tuple must contain two elements, but you have %d") % len(value),
+                _("The tuple must contain two elements, but you have %(count)d")
+                % {"count": len(value)},
             )
 
         self._bounds[0].validate_datatype(value[0], varprefix + "_from")
         self._bounds[1].validate_datatype(value[1], varprefix + "_until")
 
+    @override
     def _validate_value(self, value: TimeofdayRangeValue, varprefix: str) -> None:
         if value is None:
             if self._allow_empty:
@@ -5060,6 +5347,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
                 _("The <i>from</i> time must not be later then the <i>until</i> time."),
             )
 
+    @override
     def value_to_json(self, value: TimeofdayRangeValue) -> JSONValue:
         if value is None:
             return None
@@ -5068,6 +5356,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
             self._bounds[1].value_to_json(value[1]),
         ]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> TimeofdayRangeValue:
         if json_value is None:
             return None
@@ -5079,7 +5368,7 @@ class TimeofdayRange(ValueSpec[TimeofdayRangeValue]):
 
 class TimeHelper:
     @staticmethod
-    def round(timestamp, unit):
+    def round(timestamp: float, unit: str) -> int:
         lt = datetime.datetime.fromtimestamp(timestamp, tzlocal()).replace(minute=0, second=0)
         if unit != "h":
             lt = lt.replace(hour=0)
@@ -5093,10 +5382,10 @@ class TimeHelper:
         elif unit not in {"d", "h"}:
             raise MKGeneralException("invalid time unit %s" % unit)
 
-        return lt.timestamp()
+        return int(lt.timestamp())
 
     @staticmethod
-    def add(timestamp, count, unit):
+    def add(timestamp: float, count: int, unit: str) -> int:
         lt = datetime.datetime.fromtimestamp(timestamp, tzlocal())
         if unit == "h":
             lt += relativedelta(hours=count)
@@ -5111,7 +5400,7 @@ class TimeHelper:
         else:
             raise MKGeneralException("invalid time unit %s" % unit)
 
-        return lt.timestamp()
+        return int(lt.timestamp())
 
 
 type _TimerangeAge = tuple[Literal["age"], int]  # in seconds
@@ -5143,7 +5432,7 @@ class Timerange(CascadingDropdown):
         # TODO: Make this more specific
         label: str | None = None,
         separator: str = ", ",
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         orientation: Literal["vertical", "horizontal"] = "vertical",
         render: CascadingDropdown.Render | None = None,
         no_elements_text: str | None = None,
@@ -5152,7 +5441,7 @@ class Timerange(CascadingDropdown):
         render_sub_vs_request_vars: dict | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[CascadingDropdownChoiceValue] = DEF_VALUE,
         validate: ValueSpecValidateFunc[CascadingDropdownChoiceValue] | None = None,
     ):
@@ -5260,6 +5549,7 @@ class Timerange(CascadingDropdown):
                 ]
             )
 
+    @override
     def value_to_html(self, value: CascadingDropdownChoiceValue) -> ValueSpecText:
         for ident, title, _vs in self._get_graph_timeranges():
             if value == ident:
@@ -5270,11 +5560,13 @@ class Timerange(CascadingDropdown):
 
         return super().value_to_html(value)
 
+    @override
     def value_to_json(self, value: CascadingDropdownChoiceValue) -> JSONValue:
         if isinstance(value, int):  # Handle default graph_timeranges
             return super().value_to_json(("age", value))
         return super().value_to_json(value)
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> CascadingDropdownChoiceValue:
         value = super().value_from_json(json_value)
         # Handle default graph_timeranges
@@ -5359,19 +5651,19 @@ class Timerange(CascadingDropdown):
             if rangespec[0] == "age":
                 title = _("The last ") + str(Age().value_to_html(rangespec[1]))
                 return ComputedTimerange((int(now - rangespec[1]), int(now)), title)
-            if isinstance(rangespec, tuple) and rangespec[0] == "next":
+            if rangespec[0] == "next":
                 title = _("The next ") + str(Age().value_to_html(rangespec[1]))
                 return ComputedTimerange((int(now), int(now + rangespec[1])), title)
-            if isinstance(rangespec, tuple) and rangespec[0] == "until":
+            if rangespec[0] == "until":
                 return ComputedTimerange(
                     (int(now), int(rangespec[1])),
                     str(AbsoluteDate().value_to_html(rangespec[1])),
                 )
             # NOTE: can't use `in` here, because mypy doesn't understand it
-            if isinstance(rangespec, tuple) and (rangespec[0] == "date" or rangespec[0] == "time"):
+            if rangespec[0] == "date" or rangespec[0] == "time":
                 return _fixed_dates(rangespec)
 
-            raise NotImplementedError()
+            raise NotImplementedError
 
         if not isinstance(rangespec, str):
             raise TypeError(rangespec)
@@ -5380,7 +5672,7 @@ class Timerange(CascadingDropdown):
             count = int(rangespec[:-1])
             from_time = TimeHelper.add(now, count * -1, rangespec[-1])
             unit_name = {"d": "days", "h": "hours"}[rangespec[-1]]
-            title = _("Last %d %s") % (count, unit_name)
+            title = _("Last %(count)d %(unit_name)s") % {"count": count, "unit_name": unit_name}
             return ComputedTimerange((int(from_time), int(now)), title)
 
         if rangespec in ["f0", "f1", "l1", "fwd0", "lwd0", "fwd1", "lwd1"]:
@@ -5426,8 +5718,9 @@ class Timerange(CascadingDropdown):
 
 
 def DateFormat(
+    *,
     # DropdownChoice
-    sorted: bool = False,
+    sorted: bool = False,  # noqa: A002
     label: str | None = None,
     help_separator: str | None = None,
     prefix_values: bool = False,
@@ -5436,13 +5729,13 @@ def DateFormat(
     invalid_choice_title: str | None = None,
     invalid_choice_error: str | None = None,
     no_preselect_title: str | None = None,
-    on_change: str | None = None,
+    on_change: TSFunctionCall | None = None,
     read_only: bool = False,
     encode_value: bool = False,  # NOTE: Different!
     html_attrs: HTMLTagAttributes | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = "%Y-%m-%d",  # NOTE: Different!
     validate: ValueSpecValidateFunc[str | None] | None = None,
     deprecated_choices: Sequence[str] = (),
@@ -5478,8 +5771,9 @@ def DateFormat(
 
 
 def TimeFormat(
+    *,
     # DropdownChoice
-    sorted: bool = False,
+    sorted: bool = False,  # noqa: A002
     label: str | None = None,
     help_separator: str | None = None,
     prefix_values: bool = False,
@@ -5488,13 +5782,13 @@ def TimeFormat(
     invalid_choice_title: str | None = None,
     invalid_choice_error: str | None = None,
     no_preselect_title: str | None = None,
-    on_change: str | None = None,
+    on_change: TSFunctionCall | None = None,
     read_only: bool = False,
     encode_value: bool = True,
     html_attrs: HTMLTagAttributes | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[str] = "%H:%M:%S",  # NOTE: Different!
     validate: ValueSpecValidateFunc[str | None] | None = None,
     deprecated_choices: Sequence[str] = (),
@@ -5529,7 +5823,15 @@ def TimeFormat(
     )
 
 
-class Optional(ValueSpec[None | T]):
+def _toggle_option_click_action(div_id: str, negate: bool = False) -> ClickAction:
+    """Shows the element with the given ID while the clicked checkbox is (not) checked"""
+    return ClickAction(
+        action="valuespec_toggle_option",
+        arguments={"div_id": div_id, "negate": json.dumps(negate)},
+    )
+
+
+class Optional[T](ValueSpec[None | T]):
     """Make a configuration value optional, i.e. it may be None.
 
     The user has a checkbox for activating the option. Example:
@@ -5545,7 +5847,7 @@ class Optional(ValueSpec[None | T]):
         indent: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T | None] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T | None] | None = None,
     ):
@@ -5563,24 +5865,23 @@ class Optional(ValueSpec[None | T]):
         self._sameline = sameline
         self._indent = indent
 
+    @override
     def canonical_value(self) -> T | None:
         return None
 
+    @override
     def render_input(self, varprefix: str, value: T | None) -> None:
         div_id = "option_" + varprefix
         checked = html.get_checkbox(varprefix + "_use")
         if checked is None:
-            if self._negate:
-                checked = value is None
-            else:
-                checked = value is not None
+            checked = value is None if self._negate else value is not None
 
         html.open_span()
         html.checkbox(
             "%s_use" % varprefix,
             checked,
             label=self._get_label(),
-            onclick=f"cmk.valuespecs.toggle_option(this, {json.dumps(div_id)}, {1 if self._negate else 0!r})",
+            **_toggle_option_click_action(div_id, negate=self._negate).data_attributes(),
         )
         if self._sameline:
             html.nbsp()
@@ -5588,10 +5889,7 @@ class Optional(ValueSpec[None | T]):
             html.br()
         html.close_span()
 
-        if self._indent:
-            indent = 40
-        else:
-            indent = 0
+        indent = 40 if self._indent else 0
 
         html.open_span(
             id_=div_id,
@@ -5616,39 +5914,48 @@ class Optional(ValueSpec[None | T]):
             return _(" Ignore this option")
         return _(" Activate this option")
 
+    @override
     def value_to_html(self, value: T | None) -> ValueSpecText:
         if value is None:
             return self._none_label
         return self._valuespec.value_to_html(value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> T | None:
         checkbox_checked = html.get_checkbox(varprefix + "_use") is True  # not None or False
         if checkbox_checked != self._negate:
             return self._valuespec.from_html_vars(varprefix + "_value")
         return None
 
+    @override
     def validate_datatype(self, value: T | None, varprefix: str) -> None:
         if value is not None:
             self._valuespec.validate_datatype(value, varprefix + "_value")
 
+    @override
     def _validate_value(self, value: T | None, varprefix: str) -> None:
         if value is not None:
             self._valuespec.validate_value(value, varprefix + "_value")
 
+    @override
     def mask(self, value: T | None) -> T | None:
         return value if value is None else self._valuespec.mask(value)
 
+    @override
     def transform_value(self, value: T | None) -> T | None:
         return value if value is None else self._valuespec.transform_value(value)
 
+    @override
     def has_show_more(self) -> bool:
         return self._valuespec.has_show_more()
 
+    @override
     def value_to_json(self, value: T | None) -> JSONValue:
         if value is None:
             return None
         return self._valuespec.value_to_json(value)
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> T | None:
         if json_value is None:
             return None
@@ -5669,20 +5976,19 @@ class Alternative(ValueSpec[AlternativeModel]):
         elements: Sequence[ValueSpec[AlternativeModel]],
         match: Callable[[AlternativeModel], int] | None = None,
         show_alternative_title: bool = False,
-        on_change: str | None = None,
+        *,
         orientation: Literal["horizontal", "vertical"] = "vertical",
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[AlternativeModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[AlternativeModel] | None = None,
-        style: str | None = None,  # CMK-12228
+        style: str | None = None,  # CMK-12228  # noqa: ARG002
     ):
         super().__init__(title=title, help=help, default_value=default_value, validate=validate)
         self._elements = elements
         self._match = match  # custom match function, returns index in elements
         self._show_alternative_title = show_alternative_title
-        self._on_change = on_change
         self._orientation = orientation  # or horizontal
 
     # Return the alternative (i.e. valuespec)
@@ -5703,6 +6009,7 @@ class Alternative(ValueSpec[AlternativeModel]):
 
         return None
 
+    @override
     def render_input(self, varprefix: str, value: AlternativeModel) -> None:
         mvs = self._matching_alternative(value)
         options: list[tuple[str | None, str]] = []
@@ -5712,12 +6019,6 @@ class Alternative(ValueSpec[AlternativeModel]):
                 sel_option = str(nr)
             the_title = vs.title()
             options.append((str(nr), "???" if the_title is None else the_title))
-        onchange = "cmk.valuespecs.cascading_change(this, '%s', %d);" % (
-            varprefix,
-            len(options),
-        )
-        if self._on_change:
-            onchange += self._on_change
         if self._orientation == "horizontal":
             html.open_table(class_="alternative")
             html.open_tr()
@@ -5726,7 +6027,7 @@ class Alternative(ValueSpec[AlternativeModel]):
             varprefix + "_use",
             options,
             deflt=("???" if sel_option is None else sel_option),
-            onchange=onchange,
+            ts_function=_cascading_change(varprefix, len(options)),
         )
         if self._orientation == "vertical":
             html.br()
@@ -5734,7 +6035,7 @@ class Alternative(ValueSpec[AlternativeModel]):
         for nr, vs in enumerate(self._elements):
             if str(nr) == sel_option:
                 disp = ""
-                cur_val = value
+                cur_val = value if vs == mvs else vs.default_value()
             else:
                 disp = "none"
                 cur_val = vs.default_value()
@@ -5752,13 +6053,16 @@ class Alternative(ValueSpec[AlternativeModel]):
             html.close_tr()
             html.close_table()
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         # TODO: Set focus to currently active option
         pass
 
+    @override
     def canonical_value(self) -> AlternativeModel:
         return self._elements[0].canonical_value()
 
+    @override
     def default_value(self) -> AlternativeModel:
         if callable(self._default_value):
             try:
@@ -5772,12 +6076,14 @@ class Alternative(ValueSpec[AlternativeModel]):
             return self._elements[0].default_value()
         return value
 
+    @override
     def mask(self, value: AlternativeModel) -> AlternativeModel:
         vs = self._matching_alternative(value)
         if vs is None:
-            raise ValueError(_("Invalid value: %s") % (value,))
+            raise ValueError(_("Invalid value: %(value)s") % {"value": value})
         return vs.mask(value)
 
+    @override
     def value_to_html(self, value: AlternativeModel) -> ValueSpecText:
         vs = self._matching_alternative(value)
         if vs:
@@ -5787,12 +6093,14 @@ class Alternative(ValueSpec[AlternativeModel]):
             return output + vs.value_to_html(value)
         return _("invalid:") + " " + str(value)
 
+    @override
     def value_to_json(self, value: AlternativeModel) -> JSONValue:
         vs = self._matching_alternative(value)
         if vs is None:
-            raise ValueError(_("Invalid value: %s") % (value,))
+            raise ValueError(_("Invalid value: %(value)s") % {"value": value})
         return vs.value_to_json(value)
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> AlternativeModel:
         # FIXME: This is wrong! value_to_json transforms tuples to lists. json_value could
         # contain a list that should be a tuple at ANY level. So we would need to run
@@ -5800,11 +6108,13 @@ class Alternative(ValueSpec[AlternativeModel]):
         # inside json_value here. An example ruleset is "ESX Multipath Count".
         return json_value
 
+    @override
     def from_html_vars(self, varprefix: str) -> AlternativeModel:
         nr = request.get_integer_input_mandatory(varprefix + "_use")
         vs = self._elements[nr]
         return vs.from_html_vars(varprefix + "_%d" % nr)
 
+    @override
     def validate_datatype(self, value: AlternativeModel, varprefix: str) -> None:
         for vs in self._elements:
             try:
@@ -5817,6 +6127,7 @@ class Alternative(ValueSpec[AlternativeModel]):
             _("The data type of the value does not match any of the allowed alternatives."),
         )
 
+    @override
     def _validate_value(self, value: AlternativeModel, varprefix: str) -> None:
         vs = self._matching_alternative(value)
         for nr, v in enumerate(self._elements):
@@ -5828,6 +6139,7 @@ class Alternative(ValueSpec[AlternativeModel]):
             _("The data type of the value does not match any of the allowed alternatives."),
         )
 
+    @override
     def transform_value(self, value: AlternativeModel) -> AlternativeModel:
         vs = self._matching_alternative(value)
         if not vs:
@@ -5838,10 +6150,7 @@ class Alternative(ValueSpec[AlternativeModel]):
         return vs.transform_value(value)
 
 
-TT = TypeVar("TT", bound=tuple[Any, ...])
-
-
-class Tuple(ValueSpec[TT]):
+class Tuple[TT: tuple[Any, ...]](ValueSpec[TT]):
     # TODO: wait for TypeVarTuple mypy support:
     # https://github.com/python/mypy/issues/12840
     """Edit a n-tuple (with fixed size) of values"""
@@ -5855,7 +6164,7 @@ class Tuple(ValueSpec[TT]):
         title_br: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         validate: ValueSpecValidateFunc[TT] | None = None,
     ):
         super().__init__(title=title, help=help, default_value=DEF_VALUE, validate=validate)
@@ -5865,15 +6174,19 @@ class Tuple(ValueSpec[TT]):
         self._separator = separator  # in case of float
         self._title_br = title_br
 
+    @override
     def allow_empty(self) -> bool:
         return all(vs.allow_empty() for vs in self._elements)
 
+    @override
     def canonical_value(self) -> TT:
         return tuple(x.canonical_value() for x in self._elements)  # type: ignore[return-value]
 
+    @override
     def default_value(self) -> TT:
         return tuple(x.default_value() for x in self._elements)  # type: ignore[return-value]
 
+    @override
     def render_input(self, varprefix: str, value: Any) -> None:
         if self._orientation != "float":
             html.open_table(class_=["valuespec_tuple", self._orientation])
@@ -5883,7 +6196,7 @@ class Tuple(ValueSpec[TT]):
         for no, element in enumerate(self._elements):
             try:
                 val = value[no]
-            except (TypeError, IndexError):
+            except TypeError, IndexError:
                 val = element.default_value()
             vp = varprefix + "_" + str(no)
             if self._orientation == "vertical":
@@ -5931,6 +6244,7 @@ class Tuple(ValueSpec[TT]):
         if self._orientation != "float":
             html.close_table()
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         self._elements[0].set_focus(varprefix + "_0")
 
@@ -5938,42 +6252,51 @@ class Tuple(ValueSpec[TT]):
         for idx, element in enumerate(self._elements):
             yield idx, element, value[idx]
 
+    @override
     def mask(self, value: TT) -> TT:
         return tuple(el.mask(val) for _, el, val in self._iter_value(value))  # type: ignore[return-value]
 
+    @override
     def value_to_html(self, value: TT) -> ValueSpecText:
         return HTML.without_escaping(", ").join(
             el.value_to_html(val) for _, el, val in self._iter_value(value)
         )
 
+    @override
     def value_to_json(self, value: TT) -> JSONValue:
         return [el.value_to_json(val) for _, el, val in self._iter_value(value)]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> TT:
         return tuple(el.value_from_json(val) for _, el, val in self._iter_value(json_value))  # type: ignore[return-value]
 
+    @override
     def from_html_vars(self, varprefix: str) -> TT:
         return tuple(e.from_html_vars(f"{varprefix}_{idx}") for idx, e in enumerate(self._elements))  # type: ignore[return-value]
 
+    @override
     def _validate_value(self, value: TT, varprefix: str) -> None:
         for idx, el, val in self._iter_value(value):
             el.validate_value(val, f"{varprefix}_{idx}")
 
+    @override
     def validate_datatype(self, value: TT, varprefix: str) -> None:
         if not isinstance(value, tuple):
             raise MKUserError(
                 varprefix,
-                _("The datatype must be a tuple, but is %s") % type_name(value),
+                _("The data type must be a tuple, but is %(type)s") % {"type": type_name(value)},
             )
         if len(value) != len(self._elements):
             raise MKUserError(
                 varprefix,
-                _("The number of elements in the tuple must be exactly %d.") % len(self._elements),
+                _("The number of elements in the tuple must be exactly %(count)d.")
+                % {"count": len(self._elements)},
             )
 
         for idx, el, val in self._iter_value(value):
             el.validate_datatype(val, f"{varprefix}_{idx}")
 
+    @override
     def transform_value(self, value: TT) -> TT:
         if not isinstance(value, tuple):
             raise TypeError(f"Tuple.transform_value() got a non-tuple: {value!r}")
@@ -5986,10 +6309,23 @@ DictionaryElementsRaw = Promise[DictionaryElements]
 DictionaryModel = dict[str, Any]
 
 
+def _renders_own_form_sections(vs: ValueSpec) -> bool:
+    """A Dictionary with render="form_part" already calls forms.section()
+    itself. When such a valuespec is nested inside another Dictionary's form
+    section, our wrapping <tr>/<td>/<div> would be torn apart by the inner's
+    section_close, so we let it manage its own sections instead."""
+    if isinstance(vs, Dictionary):
+        return vs._render == "form_part"  # noqa: SLF001
+    if isinstance(vs, Transform):
+        return _renders_own_form_sections(vs._valuespec)  # noqa: SLF001
+    return False
+
+
 class Dictionary(ValueSpec[DictionaryModel]):
     # TODO: Cleanup ancient "migrate"
     def __init__(
         self,
+        *,
         elements: DictionaryElementsRaw,
         empty_text: str | None = None,
         default_text: str | None = None,
@@ -6010,7 +6346,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
         horizontal: bool = False,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         validate: ValueSpecValidateFunc[DictionaryModel] | None = None,
     ):
         super().__init__(title=title, help=help, default_value=DEF_VALUE, validate=validate)
@@ -6066,6 +6402,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
         self._render_input(varprefix, value, "form")
 
     # TODO: Optional has to be cleaned up to make the type signature compatible with the base class
+    @override
     def render_input(self, varprefix: str, value: DictionaryModel | None) -> None:
         self._render_input(varprefix, value, self._render)
 
@@ -6073,7 +6410,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
     def _render_input(self, varprefix: str, value: DictionaryModel | None, render: str) -> None:
         value = self.migrate(value)
         if not isinstance(value, MutableMapping):
-            value = {}  # makes code simpler in complain phase
+            value = {}  # type: ignore[unreachable]  # makes code simpler in complain phase
 
         elements = list(self._get_elements())
         if len(elements) == 0:
@@ -6096,7 +6433,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
         param: str,
         vs: ValueSpec,
     ) -> None:
-        if not self._horizontal or self._horizontal and nr == 0:
+        if not self._horizontal or nr == 0:
             html.open_tr(class_="show_more_mode" if param in self._show_more_keys else None)
 
         self._render_td(
@@ -6136,7 +6473,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
                 checkbox_varname,
                 visible,
                 label=label,
-                onclick="cmk.valuespecs.toggle_option(this, %s)" % json.dumps(div_id),
+                **_toggle_option_click_action(div_id).data_attributes(),
             )
         else:
             visible = True
@@ -6175,7 +6512,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
         # Remember: in complain mode we do not render 'value' (the default value),
         # but re-display the values from the HTML variables. We must not use 'value'
         # in that case.
-        the_value = value.get(param, vs.default_value()) if isinstance(value, dict) else None
+        the_value = value.get(param, vs.default_value()) if isinstance(value, dict) else None  # type: ignore[redundant-expr]
         vs.render_input(vp, the_value)
         if not is_required_plain_checkbox:
             html.close_div()
@@ -6252,7 +6589,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
         varprefix: str,
         elements: DictionaryElements,
         value: DictionaryModel,
-        title: str,
+        title: str,  # noqa: ARG002
         section_elements: Sequence[str],
         css: str | None,
     ) -> None:
@@ -6263,8 +6600,13 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if section_elements and param not in section_elements:
                 continue
 
-            div_id = varprefix + "_d_" + param
             vp = varprefix + "_p_" + param
+
+            if _renders_own_form_sections(vs):
+                vs.render_input(vp, value.get(param, vs.default_value()))
+                continue
+
+            div_id = varprefix + "_d_" + param
             if self._optional_keys and param not in self._required_keys:
                 visible = html.get_checkbox(vp + "_USE")
                 if visible is None:
@@ -6272,7 +6614,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
                 checkbox_code = html.render_checkbox(
                     vp + "_USE",
                     deflt=visible,
-                    onclick="cmk.valuespecs.toggle_option(this, %s)" % json.dumps(div_id),
+                    **_toggle_option_click_action(div_id).data_attributes(),
                 )
                 forms.section(
                     vs.title(),
@@ -6294,11 +6636,13 @@ class Dictionary(ValueSpec[DictionaryModel]):
             vs.render_input(vp, value.get(param, vs.default_value()))
             html.close_div()
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         first_element = next(iter(self._get_elements()), None)
         if first_element:
             first_element[1].set_focus(varprefix + "_p_" + first_element[0])
 
+    @override
     def canonical_value(self) -> DictionaryModel:
         return {
             name: vs.canonical_value()
@@ -6306,6 +6650,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if name in self._required_keys or not self._optional_keys
         }
 
+    @override
     def default_value(self) -> DictionaryModel:
         return {
             name: vs.default_value()
@@ -6313,11 +6658,13 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if name in self._required_keys or not self._optional_keys or name in self._default_keys
         }
 
+    @override
     def mask(self, value: DictionaryModel) -> DictionaryModel:
         return {
             param: vs.mask(value[param]) for param, vs in self._get_elements() if param in value
         }
 
+    @override
     def value_to_html(self, value: DictionaryModel) -> ValueSpecText:
         value = self.migrate(value)
         if not value:
@@ -6345,6 +6692,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
                 )
         return HTMLWriter.render_table(s)
 
+    @override
     def value_to_json(self, value: DictionaryModel) -> JSONValue:
         return {
             param: vs.value_to_json(value[param])
@@ -6352,6 +6700,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if param in value
         }
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> DictionaryModel:
         return {
             param: vs.value_from_json(json_value[param])
@@ -6359,6 +6708,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if param in json_value
         }
 
+    @override
     def from_html_vars(self, varprefix: str) -> DictionaryModel:
         return {
             param: vs.from_html_vars(f"{varprefix}_p_{param}")
@@ -6370,13 +6720,15 @@ class Dictionary(ValueSpec[DictionaryModel]):
             )
         }
 
+    @override
     def validate_datatype(self, value: DictionaryModel, varprefix: str) -> None:
         value = self.migrate(value)
 
         if not isinstance(value, dict):
             raise MKUserError(
                 varprefix,
-                _("The type must be a dictionary, but it is a %s") % type_name(value),
+                _("The type must be a dictionary, but it is a %(type)s")
+                % {"type": type_name(value)},
             )
 
         for param, vs in self._get_elements():
@@ -6384,22 +6736,27 @@ class Dictionary(ValueSpec[DictionaryModel]):
                 try:
                     vs.validate_datatype(value[param], f"{varprefix}_p_{param}")
                 except MKUserError as e:
-                    raise MKUserError(e.varname, _("%s: %s") % (vs.title(), e))
+                    raise MKUserError(
+                        e.varname, _("%(title)s: %(error)s") % {"title": vs.title(), "error": e}
+                    )
             elif not self._optional_keys or param in self._required_keys:
-                raise MKUserError(varprefix, _("The entry %s is missing") % vs.title())
+                raise MKUserError(
+                    varprefix, _("The entry %(title)s is missing") % {"title": vs.title()}
+                )
 
         # Check for exceeding keys
         allowed_keys = [p for p, _v in self._get_elements()]
         if self._ignored_keys:
             allowed_keys += self._ignored_keys
-        for param in value.keys():
+        for param in value:
             if param not in allowed_keys:
                 raise MKUserError(
                     varprefix,
-                    _("Undefined key '%s' in the dictionary. Allowed are %s.")
-                    % (param, ", ".join(allowed_keys)),
+                    _("Undefined key '%(key)s' in the dictionary. Allowed are %(allowed_keys)s.")
+                    % {"key": param, "allowed_keys": ", ".join(allowed_keys)},
                 )
 
+    @override
     def _validate_value(self, value: DictionaryModel, varprefix: str) -> None:
         value = self.migrate(value)
 
@@ -6407,11 +6764,15 @@ class Dictionary(ValueSpec[DictionaryModel]):
             if param in value:
                 vs.validate_value(value[param], f"{varprefix}_p_{param}")
             elif not self._optional_keys or param in self._required_keys:
-                raise MKUserError(varprefix, _("The entry %s is missing") % vs.title())
+                raise MKUserError(
+                    varprefix, _("The entry %(title)s is missing") % {"title": vs.title()}
+                )
 
+    @override
     def transform_value(self, value: DictionaryModel) -> DictionaryModel:
         if not isinstance(value, dict):
             raise TypeError(f"Dictionary.transform_value() got a non-dict: {value!r}")
+        value = self.migrate(value)
         return {
             **{
                 param: vs.transform_value(value[param])
@@ -6421,6 +6782,7 @@ class Dictionary(ValueSpec[DictionaryModel]):
             **{param: value[param] for param in self._ignored_keys if param in value},  #
         }
 
+    @override
     def has_show_more(self) -> bool:
         return bool(self._show_more_keys) or any(
             vs.has_show_more() for _param, vs in self._get_elements()
@@ -6442,7 +6804,7 @@ class ElementSelection(ValueSpec[None | str]):
         empty_text: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
@@ -6468,14 +6830,16 @@ class ElementSelection(ValueSpec[None | str]):
 
     @abc.abstractmethod
     def get_elements(self) -> Mapping[str, str]:
-        raise NotImplementedError()
+        raise NotImplementedError
 
+    @override
     def canonical_value(self) -> str | None:
         self.load_elements()
         if self._elements:
             return list(self._elements.keys())[0]
         return None
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         self.load_elements()
         if len(self._elements) == 0:
@@ -6485,18 +6849,23 @@ class ElementSelection(ValueSpec[None | str]):
                 html.span(self._label, class_="vs_floating_text")
             html.dropdown(varprefix, self._elements.items(), deflt=value, ordered=True)
 
+    @override
     def mask(self, value: str | None) -> str | None:
         return value
 
+    @override
     def value_to_json(self, value: str | None) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> str | None:
         return json_value
 
+    @override
     def from_html_vars(self, varprefix: str) -> str | None:
         return request.var(varprefix)
 
+    @override
     def _validate_value(self, value: str | None, varprefix: str) -> None:
         self.load_elements()
         if len(self._elements) == 0:
@@ -6504,9 +6873,10 @@ class ElementSelection(ValueSpec[None | str]):
         if value not in self._elements:
             raise MKUserError(
                 varprefix,
-                _("%s is not an existing element in this selection.") % (value,),
+                _("%(value)s is not an existing element in this selection.") % {"value": value},
             )
 
+    @override
     def validate_datatype(self, value: str | None, varprefix: str) -> None:
         self.load_elements()
         # When no elements exists the default value is None and e.g. in wato.mode_edit_rule()
@@ -6519,26 +6889,31 @@ class ElementSelection(ValueSpec[None | str]):
         if not isinstance(value, str):
             raise MKUserError(
                 varprefix,
-                _("The datatype must be str (string), but is %s") % type_name(value),
+                _("The data type must be str (string), but is %(type)s")
+                % {"type": type_name(value)},
             )
 
 
 class AutoTimestamp(FixedValue[float]):
+    @override
     def canonical_value(self) -> float:
         return time.time()
 
+    @override
     def from_html_vars(self, varprefix: str) -> float:
         return time.time()
 
+    @override
     def value_to_html(self, value: float) -> ValueSpecText:
         return time.strftime("%F %T", time.localtime(value))
 
+    @override
     def validate_datatype(self, value: float, varprefix: str) -> None:
         if not isinstance(value, int | float):
-            raise MKUserError(varprefix, _("Invalid datatype of timestamp: must be int or float."))
+            raise MKUserError(varprefix, _("Invalid data type of timestamp: must be int or float."))
 
 
-class Foldable(ValueSpec[T]):
+class Foldable[T](ValueSpec[T]):
     """Fully transparant VS encapsulating a vs in a foldable container"""
 
     def __init__(
@@ -6547,7 +6922,7 @@ class Foldable(ValueSpec[T]):
         title_function: Callable[[Any], str] | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T] | None = None,
     ) -> None:
@@ -6555,11 +6930,12 @@ class Foldable(ValueSpec[T]):
         self._valuespec = valuespec
         self._title_function = title_function
 
+    @override
     def render_input(self, varprefix: str, value: T) -> None:
         with foldable_container(
             treename="valuespec_foldable",
             id_=varprefix,
-            isopen=False,
+            isopen=user.get_tree_state("valuespec_foldable", varprefix, False),
             title=self._get_title(varprefix, value),
             indent=False,
         ):
@@ -6572,54 +6948,64 @@ class Foldable(ValueSpec[T]):
         if self._title_function:
             title_value = value
             if html.form_submitted():
-                try:
+                with contextlib.suppress(Exception):
                     title_value = self._valuespec.from_html_vars(varprefix)
-                except Exception:
-                    pass
             return self._title_function(title_value)
 
         if title := self._valuespec.title():
             return title
         return _("(no title)")
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         self._valuespec.set_focus(varprefix)
 
+    @override
     def canonical_value(self) -> T:
         return self._valuespec.canonical_value()
 
+    @override
     def default_value(self) -> T:
         return self._valuespec.default_value()
 
+    @override
     def mask(self, value: T) -> T:
         return self._valuespec.mask(value)
 
+    @override
     def value_to_html(self, value: T) -> ValueSpecText:
         return self._valuespec.value_to_html(value)
 
+    @override
     def from_html_vars(self, varprefix: str) -> T:
         return self._valuespec.from_html_vars(varprefix)
 
+    @override
     def value_to_json(self, value: T) -> JSONValue:
         return self._valuespec.value_to_json(value)
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> T:
         return self._valuespec.value_from_json(json_value)
 
+    @override
     def validate_datatype(self, value: Any, varprefix: str) -> None:
         self._valuespec.validate_datatype(value, varprefix)
 
+    @override
     def _validate_value(self, value: T, varprefix: str) -> None:
         self._valuespec.validate_value(value, varprefix)
 
+    @override
     def transform_value(self, value: T) -> T:
         return self._valuespec.transform_value(value)
 
+    @override
     def has_show_more(self) -> bool:
         return self._valuespec.has_show_more()
 
 
-class Transform(ValueSpec[T]):
+class Transform[T](ValueSpec[T]):
     """Transforms the value from one representation to another while being
     completely transparent to the user
 
@@ -6657,7 +7043,7 @@ class Transform(ValueSpec[T]):
         forth: Callable[[Any], T] | None = None,
         back: Callable[[T], Any] | None = None,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[Any] = DEF_VALUE,
         validate: ValueSpecValidateFunc[Any] | None = None,
     ):
@@ -6666,61 +7052,83 @@ class Transform(ValueSpec[T]):
         self.to_valuespec: Final = to_valuespec or forth or (lambda v: v)
         self.from_valuespec: Final = from_valuespec or back or (lambda v: v)
 
+    @override
     def allow_empty(self) -> bool:
         return self._valuespec.allow_empty()
 
+    @override
     def title(self) -> str | None:
         if self._title:
             return self._title
         return self._valuespec.title()
 
+    @override
     def help(self) -> str | HTML | None:
         transform_help = super().help()
         if transform_help:
             return transform_help
         return self._valuespec.help()
 
+    @override
     def render_input(self, varprefix: str, value: Any) -> None:
         self._valuespec.render_input(varprefix, self.to_valuespec(value))
 
+    @override
     def set_focus(self, varprefix: str) -> None:
         self._valuespec.set_focus(varprefix)
 
+    @override
     def canonical_value(self) -> Any:
         return self.from_valuespec(self._valuespec.canonical_value())
 
+    @override
     def default_value(self) -> Any:
         return self.from_valuespec(self._valuespec.default_value())
 
+    @override
     def mask(self, value: Any) -> Any:
         return self.from_valuespec(self._valuespec.mask(self.to_valuespec(value)))
 
+    @override
     def value_to_html(self, value: Any) -> ValueSpecText:
         return self._valuespec.value_to_html(self.to_valuespec(value))
 
+    @override
     def from_html_vars(self, varprefix: str) -> Any:
         return self.from_valuespec(self._valuespec.from_html_vars(varprefix))
 
+    @override
     def validate_datatype(self, value: Any, varprefix: str) -> None:
-        self._valuespec.validate_datatype(self.to_valuespec(value), varprefix)
+        try:
+            converted = self.to_valuespec(value)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise MKUserError(
+                varprefix, _("The value has an unknown format: %(error)s") % {"error": exc}
+            ) from exc
+        self._valuespec.validate_datatype(converted, varprefix)
 
+    @override
     def _validate_value(self, value: Any, varprefix: str) -> None:
         self._valuespec.validate_value(self.to_valuespec(value), varprefix)
 
+    @override
     def transform_value(self, value: Any) -> Any:
         return self.from_valuespec(self._valuespec.transform_value(self.to_valuespec(value)))
 
+    @override
     def has_show_more(self) -> bool:
         return self._valuespec.has_show_more()
 
+    @override
     def value_to_json(self, value: Any) -> JSONValue:
         return self._valuespec.value_to_json(self.to_valuespec(value))
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> Any:
         return self.from_valuespec(self._valuespec.value_from_json(json_value))
 
 
-class Migrate(Transform[T]):
+class Migrate[T](Transform[T]):
     """Migrates a value from a legacy format to the current format while
     being completely transparent to the user
 
@@ -6735,7 +7143,7 @@ class Migrate(Transform[T]):
         *,
         migrate: Callable[[Any], T],
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T] | None = None,
     ):
@@ -6750,13 +7158,13 @@ class Migrate(Transform[T]):
         )
 
 
-class MigrateNotUpdated(Migrate[T]):
+class MigrateNotUpdated[T](Migrate[T]):
     """Marks places which are not covered by update_config, ie. places which cannot
     be cleaned up after a new major release.
     """
 
 
-class Transparent(Transform[T]):
+class Transparent[T](Transform[T]):
     """Transparenly changes the title or the help of a wrapped ValueSpec"""
 
     def __init__(
@@ -6764,7 +7172,7 @@ class Transparent(Transform[T]):
         valuespec: ValueSpec[T],
         *,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[T] = DEF_VALUE,
         validate: ValueSpecValidateFunc[T] | None = None,
     ):
@@ -6782,6 +7190,7 @@ class Transparent(Transform[T]):
 class LDAPDistinguishedName(TextInput):
     def __init__(
         self,
+        *,
         enforce_suffix: str | None = None,
         # TextInput
         label: str | None = None,
@@ -6797,12 +7206,11 @@ class LDAPDistinguishedName(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = None,
         placeholder: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ) -> None:
@@ -6820,7 +7228,6 @@ class LDAPDistinguishedName(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             placeholder=placeholder,
             title=title,
@@ -6830,6 +7237,7 @@ class LDAPDistinguishedName(TextInput):
         )
         self.enforce_suffix = enforce_suffix
 
+    @override
     def _validate_value(self, value: str, varprefix: str) -> None:
         super()._validate_value(value, varprefix)
 
@@ -6839,7 +7247,9 @@ class LDAPDistinguishedName(TextInput):
             and value
             and not value.lower().endswith(self.enforce_suffix.lower())
         ):
-            raise MKUserError(varprefix, _('Does not ends with "%s".') % self.enforce_suffix)
+            raise MKUserError(
+                varprefix, _('Does not ends with "%(suffix)s".') % {"suffix": self.enforce_suffix}
+            )
 
 
 class Password(TextInput):
@@ -6863,6 +7273,7 @@ class Password(TextInput):
 
     def __init__(
         self,
+        *,
         is_stored_plain: bool = True,
         encrypt_value: bool = True,
         password_meter: bool = False,
@@ -6880,12 +7291,11 @@ class Password(TextInput):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = "new-password",  # NOTE: Different!
         placeholder: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecText | None = None,  # NOTE: Different!
+        help: ValueSpecText | None = None,  # NOTE: Different!  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ) -> None:
@@ -6899,13 +7309,13 @@ class Password(TextInput):
         self.password_meter = password_meter
         if self._is_stored_plain:
             plain_help = _(
-                "The password entered here is stored in clear text within "
+                "The password entered here is stored in cleartext within "
                 "the monitoring site. This is necessary because the "
                 "monitoring process must have access to the unencrypted "
                 "password in order to provide it for authentication with "
                 "remote systems."
             )
-            help = plain_help if help is None else (help + "<br><br>" + plain_help)
+            help = plain_help if help is None else (help + "<br><br>" + plain_help)  # noqa: A001
 
         super().__init__(
             label=label,
@@ -6921,7 +7331,6 @@ class Password(TextInput):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             placeholder=placeholder,
             title=title,
@@ -6930,6 +7339,7 @@ class Password(TextInput):
             validate=validate,
         )
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if value is None:
             value = ""
@@ -6960,22 +7370,23 @@ class Password(TextInput):
         if self._is_stored_plain:
             html.span(
                 _(
-                    "<br>Please note that Checkmk needs this password in clear"
-                    "<br>text during normal operation and thus stores it unencrypted"
-                    "<br>on the Checkmk server."
+                    "<br>Please note that Checkmk needs this password in cleartext<br> during normal operation and thus stores it unencrypted<br>on the Checkmk server."
                 )
             )
 
+    @override
     def mask(self, value: str | None) -> str:
         # Note: This intentionally returns the same output if value is None,
         #       in order to not reveal any information about the (empty) password.
         return "******"
 
+    @override
     def value_to_html(self, value: str | None) -> ValueSpecText:
         if value is None:
             return _("none")
         return "******"
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         value = super().from_html_vars(varprefix)
         if value or not self._encrypt_value:
@@ -6986,12 +7397,22 @@ class Password(TextInput):
         if not value:
             return value
 
-        return Encrypter.decrypt(base64.b64decode(value.encode("ascii")))
+        try:
+            return Encrypter.decrypt(base64.b64decode(value.encode("ascii")))
+        except DecryptionError as e:
+            raise MKUserError(
+                varprefix,
+                _(
+                    "The previously entered password cannot be restored because your session "
+                    "changed since this page was opened. Please enter the password again."
+                ),
+            ) from e
 
 
 class PasswordSpec(Password):
     def __init__(
         self,
+        *,
         pwlen: int = 8,
         # Password
         is_stored_plain: bool = True,
@@ -7009,12 +7430,11 @@ class PasswordSpec(Password):
         regex_error: str | None = None,
         minlen: int | None = None,
         maxlen: int | None = None,
-        oninput: str | None = None,
         autocomplete: str | None = "new-password",  # NOTE: Different!
         placeholder: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecText | None = None,  # NOTE: Different!
+        help: ValueSpecText | None = None,  # NOTE: Different!  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
     ) -> None:
@@ -7035,7 +7455,6 @@ class PasswordSpec(Password):
             regex_error=regex_error,
             minlen=minlen,
             maxlen=maxlen,
-            oninput=oninput,
             autocomplete=autocomplete,
             placeholder=placeholder,
             title=title,
@@ -7044,20 +7463,23 @@ class PasswordSpec(Password):
             validate=validate,
         )
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         super().render_input(varprefix, value)
         if not value:
             html.icon_button(
                 "#",
                 _("Randomize password"),
-                "random",
-                onclick=f"cmk.valuespecs.passwordspec_randomize(this, {self._pwlen});",
+                StaticIcon(IconNames.random),
+                click_action=ClickAction(
+                    action="valuespec_password_randomize", arguments={"length": str(self._pwlen)}
+                ),
             )
         html.icon_button(
             "#",
             _("Show/hide password"),
-            "showhide",
-            onclick="cmk.valuespecs.toggle_hidden(this);",
+            StaticIcon(IconNames.showhide),
+            click_action=ClickAction(action="valuespec_password_toggle_hidden"),
         )
 
         self.password_plaintext_warning()
@@ -7076,7 +7498,7 @@ class FileUpload(ValueSpec[FileUploadModel]):
         allow_empty_content: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[FileUploadModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[FileUploadModel] | None = None,
     ) -> None:
@@ -7086,12 +7508,15 @@ class FileUpload(ValueSpec[FileUploadModel]):
         self._allow_empty_content = allow_empty_content
         self._allowed_mime_types = mime_types
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def canonical_value(self) -> FileUploadModel:
         return None if self._allow_empty else b""
 
+    @override
     def _validate_value(self, value: FileUploadModel, varprefix: str) -> None:
         if not value:
             raise MKUserError(varprefix, _("Please select a file."))
@@ -7113,35 +7538,41 @@ class FileUpload(ValueSpec[FileUploadModel]):
         ):
             raise MKUserError(
                 varprefix,
-                _("Invalid file type expected %s received '%s'")
-                % (
-                    ", ".join(extension for extension in self._allowed_extensions),
-                    Path(file_name).suffix,
-                ),
+                _("Invalid file type expected %(expected)s received '%(received)s'")
+                % {
+                    "expected": ", ".join(extension for extension in self._allowed_extensions),
+                    "received": Path(file_name).suffix,
+                },
             )
 
         if self._allowed_mime_types is not None and mime not in self._allowed_mime_types:
             raise MKUserError(varprefix, _("Invalid file type."))
 
+    @override
     def render_input(self, varprefix: str, value: FileUploadModel) -> None:
         html.upload_file(varprefix)
 
+    @override
     def mask(self, value: FileUploadModel) -> FileUploadModel:
         return value
 
+    @override
     def from_html_vars(self, varprefix: str) -> FileUploadModel:
         return request.uploaded_file(varprefix)
 
+    @override
     def value_to_json(self, value: FileUploadModel) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> FileUploadModel:
         return json_value
 
+    @override
     def value_to_html(self, value: FileUploadModel) -> ValueSpecText:
         match value:
             case (str(file_name), str(_), bytes(_)):
-                return _("Chosen file: %s") % file_name
+                return _("Chosen file: %(file_name)s") % {"file_name": file_name}
             case other:
                 raise TypeError(other)
 
@@ -7158,7 +7589,7 @@ class ImageUpload(FileUpload):
         mime_types: Iterable[str] | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[FileUploadModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[FileUploadModel] | None = None,
     ) -> None:
@@ -7177,10 +7608,11 @@ class ImageUpload(FileUpload):
             mime_types=mime_types,
         )
 
+    @override
     def render_input(self, varprefix: str, value: FileUploadModel) -> None:
         if isinstance(value, str):
             # since latin_1 only uses one byte, we can use it for str->byte conversion
-            value = value.encode("latin_1")
+            value = value.encode("latin_1")  # type: ignore[unreachable]
         if self._show_current_image and value:
             if not isinstance(value, bytes):  # Hmmm...
                 raise TypeError(value)
@@ -7201,6 +7633,7 @@ class ImageUpload(FileUpload):
         else:
             super().render_input(varprefix, value)
 
+    @override
     def _validate_value(self, value: FileUploadModel, varprefix: str) -> None:
         super()._validate_value(value, varprefix)
         if not value:
@@ -7219,7 +7652,11 @@ class ImageUpload(FileUpload):
             w, h = image.image_size()
             max_w, max_h = self._max_size
             if w > max_w or h > max_h:
-                raise MKUserError(varprefix, _("Maximum image size: %dx%dpx") % (max_w, max_h))
+                raise MKUserError(
+                    varprefix,
+                    _("Maximum image size: %(max_w)dx%(max_h)dpx")
+                    % {"max_w": max_w, "max_h": max_h},
+                )
 
 
 class UploadOrPasteTextFile(Alternative):
@@ -7230,28 +7667,28 @@ class UploadOrPasteTextFile(Alternative):
         # Alternative
         elements: Iterable[ValueSpec] = (),
         # NOTE: Match defaut is different!
-        match: Callable[[Any], int] | None = lambda val: (0 if isinstance(val, tuple) else 1),
+        match: Callable[[Any], int] | None = lambda val: 0 if isinstance(val, tuple) else 1,
         show_alternative_title: bool = False,
-        on_change: str | None = None,
+        *,
         orientation: Literal["horizontal", "vertical"] = "vertical",
         allowed_extensions: Iterable[str] | None = None,
         mime_types: Iterable[str] | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[Any] = DEF_VALUE,
         validate: ValueSpecValidateFunc[Any] | None = None,
     ):
         f_title = _("File") if file_title is None else file_title
         additional_elements: list[ValueSpec] = [
             FileUpload(
-                title=_("Upload %s") % f_title,
+                title=_("Upload %(f_title)s") % {"f_title": f_title},
                 allow_empty=allow_empty,
                 allowed_extensions=allowed_extensions,
                 mime_types=mime_types,
             ),
             TextAreaUnicode(
-                title=_("Content of %s") % f_title,
+                title=_("Content of %(f_title)s") % {"f_title": f_title},
                 allow_empty=allow_empty,
                 cols=80,
                 rows="auto",
@@ -7261,7 +7698,6 @@ class UploadOrPasteTextFile(Alternative):
             elements=list(elements) + additional_elements,
             match=match,
             show_alternative_title=show_alternative_title,
-            on_change=on_change,
             orientation=orientation,
             title=title,
             help=help,
@@ -7269,6 +7705,7 @@ class UploadOrPasteTextFile(Alternative):
             validate=validate,
         )
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         value: Final[UploadedFile] = super().from_html_vars(varprefix)
         # We validate the value here, because we want to validate the user input,
@@ -7282,7 +7719,7 @@ class UploadOrPasteTextFile(Alternative):
                 return value[-1].decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise MKUserError(varprefix, _("Please choose a file to upload.")) from exc
-        return value
+        return value  # type: ignore[unreachable]
 
 
 class TextOrRegExp(Alternative):
@@ -7292,10 +7729,10 @@ class TextOrRegExp(Alternative):
         allow_empty: bool = True,
         # Alternative
         show_alternative_title: bool = False,
-        on_change: str | None = None,
+        *,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[Any] = DEF_VALUE,
         validate: ValueSpecValidateFunc[Any] | None = None,
     ):
@@ -7319,14 +7756,13 @@ class TextOrRegExp(Alternative):
                 vs_text,
                 Transform(
                     valuespec=vs_regex,
-                    to_valuespec=lambda v: (None if v is None else v[1:]),  # strip off "~"
+                    to_valuespec=lambda v: None if v is None else v[1:],  # strip off "~"
                     from_valuespec=lambda v: "~" + v,  # add "~"
                 ),
             ],
             # Use RegExp field when value is prefixed with "~"
             match=lambda v: 1 if v and v[0] == "~" else 0,
             show_alternative_title=show_alternative_title,
-            on_change=on_change,
             orientation="horizontal",
             title=title,
             help=help,
@@ -7355,13 +7791,14 @@ class Labels(ValueSpec[LabelsModel]):
 
     def __init__(
         self,
-        world: "Labels.World",
+        world: Labels.World,
         # https://github.com/python/cpython/issues/90015
-        label_source: "Labels.Source | None" = None,
+        label_source: Labels.Source | None = None,
         max_labels: int | None = None,
+        object_type: Literal["host", "service"] | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[LabelsModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[LabelsModel] | None = None,
     ):
@@ -7371,16 +7808,20 @@ class Labels(ValueSpec[LabelsModel]):
         self._label_source = label_source
         # Set to positive integer to limit the number of labels to add to this field
         self._max_labels = max_labels
+        self._object_type = object_type
 
+    @override
     def help(self) -> str | HTML | None:
         h = super().help()
         return escaping.escape_to_html_permissive(
-            ("" if h is None else str(h)) + label_help_text(), escape_links=False
+            ("" if h is None else f"{h!s} ") + label_help_text(), escape_links=False
         )
 
+    @override
     def canonical_value(self) -> LabelsModel:
         return {}
 
+    @override
     def from_html_vars(self, varprefix: str) -> LabelsModel:
         value = request.get_str_input_mandatory(varprefix, "[]")
         return self._from_html_vars(value, varprefix)
@@ -7391,6 +7832,7 @@ class Labels(ValueSpec[LabelsModel]):
         except ValueError as e:
             raise MKUserError(varprefix, "%s" % e)
 
+    @override
     def _validate_value(self, value: LabelsModel, varprefix: str) -> None:
         if not isinstance(value, dict):
             raise MKUserError(
@@ -7401,20 +7843,28 @@ class Labels(ValueSpec[LabelsModel]):
             if not isinstance(k, str):
                 raise MKUserError(
                     varprefix,
-                    _("The label ID %r is of type %s, but should be %s") % (k, type(k), str),
+                    _(
+                        "The label ID %(label_id)r is of type %(type)s, but should be %(expected_type)s"
+                    )
+                    % {"label_id": k, "type": type(k), "expected_type": str},
                 )
             if not isinstance(v, str):
                 raise MKUserError(
                     varprefix,
-                    _("The label value %r is of type %s, but should be %s") % (k, type(v), str),
+                    _(
+                        "The label value %(label_value)r is of type %(type)s, but should be %(expected_type)s"
+                    )
+                    % {"label_value": k, "type": type(v), "expected_type": str},
                 )
 
+    @override
     def mask(self, value: LabelsModel) -> LabelsModel:
         return value
 
+    @override
     def value_to_html(self, value: LabelsModel) -> ValueSpecText:
         label_sources: LabelSources = (
-            {k: self._label_source.value for k in value} if self._label_source else {}
+            dict.fromkeys(value, self._label_source.value) if self._label_source else {}
         )
         return render_labels(
             value,
@@ -7424,38 +7874,61 @@ class Labels(ValueSpec[LabelsModel]):
             request=request,
         )
 
+    @override
     def render_input(self, varprefix: str, value: LabelsModel) -> None:
         html.help(self.help())
         label_type = "host_label" if "host_label" in varprefix else "service_label"
+        data_attrs: HTMLTagAttributes = {
+            "data-world": self._world.value,
+            "data-max-labels": (None if self._max_labels is None else str(self._max_labels)),
+        }
+        if self._object_type is not None:
+            data_attrs["data-object-type"] = self._object_type
         html.text_input(
-            varprefix,
+            varname=varprefix,
             default_value=encode_labels_for_http(value.items()),
             cssclass="labels" + " " + label_type,
             placeholder=_("Add some label"),
-            data_attrs={
-                "data-world": self._world.value,
-                "data-max-labels": (None if self._max_labels is None else str(self._max_labels)),
-            },
+            data_attrs=data_attrs,
         )
 
+    @override
     def value_to_json(self, value: LabelsModel) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> LabelsModel:
         return json_value
 
     @classmethod
-    def get_labels(cls, world: "Labels.World", search_label: str) -> Sequence[tuple[str, str]]:
+    def get_labels(
+        cls,
+        world: Labels.World,
+        search_label: str,
+        object_type: Literal["host", "service"] | None = None,
+    ) -> Sequence[tuple[str, str]]:
+        def _query_livestatus(query: str) -> LivestatusResponse:
+            with sites.only_sites(
+                list(
+                    user.authorized_sites(
+                        unfiltered_sites=site_config.enabled_sites(active_config.sites)
+                    ).keys()
+                )
+            ):
+                return sites.live().query(query)
+
+        label_type = LabelType(object_type) if object_type else LabelType.ALL
+
         if world is cls.World.CONFIG:
-            return get_labels_from_config(LabelType.ALL, search_label)
+            return get_labels_from_config(label_type, search_label, _query_livestatus)
 
         if world is cls.World.CORE:
-            return get_labels_from_core(LabelType.ALL, search_label)
+            return get_labels_from_core(label_type, search_label, _query_livestatus)
 
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
-AndOrNotDropdownValue = tuple[AndOrNotLiteral, T | None]
+type AndOrNotDropdownValue[T] = tuple[AndOrNotLiteral, T | None]
 ListOfAndOrNotDropdownValue = Sequence[AndOrNotDropdownValue]
 
 
@@ -7472,12 +7945,13 @@ class AndOrNotDropdown(DropdownChoice):
         )
 
         self._valuespec = valuespec
-        self._default_value: AndOrNotDropdownValue = ("and", valuespec.default_value())
+        self._default_value: AndOrNotDropdownValue = ("and", valuespec.default_value())  # type: ignore[mutable-override]
         self._vs_label = vs_label
 
     def _varprefixes(self, varprefix: str) -> tuple[str, str]:
         return (varprefix + "_bool", varprefix + "_vs")
 
+    @override
     def render_input(self, varprefix: str, value: AndOrNotDropdownValue | None) -> None:
         varprefix_bool, varprefix_vs = self._varprefixes(varprefix)
         value = value if value else self._default_value
@@ -7485,20 +7959,22 @@ class AndOrNotDropdown(DropdownChoice):
         html.open_div(class_=["bool"])
         if self._vs_label and not self._choices:
             html.span(self._vs_label, class_=["vs_label"])
-            html.hidden_field(varprefix_bool, value[0] if value else None)
+            html.hidden_field(varprefix_bool, value[0] if value else None)  # type: ignore[redundant-expr]
         else:
-            super().render_input(varprefix_bool, value[0] if value else None)
+            super().render_input(varprefix_bool, value[0] if value else None)  # type: ignore[redundant-expr]
         html.div("", class_=["line"])
         html.close_div()
 
         self._valuespec.render_input(varprefix_vs, value[1])
 
+    @override
     def from_html_vars(self, varprefix: str) -> AndOrNotDropdownValue | None:
         varprefix_bool, varprefix_vs = self._varprefixes(varprefix)
         bool_val: AndOrNotLiteral = super().from_html_vars(varprefix_bool)  # type: ignore[assignment]
         vs_val = self._valuespec.from_html_vars(varprefix_vs)
         return (bool_val, vs_val)
 
+    @override
     def validate_datatype(self, value: AndOrNotDropdownValue | None, varprefix: str) -> None:
         if value is None:
             return
@@ -7512,6 +7988,7 @@ class AndOrNotDropdown(DropdownChoice):
         if callable(vs_validate_datatype):
             vs_validate_datatype(value[1], varprefix_vs)
 
+    @override
     def _validate_value(self, value: AndOrNotDropdownValue | None, varprefix: str) -> None:
         if value is None:
             return
@@ -7532,23 +8009,31 @@ class _SingleLabel(AjaxDropdownChoice):
     def __init__(
         self,
         world: Labels.World,
-        label_source: Labels.Source | None = None,
+        label_source: Labels.Source | None = None,  # noqa: ARG002
         strict: Literal["True", "False"] = "False",
+        object_type: Literal["host", "service"] | None = None,
         # DropdownChoice
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
     ):
+        html_attrs: HTMLTagAttributes = {"data-world": world.value}
+        if object_type is not None:
+            html_attrs["data-object-type"] = object_type
         super().__init__(
-            regex=cmk.utils.regex.regex(LABEL_REGEX),
+            regex=cmk.ccc.regex.regex(LABEL_REGEX),
             regex_error=_(
-                'Labels need to be in the format "[KEY]:[VALUE]". For example "os:windows".'
+                'Labels need to be in the format "[KEY]:[VALUE]". For example "os:windows" or "net:ip:v4".'
             ),
             autocompleter=AutocompleterConfig(
                 ident=self.ident,
                 dynamic_params_callback_name="label_autocompleter",
             ),
             strict=strict,
-            html_attrs={"data-world": world.value},
-            on_change=(on_change if on_change else "cmk.valuespecs.single_label_on_change(this)"),
+            html_attrs=html_attrs,
+            on_change=(
+                on_change
+                if on_change
+                else TSFunctionCall(function_name="valuespec_single_label_change")
+            ),
             cssclass=self.ident,
             default_value="",
         )
@@ -7569,8 +8054,11 @@ class LabelGroup(ListOf):
         add_label: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
+        object_type: Literal["host", "service"] | None = None,
     ) -> None:
+        if object_type is not None:
+            self._sub_vs = _SingleLabel(world=Labels.World.CORE, object_type=object_type)
         super().__init__(
             valuespec=AndOrNotDropdown(
                 valuespec=self._sub_vs,
@@ -7584,7 +8072,7 @@ class LabelGroup(ListOf):
             magic=self._magic,
             add_label=add_label if add_label is not None else _("Add to query"),
             del_label=self.del_label,
-            add_icon="plus",
+            add_icon=StaticIcon(IconNames.plus),
             ignore_complain=True,
             movable=False,
             default_value=[("and", self._sub_vs.default_value())],
@@ -7597,6 +8085,7 @@ class LabelGroup(ListOf):
     def del_label(self) -> str:
         return _("Remove this label")
 
+    @override
     def render_input(
         self,
         varprefix: str,
@@ -7606,16 +8095,28 @@ class LabelGroup(ListOf):
         super().render_input(varprefix, value)
         html.close_div()
 
+    @override
     def _del_button(self, vp: str, nr: str) -> None:
         choices_or_label: DropdownChoices | str = (
             self._first_element_choices or self._first_element_label or self._choices
         )
-        js = (
-            f"cmk.valuespecs.label_group_delete({json.dumps(vp)}, {json.dumps(nr)},"
-            f"{json.dumps(choices_or_label)}, {json.dumps(self._show_empty_group_by_default)});"
+        # The entry to delete is the one containing the button, also for entries added later
+        html.icon_button(
+            "#",
+            self._del_label,
+            StaticIcon(IconNames.close),
+            click_action=ClickAction(
+                action="valuespec_label_group_delete",
+                arguments={
+                    "varprefix": vp,
+                    "first_elem_choices_or_label": json.dumps(choices_or_label),
+                    "show_empty_group_by_default": json.dumps(self._show_empty_group_by_default),
+                },
+            ),
+            class_=["delete_button"],
         )
-        html.icon_button("#", self._del_label, "close", onclick=js, class_=["delete_button"])
 
+    @override
     def title(self) -> str | None:
         if self._title:
             return self._title
@@ -7637,8 +8138,11 @@ class LabelGroups(LabelGroup):
         add_label: str | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
+        object_type: Literal["host", "service"] | None = None,
     ) -> None:
+        if object_type is not None:
+            self._sub_vs = LabelGroup(object_type=object_type)
         super().__init__(
             show_empty_group_by_default,
             add_label,
@@ -7646,19 +8150,23 @@ class LabelGroups(LabelGroup):
             help,
         )
         self._default_value: ListOfAndOrNotDropdownValue = (
-            [("and", [("and", "")])] if show_empty_group_by_default else []
+            [("and", [("and", "")])] if show_empty_group_by_default else []  # type: ignore[mutable-override]
         )
 
     @property
+    @override
     def del_label(self) -> str:
         return _("Remove this label group")
 
+    @override
     def render_input(self, varprefix: str, value: ListOfAndOrNotDropdownValue) -> None:
         if request.has_var(varprefix + "_count"):
             value = self.from_html_vars(varprefix)
         value = self._add_empty_row_to_groups(value)
         super().render_input(varprefix, value)
-        html.final_javascript(f"cmk.forms.remove_label_filter_hidden_fields('{varprefix}');")
+        html.call_ts_function(
+            function_name="remove_label_filter_hidden_fields", arguments={"varprefix": varprefix}
+        )
 
     def _add_empty_row_to_groups(
         self, value: ListOfAndOrNotDropdownValue
@@ -7671,24 +8179,25 @@ class LabelGroups(LabelGroup):
                 label_group.append(("and", ""))
         return value
 
+    @override
     def from_html_vars(self, varprefix: str) -> ListOfAndOrNotDropdownValue:
         return parse_label_groups_from_http_vars(varprefix, dict(request.itervars(varprefix)))
 
 
 # https://github.com/python/mypy/issues/12368
-IconSelectorModel = None | Icon
+IconSelectorModel = None | DynamicIcon
 
 
 class IconSelector(ValueSpec[IconSelectorModel]):
     def __init__(
         self,
         allow_empty: bool = True,
-        empty_img: str = "empty",
+        empty_img: IconNames = IconNames.empty,
         show_builtin_icons: bool = True,
         with_emblem: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[IconSelectorModel] = DEF_VALUE,
         validate: ValueSpecValidateFunc[IconSelectorModel] | None = None,
     ):
@@ -7702,6 +8211,7 @@ class IconSelector(ValueSpec[IconSelectorModel]):
             "empty",
         ]
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
@@ -7713,81 +8223,17 @@ class IconSelector(ValueSpec[IconSelectorModel]):
     def category_alias(cls, category_name: str) -> str:
         return dict(cls.categories()).get(category_name, category_name)
 
-    # All icons within the images/icons directory have the ident of a category
-    # witten in the PNG meta data. For the default images we have done this scripted.
-    # During upload of user specific icons, the meta data is added to the images.
-    def available_icons(self, only_local: bool = False) -> Mapping[str, str]:
-        icons: dict[str, str] = {}
-        icons.update(self._available_builtin_icons("icon_", only_local))
-        icons.update(self._available_user_icons(only_local))
-        return icons
+    @staticmethod
+    def available_icons(only_local: bool = False) -> Mapping[str, str]:
+        return all_available_icons(
+            theme, wato_icon_categories=active_config.wato_icon_categories, only_local=only_local
+        )
 
-    def available_emblems(self, only_local: bool = False) -> Mapping[str, str]:
-        return self._available_builtin_icons("emblem_", only_local)
-
-    def _available_builtin_icons(self, prefix: str, only_local: bool = False) -> Mapping[str, str]:
-        if not self._show_builtin_icons:
-            return {}
-
-        icons = {}
-        for theme_id in theme.icon_themes():
-            dirs = [Path(cmk.utils.paths.local_web_dir) / "htdocs/themes" / theme_id / "images"]
-            if not only_local:
-                dirs.append(cmk.utils.paths.web_dir / "htdocs/themes" / theme_id / "images")
-
-            for file_stem, category in self._get_icons_from_directories(
-                dirs, default_category="builtin"
-            ).items():
-                if file_stem.startswith(prefix):
-                    icons[file_stem[len(prefix) :]] = category
-        return icons
-
-    def _available_user_icons(self, only_local: bool = False) -> Mapping[str, str]:
-        dirs = [Path(cmk.utils.paths.local_web_dir) / "htdocs/images/icons"]
-        if not only_local:
-            dirs.append(cmk.utils.paths.web_dir / "htdocs/images/icons")
-
-        return self._get_icons_from_directories(dirs, default_category="misc")
-
-    def _get_icons_from_directories(
-        self, dirs: Iterable[Path], default_category: str
-    ) -> Mapping[str, str]:
-        icons: dict[str, str] = {}
-        for directory in dirs:
-            try:
-                files = [f for f in directory.iterdir() if f.is_file()]
-            except OSError:
-                continue
-
-            for file_ in files:
-                if file_.suffix == ".png":
-                    try:
-                        category = self._extract_category_from_png(file_, default_category)
-                    except OSError as e:
-                        if "%s" % e == "cannot identify image file":
-                            continue  # silently skip invalid files
-                        raise
-                elif file_.suffix == ".svg":
-                    # users are not able to add SVGs and our builtin SVGs don't have a category
-                    category = default_category
-                else:
-                    continue
-
-                icons[file_.stem] = category
-
-        for exclude in self._exclude:
-            icons.pop(exclude, None)
-
-        return icons
-
-    def _extract_category_from_png(self, file_path: Path, default: str) -> str:
-        # extract the category from the meta data
-        image = CMKImage.from_path(file_path, ImageType.PNG)
-        category = image.get_comment()
-        valid_categories = {k for k, _v in self.categories()}
-        if category not in valid_categories:
-            return default
-        return category
+    @staticmethod
+    def available_emblems(only_local: bool = False) -> Mapping[str, str]:
+        return all_available_icon_emblems(
+            theme, wato_icon_categories=active_config.wato_icon_categories, only_local=only_local
+        )
 
     def _available_icons_by_category(
         self, icons: Mapping[str, str]
@@ -7807,32 +8253,35 @@ class IconSelector(ValueSpec[IconSelectorModel]):
                 icon_categories.append((category_name, category_alias, by_cat[category_name]))
         return icon_categories
 
-    def _render_icon(self, icon: str, onclick: str = "", title: str = "", id_: str = "") -> HTML:
+    def _render_icon(self, icon: str | None, title: str = "", id_: str = "") -> HTML:
         if not icon:
             icon = self._empty_img
 
         if id_.endswith("_emblem_img"):
-            icon_tag = html.render_emblem(icon, title=title, id_=id_)
+            icon_tag = html.render_icon(DynamicIconName(icon), title=title, id_=id_)
             html.write_text_permissive(" + ")
         else:
-            icon_tag = html.render_icon(icon, title=title, id_=id_)
-
-        if onclick:
-            icon_tag = HTMLWriter.render_a(icon_tag, href="javascript:void(0)", onclick=onclick)
+            icon_tag = html.render_icon(DynamicIconName(icon), title=title, id_=id_)
 
         return icon_tag
 
-    def _transform_icon_str(self, value: IconSelectorModel) -> _Icon:
+    def _transform_icon_str(self, value: IconSelectorModel) -> DynamicIconWithEmblem:
         if isinstance(value, dict):
             return value
-        return {"icon": "empty" if value is None else value, "emblem": None}
+        return {"icon": DynamicIconName("empty") if value is None else value, "emblem": None}
 
+    @override
     def render_input(self, varprefix: str, value: IconSelectorModel) -> None:
-        icon_dict = self._transform_icon_str(value)
+        icon: str | None
+        emblem: str | None
+        if isinstance(value, dict):
+            icon, emblem = value.get("icon"), value.get("emblem")
+        else:
+            icon, emblem = value, None
 
-        self._render_input(varprefix, icon_dict["icon"])
+        self._render_input(varprefix, icon)
         if self._with_emblem:
-            self._render_input(varprefix + "_emblem", icon_dict["emblem"])
+            self._render_input(varprefix + "_emblem", emblem)
 
     def _render_input(self, varprefix: str, value: str | None) -> None:
         # Handle complain phase with validation errors correctly and get the value
@@ -7847,8 +8296,10 @@ class IconSelector(ValueSpec[IconSelectorModel]):
 
         if value:
             is_emblem = varprefix.endswith("emblem")
-            selection_text = _("Choose another %s") % ("Emblem" if is_emblem else "Icon")
-            content = self._render_icon(value, "", selection_text, id_=varprefix + "_img")
+            selection_text = _("Choose another %(kind)s") % {
+                "kind": "Emblem" if is_emblem else "Icon"
+            }
+            content = self._render_icon(value, selection_text, id_=varprefix + "_img")
         else:
             content = HTML.with_escaping(_("Select an Icon"))
 
@@ -7862,11 +8313,15 @@ class IconSelector(ValueSpec[IconSelectorModel]):
                     ("varprefix", varprefix),
                     ("allow_empty", "1" if self._allow_empty else "0"),
                     ("show_builtin_icons", "1" if self._show_builtin_icons else "0"),
-                    ("back", makeuri(request, [])),
+                    ("back", self._back_url(varprefix)),
                 ],
             ),
             resizable=True,
         )
+
+    @staticmethod
+    def _back_url(varprefix: str) -> str:
+        return makeuri(request, [], remove_prefix=varprefix.split("_", 1)[0] + "_")
 
     def render_popup_input(self, varprefix: str, value: str | None) -> None:
         html.open_div(class_="icons", id_="%s_icons" % varprefix)
@@ -7883,11 +8338,14 @@ class IconSelector(ValueSpec[IconSelectorModel]):
         html.open_ul()
         for category_name, category_alias, _icons in available_icons:
             html.open_li(class_="active" if active_category == category_name else None)
-            html.a(
+            html.action_link(
                 category_alias,
-                href=f"javascript:cmk.valuespecs.iconselector_toggle({json.dumps(varprefix)}, {json.dumps(category_name)})",
+                click_action=ClickAction(
+                    action="valuespec_iconselector_toggle",
+                    arguments={"varprefix": varprefix, "category_name": category_name},
+                ),
                 id_=f"{varprefix}_{category_name}_nav",
-                class_="%s_nav" % varprefix,
+                class_=["%s_nav" % varprefix],
             )
             html.close_li()
         html.close_ul()
@@ -7905,8 +8363,11 @@ class IconSelector(ValueSpec[IconSelectorModel]):
                 html.open_a(
                     href=None,
                     class_="icon",
-                    onclick=f"cmk.valuespecs.iconselector_select(event, {json.dumps(varprefix)}, {json.dumps(icon)})",
                     title=icon,
+                    **ClickAction(
+                        action="valuespec_iconselector_select",
+                        arguments={"varprefix": varprefix, "icon": icon},
+                    ).data_attributes(),
                 )
 
                 icon_path = (
@@ -7929,7 +8390,9 @@ class IconSelector(ValueSpec[IconSelectorModel]):
         html.jsbutton(
             "_toggle_names",
             _("Toggle names"),
-            onclick="cmk.valuespecs.iconselector_toggle_names(event, %s)" % json.dumps(varprefix),
+            click_action=ClickAction(
+                action="valuespec_iconselector_toggle_names", arguments={"varprefix": varprefix}
+            ),
         )
 
         if user.may("wato.icons"):
@@ -7944,11 +8407,13 @@ class IconSelector(ValueSpec[IconSelectorModel]):
 
         html.close_div()
 
+    @override
     def canonical_value(self) -> IconSelectorModel:
         return None
 
+    @override
     def from_html_vars(self, varprefix: str) -> IconSelectorModel:
-        icon = self._from_html_vars(varprefix)
+        icon = DynamicIconName(i) if (i := self._from_html_vars(varprefix)) is not None else i
         if not self._with_emblem:
             return icon
 
@@ -7956,7 +8421,7 @@ class IconSelector(ValueSpec[IconSelectorModel]):
         if not emblem:
             return icon
 
-        return {"icon": "empty" if icon is None else icon, "emblem": emblem}
+        return {"icon": DynamicIconName("empty") if icon is None else icon, "emblem": emblem}
 
     def _from_html_vars(self, varprefix: str) -> str | None:
         icon = request.var(varprefix + "_value")
@@ -7964,18 +8429,23 @@ class IconSelector(ValueSpec[IconSelectorModel]):
             return None
         return icon
 
+    @override
     def mask(self, value: IconSelectorModel) -> IconSelectorModel:
         return value
 
+    @override
     def value_to_html(self, value: IconSelectorModel) -> ValueSpecText:
         return self._render_icon(self._transform_icon_str(value)["icon"])
 
+    @override
     def value_to_json(self, value: Any) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> IconSelectorModel:
         return json_value
 
+    @override
     def validate_datatype(self, value: IconSelectorModel, varprefix: str) -> None:
         if value is not None and self._with_emblem and not isinstance(value, str | dict):
             raise MKUserError(varprefix, "The type is %s, but should be str or dict" % type(value))
@@ -7983,17 +8453,20 @@ class IconSelector(ValueSpec[IconSelectorModel]):
             raise MKUserError(varprefix, "The type is %s, but should be str or dict" % type(value))
 
         icon_dict = self._transform_icon_str(value)
-        if not (icon_dict["icon"] is None or isinstance(icon_dict["icon"], str)):
+        if not (icon_dict["icon"] is None or isinstance(icon_dict["icon"], str)):  # type: ignore[redundant-expr]
             raise MKUserError(
                 varprefix,
-                _("The icon type is %s, but should be str") % type(icon_dict["icon"]),
+                _("The icon type is %(type)s, but should be str")
+                % {"type": type(icon_dict["icon"])},
             )
         if not (icon_dict["emblem"] is None or isinstance(icon_dict["emblem"], str)):
             raise MKUserError(
                 varprefix,
-                _("The emblem type is %s, but should be str") % type(icon_dict["emblem"]),
+                _("The emblem type is %(type)s, but should be str")
+                % {"type": type(icon_dict["emblem"])},
             )
 
+    @override
     def _validate_value(self, value: IconSelectorModel, varprefix: str) -> None:
         icon_dict = self._transform_icon_str(value)
 
@@ -8016,7 +8489,7 @@ def ListOfTimeRanges(
     sort_by: int | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[ListOfModel[TimeofdayRangeValue]] = DEF_VALUE,
     validate: ValueSpecValidateFunc[ListOfModel[TimeofdayRangeValue]] | None = None,
 ) -> ListOf:
@@ -8051,7 +8524,7 @@ def Fontsize(
     align: Literal["left", "right"] = "left",
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[float] = 10,  # NOTE: Different!
     validate: ValueSpecValidateFunc[float] | None = None,
 ) -> Float:
@@ -8075,11 +8548,11 @@ def Fontsize(
 class Color(ValueSpec[None | str]):
     def __init__(
         self,
-        on_change: str | None = None,
+        *,
         allow_empty: bool = True,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str | None] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str | None] | None = None,
     ):
@@ -8087,12 +8560,13 @@ class Color(ValueSpec[None | str]):
         # kwargs["regex"] = "#[0-9]{3,6}"
         # kwargs["regex_error"] = _("The color needs to be given in hex format.")
         super().__init__(title=title, help=help, default_value=default_value, validate=validate)
-        self._on_change = on_change
         self._allow_empty = allow_empty
 
+    @override
     def allow_empty(self) -> bool:
         return self._allow_empty
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         if not value:
             value = "#FFFFFF"
@@ -8112,34 +8586,43 @@ class Color(ValueSpec[None | str]):
             varprefix + "_popup",
             MethodColorpicker(varprefix, value),
             cssclass=["colorpicker"],
-            onclose=self._on_change,
         )
 
+    @override
     def mask(self, value: str | None) -> str | None:
         return value
 
+    @override
     def canonical_value(self) -> str | None:
         return None
 
+    @override
     def from_html_vars(self, varprefix: str) -> str | None:
         color = request.var(varprefix + "_value")
         if color == "":
             return None
         return color
 
+    @override
     def value_to_html(self, value: str | None) -> ValueSpecText:
         return "" if value is None else value
 
+    @override
     def value_to_json(self, value: str | None) -> JSONValue:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> str | None:
         return json_value
 
+    @override
     def validate_datatype(self, value: str | None, varprefix: str) -> None:
         if value is not None and not isinstance(value, str):
-            raise MKUserError(varprefix, _("The type is %s, but should be str") % type(value))
+            raise MKUserError(
+                varprefix, _("The type is %(type)s, but should be str") % {"type": type(value)}
+            )
 
+    @override
     def _validate_value(self, value: str | None, varprefix: str) -> None:
         if not self._allow_empty and not value:
             raise MKUserError(varprefix, _("You need to select a color."))
@@ -8186,40 +8669,56 @@ def ColorWithThemeAndMetricDefault(
     )
 
 
-SSHKeyPairValue = tuple[str, str]
+type SSHPrivateKey = str
+type SSHPublicKey = str
+type SSHKeyPairValue = tuple[SSHPrivateKey, SSHPublicKey]
 
 
 class SSHKeyPair(ValueSpec[None | SSHKeyPairValue]):
-    """An SSH key pair consisting of (private key, public key)"""
+    """
+    An SSH key pair consisting of (private key, public key)
 
+    The None variant indicates that there is no keypair yet, and one will be generated
+    when the form is saved.
+    """
+
+    @override
     def render_input(self, varprefix: str, value: SSHKeyPairValue | None) -> None:
         if value:
-            html.write_text_permissive(_("Fingerprint: %s") % self.value_to_html(value))
+            html.write_text_permissive(
+                _("Fingerprint: %(fingerprint)s") % {"fingerprint": self.value_to_html(value)}
+            )
             html.hidden_field(varprefix, self._encode_key_for_url(value), add_var=True)
         else:
             html.write_text_permissive(_("Key pair will be generated when you save."))
 
+    @override
     def canonical_value(self) -> SSHKeyPairValue | None:
         return None
 
+    @override
     def mask(self, value: SSHKeyPairValue | None) -> SSHKeyPairValue | None:
         return ("******", value[1]) if value is not None else None
 
+    @override
     def value_to_html(self, value: SSHKeyPairValue | None) -> ValueSpecText:
         if value is None:
             return ""
         return self._get_key_fingerprint(value)
 
+    @override
     def value_to_json(self, value: SSHKeyPairValue | None) -> JSONValue:
         if value is None:
             return []
         return [value[0], value[1]]
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> SSHKeyPairValue | None:
         if json_value == []:
             return None
         return (json_value[0], json_value[1])
 
+    @override
     def from_html_vars(self, varprefix: str) -> SSHKeyPairValue:
         if request.has_var(varprefix):
             return self._decode_key_from_url(request.get_ascii_input_mandatory(varprefix))
@@ -8227,14 +8726,20 @@ class SSHKeyPair(ValueSpec[None | SSHKeyPairValue]):
 
     @staticmethod
     def _encode_key_for_url(value: SSHKeyPairValue) -> str:
-        return "|".join(value)
+        return (
+            f"{base64.b64encode(Encrypter.encrypt(value[0])).decode('ascii')}|"
+            f"{base64.b64encode(value[1].encode('ascii')).decode('ascii')}"
+        )
 
     @staticmethod
     def _decode_key_from_url(text: str) -> SSHKeyPairValue:
         parts = text.split("|")
         if len(parts) != 2:
             raise ValueError("Invalid value: %r" % text)
-        return parts[0], parts[1]
+        return (
+            Encrypter.decrypt(base64.b64decode(parts[0].encode("ascii"))),
+            base64.b64decode(parts[1]).decode("ascii"),
+        )
 
     @staticmethod
     def _generate_ssh_key() -> SSHKeyPairValue:
@@ -8259,14 +8764,14 @@ def SchedulePeriod(
     # CascadingDropdown
     label: str | None = None,
     separator: str = ", ",
-    sorted: bool = True,
+    sorted: bool = True,  # noqa: A002
     render: CascadingDropdown.Render | None = None,
     no_elements_text: str | None = None,
     no_preselect_title: str | None = None,
     render_sub_vs_page_name: str | None = None,
     render_sub_vs_request_vars: dict | None = None,
     # ValueSpec
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[CascadingDropdownChoiceValue] = DEF_VALUE,
     validate: ValueSpecValidateFunc[CascadingDropdownChoiceValue] | None = None,
 ) -> CascadingDropdown:
@@ -8308,238 +8813,6 @@ def SchedulePeriod(
     )
 
 
-_CAInputModel = None | tuple[str, int, bytes]
-
-
-class _CAInput(ValueSpec[_CAInputModel]):
-    """Allows users to fetch CAs interactively so that they don't have to upload files or
-    paste text manually."""
-
-    def __init__(self) -> None:
-        super().__init__(title=_("Fetch certificate from server"))
-        self.address = HostAddress()
-        self.port = NetworkPort(title=None)
-
-    def render_input(self, varprefix: str, value: _CAInputModel) -> None:
-        address, port, content = value or ("", 443, b"")
-
-        self.address.render_input(varprefix + "_address", address)
-        self.port.render_input(varprefix + "_port", port)
-        html.icon_button(
-            url=None,
-            title=_("Fetch certificate from server"),
-            icon="host",
-            onclick="cmk.valuespecs.fetch_ca_from_server(%s)" % json.dumps(varprefix),
-        )
-        html.div(None, id_=varprefix + "_status")
-        html.text_area(varprefix, content.decode("ascii"), cols=80, readonly="")
-
-    def canonical_value(self) -> _CAInputModel:
-        return None
-
-    def mask(self, value: _CAInputModel) -> _CAInputModel:
-        return value
-
-    def value_to_json(self, value: _CAInputModel) -> JSONValue:
-        return None if value is None else [value[0], value[1], value[2].decode("ascii")]
-
-    def value_from_json(self, json_value: JSONValue) -> _CAInputModel:
-        return (
-            None
-            if json_value is None
-            else (json_value[0], json_value[1], json_value[2].encode("ascii"))
-        )
-
-    def from_html_vars(self, varprefix: str) -> _CAInputModel:
-        address = self.address.from_html_vars(varprefix + "_address")
-        port = self.port.from_html_vars(varprefix + "_port")
-        content = request.get_binary_input_mandatory(varprefix)
-        return (address, port, content)
-
-
-def CertificateWithPrivateKey(
-    *,
-    title: str | None = None,
-    help: ValueSpecHelp | None = None,
-) -> Tuple:
-    """A single certificate with a matching private key."""
-
-    def _validate_private_key(value: str, varprefix: str) -> None:
-        if value.startswith("-----BEGIN ENCRYPTED PRIVATE KEY"):
-            raise MKUserError(varprefix, _("Encrypted private keys are not supported"))
-
-        try:
-            keys.PrivateKey.load_pem(keys.PlaintextPrivateKeyPEM(value))
-        except Exception:
-            raise MKUserError(varprefix, _("Invalid private key"))
-
-    def _validate_certificate(value: str, varprefix: str) -> None:
-        try:
-            certificate.Certificate.load_pem(certificate.CertificatePEM(value))
-        except Exception:
-            raise MKUserError(varprefix, _("Invalid certificate"))
-
-    return Tuple(
-        elements=[
-            TextAreaUnicode(
-                allow_empty=False,
-                title="Private key",
-                validate=_validate_private_key,
-            ),
-            TextAreaUnicode(
-                allow_empty=False,
-                title="Certificate",
-                validate=_validate_certificate,
-            ),
-        ],
-        title=title,
-        help=help,
-    )
-
-
-class _CAorCAChain(UploadOrPasteTextFile):
-    def __init__(
-        self,
-        # UploadOrPasteTextFile
-        file_title: str | None = None,
-        allow_empty: bool = False,
-        # Alternative
-        show_alternative_title: bool = False,
-        on_change: str | None = None,
-        orientation: Literal["horizontal", "vertical"] = "vertical",
-        # ValueSpec
-        title: str | None = None,
-        help: ValueSpecHelp | None = None,
-        default_value: ValueSpecDefault[Any] = DEF_VALUE,
-        validate: ValueSpecValidateFunc[Any] | None = None,
-    ):
-        super().__init__(
-            file_title=_("CRT/PEM File") if file_title is None else file_title,
-            allow_empty=allow_empty,
-            elements=[_CAInput()],
-            mime_types=[
-                "application/x-x509-user-cert",
-                "application/x-x509-ca-cert",
-                "application/pkix-cert",
-            ],
-            allowed_extensions=[".pem", ".crt"],
-            match=lambda val: (
-                2 if not isinstance(val, tuple) else (0 if isinstance(val[1], int) else 1)
-            ),
-            show_alternative_title=show_alternative_title,
-            on_change=on_change,
-            orientation=orientation,
-            title=(
-                _("Certificate Chain (Root / Intermediate Certificate)") if title is None else title
-            ),
-            help=help,
-            default_value=default_value,
-            validate=validate,
-        )
-
-    @staticmethod
-    def _analyse_cert(cert: certificate.Certificate) -> dict[str, str]:
-        """
-        Inspect the certificate and place selected info in a dict.
-        """
-
-        return {
-            "issuer": cert.issuer.rfc4514_string(),
-            "subject": cert.subject.rfc4514_string(),
-            "creation": cert.not_valid_before.date().isoformat(),
-            "expiration": cert.not_valid_after.date().isoformat(),
-            "fingerprint": cert.fingerprint(HashAlgorithm.Sha256).hex(sep=":").upper(),
-        }
-
-    def _validate_value(self, value: Any, varprefix: str) -> None:
-        # value is really str | bytes, but UploadOrPasteTextFile doesn't know this
-        try:
-            # make sure the PEM can be loaded
-            certificate.Certificate.load_pem(certificate.CertificatePEM(value))
-        except Exception as e:
-            raise MKUserError(varprefix, _("Invalid certificate file: %s") % e)
-
-    def value_to_html(self, value: Any) -> ValueSpecText:
-        # value is really str | bytes, but UploadOrPasteTextFile doesn't know this
-        cert_info = self._analyse_cert(
-            certificate.Certificate.load_pem(certificate.CertificatePEM(value))
-        )
-        show_info = {k: HTML.with_escaping(cert_info[k]) for k in ("issuer", "subject")}
-        show_info["fingerprint"] = HTMLWriter.render_span(
-            cert_info["fingerprint"][:41], title=cert_info["fingerprint"]
-        )
-        show_info["validity"] = HTML.without_escaping(
-            _("Not Before: %s - Not After: %s")
-            % (
-                cert_info["creation"],
-                cert_info["expiration"],
-            )
-        )
-        rows = []
-        for what, title in [
-            ("issuer", _("Issuer")),
-            ("subject", _("Subject")),
-            ("validity", _("Validity")),
-            ("fingerprint", _("Fingerprint")),
-        ]:
-            rows.append(
-                HTMLWriter.render_tr(
-                    HTMLWriter.render_td("%s:" % title) + HTMLWriter.render_td(show_info[what])
-                )
-            )
-        return HTMLWriter.render_table(HTML.empty().join(rows))
-
-
-def ListOfCAs(
-    # ListOf
-    magic: str = "@!@",
-    add_label: str | None = None,
-    del_label: str | None = None,
-    style: ListOf.Style | None = None,
-    totext: str | None = None,
-    text_if_empty: str | None = None,
-    allow_empty: bool = False,  # NOTE: Different!
-    empty_text: str | None = None,
-    sort_by: int | None = None,
-    # ValueSpec
-    title: str | None = None,
-    help: ValueSpecHelp | None = None,
-    default_value: ValueSpecDefault[ListOfModel[T]] = DEF_VALUE,
-    validate: ValueSpecValidateFunc[ListOfModel[T]] | None = None,
-) -> ListOf:
-    return ListOf(
-        valuespec=_CAorCAChain(),
-        magic=magic,
-        add_label=(_("Add new CA certificate or chain") if add_label is None else add_label),
-        del_label=del_label,
-        movable=False,
-        style=style,
-        totext=totext,
-        text_if_empty=text_if_empty,
-        allow_empty=allow_empty,
-        empty_text=(
-            _("You need to enter at least one CA. Otherwise no SSL connection can be made.")
-            if empty_text is None
-            else empty_text
-        ),
-        sort_by=sort_by,
-        title=_("CAs to accept") if title is None else title,
-        help=(
-            _(
-                "Only accepting HTTPS connections with a server which certificate "
-                "is signed with one of the CAs that are listed here. That way it is guaranteed "
-                "that it is communicating only with the authentic server. "
-                "If you use self signed certificates for you server then enter that certificate "
-                "here."
-            )
-            if help is None
-            else help
-        ),
-        default_value=default_value,
-        validate=validate,
-    )
-
-
 # TODO: Change to factory
 class SetupSiteChoice(DropdownChoice):
     """Select configured sites in distributed setups
@@ -8550,8 +8823,9 @@ class SetupSiteChoice(DropdownChoice):
 
     def __init__(
         self,
+        *,
         # DropdownChoice
-        sorted: bool = False,
+        sorted: bool = False,  # noqa: A002
         label: str | None = None,
         help_separator: str | None = None,
         prefix_values: bool = False,
@@ -8559,26 +8833,26 @@ class SetupSiteChoice(DropdownChoice):
         invalid_choice: DropdownInvalidChoice = "complain",
         invalid_choice_error: str | None = None,
         no_preselect_title: str | None = None,
-        on_change: str | None = None,
+        on_change: TSFunctionCall | None = None,
         read_only: bool = False,
         encode_value: bool = True,
         html_attrs: HTMLTagAttributes | None = None,
         # ValueSpec
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[SiteId] = DEF_VALUE,
         validate: ValueSpecValidateFunc[SiteId | None] | None = None,
         deprecated_choices: Sequence[SiteId] = (),
     ):
         super().__init__(
-            choices=user_sites.get_activation_site_choices,
+            choices=lambda: user_sites.get_activation_site_choices(active_config.sites),
             sorted=sorted,
             label=label,
             help_separator=help_separator,
             prefix_values=prefix_values,
             empty_text=empty_text,
             invalid_choice=invalid_choice,
-            invalid_choice_title=_("Unknown site (%s)"),
+            invalid_choice_title=_("Unknown site (%(value)s)"),
             invalid_choice_error=(
                 _("The configured site is not known to this site.")
                 if invalid_choice_error is None
@@ -8598,11 +8872,11 @@ class SetupSiteChoice(DropdownChoice):
             deprecated_choices=deprecated_choices,
         )
 
-    def _site_default_value(self):
+    def _site_default_value(self) -> SiteId | None:
         if site_config.is_distributed_setup_remote_site(active_config.sites):
             # Placeholder for "central site". This is only relevant when using Setup on a remote site
             # and a host / folder has no site set.
-            return ""
+            return SiteId("")
 
         default_value = user_sites.site_attribute_default_value()
         if default_value:
@@ -8619,9 +8893,10 @@ def MonitoringSiteChoice() -> DropdownChoice:
 
 
 def LogLevelChoice(
+    *,
     with_verbose: bool = True,
     # DropdownChoice
-    sorted: bool = False,
+    sorted: bool = False,  # noqa: A002
     label: str | None = None,
     help_separator: str | None = None,
     prefix_values: bool = False,
@@ -8630,13 +8905,13 @@ def LogLevelChoice(
     invalid_choice_title: str | None = None,
     invalid_choice_error: str | None = None,
     no_preselect_title: str | None = None,
-    on_change: str | None = None,
+    on_change: TSFunctionCall | None = None,
     read_only: bool = False,
     encode_value: bool = True,
     html_attrs: HTMLTagAttributes | None = None,
     # ValueSpec
     title: str | None = None,
-    help: ValueSpecHelp | None = None,
+    help: ValueSpecHelp | None = None,  # noqa: A002
     default_value: ValueSpecDefault[int] = DEF_VALUE,
     validate: ValueSpecValidateFunc[int | None] | None = None,
     deprecated_choices: Sequence[int] = (),
@@ -8728,6 +9003,7 @@ class RuleComment(TextAreaUnicode):
             cols=80,
         )
 
+    @override
     def render_input(self, varprefix: str, value: str | None) -> None:
         html.open_div(style="white-space: nowrap;")
 
@@ -8738,9 +9014,11 @@ class RuleComment(TextAreaUnicode):
         html.nbsp()
         html.icon_button(
             None,
-            title=_("Prefix the comment with the current date and your user name."),
-            icon="insertdate",
-            onclick="cmk.valuespecs.rule_comment_prefix_date_and_user(this, '%s');" % date_and_user,
+            title=_("Prefix the comment with the current date and your username."),
+            icon=StaticIcon(IconNames.insertdate),
+            click_action=ClickAction(
+                action="valuespec_rule_comment_prefix", arguments={"text": date_and_user}
+            ),
         )
         html.close_div()
 
@@ -8751,7 +9029,7 @@ def DocumentationURL() -> TextInput:
             return
         raise MKUserError(
             varprefix,
-            _("Not a valid URL (Only http and https URLs are allowed)."),
+            _("Not a valid URL (only HTTP and HTTPS URLs are allowed)."),
         )
 
     return TextInput(
@@ -8759,10 +9037,7 @@ def DocumentationURL() -> TextInput:
         autocomplete="one-time-code",
         help=HTML.without_escaping(
             _(
-                "In this field you can add a URL linking to a page with related, "
-                "useful information. You can use:<br>"
-                "<ul>"
-                "<li>an absolute URL starting with the protocol (<tt>http(s)://</tt>)</li>"
+                "In this field you can add a URL linking to a page with related, useful information. You can use:<br><ul><li>an absolute URL starting with the protocol (<tt>http(s)://</tt>)</li>"
                 "<li>or a relative URL either starting with a slash (<tt>/something</tt> "
                 "will be resolved to <tt>https://mycheckmkserver/something</tt>) or without "
                 "a slash (<tt>somethingelse</tt> will be resolved to "
@@ -8771,14 +9046,14 @@ def DocumentationURL() -> TextInput:
                 "The link will be displayed as an icon in the description on the "
                 "overview page of the related rule set."
             )
-            % html.render_icon("url")
+            % html.render_static_icon(StaticIcon(IconNames.url))
         ),
         size=80,
         validate=_validate_documentation_url,
     )
 
 
-def type_name(v):
+def type_name(v: object) -> str:
     try:
         return type(v).__name__
     except Exception:
@@ -8790,12 +9065,13 @@ class DatePicker(ValueSpec[str]):
         self,
         title: str | None = None,
         label: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
-        onchange: str | None = None,
+        # Called on the rendered picker, e.g. to register a change handler
+        on_change: TSFunctionCall | None = None,
     ):
-        self._onchange = onchange
+        self._on_change = on_change
         self._label = label
         super().__init__(
             title=title,
@@ -8805,48 +9081,61 @@ class DatePicker(ValueSpec[str]):
             validate=validate,
         )
 
+    @override
     def render_input(self, varprefix: str, value: str) -> None:
         if self._label:
             html.span(self._label, class_="vs_floating_text")
-        html.date(
-            var=varprefix,
-            value=value,
-            id_="date_" + varprefix,
-            onchange=self._onchange,
+        html.vue_component(
+            "cmk-date-time-picker",
+            data={
+                "mode": "date",
+                "date_varprefix": varprefix,
+                "date_value": value,
+            },
+            **(self._on_change.data_attributes() if self._on_change else {}),
         )
 
+    @override
     def canonical_value(self) -> str:
         return ""
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         return request.get_str_input_mandatory(varprefix)
 
+    @override
     def mask(self, value: str) -> str:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> str:
         return json_value
 
-    def value_to_json(self, value: T) -> JSONValue:
+    @override
+    def value_to_json[T](self, value: T) -> JSONValue:
         return value
 
+    @override
     def validate_value(self, value: str, varprefix: str) -> None:
         try:
             dateutil.parser.isoparse(value)
         except ValueError as e:
-            raise MKUserError(varprefix, _("Invalid date format: %s") % e) from e
+            raise MKUserError(varprefix, _("Invalid date format: %(e)s") % {"e": e}) from e
 
 
 class TimePicker(ValueSpec[str]):
     def __init__(
         self,
         title: str | None = None,
-        help: ValueSpecHelp | None = None,
+        help: ValueSpecHelp | None = None,  # noqa: A002
         default_value: ValueSpecDefault[str] = DEF_VALUE,
         validate: ValueSpecValidateFunc[str] | None = None,
-        onchange: str | None = None,
+        # Called on the rendered picker, e.g. to register a change handler
+        on_change: TSFunctionCall | None = None,
+        server_time_text: str | None = None,
     ):
-        self._onchange = onchange
+        self._on_change = on_change
+        self._server_time_text = server_time_text
         super().__init__(
             title=title,
             help=help,
@@ -8854,31 +9143,44 @@ class TimePicker(ValueSpec[str]):
             validate=validate,
         )
 
+    @override
     def render_input(self, varprefix: str, value: str) -> None:
-        html.time(
-            var=varprefix,
-            value=value,
-            id_="time_" + varprefix,
-            onchange=self._onchange,
+        data: dict[str, str] = {
+            "mode": "time",
+            "time_varprefix": varprefix,
+            "time_value": value,
+        }
+        if self._server_time_text:
+            data["server_time_text"] = self._server_time_text
+        html.vue_component(
+            "cmk-date-time-picker",
+            data=data,
+            **(self._on_change.data_attributes() if self._on_change else {}),
         )
 
+    @override
     def canonical_value(self) -> str:
         return ""
 
+    @override
     def from_html_vars(self, varprefix: str) -> str:
         return request.get_str_input_mandatory(varprefix)
 
+    @override
     def mask(self, value: str) -> str:
         return value
 
+    @override
     def value_from_json(self, json_value: JSONValue) -> str:
         return json_value
 
-    def value_to_json(self, value: T) -> JSONValue:
+    @override
+    def value_to_json[T](self, value: T) -> JSONValue:
         return value
 
+    @override
     def validate_value(self, value: str, varprefix: str) -> None:
         try:
             time.strptime(value, "%H:%M")
         except ValueError as e:
-            raise MKUserError(varprefix, _("Invalid time format: %s") % e) from e
+            raise MKUserError(varprefix, _("Invalid time format: %(e)s") % {"e": e}) from e

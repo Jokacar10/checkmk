@@ -1,0 +1,80 @@
+load("@aspect_rules_py//py:defs.bzl", "py_binary", "py_library")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
+
+# Only for static analysis.
+py_binary(
+    name = "cmk-update-config",
+    srcs = ["cmk-update-config.py"],
+    main = "cmk-update-config.py",
+    visibility = ["//cmk:__pkg__"],
+    deps = [":update_config"],
+)
+
+pkg_files(
+    name = "cmk-update-config-pkg",
+    srcs = ["cmk-update-config.py"],
+    attributes = pkg_attributes(
+        mode = "0755",
+    ),
+    prefix = "bin",
+    renames = {"cmk-update-config.py": "cmk-update-config"},
+    visibility = [
+        "//omd:__pkg__",
+    ],
+)
+
+py_library(
+    name = "update_config",
+    srcs = glob(
+        include = ["**/*.py"],
+        exclude = [
+            "**/community/**",
+            "**/nonfree/**",
+            "cmk-update-config.py",
+        ],
+    ),
+    imports = ["../.."],
+    # TODO: factor out an API such that packages only have to depend on that.
+    # restrict visibility for the rest.
+    visibility = ["//visibility:public"],
+    deps = [
+        "//cmk/base/config",
+        "//cmk/config",
+        "//cmk/gui:app",
+        "//cmk/gui:auth_core",
+        "//cmk/gui:config",
+        "//cmk/gui:core_toolkit",
+        "//cmk/gui:page_toolkit",
+        "//cmk/gui:request_globals",
+        "//cmk/gui:session_context",
+        "//cmk/gui/form_specs",
+        "//cmk/gui/pagetypes",
+        "//cmk/gui/rule_specs:loader",
+        "//cmk/gui/rule_specs:types",
+        "//cmk/gui/search:index",
+        "//cmk/gui/utils:middle",
+        "//cmk/gui/watolib",
+        "//cmk/gui/watolib:config_infra",
+        "//cmk/plugins",
+        "//cmk/utils",
+        "//cmk/utils:paths",
+        "//cmk/utils:redis",
+        "//packages/cmk-ccc:exceptions",
+        "//packages/cmk-ccc:hostaddress",
+        "//packages/cmk-ccc:log",
+        "//packages/cmk-ccc:plugin-registry",
+        "//packages/cmk-ccc:site",
+        "//packages/cmk-ccc:tty",
+        "//packages/cmk-ccc:user",
+        "//packages/cmk-ccc:version",
+        "//packages/cmk-check-engine/cmk/checkengine/discovery",
+        "//packages/cmk-check-engine/cmk/checkengine/plugin_backend",
+        "//packages/cmk-check-engine/cmk/checkengine/plugins",
+        "//packages/cmk-ec",
+        "//packages/cmk-mkp-tool",
+        "//packages/cmk-plugin-apis:discover_plugins",
+        "//packages/cmk-plugin-apis:rulesets",
+        "//packages/cmk-plugin-apis:update_config",
+        "//packages/cmk-wsgi",
+    ],
+)

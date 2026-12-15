@@ -3,9 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from collections.abc import Collection, Iterable, Mapping
+# mypy: disable-error-code="no-any-return"
 
-from livestatus import SiteConfiguration, SiteConfigurations
+from collections.abc import Collection, Iterable, Mapping
+from logging import Logger
+from typing import Final
 
 from cmk.ccc.hostaddress import HostName
 from cmk.ccc.site import omd_site, SiteId
@@ -14,8 +16,11 @@ from cmk.gui.i18n import _
 from cmk.gui.site_config import is_distributed_setup_remote_site
 from cmk.gui.type_defs import GlobalSettings
 from cmk.gui.watolib.site_changes import ChangeSpec
-from cmk.piggyback.hub import HostLocations, publish_persisted_locations
+from cmk.livestatus_client import SiteConfiguration, SiteConfigurations
+from cmk.piggyback.hub import HostLocations, publish_persisted_locations_for_sites
 from cmk.utils.paths import omd_root
+
+CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT: Final = "site_piggyback_hub"
 
 _HOST_CHANGES = (
     "edit-host",  # includes moving a host from a site to another
@@ -32,24 +37,27 @@ _HOST_CHANGES = (
 def has_piggyback_hub_relevant_changes(pending_changes: Iterable[ChangeSpec]) -> bool:
     def _is_relevant_config_change(change: ChangeSpec) -> bool:
         return (
-            change["action_name"] == "edit-configvar"
-            and "piggyback_hub" in change["domains"]
+            (change["action_name"] == "edit-configvar" and "piggyback_hub" in change["domains"])
             or change["action_name"] in _HOST_CHANGES
+            or change["action_name"] == "edit-sites"
         )
 
     return any(_is_relevant_config_change(change) for change in pending_changes)
 
 
 def distribute_piggyback_hub_configs(
+    logger: Logger,
     global_settings: GlobalSettings,
     configured_sites: Mapping[SiteId, SiteConfiguration],
-    dirty_sites: Collection[SiteId],  # only needed in CME case.
+    site_to_activate: Collection[SiteId],  # only needed in multi-tenancy case.  # noqa: ARG001
     hosts_sites: Mapping[HostName, SiteId],
 ) -> None:
-    for destination_site, locations in compute_new_config(
-        global_settings, configured_sites, hosts_sites
-    ):
-        publish_persisted_locations(destination_site, locations, omd_root, omd_site())
+    publish_persisted_locations_for_sites(
+        logger,
+        compute_new_config(global_settings, configured_sites, hosts_sites),
+        omd_root,
+        omd_site(),
+    )
 
 
 def compute_new_config(
@@ -88,13 +96,18 @@ def _filter_for_enabled_piggyback_hub(
 def _validate_piggyback_hub_config(
     settings_per_site: Mapping[SiteId, GlobalSettings], central_site_id: SiteId
 ) -> None:
-    config_var_ident = "site_piggyback_hub"
-    central_enabled = dict(settings_per_site).pop(central_site_id)[config_var_ident]
-    if not central_enabled and any(
-        remote_config[config_var_ident] for remote_config in settings_per_site.values()
+    remote_settings = dict(settings_per_site)
+    central_settings = remote_settings.pop(central_site_id, {})
+    if CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT not in central_settings:
+        # Value is not set for the central site, so there is nothing to validate.
+        return
+
+    if not central_settings[CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT] and any(
+        remote_config.get(CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT)
+        for remote_config in remote_settings.values()
     ):
         raise MKUserError(
-            config_var_ident,
+            CONFIG_VARIABLE_PIGGYBACK_HUB_IDENT,
             _(
                 "The piggyback-hub cannot be enabled for a remote site if it is disabled for the central site"
             ),

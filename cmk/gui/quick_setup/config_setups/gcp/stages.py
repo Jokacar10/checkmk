@@ -5,12 +5,10 @@
 
 from collections.abc import Callable, Mapping, Sequence
 
-from livestatus import SiteConfiguration
-
-from cmk.ccc.site import SiteId
-from cmk.gui.form_specs.private.two_column_dictionary import TwoColumnDictionary
+from cmk.gui.form_specs.unstable.two_column_dictionary import TwoColumnDictionary
 from cmk.gui.htmllib.generator import HTMLWriter
 from cmk.gui.i18n import _
+from cmk.gui.logged_in import user
 from cmk.gui.quick_setup.v0_unstable.predefined import (
     collect_params_from_form_data,
     collect_params_with_defaults_from_form_data,
@@ -27,6 +25,7 @@ from cmk.gui.quick_setup.v0_unstable.setups import (
     QuickSetupActionMode,
     QuickSetupBackgroundAction,
     QuickSetupBackgroundStageAction,
+    QuickSetupContext,
     QuickSetupStage,
     QuickSetupStageAction,
 )
@@ -45,11 +44,12 @@ from cmk.gui.quick_setup.v0_unstable.widgets import (
     Text,
     Widget,
 )
-from cmk.gui.utils.urls import doc_reference_url, DocReference
-from cmk.plugins.gcp.rulesets import gcp  # pylint: disable=cmk-module-layer-violation
+from cmk.gui.utils.doc_reference_urls import doc_reference_url
+from cmk.plugins.gcp.rulesets import gcp  # astrein: disable=module-layers
+from cmk.ruleset_matcher.definition import RuleGroup
 from cmk.rulesets.v1 import Title
 from cmk.rulesets.v1.form_specs import Dictionary
-from cmk.utils.rulesets.definition import RuleGroup
+from cmk.web.utils.doc_references import DocReference, DocReferenceUtm
 
 NEXT_BUTTON_ARIA_LABEL = _("Go to the next stage")
 PREV_BUTTON_ARIA_LABEL = _("Go to the previous stage")
@@ -80,22 +80,25 @@ def configure_authentication() -> QuickSetupStage:
                     ),
                     Text(
                         text=_(
-                            'Create a Service Account in "IAM & Admin" and assign the roles "Monitoring Viewer" and "Cloud Asset Viewer" to this account.'
+                            'Create a service account in "IAM & Admin" and assign the roles "Monitoring Viewer" and "Cloud Asset Viewer" to this account.'
                         ),
                     ),
                     Text(
                         text=_(
-                            "Create a new key in json format for the service account and download the created file."
+                            "Create a new key in JSON format for the service account and download the created file."
                         )
                     ),
                     Text(
                         text=_(
-                            'Verify that the "Cloud Asset API" on "APIs & Serivces" is activated. It may take some minutes until the API is accessible.'
+                            'Verify that the "Cloud asset API" on '
+                            '"APIs & services" is activated. It may '
+                            "take some minutes until the API is "
+                            "accessible."
                         )
                     ),
                     Text(
                         text=_(
-                            "Return to Checkmk, define a unique configuration name, and use the Project ID as well as the raw output of the JSON file for the key below."
+                            "Return to Checkmk, define a unique configuration name, and use the project ID as well as the raw output of the JSON file for the key below."
                         )
                     ),
                 ],
@@ -128,6 +131,7 @@ def configure_authentication() -> QuickSetupStage:
                 ],
                 recap=[recaps.recaps_form_spec],
                 next_button_label=_("Configure host"),
+                permissions=["wato.passwords"],
             )
         ],
     )
@@ -137,8 +141,10 @@ def configure_host() -> QuickSetupStage:
     return QuickSetupStage(
         title=_("Configure host"),
         sub_title=_("Name your host and define the folder path"),
-        configure_components=[
-            widgets.host_name_and_host_path_formspec_wrapper(host_prefill_template="gcp"),
+        configure_components=lambda ctx: [
+            widgets.host_name_and_host_path_formspec_wrapper(
+                ctx.tree, ctx.user, host_prefill_template="gcp"
+            ),
             widgets.site_formspec_wrapper(),
         ],
         actions=[
@@ -150,13 +156,14 @@ def configure_host() -> QuickSetupStage:
                 ],
                 recap=[recaps.recaps_form_spec],
                 next_button_label=_("Configure services to monitor"),
+                permissions=["wato.hosts"],
             )
         ],
         prev_button_label=PREV_BUTTON_LABEL,
     )
 
 
-def _configure() -> Sequence[Widget]:
+def _configure(_ctx: QuickSetupContext) -> Sequence[Widget]:
     return [
         FormSpecWrapper(
             id=FormSpecId("configure_services_to_monitor"),
@@ -203,11 +210,17 @@ class _GCERecapMessage:
     @staticmethod
     def _cre_message() -> str:
         return _(
-            "Hosts for virtual machines need to be created manually, please check the %s."
-        ) % HTMLWriter.render_a(
-            _("documentation"),
-            href=doc_reference_url(DocReference.GCP_MANUAL_VM),
-        )
+            "Hosts for virtual machines need to be created manually, please check the %(link)s."
+        ) % {
+            "link": HTMLWriter.render_a(
+                _("documentation"),
+                href=doc_reference_url(
+                    user.language,
+                    DocReferenceUtm(campaign="setup_wizard", content="quick_setup.gcp"),
+                    DocReference.GCP_MANUAL_VM,
+                ),
+            )
+        }
 
     message: Callable[[], str] = _cre_message
 
@@ -216,7 +229,7 @@ gce_recap_message = _GCERecapMessage()
 
 
 def _save_and_activate_recap(title: str, parsed_data: ParsedFormData) -> Sequence[Widget]:
-    message = _("Save your progress and go to the Activate Changes page to enable it.")
+    message = _("Save your progress and go to the 'Activate changes' page to enable it.")
     if "gce" in parsed_data.get(FormSpecId("configure_advanced"), {}).get("piggyback", {}).get(
         "piggyback_services", []
     ):
@@ -232,8 +245,7 @@ def recap_found_services(
     _stage_index: StageIndex,
     parsed_data: ParsedFormData,
     progress_logger: ProgressLogger,
-    site_configs: Mapping[SiteId, SiteConfiguration],
-    debug: bool,
+    ctx: QuickSetupContext,
 ) -> Sequence[Widget]:
     service_discovery_result = utils.get_service_discovery_preview(
         rulespec_name=RuleGroup.SpecialAgents("gcp"),
@@ -241,8 +253,8 @@ def recap_found_services(
         parameter_form=gcp.form_spec(),
         collect_params=gcp_collect_params,
         progress_logger=progress_logger,
-        site_configs=site_configs,
-        debug=debug,
+        site_configs=ctx.site_configs,
+        debug=ctx.debug,
     )
     gcp_service_interest = ServiceInterest("gcp_.*", "services")
     filtered_groups_of_services, _other_services = utils.group_services_by_interest(
@@ -278,7 +290,7 @@ def review_and_run_preview_service_discovery() -> QuickSetupStage:
                 id=ActionId("skip_configuration_test"),
                 custom_validators=[],
                 recap=[
-                    lambda _a, _b, parsed_data, *args, **kargs: _save_and_activate_recap(
+                    lambda _a, _b, parsed_data, *args, **kargs: _save_and_activate_recap(  # noqa: ARG005
                         _("Skipped the configuration test."), parsed_data
                     )
                 ],
@@ -294,8 +306,7 @@ def action(
     mode: QuickSetupActionMode,
     progress_logger: ProgressLogger,
     _object_id: str | None,
-    use_git: bool,
-    pprint_value: bool,
+    ctx: QuickSetupContext,
 ) -> str:
     match mode:
         case QuickSetupActionMode.SAVE:
@@ -305,6 +316,7 @@ def action(
                 all_stages_form_data=all_stages_form_data,
                 custom_collect_params=gcp_collect_params,
                 progress_logger=progress_logger,
+                tree=ctx.tree,
             )
         case QuickSetupActionMode.EDIT:
             raise ValueError("Edit mode not supported")
@@ -330,9 +342,10 @@ quick_setup_gcp = QuickSetup(
     actions=[
         QuickSetupBackgroundAction(
             id=ActionId("activate_changes"),
-            label=_("Save & go to Activate changes"),
+            label=_("Save & go to 'Activate changes'"),
             icon=QuickSetupActionButtonIcon(name="save-to-services"),
             action=action,
+            permissions=["wato.passwords", "wato.rulesets", "wato.hosts"],
         ),
     ],
 )

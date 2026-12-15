@@ -3,15 +3,16 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, override
+import dataclasses
+from collections.abc import Mapping, Sequence
+from typing import cast, Literal, override, Self, TypedDict
 
 from marshmallow import post_dump, post_load, pre_dump, pre_load
-from marshmallow_oneofschema import OneOfSchema
+from marshmallow_oneofschema.one_of_schema import OneOfSchema
 
 from cmk import fields
+from cmk.bi.fields import ReqConstant, ReqDict, ReqList, ReqNested, ReqString
 from cmk.bi.lib import (
     ABCBISearch,
     ABCBISearcher,
@@ -20,17 +21,40 @@ from cmk.bi.lib import (
     BIHostSearchMatch,
     BIServiceSearchMatch,
     replace_macros,
-    ReqConstant,
-    ReqDict,
-    ReqList,
-    ReqNested,
-    ReqString,
-    SearchKind,
 )
 from cmk.bi.schema import Schema
+from cmk.bi.type_defs import (
+    HostChoice,
+    HostConditions,
+    HostServiceConditions,
+    SearchKind,
+    SearchMetadata,
+    SearchResult,
+    SearchSerialized,
+)
 from cmk.ccc.hostaddress import HostName
-from cmk.utils.labels import AndOrNotLiteral, LabelGroup
-from cmk.utils.macros import MacroMapping
+from cmk.ruleset_matcher.labels import AndOrNotLiteral, LabelGroup
+
+ReferToType = Literal["host", "child", "parent", "child_with"]
+
+
+class ReferTo(TypedDict):
+    type: ReferToType
+
+
+class ReferToChildWith(TypedDict):
+    conditions: HostConditions
+    host_choice: HostChoice
+
+
+class LabelCondition(TypedDict):
+    operator: AndOrNotLiteral
+    label: str
+
+
+class LabelGroupCondition(TypedDict):
+    operator: AndOrNotLiteral
+    label_group: Sequence[LabelCondition]
 
 
 class BIAllHostsChoiceSchema(Schema):
@@ -54,7 +78,7 @@ class BIHostAliasRegexChoiceSchema(Schema):
 class BIHostChoice(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "all_hosts": BIAllHostsChoiceSchema,
         "host_name_regex": BIHostNameRegexChoiceSchema,
         "host_alias_regex": BIHostAliasRegexChoiceSchema,
@@ -82,9 +106,9 @@ class LabelGroupConditionSchema(Schema):
     )
 
     @pre_dump
-    def _pre_dump(
-        self, data: dict[str, Any] | tuple[AndOrNotLiteral, LabelGroup], **kwargs: Any
-    ) -> dict[str, Any]:
+    def _pre_dump(  # type: ignore[misc]
+        self, data: LabelGroupCondition | tuple[AndOrNotLiteral, LabelGroup], **_: object
+    ) -> LabelGroupCondition:
         if isinstance(data, dict):
             return data
         return {
@@ -93,7 +117,9 @@ class LabelGroupConditionSchema(Schema):
         }
 
     @post_load
-    def _post_load(self, data: dict[str, Any], **kwargs: Any) -> tuple[AndOrNotLiteral, LabelGroup]:
+    def _post_load(  # type: ignore[misc]
+        self, data: LabelGroupCondition, **_: object
+    ) -> tuple[AndOrNotLiteral, LabelGroup]:
         op: AndOrNotLiteral = data["operator"]
         label_group: LabelGroup = [
             (label_condition["operator"], label_condition["label"])
@@ -177,29 +203,40 @@ class ServiceConditionsSchema(HostConditionsSchema):
 #   |                  |_____|_| |_| |_| .__/ \__|\__, |                   |
 #   |                                  |_|        |___/                    |
 #   +----------------------------------------------------------------------+
+class BIEmptySearchSerialized(SearchSerialized): ...
+
+
+class EmptySearchMetadata(SearchMetadata): ...
 
 
 @bi_search_registry.register
 class BIEmptySearch(ABCBISearch):
     @override
     @classmethod
+    @override
     def kind(cls) -> SearchKind:
         return "empty"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIEmptySearchSchema]:
         return BIEmptySearchSchema
 
     @override
-    def execute(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[dict]:
+    def execute(self, macros: Mapping[str, str], bi_searcher: ABCBISearcher) -> list[SearchResult]:
         return [{}]
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIEmptySearchSerialized:
         return {
             "type": self.kind(),
         }
+
+    @property
+    @override
+    def metadata(self) -> EmptySearchMetadata:
+        return EmptySearchMetadata(kind="empty")
 
 
 class BIEmptySearchSchema(Schema):
@@ -216,41 +253,69 @@ class BIEmptySearchSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class BIHostSearchSerialized(SearchSerialized):
+    conditions: HostConditions
+    refer_to: ReferTo | str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class HostSearchMetadata(SearchMetadata):
+    host_folder: str
+    host_choice: HostChoice
+    host_tags_count: int
+    host_label_groups_count: int
+
+    @classmethod
+    def build(cls, *, conditions: HostConditions) -> Self:
+        return cls(
+            kind="host_search",
+            host_folder=conditions["host_folder"],
+            host_choice=conditions["host_choice"],
+            host_tags_count=len(conditions["host_tags"]),
+            host_label_groups_count=len(conditions["host_label_groups"]),
+        )
+
+
 @bi_search_registry.register
 class BIHostSearch(ABCBISearch):
     @override
     @classmethod
+    @override
     def kind(cls) -> SearchKind:
         return "host_search"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIHostSearchSchema]:
         return BIHostSearchSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIHostSearchSerialized:
         return {
             "type": self.kind(),
             "conditions": self.conditions,
             "refer_to": self.refer_to,
         }
 
-    def __init__(self, search_config: dict[str, Any]) -> None:
+    def __init__(self, search_config: BIHostSearchSerialized) -> None:
         super().__init__(search_config)
         self.conditions = search_config["conditions"]
         self.refer_to = search_config["refer_to"]
+        self._metadata = HostSearchMetadata.build(conditions=self.conditions)
+
+    @property
+    @override
+    def metadata(self) -> HostSearchMetadata:
+        return self._metadata
 
     @override
-    def execute(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[dict]:
-        new_conditions = replace_macros(self.conditions, macros)
+    def execute(self, macros: Mapping[str, str], bi_searcher: ABCBISearcher) -> list[SearchResult]:
+        new_conditions = cast(HostConditions, replace_macros(self.conditions, macros))  # type: ignore[call-overload]
         search_matches: list[BIHostSearchMatch] = bi_searcher.search_hosts(new_conditions)
 
-        if isinstance(self.refer_to, str):
-            # TODO: remove with version 2.3: unconverted legacy refer_to field
-            referred_type = self.refer_to
-        else:
-            referred_type = self.refer_to["type"]
+        # TODO: remove with version 2.3: unconverted legacy refer_to field
+        referred_type = self.refer_to if isinstance(self.refer_to, str) else self.refer_to["type"]
         if referred_type == "host":
             return self._refer_to_host_results(search_matches)
         if referred_type == "child":
@@ -258,11 +323,12 @@ class BIHostSearch(ABCBISearch):
         if referred_type == "parent":
             return self._refer_to_parent_results(search_matches)
         if referred_type == "child_with":
-            return self._refer_to_children_with_results(search_matches, bi_searcher, self.refer_to)
+            refer_to = cast(ReferToChildWith, self.refer_to)
+            return self._refer_to_children_with_results(search_matches, bi_searcher, refer_to)
 
         raise NotImplementedError(f"Invalid refer to type {self.refer_to!r}")
 
-    def _refer_to_host_results(self, search_matches: list[BIHostSearchMatch]) -> list[dict]:
+    def _refer_to_host_results(self, search_matches: list[BIHostSearchMatch]) -> list[SearchResult]:
         search_results = []
         for search_match in search_matches:
             search_result = {
@@ -277,7 +343,7 @@ class BIHostSearch(ABCBISearch):
 
     def _refer_to_children_results(
         self, search_matches: list[BIHostSearchMatch], bi_searcher: ABCBISearcher
-    ) -> list[dict]:
+    ) -> list[SearchResult]:
         search_results = []
         handled_children = set()
         for search_match in search_matches:
@@ -293,7 +359,9 @@ class BIHostSearch(ABCBISearch):
                 search_results.append(search_result)
         return search_results
 
-    def _refer_to_parent_results(self, search_matches: list[BIHostSearchMatch]) -> list[dict]:
+    def _refer_to_parent_results(
+        self, search_matches: list[BIHostSearchMatch]
+    ) -> list[SearchResult]:
         search_results = []
         handled_parents = set()
         for search_match in search_matches:
@@ -312,8 +380,11 @@ class BIHostSearch(ABCBISearch):
         return search_results
 
     def _refer_to_children_with_results(
-        self, search_matches: list[BIHostSearchMatch], bi_searcher: ABCBISearcher, refer_to: dict
-    ) -> list[dict]:
+        self,
+        search_matches: list[BIHostSearchMatch],
+        bi_searcher: ABCBISearcher,
+        refer_to: ReferToChildWith,
+    ) -> list[SearchResult]:
         all_children: set[HostName] = set()
 
         # Determine pool of children
@@ -322,7 +393,7 @@ class BIHostSearch(ABCBISearch):
 
         # Filter childrens known to bi_searcher
         children_host_data: list[BIHostData] = [
-            bi_searcher.hosts[x] for x in all_children if x in bi_searcher.hosts
+            bi_searcher.hosts[child] for child in all_children if child in bi_searcher.hosts
         ]
 
         conditions = refer_to["conditions"]
@@ -335,7 +406,7 @@ class BIHostSearch(ABCBISearch):
             matched_hosts, conditions["host_label_groups"]
         )
 
-        search_results = []
+        search_results: list[SearchResult] = []
         for host in matched_hosts:
             # Note: The parameter $1$ does not reflect the first regex match group for the initial host
             #       This information was lost when all children were put into the all_children pool
@@ -378,7 +449,7 @@ class ChildWithSchema(Schema):
 class ReferToSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {
+    type_schemas = {  # type: ignore[mutable-override]
         "host": HostSchema,
         "parent": ParentSchema,
         "child": ChildSchema,
@@ -386,7 +457,7 @@ class ReferToSchema(OneOfSchema):
     }
 
     @override
-    def get_obj_type(self, obj: str | dict[str, Any]) -> str:
+    def get_obj_type(self, obj: ReferToType | ReferTo) -> ReferToType:
         return obj if isinstance(obj, str) else obj["type"]
 
 
@@ -404,14 +475,14 @@ class BIHostSearchSchema(Schema):
     )
 
     @pre_load
-    def pre_load(self, data: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        if isinstance(data["refer_to"], str):
+    def pre_load(self, data: BIHostSearchSerialized, **_: object) -> BIHostSearchSerialized:  # type: ignore[misc]
+        if isinstance((raw_refer_to := data["refer_to"]), str):
             # Fixes legacy schema config: {"refer_to": "host"}
-            data["refer_to"] = {"type": data["refer_to"]}
+            data["refer_to"] = {"type": cast(ReferToType, raw_refer_to)}
         return data
 
     @post_dump
-    def post_dump(self, data: str | dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def post_dump(self, data: ReferToType | ReferTo, **_: object) -> ReferTo:  # type: ignore[misc]
         # Fixes legacy schema config: {"refer_to": "host"}
         return {"type": data} if isinstance(data, str) else data
 
@@ -426,34 +497,68 @@ class BIHostSearchSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class BIServiceSearchSerialized(SearchSerialized):
+    conditions: HostServiceConditions
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ServiceSearchMetadata(SearchMetadata):
+    host_folder: str
+    host_choice: HostChoice
+    service_regex: str
+    host_tags_count: int
+    host_label_groups_count: int
+    service_label_groups_count: int
+
+    @classmethod
+    def build(cls, *, conditions: HostServiceConditions) -> Self:
+        return cls(
+            kind="service_search",
+            host_folder=conditions["host_folder"],
+            host_choice=conditions["host_choice"],
+            service_regex=conditions["service_regex"],
+            host_tags_count=len(conditions["host_tags"]),
+            host_label_groups_count=len(conditions["host_label_groups"]),
+            service_label_groups_count=len(conditions["service_label_groups"]),
+        )
+
+
 @bi_search_registry.register
 class BIServiceSearch(ABCBISearch):
     @override
     @classmethod
+    @override
     def kind(cls) -> SearchKind:
         return "service_search"
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIServiceSearchSchema]:
         return BIServiceSearchSchema
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIServiceSearchSerialized:
         return {
             "type": self.kind(),
             "conditions": self.conditions,
         }
 
-    def __init__(self, search_config: dict[str, Any]) -> None:
+    def __init__(self, search_config: BIServiceSearchSerialized) -> None:
         super().__init__(search_config)
         self.conditions = search_config["conditions"]
+        self._metadata = ServiceSearchMetadata.build(conditions=self.conditions)
+
+    @property
+    @override
+    def metadata(self) -> ServiceSearchMetadata:
+        return self._metadata
 
     @override
-    def execute(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[dict]:
-        new_conditions = replace_macros(self.conditions, macros)
+    def execute(self, macros: Mapping[str, str], bi_searcher: ABCBISearcher) -> list[SearchResult]:
+        new_conditions = cast(HostServiceConditions, replace_macros(self.conditions, macros))  # type: ignore[call-overload]
         search_matches: list[BIServiceSearchMatch] = bi_searcher.search_services(new_conditions)
-        search_results = []
+        search_results: list[SearchResult] = []
         for search_match in sorted(search_matches, key=lambda x: x.service_description):
             search_result = {
                 "$1$": next(iter(search_match.host_match.match_groups), ""),
@@ -488,15 +593,37 @@ class BIServiceSearchSchema(Schema):
 #   +----------------------------------------------------------------------+
 
 
+class FixedArguments(TypedDict):
+    key: str
+    values: list[str]
+
+
+class BIFixedArgumentsSearchSerialized(SearchSerialized):
+    arguments: list[FixedArguments]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FixedArgsSearchMetadata(SearchMetadata):
+    key_value_counts: dict[str, int]
+
+    @classmethod
+    def build(cls, *, arguments: list[FixedArguments]) -> Self:
+        return cls(
+            kind="fixed_arguments",
+            key_value_counts={item["key"]: len(item["values"]) for item in arguments},
+        )
+
+
 @bi_search_registry.register
 class BIFixedArgumentsSearch(ABCBISearch):
     @override
     @classmethod
+    @override
     def kind(cls) -> SearchKind:
         return "fixed_arguments"
 
     @override
-    def serialize(self):
+    def serialize(self) -> BIFixedArgumentsSearchSerialized:
         return {
             "type": self.kind(),
             "arguments": self.arguments,
@@ -504,17 +631,24 @@ class BIFixedArgumentsSearch(ABCBISearch):
 
     @override
     @classmethod
+    @override
     def schema(cls) -> type[BIFixedArgumentsSearchSchema]:
         return BIFixedArgumentsSearchSchema
 
-    def __init__(self, search_config: dict[str, Any]) -> None:
+    def __init__(self, search_config: BIFixedArgumentsSearchSerialized) -> None:
         super().__init__(search_config)
         self.arguments = search_config["arguments"]
+        self._metadata = FixedArgsSearchMetadata.build(arguments=self.arguments)
+
+    @property
+    @override
+    def metadata(self) -> FixedArgsSearchMetadata:
+        return self._metadata
 
     @override
-    def execute(self, macros: MacroMapping, bi_searcher: ABCBISearcher) -> list[dict]:
-        results: list[dict] = []
-        new_vars = replace_macros(self.arguments, macros)
+    def execute(self, macros: Mapping[str, str], bi_searcher: ABCBISearcher) -> list[SearchResult]:
+        results: list[SearchResult] = []
+        new_vars = cast(list[FixedArguments], replace_macros(self.arguments, macros))  # type: ignore[arg-type]
         for argument in new_vars:
             key = argument["key"]
             for idx, value in enumerate(argument["values"]):
@@ -550,8 +684,8 @@ class BIFixedArgumentsSearchSchema(Schema):
 class BISearchSchema(OneOfSchema):
     type_field = "type"
     type_field_remove = False
-    type_schemas = {k: v.schema() for k, v in bi_search_registry.items()}
+    type_schemas = {k: v.schema() for k, v in bi_search_registry.items()}  # type: ignore[mutable-override]
 
     @override
-    def get_obj_type(self, obj: ABCBISearch | dict) -> str:
+    def get_obj_type(self, obj: ABCBISearch | SearchSerialized) -> SearchKind:
         return obj["type"] if isinstance(obj, dict) else obj.kind()

@@ -3,24 +3,31 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="comparison-overlap"
+# mypy: disable-error-code="type-arg"
 
 import importlib
 import io
-import itertools
 import os
 import socket
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, override
 
 import pytest
 from pytest import MonkeyPatch
 
-import cmk.ccc.debug
-import cmk.ccc.version as cmk_version
+# We need an active check plugin that exists.
+# The ExecutableFinder demands a location that exits :-/
+# We're importing it here, so that this fails the linters if that is removed.
+# TODO: implement a dedicated minimal plugin
+import cmk.plugins.monitoring_plugins.server_side_calls.ftp
+import cmk.utils.paths
 from cmk.base import config
+from cmk.base.community_app import make_app
 from cmk.base.configlib.servicename import make_final_service_name_config
+from cmk.base.core.nagios import HostCheckConfig
 from cmk.base.core.nagios._create_config import (
     _format_nagios_object,
     create_nagios_config_commands,
@@ -34,16 +41,36 @@ from cmk.base.core.nagios._precompile_host_checks import (
     PrecompileMode,
 )
 from cmk.ccc.config_path import VersionedConfigPath
+from cmk.ccc.exceptions import MKIPAddressLookupError
 from cmk.ccc.hostaddress import HostAddress, HostName
-from cmk.checkengine.plugins import AgentBasedPlugins, AutocheckEntry, CheckPlugin, CheckPluginName
+from cmk.checkengine.plugins import (
+    AgentBasedPlugins,
+    AutocheckEntry,
+    CheckPlugin,
+    CheckPluginName,
+    ServiceID,
+)
 from cmk.discover_plugins import PluginLocation
+from cmk.ruleset_matcher.labels import ABCLabelConfig, LabelManager, Labels
 from cmk.server_side_calls.v1 import ActiveCheckCommand, ActiveCheckConfig
-from cmk.server_side_calls_backend import load_active_checks
-from cmk.utils import ip_lookup, paths
-from cmk.utils.labels import ABCLabelConfig, LabelManager, Labels
+from cmk.utils import config_warnings, ip_lookup
 from cmk.utils.servicename import ServiceName
 from tests.testlib.unit.base_configuration_scenario import Scenario
-from tests.unit.cmk.base.empty_config import EMPTY_CONFIG
+from tests.testlib.unit.empty_config import EMPTY_CONFIG, EMPTY_NAGIOS_CORE_CONFIG
+
+
+def _make_core_objects_config(config_cache: config.ConfigCache) -> config.CoreObjectsConfig:
+    return config.CoreObjectsConfig(
+        config_cache._loaded_config,  # noqa: SLF001
+        config_cache.ruleset_matcher,
+        config_cache.label_manager,
+    )
+
+
+_TEST_LOCATION = PluginLocation(
+    cmk.plugins.monitoring_plugins.server_side_calls.ftp.__name__,
+    "yolo",
+)
 
 
 def ip_address_of_never_called(
@@ -55,20 +82,33 @@ def ip_address_of_never_called(
 
 
 def ip_address_of_return_local(
-    host_name: HostName,
-    family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6] | None = None,
+    host_name: HostName,  # noqa: ARG001
+    family: Literal[socket.AddressFamily.AF_INET, socket.AddressFamily.AF_INET6] | None = None,  # noqa: ARG001
 ) -> HostAddress:
     return HostAddress("127.0.0.1")
+
+
+def ip_address_of_without_dns(
+    host_name: HostName,
+    _family: ip_lookup.SupportedAddressFamily,
+) -> HostAddress:
+    """Resolve the scenario's hosts without asking the system resolver"""
+    known = {"localhost": "127.0.0.1", "node1": "127.0.0.1", "node2": "127.0.0.2"}
+    if (address := known.get(host_name)) is None:
+        raise MKIPAddressLookupError(f"Failed to lookup IPv4 address of {host_name}")
+    return HostAddress(address)
 
 
 def _patch_plugin_loading(
     monkeypatch: pytest.MonkeyPatch,
     loaded_active_checks: Mapping[PluginLocation, ActiveCheckConfig],
 ) -> None:
+    # Patch the module that holds the binding actually being read, not the
+    # re-export in `cmk.base.config`: those are independent bindings.
     monkeypatch.setattr(
-        config,
-        load_active_checks.__name__,
-        lambda *a, **kw: loaded_active_checks,
+        config._impl,  # noqa: SLF001
+        "load_active_checks",
+        lambda *a, **kw: loaded_active_checks,  # noqa: ARG005
     )
 
 
@@ -91,8 +131,44 @@ def test_format_nagios_object() -> None:
 }
 
 """
-        % tuple(itertools.chain(*sorted(spec.items(), key=lambda x: x[0])))
+        % tuple(*it for it in sorted(spec.items(), key=lambda x: x[0]))
     )
+
+
+def test_format_nagios_object_keeps_a_line_break_in_a_value_on_its_line() -> None:
+    lines = _format_nagios_object("host", {"alias": "Web\n}\ndefine command {"}).splitlines()
+    assert lines[1] == "  alias                         Web } define command {"
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r"])
+def test_format_nagios_object_warns_about_replaced_line_breaks(line_break: str) -> None:
+    config_warnings.initialize()
+    _format_nagios_object("host", {"alias": f"Web{line_break}Server", "host_name": "web01"})
+    assert config_warnings.get_configuration(additional_warnings=()) == [
+        'Replaced line breaks in "alias" of host "web01" for Nagios.'
+    ]
+
+
+def test_format_nagios_object_doubles_a_single_trailing_backslash() -> None:
+    lines = _format_nagios_object("host", {"alias": "C:\\"}).splitlines()  # C:\
+    assert lines[1] == "  alias                         C:\\\\"  # C:\\
+
+
+def test_format_nagios_object_replaces_a_carriage_return_after_a_trailing_backslash() -> None:
+    lines = _format_nagios_object("host", {"alias": "C:\\\r"}).splitlines()  # C:\ + CR
+    assert lines[1] == "  alias                         C:\\ "  # C:\ + space
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "C:\\Program Files",  # C:\Program Files
+        "\\\\fileserver\\share",  # \\fileserver\share
+    ],
+)
+def test_format_nagios_object_keeps_other_backslashes_as_they_are(alias: str) -> None:
+    lines = _format_nagios_object("host", {"alias": alias}).splitlines()
+    assert lines[1] == "  alias                         " + alias
 
 
 @pytest.mark.parametrize(
@@ -269,13 +345,7 @@ def test_format_nagios_object() -> None:
 def test_create_nagios_host_spec(
     hostname_str: str, result: dict[str, str], monkeypatch: MonkeyPatch
 ) -> None:
-    if cmk_version.edition(paths.omd_root) is cmk_version.Edition.CME:
-        result = result.copy()
-        result["_CUSTOMER"] = "provider"
-        result["__LABELSOURCE_cmk/customer"] = "discovered"
-        result["__LABEL_cmk/customer"] = "provider"
-
-    ts = Scenario()
+    ts = Scenario(edition=make_app().edition)
     ts.add_host(HostName("localhost"))
     ts.add_host(HostName("host2"))
     ts.add_cluster(HostName("cluster1"))
@@ -316,12 +386,13 @@ def test_create_nagios_host_spec(
 
     hostname = HostName(hostname_str)
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
 
-    config_cache = ts.apply(monkeypatch)
+    loading_result = ts.apply(monkeypatch)
+    config_cache = loading_result.config_cache
     ip_address_of = ip_lookup.ConfiguredIPLookup(
-        ip_lookup.make_lookup_ip_address(config_cache.ip_lookup_config()),
-        allow_empty=config_cache.hosts_config.clusters,
+        ip_address_of_without_dns,
+        allow_empty=loading_result.hosts_config.clusters,
         error_handler=config.handle_ip_lookup_failure,
     )
 
@@ -330,7 +401,16 @@ def test_create_nagios_host_spec(
     )
 
     host_spec = create_nagios_host_spec(
-        cfg, config_cache, hostname, socket.AddressFamily.AF_INET, host_attrs, ip_address_of
+        cfg,
+        loading_result.hosts_config,
+        loading_result.host_tags,
+        config_cache,
+        _make_core_objects_config(config_cache),
+        EMPTY_NAGIOS_CORE_CONFIG,
+        hostname,
+        socket.AddressFamily.AF_INET,
+        host_attrs,
+        ip_address_of,
     )
     assert host_spec == result
 
@@ -352,20 +432,27 @@ def test_create_nagios_host_spec_service_period(monkeypatch: MonkeyPatch) -> Non
         },
     )
 
-    config_cache = ts.apply(monkeypatch)
+    loading_result = ts.apply(monkeypatch)
+    config_cache = loading_result.config_cache
 
     host_attrs = config_cache.get_host_attributes(
-        hostname, socket.AddressFamily.AF_INET, ip_address_of=lambda *a: HostAddress("")
+        hostname,
+        socket.AddressFamily.AF_INET,
+        ip_address_of=lambda *a: HostAddress(""),  # noqa: ARG005
     )
 
-    cfg = NagiosConfig(io.StringIO(), [hostname])
+    cfg = NagiosConfig(io.StringIO(), [hostname], timeperiods={})
     host_spec = create_nagios_host_spec(
         cfg,
+        loading_result.hosts_config,
+        loading_result.host_tags,
         config_cache,
+        _make_core_objects_config(config_cache),
+        EMPTY_NAGIOS_CORE_CONFIG,
         hostname,
         socket.AddressFamily.AF_INET,
         host_attrs,
-        ip_address_of=lambda *a: HostAddress(""),
+        ip_address_of=lambda *a: HostAddress(""),  # noqa: ARG005
     )
     assert host_spec["_SERVICE_PERIOD"] == "24X7"
     assert "service_period" not in host_spec
@@ -396,8 +483,6 @@ class TestHostCheckStore:
     def test_write(self, config_path: Path) -> None:
         hostname = HostName("aaa")
         store = HostCheckStore()
-
-        assert config.delay_precompile is False
 
         assert not store.host_check_source_file_path(config_path, hostname).exists()
         assert not store.host_check_file_path(config_path, hostname).exists()
@@ -451,18 +536,20 @@ def test_dump_precompiled_hostcheck(monkeypatch: MonkeyPatch, config_path: Path)
         hostname,
         [AutocheckEntry(CheckPluginName("uptime"), None, {}, {})],
     )
-    config_cache = ts.apply(monkeypatch)
+    loading_result = ts.apply(monkeypatch)
+    config_cache = loading_result.config_cache
 
     host_check = dump_precompiled_hostcheck(
+        loading_result.hosts_config,
         config_cache,
-        passive_service_name_config=lambda *a: "",
-        enforced_services_table=lambda hn: {},
+        passive_service_name_config=lambda *a: "",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         config_path=config_path,
         hostname=hostname,
-        get_ip_stack_config=lambda *a: ip_lookup.IPStackConfig.IPv4,
+        get_ip_stack_config=lambda *a: ip_lookup.IPStackConfig.IPv4,  # noqa: ARG005
         plugins=_make_plugins_for_test(),
         precompile_mode=PrecompileMode.INSTANT,
-        ip_address_of=lambda *a: HostAddress("1.2.3.4"),
+        ip_address_of=lambda *a: HostAddress("1.2.3.4"),  # noqa: ARG005
     )
     assert host_check is not None
     assert host_check.startswith("#!/usr/bin/env python3")
@@ -473,10 +560,93 @@ def test_dump_precompiled_hostcheck(monkeypatch: MonkeyPatch, config_path: Path)
         assert False, f"Execution failed with error: {e}"
 
 
+def _instantiated_config(host_check: str) -> HostCheckConfig:
+    namespace: dict[str, object] = {"__name__": "precompiled_host_check"}
+    exec(host_check, namespace)
+    config = namespace["CONFIG"]
+    assert isinstance(config, HostCheckConfig)
+    return config
+
+
+def test_service_disabled_by_rule_is_reported_to_the_precompiled_host_check(
+    monkeypatch: MonkeyPatch, config_path: Path
+) -> None:
+    """The plug-in of a disabled service is not shipped with the host check.
+
+    Without the plug-in the host check cannot compute the service name, so it
+    cannot match the "Disabled services" ruleset itself. It has to be told which
+    services to leave alone, or it submits results nagios cannot assign to any
+    service (CMK-37190).
+    """
+    hostname = HostName("localhost")
+    ts = Scenario()
+    ts.add_host(hostname)
+    ts.set_autochecks(
+        hostname,
+        [AutocheckEntry(CheckPluginName("uptime"), None, {}, {})],
+    )
+    ts.set_ruleset(
+        "ignored_services",
+        [
+            {
+                "id": "01",
+                "condition": {"service_description": [{"$regex": "Uptime"}]},
+                "value": True,
+            }
+        ],
+    )
+    loading_result = ts.apply(monkeypatch)
+
+    host_check = dump_precompiled_hostcheck(
+        loading_result.hosts_config,
+        loading_result.config_cache,
+        passive_service_name_config=lambda *a: "Uptime",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
+        config_path=config_path,
+        hostname=hostname,
+        get_ip_stack_config=lambda *a: ip_lookup.IPStackConfig.IPv4,  # noqa: ARG005
+        plugins=_make_plugins_for_test(),
+        precompile_mode=PrecompileMode.INSTANT,
+        ip_address_of=lambda *a: HostAddress("1.2.3.4"),  # noqa: ARG005
+    )
+
+    assert _instantiated_config(host_check).disabled_service_ids == [
+        ServiceID(CheckPluginName("uptime"), None)
+    ]
+
+
+def test_enabled_service_is_not_reported_as_disabled_to_the_precompiled_host_check(
+    monkeypatch: MonkeyPatch, config_path: Path
+) -> None:
+    hostname = HostName("localhost")
+    ts = Scenario()
+    ts.add_host(hostname)
+    ts.set_autochecks(
+        hostname,
+        [AutocheckEntry(CheckPluginName("uptime"), None, {}, {})],
+    )
+    loading_result = ts.apply(monkeypatch)
+
+    host_check = dump_precompiled_hostcheck(
+        loading_result.hosts_config,
+        loading_result.config_cache,
+        passive_service_name_config=lambda *a: "Uptime",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
+        config_path=config_path,
+        hostname=hostname,
+        get_ip_stack_config=lambda *a: ip_lookup.IPStackConfig.IPv4,  # noqa: ARG005
+        plugins=_make_plugins_for_test(),
+        precompile_mode=PrecompileMode.INSTANT,
+        ip_address_of=lambda *a: HostAddress("1.2.3.4"),  # noqa: ARG005
+    )
+
+    assert not _instantiated_config(host_check).disabled_service_ids
+
+
 MOCK_PLUGIN = ActiveCheckConfig(
     name="my_active_check",
     parameter_parser=lambda x: x,
-    commands_function=lambda params, host_config: (
+    commands_function=lambda params, host_config: (  # noqa: ARG005
         ActiveCheckCommand(
             service_description=f"Active check of {host_config.name}",
             command_arguments=("--arg1", "arument1", "--host_alias", f"{host_config.alias}"),
@@ -489,10 +659,12 @@ class FakeLabelConfig(ABCLabelConfig):
     def __init__(self, service_labels: Mapping[str, str]):
         self._service_lables = service_labels
 
+    @override
     def host_labels(self, host_name: HostName, /) -> Labels:
         """Returns the configured labels for a host"""
         return {}
 
+    @override
     def service_labels(
         self,
         host_name: HostName,
@@ -510,7 +682,7 @@ class FakeLabelConfig(ABCLabelConfig):
             [
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
             ],
-            {PluginLocation("cmk.plugins", "some_name"): MOCK_PLUGIN},
+            {_TEST_LOCATION: MOCK_PLUGIN},
             {
                 "alias": "my_host_alias",
                 "_ADDRESS_4": "127.0.0.1",
@@ -539,7 +711,7 @@ class FakeLabelConfig(ABCLabelConfig):
             [
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
             ],
-            {PluginLocation("cmk.plugins", "some_name"): MOCK_PLUGIN},
+            {_TEST_LOCATION: MOCK_PLUGIN},
             {
                 "alias": "my_host_alias",
                 "_ADDRESS_4": "0.0.0.0",
@@ -569,7 +741,7 @@ class FakeLabelConfig(ABCLabelConfig):
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
             ],
-            {PluginLocation("cmk.plugins", "some_name"): MOCK_PLUGIN},
+            {_TEST_LOCATION: MOCK_PLUGIN},
             {
                 "alias": "my_host_alias",
                 "_ADDRESS_4": "127.0.0.1",
@@ -594,37 +766,57 @@ class FakeLabelConfig(ABCLabelConfig):
         ),
     ],
 )
-def test_create_nagios_servicedefs_active_check(
+def test_create_nagios_servicedefs_active_check(  # type: ignore[misc]
     active_checks: tuple[str, Sequence[Mapping[str, str]]],
     loaded_active_checks: Mapping[PluginLocation, ActiveCheckConfig],
-    host_attrs: dict[str, Any],
+    host_attrs: dict[str, object],
     service_labels: Mapping[str, str],
     expected_result: str,
     monkeypatch: MonkeyPatch,
 ) -> None:
     _patch_plugin_loading(monkeypatch, loaded_active_checks)
-    monkeypatch.setattr(config, "get_resource_macros", lambda: {})
+    monkeypatch.setattr(config, config.load_resource_cfg_macros.__name__, lambda *a: {})  # noqa: ARG005
 
     hostname = HostName("my_host")
-    config_cache = config.ConfigCache(EMPTY_CONFIG)
-    config_cache.label_manager = LabelManager(FakeLabelConfig(service_labels), {}, {}, {})
+    hosts_config = config.make_hosts_config(EMPTY_CONFIG)
+    config_cache = config.ConfigCache(
+        EMPTY_CONFIG,
+        hosts_config,
+        config.make_host_tags(EMPTY_CONFIG, config.make_hosts_config(EMPTY_CONFIG)),
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=Path("/dev/null"),
+        debug=False,
+    )
+    config_cache.label_manager = LabelManager(
+        FakeLabelConfig(service_labels),
+        {},
+        {},
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=cmk.utils.paths.builtin_host_labels_file,
+        debug=False,
+    )
     monkeypatch.setattr(config_cache, "alias", lambda hn: {hostname: host_attrs["alias"]}[hn])
-    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)
+    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)  # noqa: ARG005
 
     final_service_name_config = make_final_service_name_config(
-        config_cache._loaded_config, config_cache.ruleset_matcher
+        config_cache._loaded_config,  # noqa: SLF001
+        config_cache.ruleset_matcher,
     )
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
         final_service_name_config=final_service_name_config,
         passive_service_name_config=config_cache.make_passive_service_name_config(
             final_service_name_config
         ),
-        enforced_services_table=lambda hn: {},
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=hostname,
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -633,7 +825,8 @@ def test_create_nagios_servicedefs_active_check(
         stored_passwords={},
         license_counter=license_counter,
         ip_address_of=ip_address_of_return_local,
-        service_depends_on=lambda *a: (),
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
 
     assert outfile.getvalue() == expected_result
@@ -657,20 +850,25 @@ def test_create_nagios_servicedefs_service_period(monkeypatch: MonkeyPatch) -> N
         },
     )
 
-    config_cache = ts.apply(monkeypatch)
+    loading_result = ts.apply(monkeypatch)
+    config_cache = loading_result.config_cache
+    hosts_config = loading_result.hosts_config
 
     host_attrs = config_cache.get_host_attributes(
         hostname, socket.AddressFamily.AF_INET, ip_address_of_return_local
     )
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
-        final_service_name_config=lambda *a: "",
-        passive_service_name_config=lambda *a: "",
-        enforced_services_table=lambda hn: {},
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
+        final_service_name_config=lambda *a: "",  # noqa: ARG005
+        passive_service_name_config=lambda *a: "",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=hostname,
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -679,7 +877,8 @@ def test_create_nagios_servicedefs_service_period(monkeypatch: MonkeyPatch) -> N
         stored_passwords={},
         license_counter=license_counter,
         ip_address_of=ip_address_of_return_local,
-        service_depends_on=lambda *a: (),
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
 
     config_snippet = outfile.getvalue()
@@ -696,20 +895,20 @@ def test_create_nagios_servicedefs_service_period(monkeypatch: MonkeyPatch) -> N
                 ("my_active_check2", [{"description": "My active check", "param2": "param2"}]),
             ],
             {
-                PluginLocation("cmk.plugins", "some_name"): ActiveCheckConfig(
+                _TEST_LOCATION: ActiveCheckConfig(
                     name="my_active_check",
                     parameter_parser=lambda x: x,
-                    commands_function=lambda params, host_config: (
+                    commands_function=lambda params, host_config: (  # noqa: ARG005
                         ActiveCheckCommand(
                             service_description="My description",
                             command_arguments=("--option", "value"),
                         ),
                     ),
                 ),
-                PluginLocation("cmk.plugins", "some_other_name"): ActiveCheckConfig(
+                PluginLocation(_TEST_LOCATION.module, "some_other_name"): ActiveCheckConfig(
                     name="my_active_check2",
                     parameter_parser=lambda x: x,
-                    commands_function=lambda params, host_config: (
+                    commands_function=lambda params, host_config: (  # noqa: ARG005
                         ActiveCheckCommand(
                             service_description="My description",
                             command_arguments=("--option", "value"),
@@ -748,10 +947,10 @@ def test_create_nagios_servicedefs_service_period(monkeypatch: MonkeyPatch) -> N
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
             ],
             {
-                PluginLocation("cmk.plugins", "some_name"): ActiveCheckConfig(
+                _TEST_LOCATION: ActiveCheckConfig(
                     name="my_active_check",
                     parameter_parser=lambda x: x,
-                    commands_function=lambda params, host_config: (
+                    commands_function=lambda params, host_config: (  # noqa: ARG005
                         ActiveCheckCommand(
                             service_description="",
                             command_arguments=("--option", "value"),
@@ -773,37 +972,50 @@ def test_create_nagios_servicedefs_service_period(monkeypatch: MonkeyPatch) -> N
         ),
     ],
 )
-def test_create_nagios_servicedefs_with_warnings(
+def test_create_nagios_servicedefs_with_warnings(  # type: ignore[misc]
     active_checks: tuple[str, Sequence[Mapping[str, str]]],
     loaded_active_checks: Mapping[PluginLocation, ActiveCheckConfig],
-    host_attrs: dict[str, Any],
+    host_attrs: dict[str, object],
     expected_result: str,
     expected_warning: str,
     monkeypatch: MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _patch_plugin_loading(monkeypatch, loaded_active_checks)
-    monkeypatch.setattr(config, "get_resource_macros", lambda: {})
+    monkeypatch.setattr(config, config.load_resource_cfg_macros.__name__, lambda *a: {})  # noqa: ARG005
 
-    config_cache = config.ConfigCache(EMPTY_CONFIG)
-    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)
+    hosts_config = config.make_hosts_config(EMPTY_CONFIG)
+    config_cache = config.ConfigCache(
+        EMPTY_CONFIG,
+        hosts_config,
+        config.make_host_tags(EMPTY_CONFIG, config.make_hosts_config(EMPTY_CONFIG)),
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=Path("/dev/null"),
+        debug=False,
+    )
+    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)  # noqa: ARG005
 
     final_service_name_config = make_final_service_name_config(
-        config_cache._loaded_config, config_cache.ruleset_matcher
+        config_cache._loaded_config,  # noqa: SLF001
+        config_cache.ruleset_matcher,
     )
 
     hostname = HostName("my_host")
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
         final_service_name_config=final_service_name_config,
         passive_service_name_config=config_cache.make_passive_service_name_config(
             final_service_name_config
         ),
-        enforced_services_table=lambda hn: {},
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=HostName("my_host"),
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -812,7 +1024,8 @@ def test_create_nagios_servicedefs_with_warnings(
         stored_passwords={},
         license_counter=license_counter,
         ip_address_of=ip_address_of_return_local,
-        service_depends_on=lambda *a: (),
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
 
     assert outfile.getvalue() == expected_result
@@ -829,10 +1042,10 @@ def test_create_nagios_servicedefs_with_warnings(
                 ("my_active_check", [{"description": "My active check", "param1": "param1"}]),
             ],
             {
-                PluginLocation("cmk.plugins", "some_name"): ActiveCheckConfig(
+                _TEST_LOCATION: ActiveCheckConfig(
                     name="my_active_check",
                     parameter_parser=lambda x: x,
-                    commands_function=lambda params, host_config: (
+                    commands_function=lambda params, host_config: (  # noqa: ARG005
                         ActiveCheckCommand(
                             service_description=f"Active check of {host_config.name}",
                             command_arguments=("--option", "value"),
@@ -852,30 +1065,42 @@ def test_create_nagios_servicedefs_with_warnings(
         ),
     ],
 )
-def test_create_nagios_servicedefs_omit_service(
+def test_create_nagios_servicedefs_omit_service(  # type: ignore[misc]
     active_checks: tuple[str, Sequence[Mapping[str, str]]],
     loaded_active_checks: Mapping[PluginLocation, ActiveCheckConfig],
-    host_attrs: dict[str, Any],
+    host_attrs: dict[str, object],
     expected_result: str,
     monkeypatch: MonkeyPatch,
 ) -> None:
     _patch_plugin_loading(monkeypatch, loaded_active_checks)
-    monkeypatch.setattr(config, "get_resource_macros", lambda: {})
+    monkeypatch.setattr(config, config.load_resource_cfg_macros.__name__, lambda *a: {})  # noqa: ARG005
 
-    config_cache = config.ConfigCache(EMPTY_CONFIG)
-    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)
+    hosts_config = config.make_hosts_config(EMPTY_CONFIG)
+    config_cache = config.ConfigCache(
+        EMPTY_CONFIG,
+        hosts_config,
+        config.make_host_tags(EMPTY_CONFIG, config.make_hosts_config(EMPTY_CONFIG)),
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=Path("/dev/null"),
+        debug=False,
+    )
+    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)  # noqa: ARG005
     monkeypatch.setattr(config_cache, "service_ignored", lambda *_: True)
 
     outfile = io.StringIO()
     hostname = HostName("my_host")
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
-        final_service_name_config=lambda *a: "",
-        passive_service_name_config=lambda *a: "",
-        enforced_services_table=lambda hn: {},
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
+        final_service_name_config=lambda *a: "",  # noqa: ARG005
+        passive_service_name_config=lambda *a: "",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=hostname,
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -884,7 +1109,8 @@ def test_create_nagios_servicedefs_omit_service(
         stored_passwords={},
         license_counter=license_counter,
         ip_address_of=ip_address_of_return_local,
-        service_depends_on=lambda *a: (),
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
 
     assert outfile.getvalue() == expected_result
@@ -902,7 +1128,7 @@ def test_create_nagios_servicedefs_omit_service(
                 PluginLocation("cmk.plugins", "some_name"): ActiveCheckConfig(
                     name="my_active_check",
                     parameter_parser=lambda x: x,
-                    commands_function=lambda params, host_config: (
+                    commands_function=lambda params, host_config: (  # noqa: ARG005
                         ActiveCheckCommand(
                             service_description=f"Active check of {host_config.name}",
                             command_arguments=("--option", 42),  # type: ignore[arg-type]  # invalid on purpose
@@ -924,32 +1150,42 @@ def test_create_nagios_servicedefs_omit_service(
         ),
     ],
 )
-def test_create_nagios_servicedefs_invalid_args(
+def test_create_nagios_servicedefs_invalid_args(  # type: ignore[misc]
     active_checks: tuple[str, Sequence[Mapping[str, str]]],
     loaded_active_checks: Mapping[PluginLocation, ActiveCheckConfig],
-    host_attrs: dict[str, Any],
+    host_attrs: dict[str, object],
     error_message: str,
     monkeypatch: MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _patch_plugin_loading(monkeypatch, loaded_active_checks)
 
-    config_cache = config.ConfigCache(EMPTY_CONFIG)
-    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)
-
-    monkeypatch.setattr(cmk.ccc.debug, "enabled", lambda: False)
+    hosts_config = config.make_hosts_config(EMPTY_CONFIG)
+    config_cache = config.ConfigCache(
+        EMPTY_CONFIG,
+        hosts_config,
+        config.make_host_tags(EMPTY_CONFIG, config.make_hosts_config(EMPTY_CONFIG)),
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=Path("/dev/null"),
+        debug=False,
+    )
+    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)  # noqa: ARG005
 
     hostname = HostName("my_host")
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
 
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
-        final_service_name_config=lambda *a: "",
-        passive_service_name_config=lambda *a: "",
-        enforced_services_table=lambda hn: {},
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
+        final_service_name_config=lambda *a: "",  # noqa: ARG005
+        passive_service_name_config=lambda *a: "",  # noqa: ARG005
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=hostname,
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -958,7 +1194,8 @@ def test_create_nagios_servicedefs_invalid_args(
         stored_passwords={},
         license_counter=license_counter,
         ip_address_of=ip_address_of_return_local,
-        service_depends_on=lambda *a: (),
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
 
     assert error_message == capsys.readouterr().err
@@ -1006,17 +1243,17 @@ def test_create_nagios_servicedefs_invalid_args(
 )
 def test_create_nagios_config_commands(
     active_checks: tuple[str, Sequence[Mapping[str, str]]],
-    host_attrs: dict[str, Any],
+    host_attrs: dict[str, object],
     expected_result: str,
     monkeypatch: MonkeyPatch,
 ) -> None:
     _patch_plugin_loading(
         monkeypatch,
         {
-            PluginLocation("cmk.plugins", "some_name"): ActiveCheckConfig(
+            _TEST_LOCATION: ActiveCheckConfig(
                 name="my_active_check",
                 parameter_parser=lambda x: x,
-                commands_function=lambda params, host_config: (
+                commands_function=lambda params, host_config: (  # noqa: ARG005
                     ActiveCheckCommand(
                         service_description=f"Active check of {host_config.name}",
                         command_arguments=("--option", "value"),
@@ -1025,26 +1262,39 @@ def test_create_nagios_config_commands(
             ),
         },
     )
-    monkeypatch.setattr(config, "get_resource_macros", lambda: {})
+    monkeypatch.setattr(config, config.load_resource_cfg_macros.__name__, lambda *a: {})  # noqa: ARG005
 
-    config_cache = config.ConfigCache(EMPTY_CONFIG)
-    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)
+    hosts_config = config.make_hosts_config(EMPTY_CONFIG)
+    config_cache = config.ConfigCache(
+        EMPTY_CONFIG,
+        hosts_config,
+        config.make_host_tags(EMPTY_CONFIG, config.make_hosts_config(EMPTY_CONFIG)),
+        autochecks_dir=cmk.utils.paths.autochecks_dir,
+        discovered_host_labels_dir=cmk.utils.paths.discovered_host_labels_dir,
+        builtin_host_labels_file=cmk.utils.paths.builtin_host_labels_file,
+        debug=False,
+    )
+    monkeypatch.setattr(config_cache, "active_checks", lambda *args, **kw: active_checks)  # noqa: ARG005
 
     final_service_name_config = make_final_service_name_config(
-        config_cache._loaded_config, config_cache.ruleset_matcher
+        config_cache._loaded_config,  # noqa: SLF001
+        config_cache.ruleset_matcher,
     )
     hostname = HostName("my_host")
     outfile = io.StringIO()
-    cfg = NagiosConfig(outfile, [hostname])
+    cfg = NagiosConfig(outfile, [hostname], timeperiods={})
     license_counter = Counter("services")
     create_nagios_servicedefs(
-        cfg,
-        config_cache,
+        cfg=cfg,
+        hosts_config=hosts_config,
+        config_cache=config_cache,
+        core_objects_config=_make_core_objects_config(config_cache),
+        nagios_core_config=EMPTY_NAGIOS_CORE_CONFIG,
         final_service_name_config=final_service_name_config,
         passive_service_name_config=config_cache.make_passive_service_name_config(
             final_service_name_config
         ),
-        enforced_services_table=lambda hn: {},
+        enforced_services_table=lambda hn: {},  # noqa: ARG005
         plugins={},
         hostname=hostname,
         ip_stack_config=ip_lookup.IPStackConfig.IPv4,
@@ -1052,10 +1302,15 @@ def test_create_nagios_config_commands(
         host_attrs=host_attrs,
         stored_passwords={},
         license_counter=license_counter,
-        ip_address_of=lambda *a: HostAddress("127.0.0.1"),
-        service_depends_on=lambda *a: (),
+        ip_address_of=lambda *a: HostAddress("127.0.0.1"),  # noqa: ARG005
+        service_depends_on=lambda *a: (),  # noqa: ARG005
+        for_relay=False,
     )
-    create_nagios_config_commands(cfg)
+    create_nagios_config_commands(
+        cfg,
+        EMPTY_NAGIOS_CORE_CONFIG.generate_dummy_commands,
+        EMPTY_NAGIOS_CORE_CONFIG.dummy_check_commandline,
+    )
 
     assert license_counter["services"] == 1
     assert outfile.getvalue() == expected_result

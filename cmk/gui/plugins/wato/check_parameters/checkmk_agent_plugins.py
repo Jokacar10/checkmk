@@ -17,11 +17,11 @@ from cmk.gui.valuespec import Dictionary, RegExp, TextInput, Tuple
 def _validate_version(value: str, varprefix: str) -> None:
     try:
         parse_check_mk_version(value)
-    except (ValueError, TypeError, KeyError):
-        raise MKUserError(varprefix, _("Can't parse version %r") % value)
+    except ValueError, TypeError, KeyError:
+        raise MKUserError(varprefix, _("Can't parse version %(value)r") % {"value": value})
 
 
-def _parameter_valuespec_checkmk_agent_plugins():
+def _parameter_valuespec_checkmk_agent_plugins() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -50,8 +50,10 @@ def _parameter_valuespec_checkmk_agent_plugins():
                 ),
             ),
         ],
-        help=_('This ruleset is deprecated. Please use the ruleset <i>"%s"</i> instead.')
-        % _("Checkmk Agent installation auditing"),
+        help=_(
+            'This rule set is deprecated. Please use the rule set <i>"%(rule_set)s"</i> instead.'
+        )
+        % {"rule_set": _("Checkmk agent installation auditing")},
     )
 
 

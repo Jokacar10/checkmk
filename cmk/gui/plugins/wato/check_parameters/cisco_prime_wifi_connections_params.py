@@ -13,7 +13,7 @@ from cmk.gui.plugins.wato.utils.simple_levels import SimpleLevels
 from cmk.gui.valuespec import Dictionary, Integer
 
 
-def _parameter_valuespec_cisco_prime_wifi_connections():
+def _parameter_valuespec_cisco_prime_wifi_connections() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -34,6 +34,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersOperatingSystem,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_cisco_prime_wifi_connections,
-        title=lambda: _("Cisco Prime WiFi Connections"),
+        title=lambda: _("Cisco Prime WiFi connections"),
     )
 )

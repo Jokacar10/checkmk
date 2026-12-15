@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """Common module for stuff every special agent should use
 Current responsibilities include:
 * manages password store
@@ -18,31 +21,23 @@ import sys
 import traceback
 from collections.abc import Callable, Sequence
 from types import GeneratorType
-from typing import Any
+from typing import Any, override
 
 import urllib3
 
+from cmk.ccc.log import CMKFormatter
 from cmk.special_agents.v0_unstable.crash_reporting import create_agent_crash_dump
 from cmk.utils.password_store import lookup as lookup_stored_passwords
 from cmk.utils.password_store.hack import resolve_password_hack
 
-
-class CannotRecover(RuntimeError):
-    """Make the special agent fail gracefully
-    Raise this when there is no way to successfully proceed,
-    e.g. the server does not respond or credentials are not valid.
-    This will make the Check_MK service go critical
-    and display the passed message in the GUI.
-    In contrast to any other raised exception,
-    this will not create a crash report.
-    """
+LOGGER = logging.getLogger(__name__)
 
 
 class SectionManager:
     def __init__(self) -> None:
         self._data: list[str] = []
 
-    def __enter__(self) -> "SectionManager":
+    def __enter__(self) -> SectionManager:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -94,6 +89,7 @@ class ConditionalPiggybackSection(SectionManager):
         if self.set_piggyback:
             self.append(f"<<<<{hostname}>>>>")
 
+    @override
     def __exit__(self, *exc_info: object) -> None:
         if self.set_piggyback:
             self.append("<<<<>>>>")
@@ -128,28 +124,31 @@ def _special_agent_main_core(
 ) -> int:
     """Main logic special agents"""
     args = parse_arguments(argv)
+    handler = logging.StreamHandler()
+    handler.setFormatter(CMKFormatter())
     logging.basicConfig(
-        format="%(levelname)s %(asctime)s %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        level={0: logging.WARN, 1: logging.INFO, 2: logging.DEBUG}.get(args.verbose, logging.DEBUG),
+        handlers=[handler],
+        level={0: logging.WARNING, 1: logging.INFO, 2: logging.DEBUG}.get(
+            args.verbose, logging.DEBUG
+        ),
     )
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     logging.getLogger("urllib3.connectionpool").setLevel(logging.INFO)
-    logging.getLogger("vcr").setLevel(logging.WARN)
-    logging.info("running file %s", __file__)
-    logging.info(
-        "using Python interpreter v%s at %s",
-        ".".join(map(str, sys.version_info)),
-        sys.executable,
+    logging.getLogger("vcr").setLevel(logging.WARNING)
+    LOGGER.info("running file %(file)s", {"file": __file__})
+    LOGGER.info(
+        "using Python interpreter v%(version)s at %(executable)s",
+        {
+            "version": ".".join(map(str, sys.version_info)),
+            "executable": sys.executable,
+        },
     )
 
     # Don't log args here, it may contain secrets.
-    # logging.debug("args: %r", args.__dict__)
+    # LOGGER.debug("args: %r", args.__dict__)
 
     try:
         return main_fn(args)
-    except CannotRecover as exc:
-        sys.stderr.write(f"{exc}\n")
     except Exception:
         if args.debug:
             raise

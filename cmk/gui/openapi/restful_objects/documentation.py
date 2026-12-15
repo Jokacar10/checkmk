@@ -7,8 +7,8 @@ import re
 
 import jinja2
 
-from cmk.utils.livestatus_helpers import tables
-from cmk.utils.livestatus_helpers.types import Column
+from cmk.livestatus_client import tables
+from cmk.livestatus_client.types import Column
 
 TEMPLATES = {
     "table": """## {{ table.__tablename__.title() }} Table
@@ -55,9 +55,9 @@ def defaults_bold(text: str) -> str:
 
 @functools.lru_cache
 def _jinja_env() -> jinja2.Environment:
-    env = jinja2.Environment(  # nosec B701 # BNS:bbfc92
+    env = jinja2.Environment(
         extensions=["jinja2.ext.loopcontrols"],
-        autoescape=False,  # because copy-paste we don't want HTML entities in our code examples.
+        autoescape=False,  # because copy-paste we don't want HTML entities in our code examples.  # noqa: S701
         loader=jinja2.DictLoader(TEMPLATES),
     )
     env.filters.update(

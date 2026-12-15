@@ -16,6 +16,7 @@ from cmk.gui.plugins.wato.utils import (
     RulespecGroupCheckParametersDiscovery,
 )
 from cmk.gui.valuespec import Dictionary, Integer, Percentage, TextInput, Tuple
+from cmk.ruleset_matcher.definition import RuleGroup
 
 
 def _parameter_valuespec_elasticsearch_indices_discovery() -> Dictionary:
@@ -29,11 +30,13 @@ def _parameter_valuespec_elasticsearch_indices_discovery() -> Dictionary:
                     help=_(
                         "Configure the grouping of indices. Elasticsearch can for example be "
                         "configured to automatically add a timestamp to index names, see "
-                        '<a href=%s target="_blank">the documentation</a>. Via this grouping '
+                        '<a href=%(url)s target="_blank">the documentation</a>. Via this grouping '
                         "option, Checkmk can e.g. be configured to accumulate all indices which "
                         "only differ in the trailing timestamp into a single service."
                     )
-                    % '"https://www.elastic.co/guide/en/elasticsearch/reference/current/date-index-name-processor.html"',
+                    % {
+                        "url": '"https://www.elastic.co/guide/en/elasticsearch/reference/current/date-index-name-processor.html"'
+                    },
                     choices=[
                         (
                             "enabled",
@@ -87,13 +90,13 @@ rulespec_registry.register(
     HostRulespec(
         group=RulespecGroupCheckParametersDiscovery,
         match_type="dict",
-        name="elasticsearch_indices_disovery",
+        name=RuleGroup.DiscoveryParameters("elasticsearch_indices_disovery"),
         valuespec=_parameter_valuespec_elasticsearch_indices_discovery,
     )
 )
 
 
-def _parameter_valuespec_elasticsearch_indices():
+def _parameter_valuespec_elasticsearch_indices() -> Dictionary:
     return Dictionary(
         elements=[
             (
@@ -146,6 +149,6 @@ rulespec_registry.register(
         item_spec=lambda: TextInput(title=_("Name of indice")),
         match_type="dict",
         parameter_valuespec=_parameter_valuespec_elasticsearch_indices,
-        title=lambda: _("Elasticsearch Indices"),
+        title=lambda: _("Elasticsearch indices"),
     )
 )

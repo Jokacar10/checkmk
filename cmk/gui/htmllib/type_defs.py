@@ -3,10 +3,11 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
-from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+
+CSSSpec = list[str]
 
 
 @dataclass

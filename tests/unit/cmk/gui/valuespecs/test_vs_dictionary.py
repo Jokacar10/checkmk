@@ -3,13 +3,22 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="type-arg"
+from typing import Literal
 
 import pytest
 
 import cmk.gui.valuespec as vs
-from cmk.gui.utils.html import HTML
+from cmk.web.utils.html import HTML
+from tests.unit.cmk.gui.compare_html import click_handling
 
-from .utils import expect_validate_failure, expect_validate_success, request_var
+from .utils import (
+    expect_validate_failure,
+    expect_validate_failure_untypeable,
+    expect_validate_success,
+    render_input,
+    request_var,
+)
 
 
 def _test_elements() -> list[tuple[str, vs.ValueSpec]]:
@@ -51,7 +60,7 @@ class TestValueSpecDictionary:
             vs.Dictionary(elements=_test_elements(), ignored_keys=["z"]), {"z": "z"}
         )
 
-        expect_validate_failure(vs.Dictionary(elements=_test_elements()), ["a", "b"])  # type: ignore[misc]
+        expect_validate_failure_untypeable(vs.Dictionary(elements=_test_elements()), ["a", "b"])
 
         # required_keys do what you would expect
         expect_validate_success(
@@ -123,7 +132,8 @@ class TestValueSpecDictionary:
             "d": 1,
         }
 
-    def test_from_html_vars(self, request_context: None) -> None:
+    @pytest.mark.usefixtures("request_context")
+    def test_from_html_vars(self) -> None:
         with request_var(v_p_a="a", v_p_b="2", v_p_c="c", v_p_d="4"):
             assert vs.Dictionary(elements=_test_elements()).from_html_vars("v") == {}
             assert vs.Dictionary(elements=_test_elements(), optional_keys=False).from_html_vars(
@@ -168,10 +178,10 @@ class TestValueSpecDictionary:
             ([], {}, {}),
             ([], {"a": 1}, {}),
             ([("a", vs.Integer())], {"a": 1}, {"a": 1}),
-            ([("a", vs.Tuple(elements=[]))], {"a": tuple()}, {"a": []}),
+            ([("a", vs.Tuple(elements=[]))], {"a": ()}, {"a": []}),
         ],
     )
-    def test_value_to_json(
+    def test_value_to_json(  # type: ignore[misc]
         self,
         elements: vs.DictionaryElementsRaw,
         value: dict[str, int | tuple],
@@ -194,3 +204,21 @@ class TestValueSpecDictionary:
                 ("a", vs.TextInput()),
             ]
         ).transform_value({"a": "lala"}) == {"a": "lala"}
+
+
+@pytest.mark.parametrize(
+    "render",
+    [
+        pytest.param("normal", id="normal"),
+        pytest.param("form", id="form"),
+    ],
+)
+@pytest.mark.usefixtures("request_context", "patch_theme")
+def test_dictionary_shows_optional_keys_by_click_action(render: Literal["normal", "form"]) -> None:
+    dictionary = vs.Dictionary(elements=[("port", vs.Integer(title="Port"))], render=render)
+
+    assert click_handling(render_input(dictionary, {}), "input[type=checkbox]") == (
+        None,
+        "valuespec_toggle_option",
+        {"div_id": "vp_d_port", "negate": "false"},
+    )

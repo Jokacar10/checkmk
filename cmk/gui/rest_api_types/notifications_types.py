@@ -2,57 +2,15 @@
 # Copyright (C) 2022 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
-from __future__ import annotations
+
+# mypy: disable-error-code="explicit-any"
+# mypy: disable-error-code="type-arg"
+
 
 from dataclasses import dataclass, field
 from typing import Any, cast, ClassVar, Literal, Protocol
 
-from cmk.gui.rest_api_types.notifications_rule_types import (
-    API_AsciiMailData,
-    API_CiscoData,
-    API_HTMLMailData,
-    API_IlertData,
-    API_JiraData,
-    API_MKEventData,
-    API_MSTeamsData,
-    API_OpsGenieIssueData,
-    API_PagerDutyData,
-    API_PushOverData,
-    API_ServiceNowData,
-    API_SignL4Data,
-    API_SlackData,
-    API_SmsAPIData,
-    API_SmsData,
-    API_SpectrumData,
-    API_VictorOpsData,
-    APICheckmkPassword_FromKey,
-    APICheckmkPassword_FromPassword,
-    APICheckmkPassword_FromSecret,
-    APINotifyPlugin,
-    APIPagerDutyKeyOption,
-    APIPluginDict,
-    BasicOrTokenAuth,
-    CheckboxEmailBodyInfo,
-    CheckboxHttpProxy,
-    CheckboxOpsGeniePriority,
-    CheckboxPushoverPriority,
-    CheckboxPushoverSound,
-    CheckboxSortOrder,
-    CheckboxSysLogFacility,
-    CheckboxTrueOrNone,
-    CheckboxURLPrefix,
-    CheckboxUseSiteIDPrefix,
-    CheckboxWithIntValue,
-    CheckboxWithListOfExtraPropertiesValues,
-    CheckboxWithListOfStrValues,
-    CheckboxWithStrValue,
-    EnableSyncDeliveryViaSMTP,
-    FromAndToEmailFields,
-    ManagementType,
-    WebhookURLOption,
-)
-from cmk.utils import password_store
-from cmk.utils.notify_types import (
+from cmk.events.notify_types import (
     AsciiMailPluginModel,
     AsciiMailPluginName,
     CheckmkPassword,
@@ -65,6 +23,8 @@ from cmk.utils.notify_types import (
     is_known_plugin,
     JiraIssuePluginModel,
     JiraPluginName,
+    JsmOperationsPluginModel,
+    JsmOperationsPluginName,
     MailPluginModel,
     MailPluginName,
     MicrosoftTeamsPluginModel,
@@ -75,6 +35,7 @@ from cmk.utils.notify_types import (
     OpsGeniePluginName,
     PagerDutyPluginModel,
     PagerdutyPluginName,
+    PagerDutyWebhookURL,
     PluginNameWithParameters,
     PluginOptions,
     PushoverPluginModel,
@@ -94,6 +55,53 @@ from cmk.utils.notify_types import (
     SplunkPluginModel,
     SplunkPluginName,
 )
+from cmk.gui.rest_api_types.notifications_rule_types import (
+    API_AsciiMailData,
+    API_CiscoData,
+    API_HTMLMailData,
+    API_IlertData,
+    API_JiraData,
+    API_JsmOperationsData,
+    API_MKEventData,
+    API_MSTeamsData,
+    API_OpsGenieIssueData,
+    API_PagerDutyData,
+    API_PushOverData,
+    API_ServiceNowData,
+    API_SignL4Data,
+    API_SlackData,
+    API_SmsAPIData,
+    API_SmsData,
+    API_SpectrumData,
+    API_VictorOpsData,
+    APICheckmkPassword_FromKey,
+    APICheckmkPassword_FromPassword,
+    APICheckmkPassword_FromSecret,
+    APINotifyPlugin,
+    APIPluginDict,
+    BasicOrTokenAuth,
+    CheckboxEmailBodyInfo,
+    CheckboxHttpProxy,
+    CheckboxOpsGeniePriority,
+    CheckboxPushoverPriority,
+    CheckboxPushoverSound,
+    CheckboxSortOrder,
+    CheckboxSysLogFacility,
+    CheckboxTrueOrNone,
+    CheckboxURLPrefix,
+    CheckboxUseSiteIDPrefix,
+    CheckboxWithIntValue,
+    CheckboxWithListOfExtraPropertiesValues,
+    CheckboxWithListOfStrValues,
+    CheckboxWithListOfTypedRespondersValues,
+    CheckboxWithStrValue,
+    EnableSyncDeliveryViaSMTP,
+    FromAndToEmailFields,
+    ManagementType,
+    migrated_password,
+    WebhookURLOption,
+)
+from cmk.utils import password_store
 
 
 class PluginAdapter(Protocol):
@@ -411,7 +419,7 @@ class HTMLMailPlugin:
             "elements": self.info_to_be_displayed_in_the_email_body.to_mk_file_format(),
             "bulk_sort_order": self.sort_order_for_bulk_notifications.to_mk_file_format(),
             "insert_html_section": self.insert_html_section.to_mk_file_format(),
-            "smtp": None if self.smtp is None else self.smtp.to_mk_file_format(),
+            "smtp": self.smtp.to_mk_file_format(),
             "graphs_per_notification": self.graphs_per_notification.to_mk_file_format(),
             "no_floating_graphs": self.no_floating_graphs.to_mk_file_format(),
             "notifications_with_graphs": self.notifications_with_graphs.to_mk_file_format(),
@@ -982,16 +990,198 @@ class OpsGenieIssuePlugin:
 
 
 @dataclass
+class JsmOperationsPlugin:
+    plugin_name: ClassVar[JsmOperationsPluginName] = "jsm_operations"
+    option: PluginOptions = PluginOptions.CANCEL
+    api_key: APICheckmkPassword_FromKey = field(default_factory=APICheckmkPassword_FromKey)
+    disable_ssl_cert_verification: CheckboxTrueOrNone = field(default_factory=CheckboxTrueOrNone)
+    http_proxy: CheckboxHttpProxy = field(default_factory=CheckboxHttpProxy)
+    owner: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    source: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    priority: CheckboxOpsGeniePriority = field(default_factory=CheckboxOpsGeniePriority)
+    note_created: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    note_closed: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    host_desc: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    svc_desc: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    host_msg: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    svc_msg: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    teams: CheckboxWithListOfStrValues = field(default_factory=CheckboxWithListOfStrValues)
+    additional_responders: CheckboxWithListOfTypedRespondersValues = field(
+        default_factory=CheckboxWithListOfTypedRespondersValues
+    )
+    actions: CheckboxWithListOfStrValues = field(default_factory=CheckboxWithListOfStrValues)
+    tags: CheckboxWithListOfStrValues = field(default_factory=CheckboxWithListOfStrValues)
+    entity: CheckboxWithStrValue = field(default_factory=CheckboxWithStrValue)
+    extra_properties: CheckboxWithListOfExtraPropertiesValues = field(
+        default_factory=CheckboxWithListOfExtraPropertiesValues
+    )
+
+    @classmethod
+    def from_mk_file_format(
+        cls, pluginparams: JsmOperationsPluginModel | None
+    ) -> JsmOperationsPlugin:
+        if pluginparams is None:
+            return cls()
+
+        return cls(
+            option=PluginOptions.WITH_PARAMS,
+            api_key=APICheckmkPassword_FromKey.from_mk_file_format(
+                pluginparams["password"],
+            ),
+            disable_ssl_cert_verification=CheckboxTrueOrNone.from_mk_file_format(
+                pluginparams.get("ignore_ssl"),
+            ),
+            http_proxy=CheckboxHttpProxy.from_mk_file_format(
+                pluginparams.get("proxy_url"),
+            ),
+            owner=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("owner"),
+            ),
+            source=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("source"),
+            ),
+            priority=CheckboxOpsGeniePriority.from_mk_file_format(
+                pluginparams.get("priority"),
+            ),
+            note_created=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("note_created"),
+            ),
+            note_closed=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("note_closed"),
+            ),
+            host_desc=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("host_desc"),
+            ),
+            svc_desc=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("svc_desc"),
+            ),
+            host_msg=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("host_msg"),
+            ),
+            svc_msg=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("svc_msg"),
+            ),
+            teams=CheckboxWithListOfStrValues.from_mk_file_format(
+                pluginparams.get("teams"),
+            ),
+            additional_responders=CheckboxWithListOfTypedRespondersValues.from_mk_file_format(
+                pluginparams.get("responders"),
+            ),
+            actions=CheckboxWithListOfStrValues.from_mk_file_format(
+                pluginparams.get("actions"),
+            ),
+            tags=CheckboxWithListOfStrValues.from_mk_file_format(
+                pluginparams.get("tags"),
+            ),
+            entity=CheckboxWithStrValue.from_mk_file_format(
+                pluginparams.get("entity"),
+            ),
+            extra_properties=CheckboxWithListOfExtraPropertiesValues.from_mk_file_format(
+                pluginparams.get("elements"),
+            ),
+        )
+
+    @classmethod
+    def from_api_request(cls, incoming: APINotifyPlugin) -> JsmOperationsPlugin:
+        if incoming["option"] == PluginOptions.CANCEL:
+            return cls()
+
+        params = cast(API_JsmOperationsData, incoming["plugin_params"])
+
+        return cls(
+            option=PluginOptions.WITH_PARAMS,
+            api_key=APICheckmkPassword_FromKey.from_api_request(params["api_key"]),
+            disable_ssl_cert_verification=CheckboxTrueOrNone.from_api_request(
+                params["disable_ssl_cert_verification"]
+            ),
+            http_proxy=CheckboxHttpProxy.from_api_request(params["http_proxy"]),
+            owner=CheckboxWithStrValue.from_api_request(params["owner"]),
+            source=CheckboxWithStrValue.from_api_request(params["source"]),
+            priority=CheckboxOpsGeniePriority.from_api_request(params["priority"]),
+            note_created=CheckboxWithStrValue.from_api_request(params["note_while_creating"]),
+            note_closed=CheckboxWithStrValue.from_api_request(params["note_while_closing"]),
+            host_desc=CheckboxWithStrValue.from_api_request(params["desc_for_host_alerts"]),
+            svc_desc=CheckboxWithStrValue.from_api_request(params["desc_for_service_alerts"]),
+            host_msg=CheckboxWithStrValue.from_api_request(params["message_for_host_alerts"]),
+            svc_msg=CheckboxWithStrValue.from_api_request(params["message_for_service_alerts"]),
+            teams=CheckboxWithListOfStrValues.from_api_request(params["responsible_teams"]),
+            additional_responders=CheckboxWithListOfTypedRespondersValues.from_api_request(
+                params["additional_responders"],
+            ),
+            actions=CheckboxWithListOfStrValues.from_api_request(params["actions"]),
+            tags=CheckboxWithListOfStrValues.from_api_request(params["tags"]),
+            entity=CheckboxWithStrValue.from_api_request(params["entity"]),
+            extra_properties=CheckboxWithListOfExtraPropertiesValues.from_api_request(
+                params["extra_properties"],
+            ),
+        )
+
+    def api_response(self) -> APINotifyPlugin:
+        plugin_params: API_JsmOperationsData = {"plugin_name": self.__class__.plugin_name}
+        if self.option == "create_notification_with_the_following_parameters":
+            plugin_params.update(
+                {
+                    "api_key": self.api_key.api_response(),
+                    "disable_ssl_cert_verification": self.disable_ssl_cert_verification.api_response(),
+                    "http_proxy": self.http_proxy.api_response(),
+                    "owner": self.owner.api_response(),
+                    "source": self.source.api_response(),
+                    "priority": self.priority.api_response(),
+                    "note_while_creating": self.note_created.api_response(),
+                    "note_while_closing": self.note_closed.api_response(),
+                    "desc_for_host_alerts": self.host_desc.api_response(),
+                    "desc_for_service_alerts": self.svc_desc.api_response(),
+                    "message_for_host_alerts": self.host_msg.api_response(),
+                    "message_for_service_alerts": self.svc_msg.api_response(),
+                    "responsible_teams": self.teams.api_response(),
+                    "additional_responders": self.additional_responders.api_response(),
+                    "actions": self.actions.api_response(),
+                    "tags": self.tags.api_response(),
+                    "entity": self.entity.api_response(),
+                    "extra_properties": self.extra_properties.api_response(),
+                }
+            )
+        return APINotifyPlugin(option=self.option, plugin_params=plugin_params)
+
+    def to_mk_file_format(self) -> PluginNameWithParameters:
+        if self.option == "cancel_previous_notifications":
+            return (self.__class__.plugin_name, None)
+        r = {
+            "password": self.api_key.to_mk_file_format(),
+            "ignore_ssl": self.disable_ssl_cert_verification.to_mk_file_format(),
+            "proxy_url": self.http_proxy.to_mk_file_format(),
+            "owner": self.owner.to_mk_file_format(),
+            "source": self.source.to_mk_file_format(),
+            "priority": self.priority.to_mk_file_format(),
+            "note_created": self.note_created.to_mk_file_format(),
+            "note_closed": self.note_closed.to_mk_file_format(),
+            "host_desc": self.host_desc.to_mk_file_format(),
+            "svc_desc": self.svc_desc.to_mk_file_format(),
+            "host_msg": self.host_msg.to_mk_file_format(),
+            "svc_msg": self.svc_msg.to_mk_file_format(),
+            "teams": self.teams.to_mk_file_format(),
+            "responders": self.additional_responders.to_mk_file_format(),
+            "actions": self.actions.to_mk_file_format(),
+            "tags": self.tags.to_mk_file_format(),
+            "entity": self.entity.to_mk_file_format(),
+            "elements": self.extra_properties.to_mk_file_format(),
+        }
+
+        return (
+            self.__class__.plugin_name,
+            cast(JsmOperationsPluginModel, {k: v for k, v in r.items() if v is not None}),
+        )
+
+
+@dataclass
 class PagerDutyPlugin:
     plugin_name: ClassVar[PagerdutyPluginName] = "pagerduty"
     option: PluginOptions = PluginOptions.CANCEL
-    integration_key: APIPagerDutyKeyOption = field(default_factory=APIPagerDutyKeyOption)
+    integration_key: APICheckmkPassword_FromKey = field(default_factory=APICheckmkPassword_FromKey)
     disable_ssl_cert_verification: CheckboxTrueOrNone = field(default_factory=CheckboxTrueOrNone)
     http_proxy: CheckboxHttpProxy = field(default_factory=CheckboxHttpProxy)
     url_prefix_for_links_to_checkmk: CheckboxURLPrefix = field(default_factory=CheckboxURLPrefix)
-    webhook_url: Literal["https://events.pagerduty.com/v2/enqueue"] = (
-        "https://events.pagerduty.com/v2/enqueue"
-    )
+    webhook_url: PagerDutyWebhookURL = "https://events.pagerduty.com/v2/enqueue"
 
     @classmethod
     def from_mk_file_format(cls, pluginparams: PagerDutyPluginModel | None) -> PagerDutyPlugin:
@@ -1000,7 +1190,9 @@ class PagerDutyPlugin:
 
         return cls(
             option=PluginOptions.WITH_PARAMS,
-            integration_key=APIPagerDutyKeyOption.from_mk_file_format(pluginparams["routing_key"]),
+            integration_key=APICheckmkPassword_FromKey.from_mk_file_format(
+                migrated_password(pluginparams["routing_key"])
+            ),
             disable_ssl_cert_verification=CheckboxTrueOrNone.from_mk_file_format(
                 pluginparams.get("ignore_ssl"),
             ),
@@ -1010,6 +1202,7 @@ class PagerDutyPlugin:
             url_prefix_for_links_to_checkmk=CheckboxURLPrefix.from_mk_file_format(
                 pluginparams.get("url_prefix"),
             ),
+            webhook_url=pluginparams.get("webhook_url", "https://events.pagerduty.com/v2/enqueue"),
         )
 
     @classmethod
@@ -1021,7 +1214,7 @@ class PagerDutyPlugin:
 
         return cls(
             option=PluginOptions.WITH_PARAMS,
-            integration_key=APIPagerDutyKeyOption.from_api_request(params["integration_key"]),
+            integration_key=APICheckmkPassword_FromKey.from_api_request(params["integration_key"]),
             disable_ssl_cert_verification=CheckboxTrueOrNone.from_api_request(
                 params["disable_ssl_cert_verification"]
             ),
@@ -1029,6 +1222,7 @@ class PagerDutyPlugin:
             url_prefix_for_links_to_checkmk=CheckboxURLPrefix.from_api_request(
                 params["url_prefix_for_links_to_checkmk"]
             ),
+            webhook_url=params.get("webhook_url", "https://events.pagerduty.com/v2/enqueue"),
         )
 
     def api_response(self) -> APINotifyPlugin:
@@ -1040,6 +1234,7 @@ class PagerDutyPlugin:
                     "disable_ssl_cert_verification": self.disable_ssl_cert_verification.api_response(),
                     "http_proxy": self.http_proxy.api_response(),
                     "url_prefix_for_links_to_checkmk": self.url_prefix_for_links_to_checkmk.api_response(),
+                    "webhook_url": self.webhook_url,
                 }
             )
         return APINotifyPlugin(option=self.option, plugin_params=plugin_params)
@@ -1064,7 +1259,7 @@ class PagerDutyPlugin:
 class PushOverPlugin:
     plugin_name: ClassVar[PushoverPluginName] = "pushover"
     option: PluginOptions = PluginOptions.CANCEL
-    api_key: str | None = None
+    api_key: APICheckmkPassword_FromKey = field(default_factory=APICheckmkPassword_FromKey)
     user_group_key: str | None = None
     url_prefix_for_links_to_checkmk: CheckboxURLPrefix = field(default_factory=CheckboxURLPrefix)
     http_proxy: CheckboxHttpProxy = field(default_factory=CheckboxHttpProxy)
@@ -1078,7 +1273,9 @@ class PushOverPlugin:
 
         return cls(
             option=PluginOptions.WITH_PARAMS,
-            api_key=pluginparams["api_key"],
+            api_key=APICheckmkPassword_FromKey.from_mk_file_format(
+                migrated_password(pluginparams["api_key"])
+            ),
             user_group_key=pluginparams["recipient_key"],
             url_prefix_for_links_to_checkmk=CheckboxURLPrefix.from_mk_file_format(
                 pluginparams.get("url_prefix")
@@ -1103,7 +1300,7 @@ class PushOverPlugin:
 
         return cls(
             option=PluginOptions.WITH_PARAMS,
-            api_key=params["api_key"],
+            api_key=APICheckmkPassword_FromKey.from_api_request(params["api_key"]),
             user_group_key=params["user_group_key"],
             url_prefix_for_links_to_checkmk=CheckboxURLPrefix.from_api_request(
                 params["url_prefix_for_links_to_checkmk"]
@@ -1118,7 +1315,7 @@ class PushOverPlugin:
         if self.option == "create_notification_with_the_following_parameters":
             plugin_params.update(
                 {
-                    "api_key": "" if self.api_key is None else self.api_key,
+                    "api_key": self.api_key.api_response(),
                     "user_group_key": "" if self.user_group_key is None else self.user_group_key,
                     "url_prefix_for_links_to_checkmk": self.url_prefix_for_links_to_checkmk.api_response(),
                     "http_proxy": self.http_proxy.api_response(),
@@ -1132,7 +1329,7 @@ class PushOverPlugin:
         if self.option == "cancel_previous_notifications":
             return (self.__class__.plugin_name, None)
         r = {
-            "api_key": self.api_key,
+            "api_key": self.api_key.to_mk_file_format(),
             "priority": self.priority.to_mk_file_format(),
             "proxy_url": self.http_proxy.to_mk_file_format(),
             "recipient_key": self.user_group_key,
@@ -1348,7 +1545,7 @@ class SlackPlugin:
                 params["url_prefix_for_links_to_checkmk"]
             ),
             disable_ssl_cert_verification=CheckboxTrueOrNone.from_api_request(
-                params["url_prefix_for_links_to_checkmk"]
+                params["disable_ssl_cert_verification"]
             ),
             http_proxy=CheckboxHttpProxy.from_api_request(params["http_proxy"]),
         )
@@ -1527,7 +1724,7 @@ class SpectrumPlugin:
         return cls(
             option=PluginOptions.WITH_PARAMS,
             baseoid=pluginparams["baseoid"],
-            snmp_community=pluginparams["community"],
+            snmp_community=migrated_password(pluginparams["community"]),
             destination_ip=pluginparams["destination"],
         )
 
@@ -1793,6 +1990,32 @@ class MsTeamsPlugin:
         )
 
 
+def _to_tuples(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: _to_tuples(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return tuple(_to_tuples(item) for item in value)
+    return value
+
+
+def _normalize_postprocessed(value: object) -> object:
+    """Convert JSON lists encoding a ``cmk_postprocessed`` FormSpec value (e.g. proxy or
+    password references) back into the tuples the rest of Checkmk expects.
+
+    Custom notification plug-ins have no REST schema, so their parameters are stored
+    verbatim from the JSON request. Only ``cmk_postprocessed`` markers are turned into
+    tuples; genuine list parameters are left untouched, since they are exported to the
+    plug-in differently than tuples.
+    """
+    if isinstance(value, dict):
+        return {k: _normalize_postprocessed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        if value and value[0] == "cmk_postprocessed":
+            return _to_tuples(value)
+        return [_normalize_postprocessed(item) for item in value]
+    return value
+
+
 @dataclass
 class CustomPluginAdapter:
     plugin_name: CustomPluginName
@@ -1823,7 +2046,11 @@ class CustomPluginAdapter:
         return cls(
             plugin_name=plugin_name,
             option=PluginOptions.WITH_CUSTOM_PARAMS,
-            plugin_options={k: v for k, v in pluginparams_with_dict.items() if k != "plugin_name"},
+            plugin_options={
+                k: _normalize_postprocessed(v)
+                for k, v in pluginparams_with_dict.items()
+                if k != "plugin_name"
+            },
         )
 
     def api_response(self) -> APINotifyPlugin:
@@ -1875,6 +2102,9 @@ def get_plugin_from_mk_file(
         if notify_plugin[0] == "opsgenie_issues":
             return OpsGenieIssuePlugin.from_mk_file_format(notify_plugin[1])
 
+        if notify_plugin[0] == "jsm_operations":
+            return JsmOperationsPlugin.from_mk_file_format(notify_plugin[1])
+
         if notify_plugin[0] == "pagerduty":
             return PagerDutyPlugin.from_mk_file_format(notify_plugin[1])
 
@@ -1921,6 +2151,8 @@ def get_plugin_from_api_request(incoming: APINotifyPlugin) -> PluginAdapter | Cu
             return JiraIssuePlugin.from_api_request(incoming)
         case "opsgenie_issues":
             return OpsGenieIssuePlugin.from_api_request(incoming)
+        case "jsm_operations":
+            return JsmOperationsPlugin.from_api_request(incoming)
         case "pagerduty":
             return PagerDutyPlugin.from_api_request(incoming)
         case "pushover":

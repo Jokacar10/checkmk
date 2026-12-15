@@ -3,6 +3,8 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+# mypy: disable-error-code="explicit-any"
+
 # Example output from agent:
 # <<<mkbackup>>>
 # [[[site:heute2:encrypted]]]
@@ -125,11 +127,11 @@ def check_mkbackup(job_state: JobData) -> CheckResult:
             yield Result(state=State.WARN, summary="Schedule is currently disabled")
 
         elif next_run is not None:
-            # add a 30 seconds buffer to prevent a critical when the backup is about to start
-            if next_run < time.time() + 30:
-                state = State.CRIT
-            else:
-                state = State.OK
+            # add a 120 seconds buffer to prevent a critical when the backup is about to start
+            # 60 seconds in case the check before the backup is delayed and
+            # 60 seconds in case the mkbackup plugin doesn't update its state
+            expected_time_with_buffer = next_run + 60 * 2
+            state = State.CRIT if time.time() > expected_time_with_buffer else State.OK
             yield Result(state=state, summary="Next run: %s" % render.datetime(next_run))
 
 

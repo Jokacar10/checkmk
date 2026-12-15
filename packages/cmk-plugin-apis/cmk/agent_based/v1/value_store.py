@@ -2,6 +2,9 @@
 # Copyright (C) 2019 Checkmk GmbH - License: GNU General Public License v2
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
+
+# mypy: disable-error-code="explicit-any"
+
 """
 This package allows checks to keep a memory until the next time
 the check is being executed.
@@ -35,15 +38,13 @@ the check function is called.
 
 .. autofunction:: set_value_store_manager
 
-.. autoclass:: _TypeValueStoreManager
-
 .. autoclass:: _ValueStoreManagerProtocol
 
 """
 
 from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 
 
 class _ValueStoreManagerProtocol(Protocol):
@@ -56,7 +57,7 @@ class _ValueStoreManagerProtocol(Protocol):
 _active_host_value_store: _ValueStoreManagerProtocol | None = None
 
 
-def get_value_store() -> MutableMapping[str, Any]:  # type: ignore[explicit-any]
+def get_value_store() -> MutableMapping[str, Any]:
     """Get the value store for the current service from Checkmk
 
     The returned value store object can be used to persist values
@@ -66,19 +67,16 @@ def get_value_store() -> MutableMapping[str, Any]:  # type: ignore[explicit-any]
     assert (
         _active_host_value_store is not None
         and _active_host_value_store.active_service_interface is not None
-    )
+    ), "no value store manager is active"
     return _active_host_value_store.active_service_interface
 
 
-_TypeValueStoreManager = TypeVar("_TypeValueStoreManager", bound=_ValueStoreManagerProtocol)
-
-
 @contextmanager
-def set_value_store_manager(
-    vs_manager: _TypeValueStoreManager,
+def set_value_store_manager[TypeValueStoreManager: _ValueStoreManagerProtocol](
+    vs_manager: TypeValueStoreManager,
     *,
     store_changes: bool,
-) -> Iterator[_TypeValueStoreManager]:
+) -> Iterator[TypeValueStoreManager]:
     """Create and load the value store for the host
 
     This class is not to be used by plug-ins, and not part of the plug-in API.

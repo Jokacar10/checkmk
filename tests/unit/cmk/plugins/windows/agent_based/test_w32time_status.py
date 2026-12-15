@@ -3,6 +3,7 @@
 # This file is part of Checkmk (https://checkmk.com). It is subject to the terms and
 # conditions defined in the file COPYING, which is part of this source code package.
 
+from collections.abc import Mapping
 from copy import deepcopy
 
 import pytest
@@ -14,124 +15,205 @@ from cmk.agent_based.v2 import (
     StringTable,
 )
 from cmk.plugins.windows.agent_based import w32time_status
+from cmk.plugins.windows.agent_based.w32time_status import DEFAULT_PARAMS
 
 EN_GOOD_SYNC = [
-    ["Leap Indicator: 0(no warning)"],
-    ["Stratum: 4 (secondary reference - syncd by (S)NTP)"],
-    ["Precision: -23 (119.209ns per tick)"],
-    ["Root Delay: 0.0000758s"],
-    ["Root Dispersion: 0.0100002s"],
-    ["ReferenceId: 0x564D5450 (source IP:  86.77.84.80)"],
-    ["Last Successful Sync Time: 9/15/2025 12:01:31 AM"],
-    ["Source: VM IC Time Synchronization Provider"],
-    ["Poll Interval: 6 (64s)"],
-    ["Phase Offset: 0.0000869s"],
-    ["ClockRate: 0.0156249s"],
-    ["State Machine: 2 (Sync)"],
-    ["Time Source Flags: 3 (Authenticated Hardware )"],
-    ["Server Role: 0 (None)"],
-    ["Last Sync Error: 0 (The command completed successfully.)"],
-    ["Time since Last Good Sync Time: 19.4823644s"],
+    ["Leap", "Indicator:", "0(no", "warning)"],
+    ["Stratum:", "4", "(secondary", "reference", "-", "syncd", "by", "(S)NTP)"],
+    ["Precision:", "-23", "(119.209ns", "per", "tick)"],
+    ["Root", "Delay:", "0.0000758s"],
+    ["Root", "Dispersion:", "0.0100002s"],
+    ["ReferenceId:", "0x564D5450", "(source", "IP:", "", "86.77.84.80)"],
+    ["Last", "Successful", "Sync", "Time:", "9/15/2025", "12:01:31", "AM"],
+    ["Source:", "VM", "IC", "Time", "Synchronization", "Provider"],
+    ["Poll", "Interval:", "6", "(64s)"],
+    ["Phase", "Offset:", "0.0000869s"],
+    ["ClockRate:", "0.0156249s"],
+    ["State", "Machine:", "2", "(Sync)"],
+    ["Time", "Source", "Flags:", "3", "(Authenticated", "Hardware", ")"],
+    ["Server", "Role:", "0", "(None)"],
+    ["Last", "Sync", "Error:", "0", "(The", "command", "completed", "successfully.)"],
+    ["Time", "since", "Last", "Good", "Sync", "Time:", "19.4823644s"],
 ]
 
 EN_UNSYNCED = [
-    ["Leap Indicator: 3(not synchronized)"],
-    ["Stratum: 0 (unspecified)"],
-    ["Precision: -23 (119.209ns per tick)"],
-    ["Root Delay: 0.0000000s"],
-    ["Root Dispersion: 0.0000000s"],
-    ["ReferenceId: 0x00000000 (unspecified)"],
-    ["Last Successful Sync Time: unspecified"],
-    ["Source: Local CMOS Clock"],
-    ["Poll Interval: 6 (64s)"],
-    ["Phase Offset: 0.0000000s"],
-    ["ClockRate: 0.0156250s"],
-    ["State Machine: 0 (Unset)"],
-    ["Time Source Flags: 0 (None)"],
-    ["Server Role: 0 (None)"],
-    ["Last Sync Error: 1 (The computer did not resync because no time data was available.)"],
-    ["Time since Last Good Sync Time: 0.4332958s"],
+    ["Leap", "Indicator:", "3(not", "synchronized)"],
+    ["Stratum:", "0", "(unspecified)"],
+    ["Precision:", "-23", "(119.209ns", "per", "tick)"],
+    ["Root", "Delay:", "0.0000000s"],
+    ["Root", "Dispersion:", "0.0000000s"],
+    ["ReferenceId:", "0x00000000", "(unspecified)"],
+    ["Last", "Successful", "Sync", "Time:", "unspecified"],
+    ["Source:", "Local", "CMOS", "Clock"],
+    ["Poll", "Interval:", "6", "(64s)"],
+    ["Phase", "Offset:", "0.0000000s"],
+    ["ClockRate:", "0.0156250s"],
+    ["State", "Machine:", "0", "(Unset)"],
+    ["Time", "Source", "Flags:", "0", "(None)"],
+    ["Server", "Role:", "0", "(None)"],
+    [
+        "Last",
+        "Sync",
+        "Error:",
+        "1",
+        "(The",
+        "computer",
+        "did",
+        "not",
+        "resync",
+        "because",
+        "no",
+        "time",
+        "data",
+        "was",
+        "available.)",
+    ],
+    ["Time", "since", "Last", "Good", "Sync", "Time:", "0.4332958s"],
 ]
 
 ZH_GOOD_SYNC = [
-    ["Leap 指示符: 0(无警告)"],
-    ["层次: 2 (次引用 - 与(S)NTP 同步)"],
-    ["精度: -6 (每刻度 15.625ms)"],
-    ["根延迟: 0.0092768s"],
-    ["根分散: 8.2606345s"],
-    ["引用 ID: 0x81861B7B (源 IP:  129.134.27.123)"],
-    ["上次成功同步时间: 2025/9/14 23:55:21"],
-    ["源: time.facebook.com"],
-    ["轮询间隔: 6 (64s)"],
-    ["相位偏移: 0.0000012s"],
-    ["ClockRate: 0.0156250s"],
-    ["计算机状态: 2 (同步)"],
-    ["时间源标志:0 (无)"],
-    ["服务器角色: 0 (无)"],
-    ["上次同步错误: 0 (成功地执行了命令。)"],
-    ["上次成功同步时间后的时间: 13.4795503s"],
+    ["Leap", "指示符:", "0(无警告)"],
+    ["层次:", "2", "(次引用", "-", "与(S)NTP", "同步)"],
+    ["精度:", "-6", "(每刻度", "15.625ms)"],
+    ["根延迟:", "0.0092768s"],
+    ["根分散:", "8.2606345s"],
+    ["引用", "ID:", "0x81861B7B", "(源", "IP:", "", "129.134.27.123)"],
+    ["上次成功同步时间:", "2025/9/14", "23:55:21"],
+    ["源:", "time.facebook.com"],
+    ["轮询间隔:", "6", "(64s)"],
+    ["相位偏移:", "0.0000012s"],
+    ["ClockRate:", "0.0156250s"],
+    ["计算机状态:", "2", "(同步)"],
+    ["时间源标志:0", "(无)"],
+    ["服务器角色:", "0", "(无)"],
+    ["上次同步错误:", "0", "(成功地执行了命令。)"],
+    ["上次成功同步时间后的时间:", "13.4795503s"],
 ]
 
 FR_GOOD_SYNC = [
-    ["Indicateur de dérive : 0(Aucun avertissement)"],
-    ["Couche : 4 (Référence secondaire, synchronisée par (S)NTP)"],
-    ["Précision : -23 (119.209ns par battement)"],
-    ["Délai de racine : 0.1303487s"],
-    ["Dispersion de racine : 0.0100002s"],
-    ["ID de référence : 0x564D5450 (IP de la source :  86.77.84.80)"],
-    ["Heure de la dernière synchronisation réussie : 15/09/2025 01:11:10"],
-    ["Source : VM IC Time Synchronization Provider"],
-    ["Intervalle d’interrogation : 6 (64s)"],
-    ["Décalage de phase : 0.0015321s"],
-    ["Fréquence d’horloge : 0.0156249s"],
-    ["Ordinateur d’état : 1 (Attente)"],
-    ["Indicateur de source de temps : 3 (Authentifié Matériel )"],
-    ["Rôle de serveur : 0 (Aucun)"],
-    ["Erreur lors de la dernière synchronisation : 0 (La commande s’est terminée correctement.)"],
-    ["Durée écoulée depuis l’heure de la dernière synchronisation réussie : 22.0930147s"],
+    ["Indicateur", "de", "dérive :", "0(Aucun", "avertissement)"],
+    ["Couche :", "4", "(Référence", "secondaire,", "synchronisée", "par", "(S)NTP)"],
+    ["Précision :", "-23", "(119.209ns", "par", "battement)"],
+    ["Délai", "de", "racine :", "0.1303487s"],
+    ["Dispersion", "de", "racine :", "0.0100002s"],
+    ["ID", "de", "référence :", "0x564D5450", "(IP", "de", "la", "source :", "", "86.77.84.80)"],
+    ["Heure", "de", "la", "dernière", "synchronisation", "réussie :", "15/09/2025", "01:11:10"],
+    ["Source :", "VM", "IC", "Time", "Synchronization", "Provider"],
+    ["Intervalle", "d’interrogation :", "6", "(64s)"],
+    ["Décalage", "de", "phase :", "0.0015321s"],
+    ["Fréquence", "d’horloge :", "0.0156249s"],
+    ["Ordinateur", "d’état :", "1", "(Attente)"],
+    ["Indicateur", "de", "source", "de", "temps :", "3", "(Authentifié", "Matériel", ")"],
+    ["Rôle", "de", "serveur :", "0", "(Aucun)"],
+    [
+        "Erreur",
+        "lors",
+        "de",
+        "la",
+        "dernière",
+        "synchronisation :",
+        "0",
+        "(La",
+        "commande",
+        "s’est",
+        "terminée",
+        "correctement.)",
+    ],
+    [
+        "Durée",
+        "écoulée",
+        "depuis",
+        "l’heure",
+        "de",
+        "la",
+        "dernière",
+        "synchronisation",
+        "réussie :",
+        "22.0930147s",
+    ],
 ]
 
 DE_LINE_WRAP = [
-    ["Sprungindikator: 0(keine Warnung)"],
-    ["Stratum: 3 (Sekund\\x84rreferenz - synchr. \\x81ber (S)NTP)"],
-    ["Pr\\x84zision: -23 (119.209ns pro Tick)"],
-    ["Stammverz\\x94gerung: 0.0336332s"],
-    ["Stammabweichung: 0.1054265s"],
-    ["Referenz-ID: 0xAC689AB6 (Quell-IP:  172.104.154.182)"],
-    ["Letzte erfolgr. Synchronisierungszeit: 15.09.2025 13:12:56"],
-    ["Quelle: de.pool.ntp.org"],
-    ["Abrufintervall: 13 (8192s)"],
-    ["Phasendifferenz: -0.0003717s"],
-    ["Taktfrequenz: 0.0156249s"],
-    ["Statuscomputer: 2 (Sync)"],
-    ["Zeitquellenkennzeichen: 0 (Keine)"],
-    ["Serverrolle: 0 (Keine)"],
+    ["Sprungindikator:", "0(keine", "Warnung)"],
+    ["Stratum:", "3", "(Sekund\\x84rreferenz", "-", "synchr.", "\\x81ber", "(S)NTP)"],
+    ["Pr\\x84zision:", "-23", "(119.209ns", "pro", "Tick)"],
+    ["Stammverz\\x94gerung:", "0.0336332s"],
+    ["Stammabweichung:", "0.1054265s"],
+    ["Referenz-ID:", "0xAC689AB6", "(Quell-IP:", "", "172.104.154.182)"],
+    ["Letzte", "erfolgr.", "Synchronisierungszeit:", "15.09.2025", "13:12:56"],
+    ["Quelle:", "de.pool.ntp.org"],
+    ["Abrufintervall:", "13", "(8192s)"],
+    ["Phasendifferenz:", "-0.0003717s"],
+    ["Taktfrequenz:", "0.0156249s"],
+    ["Statuscomputer:", "2", "(Sync)"],
+    ["Zeitquellenkennzeichen:", "0", "(Keine)"],
+    ["Serverrolle:", "0", "(Keine)"],
     [
-        "Letzter Synchronierungsfehler: 2 (Der Computer wurde nicht synchronisiert, da nur veraltete Zeitdaten"
+        "Letzter",
+        "Synchronierungsfehler:",
+        "2",
+        "(Der",
+        "Computer",
+        "wurde",
+        "nicht",
+        "synchronisiert,",
+        "da",
+        "nur",
+        "veraltete",
+        "Zeitdaten",
     ],
-    ["verf\\x81gbar waren.)"],
+    ["verf\\x81gbar", "waren.)"],
     [
-        "Zeit seit der letzten erfolgr. Synchronisierungszeit: 4812.7981071s",
+        "Zeit",
+        "seit",
+        "der",
+        "letzten",
+        "erfolgr.",
+        "Synchronisierungszeit:",
+        "4812.7981071s",
     ],
 ]
 
+# Example with output when w32time is not running / misconfigured
+# <<<w32time_status>>>
+# Windows time service is not running
+NO_WIN32TIME = [
+    ["Error: Windows time service is not running"],
+]
+
 NEVER_SYNCED = [
-    ["Leap Indicator: 3(not synchronized)"],
-    ["Stratum: 0 (unspecified)"],
-    ["Precision: -23 (119.209ns per tick)"],
-    ["Root Delay: 0.0000000s"],
-    ["Root Dispersion: 0.0000000s"],
-    ["ReferenceId: 0x00000000 (unspecified)"],
-    ["Last Successful Sync Time: unspecified"],
-    ["Source: Local CMOS Clock"],
-    ["Poll Interval: 6 (64s)"],
-    ["Phase Offset: 0.0000000s"],
-    ["ClockRate: 0.0156250s"],
-    ["State Machine: 0 (Unset)"],
-    ["Time Source Flags: 0 (None)"],
-    ["Server Role: 0 (None)"],
-    ["Last Sync Error: 1 (The computer did not resync because no time data was available.)"],
-    ["Time since Last Good Sync Time: 0.4332958s"],
+    ["Leap", "Indicator:", "3(not", "synchronized)"],
+    ["Stratum:", "0", "(unspecified)"],
+    ["Precision:", "-23", "(119.209ns", "per", "tick)"],
+    ["Root", "Delay:", "0.0000000s"],
+    ["Root", "Dispersion:", "0.0000000s"],
+    ["ReferenceId:", "0x00000000", "(unspecified)"],
+    ["Last", "Successful", "Sync", "Time:", "unspecified"],
+    ["Source:", "Local", "CMOS", "Clock"],
+    ["Poll", "Interval:", "6", "(64s)"],
+    ["Phase", "Offset:", "0.0000000s"],
+    ["ClockRate:", "0.0156250s"],
+    ["State", "Machine:", "0", "(Unset)"],
+    ["Time", "Source", "Flags:", "0", "(None)"],
+    ["Server", "Role:", "0", "(None)"],
+    [
+        "Last",
+        "Sync",
+        "Error:",
+        "1",
+        "(The",
+        "computer",
+        "did",
+        "not",
+        "resync",
+        "because",
+        "no",
+        "time",
+        "data",
+        "was",
+        "available.)",
+    ],
+    ["Time", "since", "Last", "Good", "Sync", "Time:", "0.4332958s"],
 ]
 
 
@@ -378,7 +460,7 @@ def test_check_w32time_status_respects_params() -> None:
         Metric("root_dispersion", 0.1054265),
         Result(state=State.OK, notice="Root delay: 34 milliseconds"),
         Metric("root_delay", 0.0336332),
-        Result(state=State.OK, notice="Stratum: 3"),
+        Result(state=State.WARN, notice="Stratum: 3 (warn/crit at 2/5)"),
         Result(state=State.WARN, notice="Sync status: Stale data received from time provider"),
     ]
 
@@ -397,3 +479,82 @@ def test_check_w32time_status_never_synced() -> None:
         ),
     ]
     assert list(w32time_status.check_plugin_w32time_status.check_function(params, qs)) == expected
+
+
+def test_check_w32time_status_no_win32time() -> None:
+    qs = w32time_status.parse_w32time_status(NO_WIN32TIME)
+    expected = [
+        Result(
+            state=State.WARN,
+            summary="Windows time service is not running",
+        ),
+    ]
+    assert (
+        list(w32time_status.check_plugin_w32time_status.check_function(DEFAULT_PARAMS, qs))
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "states, expected",
+    [
+        pytest.param(
+            {"never_synced": State.CRIT},
+            State(w32time_status.DEFAULT_PARAMS["states"]["stale_data"]),
+            id="only_unrelated_param_specified",
+        ),
+        pytest.param(
+            w32time_status.DEFAULT_PARAMS["states"],
+            State(w32time_status.DEFAULT_PARAMS["states"]["stale_data"]),
+            id="all_params_specified",
+        ),
+        pytest.param({"stale_data": State.WARN}, State.WARN, id="default_overridden"),
+    ],
+)
+def test_check_w32time_status_incomplete_states(
+    states: Mapping[str, State], expected: State
+) -> None:
+    """
+    Default parameters do not merge recursively.
+    If someone specifies some states but not all, we can KeyError if the
+    defaults never get added in.
+
+    Regression test against CMK-35262.
+    """
+    params = deepcopy(w32time_status.DEFAULT_PARAMS)
+    params["states"] = states  # type: ignore[typeddict-item]
+    qs = w32time_status.QueryStatus(
+        leap_indicator=0,
+        stratum=3,
+        precision=-23,
+        root_delay=0.0336332,
+        root_dispersion=0.1054265,
+        reference_id=2892536502,
+        last_successful_sync_time="15.09.2025 13:12:56",
+        source="de.pool.ntp.org",
+        poll_interval=8192,
+        phase_offset=-0.0003717,
+        clock_rate=0.0156249,
+        state_machine=2,
+        time_source_flags=0,
+        server_role=0,
+        last_sync_error=2,  # stale_data
+        seconds_since_last_good_sync=4812.7981071,
+    )
+    result = list(w32time_status.check_plugin_w32time_status.check_function(params, qs))
+    assert isinstance(result[-1], Result)  # mypy
+    assert result[-1].state == expected
+
+
+def test_check_w32time_status_error_without_message() -> None:
+    # w32tm output from a German host: the agent delivers the error line, but no message after it
+    string_table = [["Folgender", "Fehler", "ist", "aufgetreten:"]]
+    section = w32time_status.parse_w32time_status(string_table)
+    assert list(
+        w32time_status.check_plugin_w32time_status.check_function(DEFAULT_PARAMS, section)
+    ) == [
+        Result(
+            state=State.WARN,
+            summary="Windows time service reported an error without a message",
+        ),
+    ]

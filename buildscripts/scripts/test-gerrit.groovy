@@ -4,43 +4,55 @@
 
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils
 
-def main() {
+// groovylint-disable MethodSize
+void main() {
     def package_helper = load("${checkout_dir}/buildscripts/scripts/utils/package_helper.groovy");
     def test_jenkins_helper = load("${checkout_dir}/buildscripts/scripts/utils/test_helper.groovy");
     def versioning = load("${checkout_dir}/buildscripts/scripts/utils/versioning.groovy");
 
-    def result_dir = "${checkout_dir}/results";
-    def time_job_started = new Date();
-    def time_stage_started = time_job_started;
     def safe_branch_name = versioning.safe_branch_name();
+    def branch_base_folder = package_helper.branch_base_folder(true);
 
-    def branch_base_folder = package_helper.branch_base_folder(with_testing_prefix: true);
-    def stage_info = null;
+    def force_build = params.DISABLE_JENKINS_CACHE == true;
 
     def analyse_mapping = [:];
+    def artifacts_base_dir = "tmp_artifacts";
+    def result_dir = "${checkout_dir}/results";
+    def stage_info = null;
+    def time_job_started = new Date();
+    def time_stage_started = time_job_started;
+    /// In order to ensure a fixed order for stages executed in parallel,
+    /// we wait an increasing amount of time (N * 1s).
+    /// Without this we end up with a capped build overview matrix in the job view (Jenkins doesn't
+    /// like changing order or amount of stages, which will happen with stages started `via parallel()`
+    def timeOffsetForOrder = 0;
 
     print(
         """
         |===== CONFIGURATION ===============================
-        |GERRIT_PATCHSET_REVISION:.(global)  │${GERRIT_PATCHSET_REVISION}│
         |GERRIT_CHANGE_SUBJECT:....(global)  │${GERRIT_CHANGE_SUBJECT}│
         |GERRIT_BRANCH:............(global)  │${GERRIT_BRANCH}│
+        |GERRIT_PATCHSET_REVISION:.(global)  │${GERRIT_PATCHSET_REVISION}│
         |===================================================
         """.stripMargin());
 
-    withCredentials([
-        usernamePassword(
-            credentialsId: 'nexus',
-            passwordVariable: 'DOCKER_PASSPHRASE',
-            usernameVariable: 'DOCKER_USERNAME')]) {
-        sh('echo  "${DOCKER_PASSPHRASE}" | docker login "${DOCKER_REGISTRY}" -u "${DOCKER_USERNAME}" --password-stdin');
+    if (kubernetes_inherit_from == "UNSET") {
+        withHarborCredentials {
+            sh('echo  "${HARBOR_PASSWORD}" | docker login "${CONTAINER_REGISTRY}" -u "${HARBOR_USERNAME}" --password-stdin');
+        }
     }
 
     def current_description = currentBuild.description;
 
     stage("Prepare workspace") {
         dir("${checkout_dir}") {
-            sh("rm -rf ${result_dir}; mkdir ${result_dir}");
+            sh("""
+                rm -rf ${result_dir}
+                mkdir ${result_dir}
+
+                rm -rf ${artifacts_base_dir}
+                mkdir ${artifacts_base_dir}
+            """);
         }
     }
 
@@ -68,17 +80,19 @@ def main() {
         stage_info = load_json("${result_dir}/stages.json");
     }
 
-    def stepsForParallel = stage_info.STAGES.collectEntries { item -> [
-        ("Test ${item.NAME}") : {
+    def stepsForParallel = stage_info.STAGES.collectEntries { item ->
+        [("Test ${item.NAME}") : {
             def stepName = "Test ${item.NAME}";
             def run_condition = !item.SKIPPED;
             def build_instance = null;
 
             /// this makes sure the whole parallel thread is marked as skipped
-            if (! run_condition){
+            if (! run_condition) {
                 Utils.markStageSkippedForConditional(stepName);
                 return true;
             } else {
+                sleep(1 * timeOffsetForOrder++);
+
                 // can not use join(",") as "," are not supported by ci-artifacts
                 def env_var_list_str = "";
                 def sec_var_list_str = "";
@@ -98,30 +112,79 @@ def main() {
                 ) {
                     def build_params = [:];
 
-                    switch("${item.NAME}") {
-                        case "Enforced package build":
-                            relative_job_name = "${branch_base_folder}/builders/build-cmk-distro-package";
-                            build_params << [
+                    build_params << [
+                        CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                        CIPARAM_NAME: item.NAME,
+                        CIPARAM_DIR: item.DIR,
+                        CIPARAM_ENV_VARS: item.ENV_VARS,
+                        CIPARAM_ENV_VAR_LIST_STR: env_var_list_str,
+                        CIPARAM_SEC_VAR_LIST_STR: sec_var_list_str,
+                        CIPARAM_GIT_FETCH_TAGS: item.GIT_FETCH_TAGS,
+                        CIPARAM_GIT_FETCH_NOTES: item.GIT_FETCH_NOTES,
+                        CIPARAM_COMMAND: independent_command,
+                        CIPARAM_RESULT_CHECK_FILE_PATTERN: item.RESULT_CHECK_FILE_PATTERN,
+                    ];
+
+                    // use another switch statement to apply k8s specific settings and/or job paths, CMK-25972
+                    switch ("${item.NAME}") {
+                        case "Agent Plugin Unit Tests":
+                            relative_job_name = "${branch_base_folder}/cv/trigger-test-agent-plugin-unit";
+                            build_params = [
                                 CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                            ];
+                            break;
+                        case "Package mk-oracle":
+                            relative_job_name = "${branch_base_folder}/builders/build-cmk-package";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                                COMMAND_LINE: item.COMMAND.replace("${checkout_dir}/", ""),
+                                PACKAGE_PATH: item.DIR,
+                                DISTRO: "REFERENCE_IMAGE",
+                                SECRET_VARS: item.SEC_VAR_LIST ? item.SEC_VAR_LIST.join(" ") : "",
+                            ];
+                            break;
+                        case "Build mk-oracle on AIX and Solaris":
+                            relative_job_name = "${branch_base_folder}/builders/build-mk-oracle-on-aix-and-solaris";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                            ];
+                            break;
+                        case "System tests for mk-oracle":
+                            relative_job_name = "${branch_base_folder}/heavy/test-system-mk-oracle";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                                // mk-oracle is edition-independent; this suite runs against a
+                                // Docker Oracle Free container and never builds a site, so
+                                // EDITION/DISTRO are only here because the job declares them
+                                // required.
+                                EDITION: "ultimatemt",
                                 DISTRO: "ubuntu-24.04",
-                                EDITION: "enterprise",
+                                VERSION: "daily",
+                            ];
+                            break;
+                        case "Windows on-VM component tests for mk-oracle":
+                            relative_job_name = "${branch_base_folder}/heavy/winagt-test-mk-oracle";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                            ];
+                            break;
+                        case "Linux/Solaris/AIX on-VM component tests for mk-oracle":
+                            relative_job_name = "${branch_base_folder}/builders/test-component-mk-oracle";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
+                                // mk-oracle is edition-independent; ultimatemt matches
+                                // the nightly chain's choice (one edition saves resources)
+                                EDITION: "ultimatemt",
+                                VERSION: "daily",
+                            ];
+                            break;
+                        case "GitHub actions":
+                            relative_job_name = "${branch_base_folder}/cv/test-github-actions";
+                            build_params = [
+                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
                             ];
                             break;
                         default:
-                            relative_job_name = "${branch_base_folder}/cv/test-gerrit-single";
-                            build_params << [
-                                CUSTOM_GIT_REF: GERRIT_PATCHSET_REVISION,
-                                CIPARAM_NAME: item.NAME,
-                                CIPARAM_DIR: item.DIR,
-                                CIPARAM_ENV_VARS: item.ENV_VARS,
-                                CIPARAM_ENV_VAR_LIST_STR: env_var_list_str,
-                                CIPARAM_SEC_VAR_LIST_STR: sec_var_list_str,
-                                CIPARAM_GIT_FETCH_TAGS: item.GIT_FETCH_TAGS,
-                                CIPARAM_GIT_FETCH_NOTES: item.GIT_FETCH_NOTES,
-                                CIPARAM_COMMAND: independent_command,
-                                CIPARAM_RESULT_CHECK_FILE_PATTERN: item.RESULT_CHECK_FILE_PATTERN,
-                                CIPARAM_BAZEL_LOCKS_AMOUNT: item.BAZEL_LOCKS_AMOUNT,
-                            ];
                             break;
                     }
 
@@ -130,29 +193,44 @@ def main() {
                         duration: groovy.time.TimeCategory.minus(new Date(), time_stage_started),
                         status: "ongoing",
                     ];
+                    update_result_table(current_description, analyse_mapping);
 
                     try {
                         build_instance = smart_build(
                             // see global-defaults.yml, needs to run in minimal container
                             use_upstream_build: true,
+                            force_build: force_build,
                             relative_job_name: relative_job_name,
                             build_params: build_params,
                             build_params_no_check: [
-                                CIPARAM_OVERRIDE_BUILD_NODE: params.CIPARAM_OVERRIDE_BUILD_NODE,
                                 CIPARAM_CLEANUP_WORKSPACE: params.CIPARAM_CLEANUP_WORKSPACE,
                                 CIPARAM_BISECT_COMMENT: params.CIPARAM_BISECT_COMMENT,
                             ],
                             no_remove_others: true, // do not delete other files in the dest dir
-                            download: false,    // use copyArtifacts to avoid nested directories
-                            print_html: false,  // do not update Jenkins Job page with infos like upstream build URLs or similar
+                            download: "${item.RESULT_CHECK_FILE_PATTERN}" != "" ? true : false,
+                            dest: "${artifacts_base_dir}",
+                            no_raise: true,     // do not raise an exception
+                            // do not update Jenkins Job page with infos like upstream build URLs or similar
+                            print_html: false,
+                            // do not look into Jenkins build queue for a matching job:
+                            // there is no workflow which would justify this lookup
+                            ignore_build_queue: true,
+                            on_build_url: { url ->
+                                analyse_mapping["${item.NAME}"].triggered_build_url = url;
+                                update_result_table(current_description, analyse_mapping);
+                            },
                         );
                     } finally {
+                        def result_str = build_instance ? "${build_instance.getResult()}".toLowerCase() : "failed"
+                        def url_str    = build_instance ? build_instance.getAbsoluteUrl() : ""
                         analyse_mapping["${item.NAME}"] = [
                             stepName: item.NAME,
                             duration: groovy.time.TimeCategory.minus(new Date(), time_stage_started),
-                            status: "${build_instance.getResult()}".toLowerCase(),
-                            triggered_build_url: build_instance.getAbsoluteUrl(),
+                            status: result_str,
+                            triggered_build_url: url_str,
                             test_result_path: item.JENKINS_TEST_RESULT_PATH,
+                            // a job other than test-gerrit-single publishes its own test report
+                            own_test_report: !relative_job_name.endsWith("/cv/test-gerrit-single"),
                         ];
                     }
                     update_result_table(current_description, analyse_mapping);
@@ -161,14 +239,15 @@ def main() {
                 smart_stage(
                     name: "Copy artifacts",
                     condition: run_condition && build_instance && item.RESULT_CHECK_FILE_PATTERN,
+                    retry: 3,
                     raiseOnError: false,
                 ) {
-                    copyArtifacts(
-                        projectName: relative_job_name,
-                        selector: specific(build_instance.getId()),
-                        target: "${checkout_dir}",
-                        fingerprintArtifacts: true,
-                    );
+                    // copyArtifacts seems not to work with k8s
+                    sh("""
+                        # needed only because upstream_build() only downloads relative
+                        # to `base-dir` which has to be `checkout_dir`
+                        cp -r ${checkout_dir}/${artifacts_base_dir}/* ${checkout_dir} 2>/dev/null
+                    """);
 
                     analyse_mapping["${item.NAME}"] << [
                         pattern: "${item.RESULT_CHECK_FILE_PATTERN}",
@@ -181,6 +260,37 @@ def main() {
                     condition: run_condition && build_instance && item.RESULT_CHECK_FILE_PATTERN && item.RESULT_CHECK_TYPE,
                     raiseOnError: false,
                 ) {
+                    if (item.RESULT_CHECK_TYPE == "GoogleTest") {
+                        try {
+                            xunit(
+                                checksName: item.NAME,
+                                tools: [
+                                    GoogleTest(
+                                        deleteOutputFiles: false,
+                                        failIfNotNew: false,
+                                        // do not change the next line, it HAS to be "checkout/..."
+                                        pattern: "checkout/${item.RESULT_CHECK_FILE_PATTERN}",
+                                        skipNoTestFiles: true,
+                                        stopProcessingIfError: true,
+                                    )
+                                ]
+                            );
+                        } catch (Exception exc) {
+                            print("ERROR: ran into exception while running xunit() for ${item.NAME} (GoogleTest): ${exc}");
+                        }
+                        return;
+                    }
+
+                    if (item.RESULT_CHECK_TYPE == "JUNIT") {
+                        // The JUnit parser of warnings-ng reports skipped tests as issues, which
+                        // the "TOTAL" quality gate below turns into a failed build. Let xunit
+                        // judge JUnit results instead: it fails the build on failed tests only.
+                        dir("${checkout_dir}") {
+                            test_jenkins_helper.publish_junit_results(item.RESULT_CHECK_FILE_PATTERN, item.NAME);
+                        }
+                        return;
+                    }
+
                     analyse_mapping["${item.NAME}"] << [
                         unique_parser_name: "${item.RESULT_CHECK_FILE_PATTERN}".replaceAll("""([^A-Za-z0-9\\-\\_]+)""", "-"),
                     ];
@@ -190,6 +300,7 @@ def main() {
                     dir("${checkout_dir}") {
                         // as issue analysis can not be run in parallel, do it sequential, old school
                         // https://groups.google.com/g/jenkinsci-dev/c/vEHMw4kp6iQ
+                        // groovylint-disable-next-line LineLength
                         // https://stackoverflow.com/questions/61428125/how-to-use-the-three-steps-of-jenkins-warnings-next-generation-plugin-properly
                         def issues = test_jenkins_helper.analyse_issues(
                             item.RESULT_CHECK_TYPE,
@@ -210,33 +321,17 @@ def main() {
                                 unstable: false,
                             ]],
                         );
-                        if (item.RESULT_CHECK_TYPE == "JUNIT") {
-                            dir("${checkout_dir}") {
-                                try {
-                                    xunit(
-                                        checksName: item.NAME,
-                                        tools: [
-                                            Custom(
-                                                customXSL: "$JENKINS_HOME/userContent/xunit/JUnit/0.1/pytest-xunit.xsl",
-                                                deleteOutputFiles: false,
-                                                failIfNotNew: false, // as they are copied from the single tests
-                                                pattern: item.RESULT_CHECK_FILE_PATTERN,
-                                                skipNoTestFiles: true,
-                                                stopProcessingIfError: true,
-                                            )
-                                        ]
-                                    );
-                                } catch (Exception exc) {
-                                    print("ERROR: ran into exception while running xunit() for ${item.NAME}: ${exc}");
-                                }
-                            }
-                        }
                     }
                 }
             }
         }]
     /// add a dummy step which populates the result table before the first real step has finished
-    } + ["CV internal: initial result table population": {sleep(2); update_result_table(current_description, analyse_mapping);}]
+    } + [
+        ("CV internal: initial result table population"): {
+            sleep(2);
+            update_result_table(current_description, analyse_mapping);
+        }
+    ]
 
     inside_container_minimal(safe_branch_name: safe_branch_name) {
         def results_of_parallel = parallel(stepsForParallel);
@@ -246,13 +341,17 @@ def main() {
     stage("Archive artifacts") {
         dir("${checkout_dir}") {
             show_duration("archiveArtifacts") {
-                archiveArtifacts(allowEmptyArchive: true, artifacts: 'results/**');
+                archiveArtifacts(
+                    allowEmptyArchive: true,
+                    artifacts: 'results/**',
+                    fingerprint: true,
+                );
             }
         }
     }
 }
 
-def update_result_table(static_description, table_data) {
+void update_result_table(static_description, table_data) {
     currentBuild.description = ("""
     <p>
     <b style='font-style: italic; color: darkblue;'>${GERRIT_CHANGE_SUBJECT}</b>
@@ -264,7 +363,7 @@ def update_result_table(static_description, table_data) {
         "<br>" + static_description);
 }
 
-def render_description(job_results) {
+String render_description(job_results) {
     def job_result_table_html = """<table><tr style='text-align: left; padding: 50px 50px;'>
     <th>${['Stage', 'Duration', 'Status', 'Issues', 'Test report', 'Report files'].join("</th><th>")}</th></tr>""";
     job_results.each { entry ->
@@ -274,7 +373,7 @@ def render_description(job_results) {
     return job_result_table_html;
 }
 
-def job_result_row(Map args) {
+String job_result_row(Map args) {
     // 'Stage'                    'Duration'      'Status'  'Parsed results'                'Result files'
     // Python Typing(<-JOB_URL)   11.078 seconds  success   (Analyser URL (<-ANALYSER_URL))  results/python-typing.txt(<-ARTIFACTS_URL)
     def pattern_url = "n/a";
@@ -283,7 +382,7 @@ def job_result_row(Map args) {
     def test_result_link = "n/a";
 
     if (args.pattern != null && args.pattern != '--') {
-        pattern_url = "<a href='artifact/${args.pattern}'>${args.pattern}</a>";
+        pattern_url = "<a href='${args.triggered_build_url}/artifact/${args.pattern}'>${args.pattern}</a>";
     }
     if (args.triggered_build_url) {
         triggered_build = "<a href='${args.triggered_build_url}'>${args.stepName}</a>";
@@ -292,12 +391,17 @@ def job_result_row(Map args) {
         issue_link = "<a href='${currentBuild.absoluteUrl}/${args.unique_parser_name}'>issues</a>";
     }
     if (args.test_result_path && args.triggered_build_url) {
-        test_result_link = "<a href='${currentBuild.absoluteUrl}/${args.test_result_path}'>test report</a>";
+        def report_build_url = args.own_test_report ? args.triggered_build_url : currentBuild.absoluteUrl;
+        test_result_link = "<a href='${report_build_url}/${args.test_result_path}'>test report</a>";
     }
 
     def totalSeconds = args.duration.days * 86400 + args.duration.hours * 3600 + args.duration.minutes * 60 + args.duration.seconds;
-    def dur_dot_count = 1 + ((totalSeconds > 120) ? (3 + Math.log(totalSeconds-120) * 0.7).toInteger() : totalSeconds.intdiv(30));
+    // the sandbox has no Math.log(Integer) and does not widen it to double like plain Groovy
+    def excessSeconds = (totalSeconds - 120).doubleValue();
+    def dur_dot_count = 1 + ((totalSeconds > 120) ? (3 + Math.log(excessSeconds) * 0.7).toInteger() : totalSeconds.intdiv(30));
+    // groovylint-disable-next-line LineLength
     def dur_str = "${String.format('%02d', totalSeconds.intdiv(60))}m:${String.format('%02d', totalSeconds % 60)}s ${"•" * Math.min(10, dur_dot_count)}${" " * (10 - Math.min(10, dur_dot_count))}";
+    // groovylint-disable LineLength
     return """<tr>
     <td>${triggered_build}</td>
     <td style='font-family: monospace; white-space: pre; text-align: right;'>${dur_str}</td>

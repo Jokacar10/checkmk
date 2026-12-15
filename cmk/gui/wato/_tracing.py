@@ -5,15 +5,14 @@
 
 import ipaddress
 
-from cmk.gui.i18n import _
-from cmk.gui.valuespec import (
-    CascadingDropdown,
-    Dictionary,
-    HTTPUrl,
-    IPAddress,
-    NetworkPort,
-    Optional,
-    Transform,
+from cmk.gui.form_specs.generators.cascading_choice_utils import (
+    CascadingDataConversion,
+    enable_deprecated_cascading_elements,
+)
+from cmk.gui.form_specs.generators.host_address import HostAddressValidator
+from cmk.gui.form_specs.unstable import OptionalChoice
+from cmk.gui.form_specs.unstable.legacy_converter.transform import (
+    TransformDataForLegacyFormatOrRecomposeFunction,
 )
 from cmk.gui.watolib.config_domain_name import (
     ConfigVariable,
@@ -21,6 +20,8 @@ from cmk.gui.watolib.config_domain_name import (
 )
 from cmk.gui.watolib.config_domains import ConfigDomainOMD
 from cmk.gui.watolib.config_variable_groups import ConfigVariableGroupSupport
+from cmk.rulesets.v1 import form_specs as fs
+from cmk.rulesets.v1 import Help, Label, Title
 
 
 def register(config_variable_registry: ConfigVariableRegistry) -> None:
@@ -30,39 +31,65 @@ def register(config_variable_registry: ConfigVariableRegistry) -> None:
 
 ConfigVariableSiteTraceSend = ConfigVariable(
     group=ConfigVariableGroupSupport,
-    domain=ConfigDomainOMD,
+    primary_domain=ConfigDomainOMD,
     ident="site_trace_send",
-    valuespec=lambda: CascadingDropdown(
-        title=_("Send traces from Checkmk"),
-        help=_(
-            "Select where to send OpenTelemetry traces of Checkmk services to. "
-            "The most basic approach is to send traces to the site's local Jaeger "
-            "instance. To be able to do so, you additionally have to configure the global "
-            'setting "Support > Receive traces". In case you want to do tracing in '
-            "distributed setups, you need to configure that option in the central site only "
-            'and set this option to "Send traces to the central sites Jaeger instance". '
-            "Alternatively you can send the traces to another OpenTelemetry collector via OTLP."
-        ),
-        sorted=False,
-        choices=[
-            ("no_tracing", _("Don't send any traces")),
-            ("local_site", _("Send traces to site local Jaeger instance")),
-            # Will be implemented later on
-            # ("central_site", _("Send traces to the central sites Jaeger instance")),
-            (
-                "other_collector",
-                _("Send traces to another OpenTelemetry collector"),
-                Dictionary(
-                    elements=[
-                        (
-                            "url",
-                            HTTPUrl(
-                                title=_("OTLP endpoint"),
-                            ),
-                        ),
-                    ],
-                    optional_keys=[],
+    form_spec=lambda context: enable_deprecated_cascading_elements(  # noqa: ARG005
+        fs.CascadingSingleChoice(
+            title=Title("Send traces from Checkmk"),
+            help_text=Help(
+                "Select where to send OpenTelemetry traces of Checkmk services to. "
+                "The most basic approach is to send traces to the site's local Jaeger "
+                "instance. To be able to do so, you additionally have to configure the global "
+                'setting "Support > Receive traces". In case you want to do tracing in '
+                "distributed setups, you need to configure that option in the central site only "
+                'and set this option to "Send traces to the central site\'s Jaeger instance". '
+                "Alternatively you can send the traces to another OpenTelemetry Collector via "
+                "OTLP."
+            ),
+            prefill=fs.DefaultValue("no_tracing"),
+            elements=[
+                fs.CascadingSingleChoiceElement(
+                    name="no_tracing",
+                    title=Title("Don't send any traces"),
+                    parameter_form=fs.FixedValue(value=True, label=Label("")),
                 ),
+                fs.CascadingSingleChoiceElement(
+                    name="local_site",
+                    title=Title("Send traces to site local Jaeger instance"),
+                    parameter_form=fs.FixedValue(value=True, label=Label("")),
+                ),
+                fs.CascadingSingleChoiceElement(
+                    name="other_collector",
+                    title=Title("Send traces to another OpenTelemetry Collector"),
+                    parameter_form=fs.Dictionary(
+                        elements={
+                            "url": fs.DictElement(
+                                required=True,
+                                parameter_form=fs.String(
+                                    title=Title("OTLP endpoint"),
+                                    prefill=fs.InputHint("https://collector.example.com:4317"),
+                                    custom_validate=(
+                                        fs.validators.LengthInRange(min_value=1),
+                                        fs.validators.Url(
+                                            protocols=[
+                                                fs.validators.UrlProtocol.HTTP,
+                                                fs.validators.UrlProtocol.HTTPS,
+                                            ]
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        },
+                    ),
+                ),
+            ],
+        ),
+        [
+            CascadingDataConversion(
+                name_in_form_spec="no_tracing", value_on_disk="no_tracing", has_form_spec=False
+            ),
+            CascadingDataConversion(
+                name_in_form_spec="local_site", value_on_disk="local_site", has_form_spec=False
             ),
         ],
     ),
@@ -70,52 +97,65 @@ ConfigVariableSiteTraceSend = ConfigVariable(
 
 ConfigVariableSiteTraceReceive = ConfigVariable(
     group=ConfigVariableGroupSupport,
-    domain=ConfigDomainOMD,
+    primary_domain=ConfigDomainOMD,
     ident="site_trace_receive",
-    valuespec=lambda: Optional(
-        title=_("Receive traces"),
-        valuespec=Dictionary(
-            elements=[
-                (
-                    "address",
-                    Transform(
-                        IPAddress(
-                            title=_("Listen for spans on this local IP address"),
-                            default_value="::1",
+    form_spec=lambda context: OptionalChoice(  # noqa: ARG005
+        title=Title("Receive traces"),
+        parameter_form=fs.Dictionary(
+            elements={
+                "address": fs.DictElement(
+                    required=True,
+                    parameter_form=TransformDataForLegacyFormatOrRecomposeFunction(
+                        wrapped_form_spec=fs.String(
+                            title=Title("Listen for spans on this local IP address"),
+                            prefill=fs.DefaultValue("::1"),
+                            custom_validate=[
+                                HostAddressValidator(
+                                    allow_host_name=False,
+                                    allow_empty=False,
+                                )
+                            ],
                         ),
-                        to_valuespec=lambda v: (
-                            v[1:-1] if v.startswith("[") and v.endswith("]") else v
-                        ),
-                        from_valuespec=_ipv6_from_vs,
+                        from_disk=_ipv6_from_disk,
+                        to_disk=_ipv6_to_disk,
                     ),
                 ),
-                (
-                    "port",
-                    NetworkPort(
-                        title=_("TCP port"),
-                        minvalue=1025,
-                        default_value=4317,
+                "port": fs.DictElement(
+                    required=True,
+                    parameter_form=fs.Integer(
+                        title=Title("TCP port"),
+                        prefill=fs.DefaultValue(4317),
+                        custom_validate=[
+                            fs.validators.NumberInRange(min_value=1025, max_value=65535)
+                        ],
                     ),
                 ),
-            ],
-            optional_keys=[],
+            },
         ),
-        help=_(
+        help_text=Help(
             "This option enables receiving OpenTelemetry traces in a Jaeger instance "
             "running in the Checkmk site. This instance is run for diagnostic "
             "purposes of Checkmk and currently not intended to be used for external "
-            "use cases."
+            "use cases. "
             "In addition to this option, you need to configure the global setting "
             '"Support > Send traces from Checkmk".'
         ),
-        label=_("Enable receiving traces"),
-        none_label=_("Receiving traces is disabled"),
-        indent=False,
+        label=Label("Enable receiving traces"),
+        none_label=Label("Receiving traces is disabled"),
     ),
 )
 
 
-def _ipv6_from_vs(value: str) -> str:
+def _ipv6_from_disk(value: object) -> str:
+    """On disk an IPv6 address is bracketed so it can be combined with a port."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected a string, got {value!r}")
+    return value[1:-1] if value.startswith("[") and value.endswith("]") else value
+
+
+def _ipv6_to_disk(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Expected a string, got {value!r}")
     try:
         ipaddress.IPv6Address(value)
         return f"[{value}]"

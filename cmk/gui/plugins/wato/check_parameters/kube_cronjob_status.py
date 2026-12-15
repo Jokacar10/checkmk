@@ -13,20 +13,20 @@ from cmk.gui.plugins.wato.utils import (
 from cmk.gui.valuespec import Dictionary
 
 
-def _parameter_valuespec():
+def _parameter_valuespec() -> Dictionary:
     return Dictionary(
         elements=[
             (
                 "pending",
                 age_levels_dropdown(
-                    _("Time until alert, if latest CronJob job is in pending state")
+                    _("Time until alert, if latest cronjob job is in pending state")
                 ),
             ),
             (
                 "running",
                 age_levels_dropdown(
                     _(
-                        "Time until alert, if the latest CronJob job has been running for "
+                        "Time until alert, if the latest cronjob job has been running for "
                         "longer than set time"
                     )
                 ),
@@ -42,6 +42,6 @@ rulespec_registry.register(
         group=RulespecGroupCheckParametersApplications,
         match_type="dict",
         parameter_valuespec=_parameter_valuespec,
-        title=lambda: _("Kubernetes CronJob status"),
+        title=lambda: _("Kubernetes cronjob status"),
     )
 )

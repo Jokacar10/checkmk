@@ -4,19 +4,21 @@
 # conditions defined in the file COPYING, which is part of this source code package.
 """The Setup folders network scan for new hosts"""
 
+import os
 import re
 import socket
 import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Literal, NamedTuple, override, TypeGuard
 
-from cmk.ccc import store
 from cmk.ccc.exceptions import MKGeneralException
 from cmk.ccc.hostaddress import HostAddress, HostName
+from cmk.ccc.site import omd_site
+from cmk.ccc.translations import translate, TranslationOptions
 from cmk.ccc.user import UserId
 from cmk.gui import userdb
 from cmk.gui.config import Config
@@ -24,14 +26,23 @@ from cmk.gui.cron import CronJob, CronJobRegistry
 from cmk.gui.http import Request
 from cmk.gui.i18n import _
 from cmk.gui.log import logger
-from cmk.gui.session import UserContext
+from cmk.gui.logged_in import user
+from cmk.gui.permissions import all_permissions
+from cmk.gui.session_context import UserContext
 from cmk.gui.site_config import is_distributed_setup_remote_site, site_is_local
-from cmk.utils.paths import configuration_lockfile
-from cmk.utils.translations import translate_hostname, TranslationOptions
+from cmk.gui.user_sites import activation_sites
+from cmk.gui.utils.configuration_lock import lock_checkmk_configuration
+from cmk.gui.utils.roles import UserPermissions
+from cmk.gui.watolib.audit_log import make_audit_log_change_hook
+from cmk.gui.watolib.pending_changes import (
+    index_update_change_hook,
+    PendingChanges,
+    PendingChangesStore,
+)
 
 from . import bakery, builtin_attributes
 from .automation_commands import AutomationCommand, AutomationCommandRegistry
-from .automations import do_remote_automation, RemoteAutomationConfig
+from .automations import do_remote_automation, remote_automation_config_from_site_config
 from .host_attributes import (
     ExcludeIPRange,
     HostAttributeRegistry,
@@ -39,13 +50,20 @@ from .host_attributes import (
     IPRange,
     NetworkScanResult,
 )
-from .hosts_and_folders import Folder, folder_tree, Host, update_metadata
+from .hosts_and_folders import (
+    Folder,
+    FolderTree,
+    Host,
+    make_folder_tree,
+    update_metadata,
+)
 
 NetworkScanFoundHosts = list[tuple[HostName, HostAddress]]
 
 
 class NetworkScanRequest(NamedTuple):
     folder_path: str
+    tree: FolderTree
 
 
 def execute_network_scan_job(config: Config) -> None:
@@ -55,18 +73,34 @@ def execute_network_scan_job(config: Config) -> None:
     if is_distributed_setup_remote_site(config.sites):
         return  # Don't execute this job on slaves.
 
-    folder = _find_folder_to_scan()
+    tree = make_folder_tree(config)
+    folder = _find_folder_to_scan(tree)
     if not folder:
         return  # Nothing to do.
 
     run_as = UserId(folder.attributes["network_scan"]["run_as"])
     if not userdb.user_exists(run_as):
-        raise MKGeneralException(
-            _("The user %s used by the network scan of the folder %s does not exist.")
-            % (run_as, folder.title())
+        now = time.time()
+        _save_network_scan_result(
+            tree,
+            folder,
+            {
+                "start": now,
+                "end": now,
+                "state": False,
+                "output": _(
+                    "The user %(run_as)s used by the network scan of the folder %(folder)s"
+                    " does not exist."
+                )
+                % {"run_as": run_as, "folder": folder.title()},
+            },
         )
+        return
 
-    with UserContext(run_as):
+    with UserContext(
+        run_as,
+        UserPermissions.from_config(config, all_permissions()),
+    ):
         result: NetworkScanResult = {
             "start": time.time(),
             "end": True,  # means currently running
@@ -77,14 +111,16 @@ def execute_network_scan_job(config: Config) -> None:
         # Mark the scan in progress: Is important in case the request takes longer than
         # the interval of the cron job (1 minute). Otherwise the scan might be started
         # a second time before the first one finished.
-        _save_network_scan_result(folder, result)
+        _save_network_scan_result(tree, folder, result)
 
         try:
             if site_is_local(site_config := config.sites[folder.site_id()]):
-                found = _do_network_scan(folder)
+                found = _do_network_scan(
+                    folder, _known_ip_addresses(list(tree.all_hosts().values()))
+                )
             else:
                 raw_response = do_remote_automation(
-                    RemoteAutomationConfig.from_site_config(site_config),
+                    remote_automation_config_from_site_config(site_config),
                     "network-scan",
                     [("folder", folder.path())],
                     debug=config.debug,
@@ -93,78 +129,98 @@ def execute_network_scan_job(config: Config) -> None:
                 found = raw_response
 
             if not isinstance(found, list):
-                raise MKGeneralException(_("Received an invalid network scan result: %r") % found)
+                raise MKGeneralException(
+                    _("Received an invalid network scan result: %(found)r") % {"found": found}
+                )
 
             _add_scanned_hosts_to_folder(
+                tree,
                 folder,
                 found,
                 run_as,
                 pprint_value=config.wato_pprint_config,
                 debug=config.debug,
-                use_git=config.wato_use_git,
+                pending_changes=PendingChanges(
+                    activation_sites=activation_sites(config.sites),
+                    local_site=omd_site(),
+                    acting_user=user.id,
+                    store=PendingChangesStore(),
+                    hooks=(
+                        make_audit_log_change_hook(use_git=config.wato_use_git),
+                        index_update_change_hook,
+                    ),
+                ),
             )
 
             result.update(
                 {
                     "state": True,
-                    "output": _("The network scan found %d new hosts.") % len(found),
+                    "output": _("The network scan found %(count)d new hosts.")
+                    % {"count": len(found)},
                 }
             )
         except Exception as e:
             result.update(
                 {
                     "state": False,
-                    "output": _("An exception occurred: %s") % e,
+                    "output": _("An exception occurred: %(e)s") % {"e": e},
                 }
             )
-            logger.error("Exception in network scan:\n%s", traceback.format_exc())
+            logger.error(
+                "Exception in network scan:\n%(traceback)s",
+                {"traceback": traceback.format_exc()},
+            )
 
         result["end"] = time.time()
 
-        _save_network_scan_result(folder, result)
+        _save_network_scan_result(tree, folder, result)
 
 
-def _find_folder_to_scan() -> Folder | None:
+def _find_folder_to_scan(tree: FolderTree) -> Folder | None:
     """Find the folder which network scan is longest waiting and return the folder object."""
     folder_to_scan = None
-    for folder in folder_tree().all_folders().values():
+    for folder in tree.all_folders().values():
         scheduled_time = folder.next_network_scan_at()
-        if scheduled_time is not None and scheduled_time < time.time():
-            if folder_to_scan is None:
-                folder_to_scan = folder
-            elif (at := folder_to_scan.next_network_scan_at()) is not None and at > scheduled_time:
-                folder_to_scan = folder
+        if (
+            scheduled_time is not None
+            and scheduled_time < time.time()
+            and (
+                folder_to_scan is None
+                or (at := folder_to_scan.next_network_scan_at()) is not None
+                and at > scheduled_time
+            )
+        ):
+            folder_to_scan = folder
     return folder_to_scan
 
 
 def _add_scanned_hosts_to_folder(
+    tree: FolderTree,
     folder: Folder,
     found: NetworkScanFoundHosts,
     username: UserId,
     *,
     pprint_value: bool,
     debug: bool,
-    use_git: bool,
+    pending_changes: PendingChanges,
 ) -> None:
     if (network_scan_properties := folder.attributes.get("network_scan")) is None:
         return
 
-    translate_names = network_scan_properties.get("translate_names")
-    if translate_names is None:
-        translation = TranslationOptions({})
-    else:
-        translation = TranslationOptions(
-            {
-                "case": translate_names.get("case"),
-                "mapping": translate_names.get("mapping", []),
-                "drop_domain": translate_names.get("drop_domain", False),
-                "regex": translate_names.get("regex", []),
-            }
+    translation = (
+        TranslationOptions()
+        if (translate_names := network_scan_properties.get("translate_names")) is None
+        else TranslationOptions(
+            case=translate_names.get("case"),
+            mapping=translate_names.get("mapping", []),
+            drop_domain=translate_names.get("drop_domain", False),
+            regex=translate_names.get("regex", []),
         )
+    )
 
     entries = []
     for host_name, ipaddr in found:
-        host_name = translate_hostname(translation, host_name)
+        host_name = HostName(translate(translation, host_name))
 
         attrs = update_metadata(HostAttributes(), created_by=username)
 
@@ -174,26 +230,31 @@ def _add_scanned_hosts_to_folder(
         if network_scan_properties.get("set_ipaddress", True):
             attrs["ipaddress"] = ipaddr
 
-        if not Host.host_exists(host_name):
+        if not tree.host_exists(host_name):
             entries.append((host_name, attrs, None))
 
-    with store.lock_checkmk_configuration(configuration_lockfile):
-        folder.create_hosts(entries, pprint_value=pprint_value, use_git=use_git)
+    with lock_checkmk_configuration():
+        folder.create_hosts(
+            entries,
+            pprint_value=pprint_value,
+            pending_changes=pending_changes,
+            acting_user=user,
+        )
         folder.save_folder_attributes()
-        folder_tree().invalidate_caches()
+        tree.invalidate_caches()
 
     bakery.try_bake_agents_for_hosts(tuple(e[0] for e in entries), debug=debug)
 
 
-def _save_network_scan_result(folder: Folder, result: NetworkScanResult) -> None:
+def _save_network_scan_result(tree: FolderTree, folder: Folder, result: NetworkScanResult) -> None:
     # Reload the folder, lock Setup before to protect against concurrency problems.
-    with store.lock_checkmk_configuration(configuration_lockfile):
+    with lock_checkmk_configuration():
         # A user might have changed the folder somehow since starting the scan. Load the
         # folder again to get the current state.
-        write_folder = folder_tree().folder(folder.path())
+        write_folder = tree.folder(folder.path())
         write_folder.attributes["network_scan_result"] = result
         write_folder.save_folder_attributes()
-        folder_tree().invalidate_caches()
+        tree.invalidate_caches()
 
 
 class AutomationNetworkScan(AutomationCommand[NetworkScanRequest]):
@@ -206,12 +267,14 @@ class AutomationNetworkScan(AutomationCommand[NetworkScanRequest]):
         folder_path = request.var("folder")
         if folder_path is None:
             raise MKGeneralException(_("Folder path is missing"))
-        return NetworkScanRequest(folder_path=folder_path)
+        return NetworkScanRequest(folder_path=folder_path, tree=make_folder_tree(config))
 
     @override
     def execute(self, api_request: NetworkScanRequest) -> list[tuple[HostName, HostAddress]]:
-        folder = folder_tree().folder(api_request.folder_path)
-        return _do_network_scan(folder)
+        folder = api_request.tree.folder(api_request.folder_path)
+        return _do_network_scan(
+            folder, _known_ip_addresses(list(api_request.tree.all_hosts().values()))
+        )
 
 
 def register(
@@ -223,7 +286,7 @@ def register(
     host_attribute_registry.register(builtin_attributes.HostAttributeNetworkScanResult)
     automation_command_registry.register(AutomationNetworkScan)
     cron_job_registry.register(
-        CronJob(
+        CronJob[Config](
             name="execute_network_scan_job",
             callable=execute_network_scan_job,
             interval=timedelta(minutes=1),
@@ -233,12 +296,14 @@ def register(
 
 
 # This is executed in the site the host is assigned to.
-def _do_network_scan(folder: Folder) -> list[tuple[HostName, HostAddress]]:
-    ip_addresses = _ip_addresses_to_scan(folder)
+def _do_network_scan(
+    folder: Folder, known_addresses: set[HostAddress]
+) -> list[tuple[HostName, HostAddress]]:
+    ip_addresses = _ip_addresses_to_scan(folder, known_addresses)
     return _scan_ip_addresses(folder, ip_addresses)
 
 
-def _ip_addresses_to_scan(folder: Folder) -> set[HostAddress]:
+def _ip_addresses_to_scan(folder: Folder, known_addresses: set[HostAddress]) -> set[HostAddress]:
     ip_range_specs = folder.attributes["network_scan"]["ip_ranges"]
     exclude_specs = folder.attributes["network_scan"]["exclude_ranges"]
 
@@ -250,7 +315,7 @@ def _ip_addresses_to_scan(folder: Folder) -> set[HostAddress]:
 
     # Reduce by all known host addresses
     # FIXME/TODO: Shouldn't this filtering be done on the central site?
-    to_scan.difference_update(_known_ip_addresses())
+    to_scan.difference_update(known_addresses)
 
     # And now apply the IP regex patterns to exclude even more addresses
     to_scan.difference_update(_excludes_by_regexes(to_scan, exclude_specs))
@@ -345,10 +410,10 @@ def _mask_bits_to_int(n: int) -> int:
 
 
 # This will not scale well. Do you have a better idea?
-def _known_ip_addresses() -> set[HostAddress]:
+def _known_ip_addresses(all_hosts: Sequence[Host]) -> set[HostAddress]:
     addresses = set()
 
-    for host in Host.all().values():
+    for host in all_hosts:
         attributes = host.attributes
 
         address = attributes.get("ipaddress")
@@ -421,7 +486,7 @@ def _ping_worker(
         except KeyError:
             break
 
-        if _ping(ipaddress):
+        if responds_to_ping(ipaddress):
             try:
                 host_name: HostName | HostAddress = HostName(socket.gethostbyaddr(ipaddress)[0])
             except OSError:
@@ -430,14 +495,21 @@ def _ping_worker(
             hosts.append((host_name, ipaddress))
 
 
-def _ping(address: HostAddress) -> bool:
-    return (
-        subprocess.Popen(
-            ["ping", "-c2", "-w2", address],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            encoding="utf-8",
-            close_fds=True,
-        ).wait()
-        == 0
+def _run_ping(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+        env={**os.environ, "LC_ALL": "C"},
     )
+
+
+def responds_to_ping(
+    address: HostAddress,
+    run_ping: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_ping,
+) -> bool:
+    # ping also counts echo replies from other addresses, and with -c they
+    # can end it before the target answers
+    completed = run_ping(["ping", "-n", "-w2", address])
+    return completed.returncode == 0 and f"bytes from {address}:" in completed.stdout

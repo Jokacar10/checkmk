@@ -276,7 +276,7 @@ public:
     }
 
 private:
-    void readAndAppend(HANDLE read_handle, std::chrono::milliseconds timeout);
+    void readAndAppend(HANDLE read_handle);
     [[nodiscard]] bool waitForBreakLoop(std::chrono::milliseconds timeout);
     HANDLE stop_event_;
     bool waitForStop(std::chrono::milliseconds interval);
@@ -608,7 +608,6 @@ private:
     std::wstring cmd_line_;
 
 #if defined(ENABLE_WHITE_BOX_TESTING)
-    friend class PluginTest;
     FRIEND_TEST(PluginTest, ApplyConfig);
     FRIEND_TEST(PluginTest, TimeoutCalc);
     FRIEND_TEST(PluginTest, AsyncStartSimulation_Simulation);
@@ -674,7 +673,6 @@ std::pair<std::vector<char>, int> RunAsyncPlugins(PluginMap &plugins,
 
 constexpr std::chrono::seconds kRestartInterval{60};
 
-void RunDetachedPlugins(const PluginMap &plugins_map, int &start_count);
 namespace provider::config {
 constexpr bool g_async_plugin_without_cache_age_run_async = true;
 constexpr bool g_set_logwatch_pos_to_end = true;

@@ -5,21 +5,8 @@
 
 from typing import Annotated, Literal, Self
 
-from annotated_types import Ge, Interval
+from annotated_types import Ge, Interval, MinLen
 from pydantic import Discriminator, PlainSerializer, WithJsonSchema
-
-from livestatus import (
-    LocalSocketInfo,
-    NetworkSocketDetails,
-    NetworkSocketInfo,
-    ProxyConfig,
-    ProxyConfigParams,
-    ProxyConfigTcp,
-    SiteConfiguration,
-    TLSParams,
-    UnixSocketDetails,
-    UnixSocketInfo,
-)
 
 from cmk.ccc.hostaddress import HostAddress, HostName
 from cmk.ccc.site import SiteId
@@ -29,10 +16,28 @@ from cmk.gui.openapi.framework.model.converter import (
     HostConverter,
     LDAPConnectionIDConverter,
     RelativeUrlConverter,
+    SAMLConnectionIDConverter,
     SiteIdConverter,
     TypedPlainValidator,
 )
-from cmk.gui.watolib.hosts_and_folders import Host
+from cmk.gui.watolib.config_sync import populate_saml_site_endpoint_urls
+from cmk.gui.watolib.hosts_and_folders import FolderTree, Host
+from cmk.livestatus_client import (
+    AuthenticationConnectionEntry,
+    AuthenticationConnectionsValue,
+    AuthenticationConnectionType,
+    LocalSocketInfo,
+    NetworkSocketDetails,
+    NetworkSocketInfo,
+    ProxyConfig,
+    ProxyConfigParams,
+    ProxyConfigTcp,
+    SAMLAuthenticationEntry,
+    SiteConfiguration,
+    TLSParams,
+    UnixSocketDetails,
+    UnixSocketInfo,
+)
 
 
 @api_model
@@ -190,33 +195,31 @@ class ProxyParamsModel:
 
     @classmethod
     def from_internal(cls, params: ProxyConfigParams | None) -> Self | ApiOmitted:
-        if params is None:
-            return ApiOmitted()
-
-        params_model = cls()
-
-        if "channels" in params:
-            params_model.channels = params["channels"]
-
-        if "heartbeat" in params:
-            params_model.heartbeat = HeartbeatModel(
-                interval=params["heartbeat"][0],
-                timeout=params["heartbeat"][1],
+        return (
+            ApiOmitted()
+            if params is None
+            else cls(
+                channels=params["channels"] if "channels" in params else ApiOmitted(),
+                heartbeat=(
+                    HeartbeatModel(
+                        interval=params["heartbeat"][0],
+                        timeout=params["heartbeat"][1],
+                    )
+                    if "heartbeat" in params
+                    else ApiOmitted()
+                ),
+                channel_timeout=(
+                    params["channel_timeout"] if "channel_timeout" in params else ApiOmitted()
+                ),
+                query_timeout=(
+                    params["query_timeout"] if "query_timeout" in params else ApiOmitted()
+                ),
+                connect_retry=(
+                    params["connect_retry"] if "connect_retry" in params else ApiOmitted()
+                ),
+                cache=params["cache"] if "cache" in params else ApiOmitted(),
             )
-
-        if "channel_timeout" in params:
-            params_model.channel_timeout = params["channel_timeout"]
-
-        if "query_timeout" in params:
-            params_model.query_timeout = params["query_timeout"]
-
-        if "connect_retry" in params:
-            params_model.connect_retry = params["connect_retry"]
-
-        if "cache" in params:
-            params_model.cache = params["cache"]
-
-        return params_model
+        )
 
 
 @api_model
@@ -394,7 +397,7 @@ class StatusConnectionModel:
             TypedPlainValidator(str, RelativeUrlConverter(must_endwith_one=["/"]).validate),
         ]
     ) = api_field(
-        description="The URL prefix will be prepended to links of addons like NagVis when a link"
+        description="The URL prefix will be prepended to links of add-ons like NagVis when a link"
         " to such applications points to a host or service on that site.",
         example="/remote_1/",
         default_factory=ApiOmitted,
@@ -413,7 +416,7 @@ class StatusConnectionModel:
     )
 
     @classmethod
-    def from_internal(cls, status_connection: SiteConfiguration) -> Self:
+    def from_internal(cls, tree: FolderTree, status_connection: SiteConfiguration) -> Self:
         def _socket_from_internal(
             socket: str | UnixSocketInfo | NetworkSocketInfo | LocalSocketInfo,
         ) -> LocalSocket | IP4Socket | IP6Socket | UnixSocket:
@@ -428,30 +431,23 @@ class StatusConnectionModel:
 
             if socket[0] == "tcp":
                 tls = socket[1]["tls"]
-                ip4_socket = IP4Socket(
+                return IP4Socket(
                     socket_type="tcp",
                     host=HostAddress(socket[1]["address"][0]),
                     port=socket[1]["address"][1],
                     encrypted=tls[0] == "encrypted",
+                    verify=tls[1]["verify"] if "verify" in tls[1] else ApiOmitted(),
                 )
-
-                if "verify" in tls[1]:
-                    ip4_socket.verify = tls[1]["verify"]
-
-                return ip4_socket
 
             if socket[0] == "tcp6":
                 tls = socket[1]["tls"]
-                ip6_socket = IP6Socket(
+                return IP6Socket(
                     socket_type="tcp6",
                     host=HostAddress(socket[1]["address"][0]),
                     port=socket[1]["address"][1],
                     encrypted=tls[0] == "encrypted",
+                    verify=tls[1]["verify"] if "verify" in tls[1] else ApiOmitted(),
                 )
-                if "verify" in tls[1]:
-                    ip6_socket.verify = tls[1]["verify"]
-
-                return ip6_socket
 
             return LocalSocket(socket_type="local")
 
@@ -461,7 +457,7 @@ class StatusConnectionModel:
             if status_host is None:
                 return StatusHostDisabled(status_host_set="disabled")
 
-            host = Host.host(HostName(status_host[1]))
+            host = tree.host(HostName(status_host[1]))
             assert host is not None
             return StatusHostEnabled(status_host_set="enabled", site=status_host[0], host=host)
 
@@ -488,6 +484,113 @@ class ConnectionWithoutReplicationModel:
 
 
 @api_model
+class LDAPAuthenticationConnectionModel:
+    type: Literal["ldap"] = api_field(description="An LDAP connection.")
+    connection_id: Annotated[
+        str,
+        TypedPlainValidator(
+            str, LDAPConnectionIDConverter(read_permissions=("wato.sites",)).should_exist
+        ),
+    ] = api_field(
+        description="An existing LDAP connection.",
+        example="LDAP_1",
+    )
+
+
+@api_model
+class SAMLAuthenticationConnectionModel:
+    type: Literal["saml"] = api_field(description="A SAML connection.")
+    connection_id: Annotated[
+        str,
+        TypedPlainValidator(str, SAMLConnectionIDConverter.should_exist),
+    ] = api_field(
+        description="An existing SAML connection.",
+        example="saml_1",
+    )
+
+
+@api_model
+class AuthenticationDisabledModel:
+    type: Literal["disabled"] = api_field(
+        description="Allow no LDAP or SAML login on this site, use the local users of the"
+        " central site."
+    )
+
+    def to_internal(self) -> Literal["disabled"]:
+        return "disabled"
+
+
+@api_model
+class AuthenticationWithAllConnectionsModel:
+    type: Literal["all"] = api_field(
+        description="Use every configured connection of the selected types, including ones"
+        " added later."
+    )
+    connection_types: Annotated[list[AuthenticationConnectionType], MinLen(1)] = api_field(
+        description="The connection types to use."
+    )
+
+    def to_internal(self) -> tuple[Literal["all"], list[AuthenticationConnectionType]]:
+        return "all", list(self.connection_types)
+
+
+@api_model
+class AuthenticationWithConnectionsModel:
+    type: Literal["list"] = api_field(description="Use the following connections.")
+    connections: Annotated[
+        list[
+            Annotated[
+                LDAPAuthenticationConnectionModel | SAMLAuthenticationConnectionModel,
+                Discriminator("type"),
+            ]
+        ],
+        MinLen(1),
+    ] = api_field(description="A list of existing connections.")
+
+    def to_internal(self) -> list[AuthenticationConnectionEntry]:
+        return [
+            ("ldap", connection.connection_id)
+            if isinstance(connection, LDAPAuthenticationConnectionModel)
+            else ("saml", SAMLAuthenticationEntry(connection_id=connection.connection_id))
+            for connection in self.connections
+        ]
+
+
+AuthenticationConnectionsModel = Annotated[
+    AuthenticationDisabledModel
+    | AuthenticationWithAllConnectionsModel
+    | AuthenticationWithConnectionsModel,
+    Discriminator("type"),
+]
+
+
+def authentication_connections_from_internal(
+    value: AuthenticationConnectionsValue | None,
+) -> AuthenticationConnectionsModel:
+    if value == "disabled":
+        return AuthenticationDisabledModel(type="disabled")
+
+    if isinstance(value, list):
+        return AuthenticationWithConnectionsModel(
+            type="list",
+            connections=[
+                LDAPAuthenticationConnectionModel(type="ldap", connection_id=connection)
+                if isinstance(connection, str)
+                else SAMLAuthenticationConnectionModel(
+                    type="saml", connection_id=connection["connection_id"]
+                )
+                for _kind, connection in value
+            ],
+        )
+
+    # An absent key (legacy / hand-edited spec) means all connections.
+    return AuthenticationWithAllConnectionsModel(
+        type="all",
+        connection_types=list(value[1]) if value is not None else ["ldap", "saml"],
+    )
+
+
+@api_model
 class UserSyncWithLdapModel:
     sync_with_ldap_connections: Literal["ldap"] = api_field(
         description="Sync with ldap connections.",
@@ -496,15 +599,17 @@ class UserSyncWithLdapModel:
     ldap_connections: list[
         Annotated[
             str,
-            TypedPlainValidator(str, LDAPConnectionIDConverter.should_exist),
+            TypedPlainValidator(
+                str, LDAPConnectionIDConverter(read_permissions=("wato.sites",)).should_exist
+            ),
         ]
     ] = api_field(
         description="A list of existing ldap connections.",
         example=["LDAP_1", "LDAP_2"],
     )
 
-    def to_internal(self) -> tuple[Literal["list"], list[str]]:
-        return ("list", self.ldap_connections)
+    def to_internal(self) -> list[str]:
+        return list(self.ldap_connections)
 
 
 @api_model
@@ -521,35 +626,41 @@ class UserSyncAllModel:
 @api_model
 class UserSyncDisabledModel:
     sync_with_ldap_connections: Literal["disabled"] = api_field(
-        description="Sync with disabled connections.",
+        description="Disable automatic user attribute synchronization on this site.",
         example="disabled",
     )
 
-    def to_internal(self) -> None:
-        return None
+    def to_internal(self) -> Literal["disabled"]:
+        return "disabled"
 
 
 @api_model
-class ConnectionWithReplicationModel:
-    enable_replication: Literal[True] = api_field(
+class ConnectionModel:
+    enable_replication: bool = api_field(
         description="Replication allows you to manage several monitoring sites with a logically"
         " centralized setup. Remote sites receive their configuration from the central sites.",
+        example=True,
     )
-    url_of_remote_site: Annotated[
-        str,
-        TypedPlainValidator(
+
+    url_of_remote_site: (
+        ApiOmitted
+        | Annotated[
             str,
-            RelativeUrlConverter(
-                must_startwith_one=["https", "http"],
-                must_endwith_one=["/check_mk/"],
-            ).validate,
-        ),
-    ] = api_field(
-        default="",
+            TypedPlainValidator(
+                str,
+                RelativeUrlConverter(
+                    allowed_to_be_empty=True,
+                    must_startwith_one=["https", "http"],
+                    must_endwith_one=["/check_mk/"],
+                ).validate,
+            ),
+        ]
+    ) = api_field(
         description="URL of the remote Checkmk including /check_mk/. This URL is in"
         " many cases the same as the URL-Prefix but with check_mk/ appended, but it must always"
         " be an absolute URL.",
         example="http://remote_site_1/check_mk/",
+        default_factory=ApiOmitted,
     )
     disable_remote_configuration: bool = api_field(
         description="It is a good idea to disable access to Setup completely on the remote site."
@@ -566,6 +677,10 @@ class ConnectionWithReplicationModel:
         description="When enabled, this site is marked for synchronisation every time a web GUI"
         " related option is changed and users are allowed to login to the web GUI of this site.",
         example=True,
+    )
+    authentication_connections: AuthenticationConnectionsModel = api_field(
+        description="The connections that are available for login on this site. They are"
+        " responsible for creating the user and the initial user setup."
     )
     user_sync: Annotated[
         UserSyncWithLdapModel | UserSyncAllModel | UserSyncDisabledModel,
@@ -595,6 +710,12 @@ class ConnectionWithReplicationModel:
         description="The port used by the message broker to exchange messages.",
         example=5672,
     )
+    is_trusted: bool = api_field(
+        description="When this option is enabled the central site might get compromised by a rogue remote site. "
+        "If you disable this option, some features, such as HTML rendering in service descriptions for the services monitored on this remote site, will no longer work. "
+        "In case the sites are managed by different groups of people, especially when belonging to different organizations, we recommend to disable this setting.",
+        example=False,
+    )
 
 
 @api_model
@@ -602,10 +723,7 @@ class SiteConnectionBaseModel:
     status_connection: StatusConnectionModel = api_field(
         description="The status connection attributes",
     )
-    configuration_connection: Annotated[
-        ConnectionWithReplicationModel | ConnectionWithoutReplicationModel,
-        Discriminator("enable_replication"),
-    ] = api_field(
+    configuration_connection: ConnectionModel = api_field(
         description="The configuration connection attributes",
     )
 
@@ -633,10 +751,10 @@ class SiteConnectionBaseModel:
             disable_wato=True,
             insecure=False,
             user_login=True,
-            user_sync=None,
             replicate_ec=True,
             replicate_mkps=True,
             message_broker_port=5672,
+            is_trusted=False,
         )
 
         if isinstance(self.status_connection.status_host, StatusHostEnabled):
@@ -645,25 +763,32 @@ class SiteConnectionBaseModel:
         if isinstance(self.status_connection.proxy, UseProxy):
             site_configuration["proxy"] = self.status_connection.proxy.to_internal()
 
-        if isinstance(self.configuration_connection, ConnectionWithReplicationModel):
-            site_configuration["replication"] = "slave"
-            site_configuration["multisiteurl"] = self.configuration_connection.url_of_remote_site
-            site_configuration["insecure"] = self.configuration_connection.ignore_tls_errors
-            site_configuration["user_sync"] = self.configuration_connection.user_sync.to_internal()
-            site_configuration["disable_wato"] = (
-                self.configuration_connection.disable_remote_configuration
-            )
-            site_configuration["user_login"] = (
-                self.configuration_connection.direct_login_to_web_gui_allowed
-            )
-            site_configuration["replicate_ec"] = (
-                self.configuration_connection.replicate_event_console
-            )
-            site_configuration["replicate_mkps"] = (
-                self.configuration_connection.replicate_extensions
-            )
-            site_configuration["message_broker_port"] = (
-                self.configuration_connection.message_broker_port
-            )
+        site_configuration["replication"] = (
+            "slave" if self.configuration_connection.enable_replication else None
+        )
 
-        return site_configuration
+        if not isinstance(self.configuration_connection.url_of_remote_site, ApiOmitted):
+            site_configuration["multisiteurl"] = self.configuration_connection.url_of_remote_site
+        site_configuration["insecure"] = self.configuration_connection.ignore_tls_errors
+        site_configuration["authentication_connections"] = (
+            self.configuration_connection.authentication_connections.to_internal()
+        )
+        site_configuration["user_attribute_sync_connections"] = (
+            self.configuration_connection.user_sync.to_internal()
+        )
+        site_configuration["disable_wato"] = (
+            self.configuration_connection.disable_remote_configuration
+        )
+        site_configuration["user_login"] = (
+            self.configuration_connection.direct_login_to_web_gui_allowed
+        )
+        site_configuration["replicate_ec"] = self.configuration_connection.replicate_event_console
+        site_configuration["replicate_mkps"] = self.configuration_connection.replicate_extensions
+        site_configuration["message_broker_port"] = (
+            self.configuration_connection.message_broker_port
+        )
+        site_configuration["is_trusted"] = self.configuration_connection.is_trusted
+
+        # The site editor writes the derived SAML endpoint URLs on save, so both ways of saving
+        # a site produce the same configuration.
+        return populate_saml_site_endpoint_urls(site_configuration, empty_marker="")

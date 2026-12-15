@@ -1,0 +1,1 @@
+FROM int-registry.lan.checkmk.net/ci-build-images/ubuntu@sha256:dce4eddb36a8f8b28282a40c5f6dd276fe6492972117c91294d071a050cbc462

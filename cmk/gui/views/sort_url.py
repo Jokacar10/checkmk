@@ -5,17 +5,11 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 
-from cmk.gui.config import active_config
-from cmk.gui.display_options import display_options
-from cmk.gui.http import request, response
-from cmk.gui.painter.v0 import Painter
-from cmk.gui.painter.v0.helpers import RenderLink
-from cmk.gui.painter_options import PainterOptions
-from cmk.gui.theme.current_theme import theme
+from cmk.gui.painter import InternalPainter
 from cmk.gui.type_defs import ColumnSpec, PainterName, PainterParameters, SorterName, SorterSpec
 from cmk.gui.utils.roles import UserPermissions
 
-from .sorter import ParameterizedSorter, Sorter
+from .sorter import ParameterizedSorter, Sorter, sorter_parameter_ident
 
 
 def compute_sort_url_parameter(
@@ -26,8 +20,7 @@ def compute_sort_url_parameter(
     config_sorters: Sequence[SorterSpec],
     user_sorters: Sequence[SorterSpec],
     registered_sorters: Mapping[str, Sorter],
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    registered_painters: Mapping[str, InternalPainter],
 ) -> str:
     """Computes the `sort` URL parameter value for a column header
 
@@ -45,7 +38,6 @@ def compute_sort_url_parameter(
         list(user_sorters),
         registered_sorters,
         registered_painters,
-        user_permissions,
     )
 
     sorters = group_sort + user_sort + view_sort
@@ -67,6 +59,8 @@ def compute_sort_url_parameter(
     sorter: SorterName | tuple[SorterName, PainterParameters]
     if isinstance(registered_sorters[sorter_name], ParameterizedSorter):
         assert painter_parameters is not None
+        if sorter_parameter_ident(painter_parameters) is None:
+            return _encode_sorter_url(sorters)
         sorter = (painter_name, painter_parameters)
     else:
         sorter = sorter_name
@@ -101,8 +95,7 @@ def _get_separated_sorters(
     config_sorters: Sequence[SorterSpec],
     user_sorters: list[SorterSpec],
     registered_sorters: Mapping[str, Sorter],
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    registered_painters: Mapping[str, InternalPainter],
 ) -> tuple[list[SorterSpec], list[SorterSpec], list[SorterSpec]]:
     group_sort = _get_group_sorters(
         group_painters, registered_sorters, registered_painters, user_permissions
@@ -119,8 +112,7 @@ def _get_separated_sorters(
 def _get_group_sorters(
     group_painters: Sequence[ColumnSpec],
     registered_sorters: Mapping[str, Sorter],
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    registered_painters: Mapping[str, InternalPainter],
 ) -> list[SorterSpec]:
     group_sort: list[SorterSpec] = []
     for p in group_painters:
@@ -139,22 +131,14 @@ def _get_group_sorters(
 def _get_sorter_name_of_painter(
     painter_name_or_spec: PainterName | ColumnSpec,
     registered_sorters: Mapping[str, Sorter],
-    registered_painters: Mapping[str, type[Painter]],
-    user_permissions: UserPermissions,
+    registered_painters: Mapping[str, InternalPainter],
 ) -> SorterName | None:
     painter_name = (
         painter_name_or_spec.name
         if isinstance(painter_name_or_spec, ColumnSpec)
         else painter_name_or_spec
     )
-    painter = registered_painters[painter_name](
-        config=active_config,
-        request=request,
-        painter_options=PainterOptions.get_instance(),
-        theme=theme,
-        url_renderer=RenderLink(request, response, display_options),
-        user_permissions=user_permissions,
-    )
+    painter = registered_painters[painter_name]
     if painter.sorter:
         return painter.sorter
 
@@ -180,8 +164,7 @@ def _encode_sorter_url(sorters: Iterable[SorterSpec]) -> str:
         sorter_name = s.sorter
         if isinstance(sorter_name, tuple):
             sorter_name, params = sorter_name
-            ident = params.get("ident", params.get("uuid", ""))
-            if not ident:
+            if (ident := sorter_parameter_ident(params)) is None:
                 raise ValueError(f"Parameterized sorter without ident: {s!r}")
             sorter_name = f"{sorter_name}:{ident}"
         url = ("-" if s.negate else "") + sorter_name
